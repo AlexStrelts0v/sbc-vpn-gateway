@@ -1,0 +1,16 @@
+[Unit]
+Description=Pi Telegram Bot
+Wants=network-online.target
+After=network-online.target AdGuardHome.service xray-ai.service
+
+[Service]
+EnvironmentFile=-/etc/default/tg-bot
+ExecStart=/usr/bin/python3 /opt/tg-bot.py
+Restart=always
+RestartSec=5
+MemoryHigh=80M
+MemoryMax=112M
+
+[Install]
+WantedBy=multi-user.target
+

@@ -1,0 +1,271 @@
+# vpnpi — домашний VPN/AI/DNS-шлюз на одноплатнике
+
+Автономный сетевой шлюз на базе Linux (Raspberry Pi / Orange Pi / мини-ПК) для всей домашней сети и удалённых устройств через Tailscale. Объединяет split-tunnel WireGuard, точечное проксирование нейросетей и Telegram через Xray-core, фильтрацию рекламы и DHCP на AdGuard Home, веб-дашборд и управление через Telegram-бота — при потреблении **~250–270 МБ RAM**.
+
+## Содержание
+
+- [О проекте](#о-проекте)
+- [Требования к железу](#требования-к-железу)
+- [Архитектура и схема маршрутизации](#архитектура-и-схема-маршрутизации)
+- [Ключевые возможности](#ключевые-возможности)
+- [Структура репозитория](#структура-репозитория)
+- [Установка и настройка с нуля](#установка-и-настройка-с-нуля)
+- [Бэкап, восстановление и тесты](#бэкап-восстановление-и-тесты)
+
+---
+
+## О проекте
+
+Вместо установки отдельных VPN-клиентов и прокси на каждый компьютер, смартфон или Smart TV в доме шлюз берёт на себя DHCP, DNS и маршрутизацию всей локальной сети:
+
+- Российские сайты и сервисы идут **напрямую** без потери скорости и без поломки банков/госуслуг.
+- Зарубежный трафик идёт через **WireGuard (`wg0`)**.
+- Нейросети (`ai_ips`) и Telegram (`tg_ips` + API самого бота) маршрутизируются через **Xray-core (VLESS)** с автопоиском чистых узлов, 6-часовым автолечением канала Telegram и 12-часовым сторожем ИИ с автооткатом на резервный DoH `dns.malw.link`.
+- YouTube отводится из `Xray` обратно в `wg0` (`wg-direct`), чтобы сохранять чистый маршрут без ложных срабатываний на общих IP Google.
+- Вся настройка правил, смена серверов VPN/Xray, управление обходом по MAC-адресам и бэкапы доступны из **Telegram-бота** и **веб-дашборда (`:8888`)**.
+
+---
+
+## Требования к железу
+
+| Параметр | Минимум (проверено в бою) | Рекомендуемое |
+| --- | --- | --- |
+| **Плата / CPU** | 4 ядра ARM64 от 1 ГГц (Raspberry Pi Zero 2 W, Orange Pi Zero 2W) | Orange Pi Zero 3 (1–2 ГБ), NanoPi R2S/R4S, Raspberry Pi 3B+/4/5, мини-ПК `x86_64` или VM (Proxmox) |
+| **Оперативная память** | **512 МБ RAM** + ZRAM ~400 МБ (`zstd`); реальный расход ~250–270 МБ (256 МБ не хватит) | 1–2 ГБ+ RAM |
+| **Сеть** | Проводной Ethernet 100 Мбит/с (в т.ч. USB-Ethernet; **строго кабель, не Wi-Fi**) | 1 Гбит/с Ethernet |
+| **Накопитель** | microSD 8–16 ГБ (Class 10 / A1) | High Endurance microSD 16–32 ГБ, eMMC или SSD |
+| **Питание и охлаждение** | Качественный БП 5 В / 2 А+ | БП 5 В / 2.5–3 А + пассивный радиатор |
+| **ОС и ядро** | 64-bit Debian 12 / Raspberry Pi OS Lite / Armbian, ядро 6.1+ (`wireguard`, `ipset`, `BBR`) | 64-bit Debian 12 / Armbian / Ubuntu Server, ядро 6.1+ |
+| **Ожидаемая скорость VPN** | ~70–90 Мбит/с (упирается в USB-шину / 100 Мбит/с NIC и CPU) | 150–500+ Мбит/с |
+
+### Нюансы для Orange Pi / Armbian / x86
+
+- **Имя сетевого интерфейса:** на Armbian и `x86_64` проводной адаптер часто называется `end0` или `enp*` вместо `eth0`. Скрипт [`vpn-route.sh`](etc/wireguard/vpn-route.sh) определяет `LAN_IF` автоматически по default-маршруту, но в конфиге AdGuard Home (`dhcp.interface_name`), профиле NetworkManager и при необходимости в `opt/bot_ext.py` (`read_ip_neigh` использует `dev eth0`) нужно указать актуальное имя интерфейса (или закрепить `eth0` через `net.ifnames=0` / правило udev).
+- **Отсутствие `vcgencmd`:** на не-Raspberry Pi утилиты `vcgencmd` нет. Все службы работают без неё; дашборд и диагностика просто вернут `Н/Д` / `ПРОСАДКА` для флага питания вместо значения датчика RPi.
+- **Охлаждение Allwinner H616/H618:** для Orange Pi Zero 2W / Zero 3 **обязателен пассивный радиатор** — при обновлении фильтров AdGuard Home и сканировании Xray температура без радиатора быстро уходит в троттлинг.
+
+---
+
+## Архитектура и схема маршрутизации
+
+```text
+LAN-клиенты (Wi-Fi / Ethernet) ──► Шлюз (192.168.0.2, порт 53 перехвачен)
+Tailscale-клиенты (tailscale+) ──►        │
+                                          ▼
+                                 AdGuard Home (DoH: Google + Cloudflare)
+                                 ├─► заполняет ipset: ai_ips / tg_ips / vpn_ips / ru_ips
+                                 └─► в DNS-режиме: ИИ-домены -> dns.malw.link (через wg0)
+                                          │
+                                          ▼
+                             iptables (mangle + nat PREROUTING)
+      ┌───────────────────────────────────┼───────────────────────────────────┐
+      │                                   │                                   │
+      ▼                                   ▼                                   ▼
+BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все остальные IP
+(bypass-macs.txt)              ──► REDIRECT :12345               ├─► в ru_ips (~11.5k) ─► eth0 (РФ)
+      │                                   │                      └─► не в ru_ips / в vpn_ips ─► wg0
+      ▼                                   ▼
+Напрямую (eth0)                    Xray-core (mark 255)
+с фильтрацией AdGuard              ├─► YouTube домены ──────► wg-direct (mark 100 -> wg0, без рекламы)
+                                   ├─► tg_ips / :10809 ─────► bal-tg (tg1, tg2; leastPing; fallback wg-direct)
+                                   └─► ai_ips / socks :10808 ► best (активный ИИ-узел VLESS)
+```
+
+Ключевые принципы маршрутизации:
+- **`ru_ips`:** около 11 500 российских подсетей из `ipdeny.com` + RFC1918/CGNAT — идут напрямую через `eth0` (`LAN_IF`).
+- **Остальной мир:** маркируется `fwmark 100` и уходит в `table 100` через `WireGuard (wg0)`.
+- **YouTube (`wg-direct`):** из-за общих edge-IP Google трафик YouTube иногда попадает в `ai_ips`; правило Xray с `sniffing.routeOnly: true` и доменами YouTube отправляет его обратно в `wg0` с `mark 100` (без рекламы).
+- **Нейросети (`ai_ips`):** Gemini, ChatGPT, Claude, NotebookLM, Copilot, Grok, Antigravity и др. идут через слот `best` в Xray. Раз в 12 ч фоновый сторож проверяет доступность Google/Gemini через `127.0.0.1:10808`: при 2/2 сбоях с интервалом 60 с автоматически включает резервный режим `DNS (malw.link)` и проверяет его работоспособность реальным DoH-запросом + TLS/HEAD.
+- **Telegram (`tg_ips` + `127.0.0.1:10809`):** 9 официальных подсетей Telegram и HTTP-соединения самого бота направляются в балансировщик `bal-tg` (`tg1`/`tg2`, `leastPing`, fallback `wg-direct`). Раз в 6 ч сторож проверяет `tg1`/`tg2` через временный `xray` (`GOMEMLIMIT=24MiB`) и при подтверждённом падении автоматически запускает быстрый TG-сканер (`tcp/reality` в приоритете).
+- **Обход по MAC (`bypass-macs.txt`):** устройства из списка идут мимо `wg0` и `Xray` через цепочки `BYPASS_MAC` (`xt_mac`), но продолжают получать DNS-фильтрацию рекламы.
+
+---
+
+## Ключевые возможности
+
+- **Сплит-туннелирование и тюнинг ядра:** `TCP BBR`, `fq_codel`, `TCPMSS` clamping, блокировка QUIC (`UDP 443`) и DoT (`853`) в `FORWARD` (чтобы браузеры и Android не обходили DNS/прокси), `nf_conntrack` на 32 768 записей, volatile-журналы в RAM (`RuntimeMaxUse=16M`) и ZRAM — минимизируют износ SD-карты (~20 МБ записи/сутки).
+- **Xray-сканер и менеджер подписок:** загрузка VLESS-подписок (v2rayN/Happ JSON/base64, передача URL в `curl` строго через stdin `-K -`), фильтр нежелательных стран (`RU/BY/CN/HK/IR`), проверка узлов пачками по 6 во временном `xray` (`GOMEMLIMIT=24MiB`), приоритет безлимитных узлов и пометка лимитных (`⚠️ лимит`), быстрый TG-скан и автообновление подписок каждые 12 ч.
+- **AdGuard Home + DHCP:** встроенный DHCPv4-сервер, параллельный DoH (`dns.google` + `cloudflare-dns.com`), подавление `TYPE65 (HTTPS)` для ИИ-доменов (`$dnstype=HTTPS`) и принудительный перехват порта `53` в `nat PREROUTING`.
+- **Telegram-пульт (`opt/tg-bot.py`):** 6-кнопочное главное меню 3×2:
+  - `📊 Статус` — температура, RAM, аптайм, WireGuard (без утечки IP/ключей), ИИ-узел, TG-канал, база РФ, диагностика и тест скорости.
+  - `🤖 ИИ-режим` — переключение `best` / `DNS (malw.link)`, переключение канала Telegram (`Xray` / `wg0`), сканер ИИ, быстрый поиск TG, пинг узлов и обновление подписок.
+  - `📱 Устройства` — объединённый список активных/сохранённых LAN-устройств с автоименованием (DHCP hostname -> локальный словарь OUI -> `api.macvendors.com`), переключением обхода VPN по MAC в 1 клик без рестарта служб, подавлением push-уведомлений для случайных MAC (`0x02`) и автоочисткой мёртвых записей старше 7 дней.
+  - `📜 Правила` — просмотр и удаление пользовательских правил (`впн site.com` / `мимо site.com`) с пагинацией по 8 на страницу.
+  - `⚙️ Управление` — рестарт/смена резервного VPN с автооткатом, пауза AdGuard Home (с сохранением таймера в `/run/ag-pause.ts`), сброс DNS, ручной бэкап, переключатель уведомлений о новых устройствах, перезагрузка Pi с подтверждением.
+  - `ℹ️ Справка` — инструкция, возможности и ссылки.
+- **Автономный веб-дашборд (`opt/pi-dash.py`, порт `8888`):** работает полностью без внешних CDN; включает часовой SVG-график (`CPU`, `RAM`, `Temp` с шагом 30 с), безопасную карточку состояния шлюза (`wg_info`, Xray, Telegram, 6 служб) и PIN-защищённые действия с ограничением попыток (`429` после 5 ошибок PIN на 5 минут).
+- **Безопасность и обслуживание:** отключение входа по паролю SSH (`00-no-password.conf`), доступ с улицы через Tailscale Exit Node, еженедельный авто-бэкап в Telegram и скрипт аварийного восстановления `restore.sh`.
+
+---
+
+## Структура репозитория
+
+```text
+.
+├── LICENSE                                  # Лицензия MIT
+├── README.md                                # Документация проекта
+├── restore.sh                               # Аварийное восстановление из tar.gz-бэкапа
+├── etc/
+│   ├── bot-features.txt                     # Текст раздела «Возможности» для бота
+│   ├── bot-guide.txt                        # Текст раздела «Инструкция» для бота
+│   ├── bot-links.example.txt                # Шаблон полезных ссылок (локалка + Tailscale)
+│   ├── NetworkManager/system-connections/
+│   │   └── Wired connection 1.nmconnection.example  # Шаблон статики для проводного порта
+│   ├── default/
+│   │   ├── ai-sub.example                   # Шаблон URL подписок VLESS
+│   │   ├── pi-dash.example                  # Шаблон PIN-кода веб-дашборда
+│   │   └── tg-bot.example                   # Шаблон токена и ID админа Telegram-бота
+│   ├── modules-load.d/nf_conntrack.conf     # Автозагрузка модуля conntrack
+│   ├── ssh/sshd_config.d/00-no-password.conf # Запрет парольного входа по SSH
+│   ├── sysctl.d/99-net-tune.conf            # Сетевой тюнинг ядра (BBR, conntrack, swappiness)
+│   ├── systemd/
+│   │   ├── journald.conf.d/00-volatile.conf # Журнал systemd в RAM (до 16 МБ)
+│   │   ├── system.conf                      # Аппаратный watchdog systemd
+│   │   └── system/*.service                 # Юниты и drop-in респавна (AdGuard, Xray, бот, дашборд)
+│   ├── wireguard/
+│   │   ├── ag-ipset.example.txt             # Шаблон доменов для ipset (ai_ips / tg_ips / ru_ips)
+│   │   ├── bypass-macs.txt                  # Список MAC-адресов устройств, идущих мимо VPN/Xray
+│   │   ├── custom.example.sh                # Шаблон пользовательских правил iptables/ipset
+│   │   └── vpn-route.sh                     # Основной скрипт маршрутизации iptables + ipset
+│   └── xray/config.example.json             # Шаблон конфига Xray-core (best, tg1/tg2, wg-direct)
+├── opt/
+│   ├── AdGuardHome/AdGuardHome.example.yaml # Шаблон конфига AdGuard Home (DHCP + DoH + фильтры)
+│   ├── bot_ext.py                           # Модуль маршрутизации, Xray-сканера, бэкапов и устройств
+│   ├── pi-dash.py                           # Веб-дашборд (:8888) и сборщик истории в RAM
+│   └── tg-bot.py                            # Telegram-бот управления шлюзом
+├── tests/                                   # Набор unit-тестов (unittest, без зависимостей)
+└── usr/local/bin/ai-node.sh                 # CLI-переключатель режима ИИ (best | dns | status)
+```
+
+---
+
+## Установка и настройка с нуля
+
+### 1. Подготовка ОС и сети
+
+1. Установите 64-битную ОС (**Debian 12 / Raspberry Pi OS Lite 64-bit / Armbian**) и подключите одноплатник **кабелем** к домашнему роутеру.
+2. Настройте статический IPv4 (по умолчанию в шаблонах используется `192.168.0.2/24` при роутере `192.168.0.1`). Через NetworkManager:
+   ```bash
+   sudo cp "etc/NetworkManager/system-connections/Wired connection 1.nmconnection.example" \
+     "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
+   # Замените uuid= на результат `uuidgen`, а eth0/IP — при иной сети
+   sudo sed -i "s/00000000-0000-0000-0000-000000000000/$(uuidgen)/" \
+     "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
+   sudo chmod 600 "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
+   sudo nmcli connection reload
+   ```
+3. **Отключите DHCP-сервер на домашнем роутере**, чтобы адреса и DNS (`192.168.0.2`) раздавал только AdGuard Home на шлюзе.
+
+### 2. Установка системных пакетов и тюнинг ядра
+
+```bash
+sudo apt update && sudo apt install -y \
+  wireguard iptables ipset curl dnsutils python3 git apache2-utils zram-tools
+
+sudo cp etc/modules-load.d/nf_conntrack.conf /etc/modules-load.d/
+sudo cp etc/sysctl.d/99-net-tune.conf /etc/sysctl.d/
+sudo cp etc/systemd/journald.conf.d/00-volatile.conf /etc/systemd/journald.conf.d/
+sudo cp etc/systemd/system.conf /etc/systemd/system.conf
+
+sudo modprobe nf_conntrack
+sudo sysctl --system
+sudo systemctl restart systemd-journald
+```
+
+При необходимости настройте ZRAM (`zstd`, ~50–100% от объёма RAM в `/etc/default/zramswap`) и перезапустите `zramswap`.
+
+### 3. Установка бинарников: AdGuard Home, Xray-core, Tailscale
+
+1. **AdGuard Home** — скачайте бинарник под вашу архитектуру (`arm64` или `amd64`) с официального GitHub Releases в `/opt/AdGuardHome/AdGuardHome` (`chmod 755`).
+2. **Xray-core** — скачайте релиз `Xray-linux-arm64-v8a.zip` (или `Xray-linux-64.zip`) из `XTLS/Xray-core` и распакуйте `xray` в `/usr/local/bin/xray` (`chmod 755`).
+3. **Tailscale** — установите по официальной инструкции (`curl -fsSL https://tailscale.com/install.sh | sh`) и включите Exit Node:
+   ```bash
+   sudo tailscale up --advertise-exit-node
+   ```
+   Подтвердите роль Exit Node в веб-консоли Tailscale и запомните выданный Tailscale IP.
+
+### 4. Заполнение `.example`-шаблонов и конфигов
+
+Создайте рабочие файлы из шаблонов:
+
+| Шаблон в репозитории | Целевой путь в системе | Что заполнить |
+| --- | --- | --- |
+| `opt/AdGuardHome/AdGuardHome.example.yaml` | `/opt/AdGuardHome/AdGuardHome.yaml` | Заменить `CHANGE_ME_BCRYPT_HASH` на bcrypt-хэш (`htpasswd -nbBC 10 "" 'ВАШ_ПАРОЛЬ' \| cut -d: -f2`), при необходимости подправить `interface_name` и диапазон DHCP |
+| `etc/xray/config.example.json` | `/etc/xray/config.json` | Указать стартовый VLESS-узел для `best`/`tg1`/`tg2` (либо настроить подписку и сканер после старта; не удаляйте `sockopt.mark: 255` и `wg-direct`) |
+| `etc/default/tg-bot.example` | `/etc/default/tg-bot` | `TG_BOT_TOKEN` (от `@BotFather`) и `TG_ADMIN_ID` (числовой ID администратора) |
+| `etc/default/pi-dash.example` | `/etc/default/pi-dash` | Непустой `DASH_PIN` для управления дашбордом |
+| `etc/default/ai-sub.example` | `/etc/default/ai-sub` | URL основной VLESS-подписки `AI_SUB_URL` (или задать позже командой бота `подписка <url>`) |
+| `etc/wireguard/ag-ipset.example.txt` | `/etc/wireguard/ag-ipset.txt` | Базовые `ai_ips`/`tg_ips` уже заполнены; при желании добавьте свои домены |
+| `etc/wireguard/custom.example.sh` | `/etc/wireguard/custom.sh` | Опциональные правила iptables/ipset (`chmod 755`) |
+| `etc/bot-links.example.txt` | `/etc/bot-links.txt` | Замените `<TAILSCALE_IP>` на Tailscale IP вашего шлюза |
+
+Подготовьте рабочий `/etc/wireguard/wg0.conf` (и при наличии запасной `/etc/wireguard/wg0-backup.conf`):
+- В секции `[Interface]` обязательно должны присутствовать:
+  ```ini
+  Table = off
+  MTU = 1280
+  PostUp = /etc/wireguard/vpn-route.sh
+  ```
+- Удалите строки `DNS = ...` и IPv6-адреса/маршруты `::/0`, чтобы не ломать перехват DNS и `table 100`.
+
+### 5. Копирование скриптов, загрузка базы РФ, права и запуск служб
+
+```bash
+sudo mkdir -p /opt/AdGuardHome/data /etc/wireguard /etc/xray
+sudo cp opt/*.py /opt/
+sudo cp etc/bot-guide.txt etc/bot-features.txt /etc/
+sudo cp etc/wireguard/bypass-macs.txt etc/wireguard/vpn-route.sh /etc/wireguard/
+sudo cp usr/local/bin/ai-node.sh /usr/local/bin/ai-node.sh
+
+sudo cp etc/systemd/system/*.service /etc/systemd/system/
+sudo cp -r etc/systemd/system/*.service.d /etc/systemd/system/
+
+# Права доступа
+sudo chmod 700 /etc/wireguard /opt/AdGuardHome/data
+sudo chmod 700 /etc/wireguard/vpn-route.sh
+sudo chmod +x /usr/local/bin/ai-node.sh
+sudo chmod 600 /etc/wireguard/wg0.conf /etc/xray/config.json /etc/default/tg-bot /etc/default/pi-dash /etc/default/ai-sub /opt/AdGuardHome/AdGuardHome.yaml
+sudo chmod 644 /opt/*.py /etc/bot-*.txt /etc/wireguard/ag-ipset.txt /etc/wireguard/bypass-macs.txt
+sudo chown -R root:root /opt/*.py /etc/wireguard /etc/xray /etc/default/tg-bot /etc/default/pi-dash /etc/default/ai-sub
+
+# Проверка конфигов и запуск
+sudo /opt/AdGuardHome/AdGuardHome --check-config -c /opt/AdGuardHome/AdGuardHome.yaml
+sudo /usr/local/bin/xray run -test -c /etc/xray/config.json
+sudo systemctl daemon-reload
+sudo systemctl enable --now wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
+```
+
+Добавьте в root-crontab (`sudo crontab -e`) обновление базы подсетей РФ и еженедельный авто-бэкап в Telegram:
+```cron
+30 4 * * * /etc/wireguard/vpn-route.sh >/dev/null 2>&1
+0 12 * * 0 /usr/bin/python3 -c 'import sys; sys.path.insert(0, "/opt"); import bot_ext; bot_ext.backup()' >/dev/null 2>&1
+```
+
+### 6. Проверка после запуска
+
+1. Убедитесь, что все 6 служб активны:
+   ```bash
+   systemctl is-active wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled
+   ```
+2. Проверьте, что есть рукопожатие WireGuard (`sudo wg show wg0`) и резолв через локальный AdGuard (`dig +short google.com @127.0.0.1`).
+3. Откройте Telegram-бота и отправьте `/start` — должно появиться главное 6-кнопочное меню.
+4. Откройте дашборд `http://192.168.0.2:8888` и проверьте график и карточки состояния.
+5. **Только после того как убедитесь, что вход по SSH-ключу работает** в новой сессии, отключите парольный вход SSH:
+   ```bash
+   sudo cp etc/ssh/sshd_config.d/00-no-password.conf /etc/ssh/sshd_config.d/
+   sudo sshd -t && sudo systemctl reload ssh
+   ```
+
+---
+
+## Бэкап, восстановление и тесты
+
+- **Бэкап:** через кнопку `💾 Бэкап в чат` в боте (или по cron раз в неделю) формируется зашифрованный транспортно Telegram-ботом `tar.gz`-архив конфигов, скриптов, systemd-юнитов, `/etc/devices.json`, `leases.json`, `tailscaled.state` и root-crontab.
+- **Восстановление:** положите `vpnpi-backup.tar.gz` рядом со скриптом `restore.sh` (или в `/home/vpnpi/`) и выполните:
+  ```bash
+  sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz
+  ```
+- **Запуск unit-тестов (локально или на сервере, без сторонних библиотек):**
+  ```bash
+  python3 -m unittest discover -s tests -v
+  ```

@@ -1,0 +1,224 @@
+{
+  "log": {
+    "loglevel": "warning",
+    "access": "none"
+  },
+  "observatory": {
+    "subjectSelector": ["tg1", "tg2"],
+    "probeURL": "http://www.gstatic.com/generate_204",
+    "probeInterval": "60s",
+    "enableConcurrency": true
+  },
+  "inbounds": [
+    {
+      "tag": "redir-in",
+      "listen": "0.0.0.0",
+      "port": 12345,
+      "protocol": "dokodemo-door",
+      "settings": {
+        "network": "tcp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"]
+      }
+    },
+    {
+      "tag": "tg-http-in",
+      "listen": "127.0.0.1",
+      "port": 10809,
+      "protocol": "http"
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "best",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "YOUR_BEST_SERVER_IP_OR_HOST",
+            "port": 443,
+            "users": [
+              {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "YOUR_BEST_SNI",
+          "fingerprint": "firefox",
+          "publicKey": "YOUR_REALITY_PUBLIC_KEY",
+          "shortId": "YOUR_SHORT_ID"
+        },
+        "sockopt": {
+          "mark": 255
+        }
+      }
+    },
+    {
+      "tag": "tg1",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "YOUR_TG1_SERVER_IP_OR_HOST",
+            "port": 443,
+            "users": [
+              {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "YOUR_TG1_SNI",
+          "fingerprint": "firefox"
+        },
+        "xhttpSettings": {
+          "path": "/",
+          "mode": "auto"
+        },
+        "sockopt": {
+          "mark": 255
+        }
+      }
+    },
+    {
+      "tag": "tg2",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "YOUR_TG2_SERVER_IP_OR_HOST",
+            "port": 443,
+            "users": [
+              {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "YOUR_TG2_SNI",
+          "fingerprint": "firefox"
+        },
+        "xhttpSettings": {
+          "path": "/",
+          "mode": "auto"
+        },
+        "sockopt": {
+          "mark": 255
+        }
+      }
+    },
+    {
+      "tag": "wg-direct",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "mark": 100,
+          "domainStrategy": "UseIPv4"
+        }
+      }
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "balancers": [
+      {
+        "tag": "bal-tg",
+        "selector": ["tg1", "tg2"],
+        "strategy": {
+          "type": "leastPing"
+        },
+        "fallbackTag": "wg-direct"
+      }
+    ],
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["redir-in"],
+        "ip": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["redir-in"],
+        "domain": [
+          "domain:youtube.com",
+          "domain:youtu.be",
+          "domain:googlevideo.com",
+          "domain:ytimg.com",
+          "domain:ggpht.com",
+          "domain:youtubei.googleapis.com",
+          "domain:youtube-nocookie.com"
+        ],
+        "outboundTag": "wg-direct"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["tg-http-in"],
+        "balancerTag": "bal-tg"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["redir-in"],
+        "ip": [
+          "91.108.4.0/22",
+          "91.108.8.0/22",
+          "91.108.12.0/22",
+          "91.108.16.0/22",
+          "91.108.20.0/22",
+          "91.108.56.0/22",
+          "149.154.160.0/20",
+          "91.105.192.0/23",
+          "185.76.151.0/24"
+        ],
+        "balancerTag": "bal-tg"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["redir-in", "socks-in"],
+        "outboundTag": "best"
+      }
+    ]
+  }
+}

@@ -1,0 +1,132 @@
+#!/bin/bash
+set -e
+
+# ==============================================================================
+# vpnpi: Скрипт аварийного восстановления из бэкапа
+# Использование: sudo ./restore.sh [путь_к_архиву.tar.gz]
+# ==============================================================================
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "❌ Ошибка: скрипт должен быть запущен с правами root (sudo ./restore.sh)" >&2
+    exit 1
+fi
+
+ARCHIVE="$1"
+if [ -z "$ARCHIVE" ]; then
+    for candidate in ./vpnpi-backup.tar.gz /home/vpnpi/vpnpi-backup.tar.gz /tmp/vpnpi-backup.tar.gz; do
+        if [ -f "$candidate" ]; then
+            ARCHIVE="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ -z "$ARCHIVE" ] || [ ! -f "$ARCHIVE" ]; then
+    echo "❌ Архив бэкапа не найден!" >&2
+    echo "Укажите путь к архиву: sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz" >&2
+    exit 1
+fi
+
+echo "📦 Восстановление из архива: $ARCHIVE"
+
+echo "🔍 Проверка целостности архива..."
+if ! tar -tzf "$ARCHIVE" >/dev/null 2>&1; then
+    echo "❌ Ошибка: архив бэкапа повреждён или нечитаем!" >&2
+    exit 1
+fi
+
+echo "⏹ Остановка служб перед распаковкой..."
+systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev/null || true
+
+# Распаковка файлов в корень файловой системы
+tar -xzf "$ARCHIVE" -C /
+
+echo "🔒 Настройка прав доступа к файлам и секретам..."
+# Секреты и ключи
+[ -d /etc/wireguard ] && chmod 700 /etc/wireguard && chown root:root /etc/wireguard
+[ -f /etc/wireguard/wg0.conf ] && chmod 600 /etc/wireguard/wg0.conf && chown root:root /etc/wireguard/wg0.conf
+[ -f /etc/wireguard/wg0.conf.bak ] && chmod 600 /etc/wireguard/wg0.conf.bak && chown root:root /etc/wireguard/wg0.conf.bak
+[ -f /etc/wireguard/wg0-backup.conf ] && chmod 600 /etc/wireguard/wg0-backup.conf && chown root:root /etc/wireguard/wg0-backup.conf
+[ -f /etc/wireguard/vpn-route.sh ] && chmod 700 /etc/wireguard/vpn-route.sh && chown root:root /etc/wireguard/vpn-route.sh
+[ -f /etc/wireguard/custom.sh ] && chmod 755 /etc/wireguard/custom.sh && chown root:root /etc/wireguard/custom.sh
+[ -f /usr/local/bin/ai-node.sh ] && chmod +x /usr/local/bin/ai-node.sh && chown root:root /usr/local/bin/ai-node.sh
+[ -f /etc/xray/config.json ] && chmod 600 /etc/xray/config.json && chown root:root /etc/xray/config.json
+[ -d /etc/wireguard ] && [ ! -f /etc/wireguard/ag-ipset.txt ] && touch /etc/wireguard/ag-ipset.txt
+[ -f /etc/wireguard/ag-ipset.txt ] && chmod 644 /etc/wireguard/ag-ipset.txt && chown root:root /etc/wireguard/ag-ipset.txt
+if [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/bypass-macs.txt ]; then
+    printf '# MAC-адреса устройств (по одному на строку, в нижнем регистре), идущих мимо VPN и Xray\n' > /etc/wireguard/bypass-macs.txt
+fi
+[ -f /etc/wireguard/bypass-macs.txt ] && chmod 644 /etc/wireguard/bypass-macs.txt && chown root:root /etc/wireguard/bypass-macs.txt
+[ -f /etc/wireguard/ai-dns-bypass ] && chmod 644 /etc/wireguard/ai-dns-bypass && chown root:root /etc/wireguard/ai-dns-bypass
+[ -f /etc/wireguard/tg-via-wg ] && chmod 644 /etc/wireguard/tg-via-wg && chown root:root /etc/wireguard/tg-via-wg
+[ -f /etc/wireguard/ai-best-meta.json ] && chmod 644 /etc/wireguard/ai-best-meta.json && chown root:root /etc/wireguard/ai-best-meta.json
+[ -f /etc/wireguard/ai-tg-meta.json ] && chmod 644 /etc/wireguard/ai-tg-meta.json && chown root:root /etc/wireguard/ai-tg-meta.json
+[ -f /etc/wireguard/ai-sub-fp.json ] && chmod 644 /etc/wireguard/ai-sub-fp.json && chown root:root /etc/wireguard/ai-sub-fp.json
+[ -f /etc/wireguard/mute-new-devices ] && chmod 644 /etc/wireguard/mute-new-devices && chown root:root /etc/wireguard/mute-new-devices
+[ -f /etc/wireguard/ru.zone ] && chmod 644 /etc/wireguard/ru.zone && chown root:root /etc/wireguard/ru.zone
+[ -f /etc/default/tg-bot ] && chmod 600 /etc/default/tg-bot && chown root:root /etc/default/tg-bot
+[ -f /etc/default/pi-dash ] && chmod 600 /etc/default/pi-dash && chown root:root /etc/default/pi-dash
+[ -f /etc/default/ai-sub ] && chmod 600 /etc/default/ai-sub && chown root:root /etc/default/ai-sub
+[ -f "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" ] && chmod 600 "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" && chown root:root "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
+command -v nmcli >/dev/null 2>&1 && nmcli connection reload 2>/dev/null || true
+if [ -f /etc/ssh/sshd_config.d/00-no-password.conf ]; then
+    chmod 644 /etc/ssh/sshd_config.d/00-no-password.conf && chown root:root /etc/ssh/sshd_config.d/00-no-password.conf
+    rm -f /etc/ssh/sshd_config.d/99-no-password.conf
+    if sshd -t 2>/dev/null; then
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+    fi
+fi
+[ -d /var/lib/tailscale ] && chmod 700 /var/lib/tailscale && chown root:root /var/lib/tailscale
+[ -f /var/lib/tailscale/tailscaled.state ] && chmod 600 /var/lib/tailscale/tailscaled.state && chown root:root /var/lib/tailscale/tailscaled.state
+[ -f /etc/devices.json ] && chmod 644 /etc/devices.json && chown root:root /etc/devices.json
+[ -f /opt/AdGuardHome/AdGuardHome.yaml ] && chmod 600 /opt/AdGuardHome/AdGuardHome.yaml && chown root:root /opt/AdGuardHome/AdGuardHome.yaml
+[ -d /opt/AdGuardHome/data ] && chmod 700 /opt/AdGuardHome/data && chown root:root /opt/AdGuardHome/data
+[ -f /opt/AdGuardHome/data/leases.json ] && chmod 600 /opt/AdGuardHome/data/leases.json && chown root:root /opt/AdGuardHome/data/leases.json
+
+# Скрипты, модули и службы
+chmod 644 /opt/*.py 2>/dev/null || true
+chown root:root /opt/*.py 2>/dev/null || true
+chmod 644 /etc/bot-*.txt 2>/dev/null || true
+chown root:root /etc/bot-*.txt 2>/dev/null || true
+[ -f /etc/modules-load.d/nf_conntrack.conf ] && chmod 644 /etc/modules-load.d/nf_conntrack.conf && chown root:root /etc/modules-load.d/nf_conntrack.conf
+[ -f /etc/sysctl.d/98-rpi.conf ] && chmod 644 /etc/sysctl.d/98-rpi.conf && chown root:root /etc/sysctl.d/98-rpi.conf
+[ -f /etc/sysctl.d/99-net-tune.conf ] && chmod 644 /etc/sysctl.d/99-net-tune.conf && chown root:root /etc/sysctl.d/99-net-tune.conf
+[ -f /etc/systemd/journald.conf.d/00-volatile.conf ] && chmod 644 /etc/systemd/journald.conf.d/00-volatile.conf && chown root:root /etc/systemd/journald.conf.d/00-volatile.conf
+[ -f /etc/systemd/system.conf ] && chmod 644 /etc/systemd/system.conf && chown root:root /etc/systemd/system.conf
+chmod 644 /etc/systemd/system/*.service 2>/dev/null || true
+chown root:root /etc/systemd/system/*.service 2>/dev/null || true
+chmod 755 /etc/systemd/system/*.service.d 2>/dev/null || true
+chown root:root /etc/systemd/system/*.service.d 2>/dev/null || true
+chmod 644 /etc/systemd/system/*.service.d/*.conf 2>/dev/null || true
+chown root:root /etc/systemd/system/*.service.d/*.conf 2>/dev/null || true
+[ -d /opt/AdGuardHome ] && chmod 755 /opt/AdGuardHome
+
+if [ -s /etc/vpnpi-root.crontab ]; then
+    chmod 600 /etc/vpnpi-root.crontab && chown root:root /etc/vpnpi-root.crontab
+    crontab /etc/vpnpi-root.crontab || true
+fi
+rm -f /etc/vpnpi-root.crontab
+
+echo "⚙️ Применение параметров ядра (sysctl)..."
+modprobe nf_conntrack 2>/dev/null || true
+sysctl --system >/dev/null 2>&1 || true
+
+echo "🔄 Перезапуск служб..."
+systemctl daemon-reload
+systemctl restart systemd-journald 2>/dev/null || true
+systemctl enable wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled 2>/dev/null || true
+systemctl restart wg-quick@wg0 || true
+systemctl restart AdGuardHome xray-ai tg-bot pi-dash tailscaled || true
+
+echo "✅ Проверка статуса служб:"
+for svc in wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled; do
+    status=$(systemctl is-active "$svc" 2>/dev/null || echo "not-found")
+    if [ "$status" = "active" ]; then
+        echo "   [OK] $svc: $status"
+    else
+        echo "   [⚠️] $svc: $status"
+    fi
+done
+
+echo ""
+echo "🎉 Восстановление vpnpi успешно завершено!"

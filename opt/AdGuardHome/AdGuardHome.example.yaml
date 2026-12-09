@@ -1,0 +1,269 @@
+http:
+  doh:
+    routes:
+      - GET /dns-query
+      - POST /dns-query
+      - GET /dns-query/{ClientID}
+      - POST /dns-query/{ClientID}
+    insecure_enabled: false
+  pprof:
+    port: 6060
+    enabled: false
+  address: 0.0.0.0:80
+  session_ttl: 30d
+users:
+  - name: admin
+    password: CHANGE_ME_BCRYPT_HASH
+auth_attempts: 5
+block_auth_min: 15
+http_proxy: ""
+language: ""
+theme: auto
+dns:
+  edns_client_subnet:
+    custom_ip: ""
+    enabled: false
+    use_custom: false
+  pending_requests:
+    enabled: true
+  ipset_file: /etc/wireguard/ag-ipset.txt
+  upstream_dns_file: ""
+  upstream_mode: parallel
+  bind_hosts:
+    - 0.0.0.0
+  ratelimit_whitelist: []
+  dns64_prefixes: []
+  private_networks: []
+  trusted_proxies:
+    - 127.0.0.0/8
+    - ::1/128
+  allowed_clients: []
+  blocked_hosts:
+    - version.bind
+    - id.server
+    - hostname.bind
+  bogus_nxdomain: []
+  bootstrap_dns:
+    - 8.8.8.8
+    - 1.1.1.1
+  disallowed_clients: []
+  fallback_dns:
+    - 77.88.8.8
+    - 77.88.8.1
+    - 8.8.8.8
+    - 1.1.1.1
+  ipset: []
+  local_ptr_upstreams: []
+  upstream_dns:
+    - https://dns.google/dns-query
+    - https://cloudflare-dns.com/dns-query
+  cache_optimistic_answer_ttl: 30s
+  cache_optimistic_max_age: 12h
+  fastest_timeout: 1s
+  upstream_timeout: 3s
+  max_goroutines: 100
+  ratelimit_subnet_len_ipv4: 24
+  ratelimit_subnet_len_ipv6: 56
+  cache_ttl_max: 86400
+  cache_ttl_min: 60
+  cache_size: 4194304
+  ratelimit: 0
+  port: 53
+  aaaa_disabled: true
+  anonymize_client_ip: false
+  bootstrap_prefer_ipv6: false
+  cache_enabled: true
+  cache_optimistic: true
+  enable_dnssec: false
+  handle_ddr: true
+  hostsfile_enabled: true
+  refuse_any: true
+  serve_http3: false
+  serve_plain_dns: true
+  use_dns64: false
+  use_http3_upstreams: false
+  use_private_ptr_resolvers: true
+tls:
+  enabled: false
+  server_name: ""
+  force_https: false
+  port_https: 443
+  port_dns_over_tls: 853
+  port_dns_over_quic: 853
+  port_dnscrypt: 0
+  dnscrypt_config_file: ""
+  certificate_chain: ""
+  private_key: ""
+  certificate_path: ""
+  private_key_path: ""
+  strict_sni_check: false
+querylog:
+  dir_path: ""
+  ignored: []
+  interval: 1d
+  size_memory: 1000
+  enabled: true
+  file_enabled: false
+  ignored_enabled: false
+statistics:
+  dir_path: ""
+  ignored: []
+  interval: 7d
+  enabled: true
+  ignored_enabled: false
+filters:
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+    name: AdGuard DNS filter
+    id: 1
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt
+    name: AdAway Default Blocklist
+    id: 2
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_34.txt
+    name: HaGeZi's Normal Blocklist
+    id: 1794591360
+  - enabled: true
+    url: https://filters.adtidy.org/extension/ublock/filters/1_optimized.txt
+    name: AdGuard Russian Filter
+    id: 1794591361
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt
+    name: HaGeZi's Pro Blocklist
+    id: 1794591362
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_63.txt
+    name: HaGeZi's Windows/Office Tracker Blocklist
+    id: 1794591363
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_47.txt
+    name: HaGeZi's Gambling Blocklist
+    id: 1794591364
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_8.txt
+    name: NoCoin Filter List
+    id: 1794591365
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_44.txt
+    name: HaGeZi's Threat Intelligence Feeds
+    id: 1794591366
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_7.txt
+    name: Perflyst and Dandelion Sprout's Smart-TV Blocklist
+    id: 1794591367
+whitelist_filters: []
+user_rules:
+  - '@@||s.youtube.com^$important'
+  - '@@||s2.youtube.com^$important'
+  - '@@||googleapis.com^'
+  - '@@||google.com^'
+  - '@@||clients6.google.com^'
+  - '@@||gvt2.com^'
+  - '@@||gvt3.com^'
+  - '||gemini.google.com^$dnstype=HTTPS'
+  - '||aistudio.google.com^$dnstype=HTTPS'
+  - '||notebooklm.google.com^$dnstype=HTTPS'
+  - '||googleapis.com^$dnstype=HTTPS'
+  - '||clients6.google.com^$dnstype=HTTPS'
+  - '||chatgpt.com^$dnstype=HTTPS'
+  - '||openai.com^$dnstype=HTTPS'
+  - '||oaistatic.com^$dnstype=HTTPS'
+  - '||oaiusercontent.com^$dnstype=HTTPS'
+  - '||claude.ai^$dnstype=HTTPS'
+  - '||anthropic.com^$dnstype=HTTPS'
+  - '||grok.com^$dnstype=HTTPS'
+  - '||x.ai^$dnstype=HTTPS'
+  - '||challenges.cloudflare.com^$dnstype=HTTPS'
+  - '||antigravity.google^$dnstype=HTTPS'
+  - '||antigravity-unleash.goog^$dnstype=HTTPS'
+  - '||bard.google.com^$dnstype=HTTPS'
+  - '||makersuite.google.com^$dnstype=HTTPS'
+  - '||ai.google.dev^$dnstype=HTTPS'
+  - '||notebook.google.com^$dnstype=HTTPS'
+  - '||notebooklm.google^$dnstype=HTTPS'
+  - '||labs.google^$dnstype=HTTPS'
+  - '||jules.google.com^$dnstype=HTTPS'
+  - '||gemini.gstatic.com^$dnstype=HTTPS'
+  - '||gemini.app.google^$dnstype=HTTPS'
+  - '||claude.com^$dnstype=HTTPS'
+  - '||copilot.microsoft.com^$dnstype=HTTPS'
+  - '||auth0.com^$dnstype=HTTPS'
+  - '||chat.com^$dnstype=HTTPS'
+  - '||sora.com^$dnstype=HTTPS'
+  - '||antigravity.google.com^$dnstype=HTTPS'
+  - '||accounts.google.com^$dnstype=HTTPS'
+dhcp:
+  dhcpv4:
+    gateway_ip: 192.168.0.2
+    range_start: 192.168.0.50
+    range_end: 192.168.0.200
+    subnet_mask: 255.255.255.0
+    options: []
+    icmp_timeout_msec: 1000
+    lease_duration: 86400
+  dhcpv6:
+    range_start: ""
+    lease_duration: 86400
+    ra_slaac_only: false
+    ra_allow_slaac: false
+  interface_name: eth0
+  local_domain_name: lan
+  enabled: true
+filtering:
+  blocking_ipv4: ""
+  blocking_ipv6: ""
+  blocked_services:
+    schedule:
+      time_zone: Local
+    ids: []
+  protection_disabled_until: null
+  safe_search:
+    enabled: false
+    bing: true
+    duckduckgo: true
+    ecosia: true
+    google: true
+    pixabay: true
+    yandex: true
+    youtube: true
+  blocking_mode: default
+  parental_block_host: family-block.dns.adguard.com
+  safebrowsing_block_host: standard-block.dns.adguard.com
+  rewrites: []
+  safe_fs_patterns:
+    - /opt/AdGuardHome/userfilters/*
+  max_http_size: 32MB
+  safebrowsing_cache_size: 1048576
+  safesearch_cache_size: 1048576
+  parental_cache_size: 1048576
+  cache_time: 30
+  filters_update_interval: 24
+  blocked_response_ttl: 10
+  filtering_enabled: true
+  rewrites_enabled: true
+  parental_enabled: false
+  safebrowsing_enabled: false
+  protection_enabled: true
+clients:
+  runtime_sources:
+    whois: false
+    arp: true
+    rdns: true
+    dhcp: true
+    hosts: true
+  persistent: []
+log:
+  file: ""
+  max_age: 3
+  max_backups: 0
+  max_size: 100
+  compress: false
+  enabled: true
+  local_time: false
+  verbose: false
+os:
+  group: ""
+  user: ""
+  rlimit_nofile: 0
+schema_version: 35

@@ -1,0 +1,4723 @@
+import base64
+import concurrent.futures
+import contextlib
+import glob
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+from datetime import datetime, timezone
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+N = chr(10)
+WG_CONF = "/etc/wireguard/wg0.conf"
+WG_BACKUP_CONF = "/etc/wireguard/wg0-backup.conf"
+BYPASS_MACS_FILE = "/etc/wireguard/bypass-macs.txt"
+AGH_YAML = "/opt/AdGuardHome/AdGuardHome.yaml"
+AGH_BIN = "/opt/AdGuardHome/AdGuardHome"
+AGH_LEASES = "/opt/AdGuardHome/data/leases.json"
+AG_IPSET_FILE = "/etc/wireguard/ag-ipset.txt"
+DEVICES_JSON = "/etc/devices.json"
+XRAY_CFG = "/etc/xray/config.json"
+XRAY_BIN = "/usr/local/bin/xray"
+AI_DNS_FLAG = "/etc/wireguard/ai-dns-bypass"
+TG_WG_FLAG = "/etc/wireguard/tg-via-wg"
+MUTE_NEW_DEVICES_FLAG = "/etc/wireguard/mute-new-devices"
+AI_BEST_META_FILE = "/etc/wireguard/ai-best-meta.json"
+AI_TG_META_FILE = "/etc/wireguard/ai-tg-meta.json"
+AI_SUB_FP_FILE = "/etc/wireguard/ai-sub-fp.json"
+AI_SUB_ENV = "/etc/default/ai-sub"
+AI_SUB_STATUS_FILE = "/run/ai-sub-status.json"
+AI_SCAN_CANDIDATES_FILE = "/run/ai-scan-candidates.json"
+AI_MALW_DOH = "https://dns.malw.link/dns-query"
+AI_SOCKS = "socks5h://127.0.0.1:10808"
+TG_NODE_TAGS = ("tg1", "tg2")
+TG_HTTP_PORT = 10809
+TG_FAST_MS = 700
+_NAMED_SUB_URL_KEYS = ("AI_SUB_URL", "AI_SUB_URL_AI", "AI_SUB_URL_PL", "AI_SUB_URL_US")
+_NAMED_SUB_LABELS = {
+    "AI_SUB_URL": "основная",
+    "AI_SUB_URL_AI": "AI",
+    "AI_SUB_URL_PL": "PL",
+    "AI_SUB_URL_US": "US",
+}
+TG_CIDRS = [
+    "91.108.4.0/22",
+    "91.108.8.0/22",
+    "91.108.12.0/22",
+    "91.108.16.0/22",
+    "91.108.20.0/22",
+    "91.108.56.0/22",
+    "149.154.160.0/20",
+    "91.105.192.0/23",
+    "185.76.151.0/24",
+]
+AI_MODES = {
+    "best": "⚡ Найденный",
+    "dns": "🌐 DNS (malw.link)",
+}
+_BYPASS_HEADER = "# MAC-адреса устройств (по одному на строку, в нижнем регистре), идущих мимо VPN и Xray"
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9]{1,59})$")
+_MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
+TG_HOST = "api.telegram.org"
+TG_PROXY_HOST = "127.0.0.1"
+_TG_SSL_CTX = ssl.create_default_context()
+_ai_lock = threading.Lock()
+_agh_lock = threading.Lock()
+_ai_probe_lock = threading.Lock()
+_ai_scan_lock = threading.Lock()
+_ai_sub_lock = threading.Lock()
+_ai_sub_run_lock = threading.Lock()
+_wg_lock = threading.Lock()
+_bypass_lock = threading.Lock()
+_devices_lock = threading.Lock()
+_vendor_cache_lock = threading.Lock()
+_vendor_cache = {}
+_AI_SCAN_TTL = 1800
+_PROBE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+OUI_VENDORS = {
+    "00:03:93": "Apple", "00:05:02": "Apple", "00:0a:27": "Apple",
+    "10:cf:0f": "Apple", "3c:1e:b5": "Apple", "fc:9c:a7": "Apple",
+    "00:1a:11": "Google", "3c:5a:b4": "Google", "f4:f5:d8": "Google",
+    "00:f6:20": "Google", "14:22:3b": "Google",
+    "00:00:f0": "Samsung", "00:07:ab": "Samsung", "00:16:32": "Samsung",
+    "00:e0:64": "Samsung", "8c:ea:48": "Samsung", "84:25:19": "Samsung",
+    "5c:40:71": "Xiaomi", "a4:c3:be": "Xiaomi", "cc:eb:5e": "Xiaomi",
+    "50:4f:3b": "Xiaomi", "8c:d0:b2": "Xiaomi",
+    "64:6b:e7": "Hisense",
+    "bc:fc:e7": "ASUS",
+    "e0:1f:fc": "Lenovo / Motorola",
+    "00:68:eb": "HP",
+    "04:ba:d6": "D-Link",
+    "00:13:e8": "Intel", "00:1b:21": "Intel", "00:21:5c": "Intel",
+    "40:a8:f0": "Intel", "80:86:f2": "Intel",
+    "00:e0:4c": "Realtek", "b8:81:98": "Realtek", "24:4f:8a": "Realtek",
+    "00:0b:82": "TP-Link", "14:75:90": "TP-Link", "50:c7:bf": "TP-Link",
+    "60:e3:27": "TP-Link", "ac:84:c6": "TP-Link",
+    "00:01:4a": "Sony", "00:04:1f": "Sony PlayStation", "00:1c:a5": "Sony",
+    "70:9e:29": "Sony", "ac:64:e2": "Sony",
+    "00:09:bf": "Nintendo", "00:1b:ea": "Nintendo", "7c:bb:8a": "Nintendo",
+    "98:b6:dd": "Nintendo", "60:1a:c7": "Nintendo",
+    "00:80:77": "Brother", "00:1b:a9": "Brother", "30:05:5c": "Brother",
+    "18:fe:34": "Espressif (IoT)", "24:0a:c4": "Espressif (IoT)",
+    "30:ae:a4": "Espressif (IoT)", "48:3f:da": "Espressif (IoT)",
+    "ac:d0:74": "Espressif (IoT)",
+    "b8:27:eb": "Raspberry Pi", "dc:a6:32": "Raspberry Pi",
+    "e4:5f:01": "Raspberry Pi", "28:cd:c1": "Raspberry Pi",
+}
+
+
+@contextlib.contextmanager
+def _file_lock(thread_lock, lock_name):
+    """Сериализует доступ к общему ресурсу между потоками и процессами через flock."""
+    with thread_lock:
+        if fcntl is None:
+            yield
+            return
+        lock_dir = "/run" if os.access("/run", os.W_OK) else tempfile.gettempdir()
+        fd = os.open(os.path.join(lock_dir, lock_name), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _wg_file_lock():
+    """Сериализует операции с конфигами WireGuard между потоками и процессами."""
+    return _file_lock(_wg_lock, "wg-switch.lock")
+
+
+def _bypass_file_lock():
+    """Сериализует операции с bypass-macs.txt, маршрутами iptables/ipset и ag-pause.ts согласованно с vpn-route.sh."""
+    return _file_lock(_bypass_lock, "vpn-route.lock")
+
+
+def vpn_route_file_lock():
+    """Публичный контекстный менеджер межпроцессного лока /run/vpn-route.lock."""
+    return _bypass_file_lock()
+
+
+def create_ipv4_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """Устанавливает TCP-соединение строго по IPv4 (AF_INET), минуя недоступный IPv6."""
+    host, port = address
+    err = None
+    for af, socktype, proto, _, sa in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as e:
+            err = e
+            if sock is not None:
+                sock.close()
+    if err is not None:
+        raise err
+    raise OSError(f"Не найден IPv4-адрес для {host}:{port}")
+
+
+class IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection с принудительным IPv4 и сохранением TLS Keep-Alive."""
+
+    def __init__(self, host, port=443, timeout=10.0, context=None):
+        super().__init__(host, port=port, timeout=timeout, context=context or _TG_SSL_CTX)
+        self._create_connection = create_ipv4_connection
+
+
+class ProxyHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection через локальный HTTP CONNECT прокси с TLS Keep-Alive."""
+
+    def __init__(self, proxy_host, proxy_port, target_host, target_port=443, timeout=10.0, context=None):
+        super().__init__(proxy_host, port=proxy_port, timeout=timeout, context=context or _TG_SSL_CTX)
+        self._create_connection = create_ipv4_connection
+        self.set_tunnel(target_host, target_port)
+
+
+def _devices_file_lock():
+    """Сериализует чтение, миграцию и запись /etc/devices.json."""
+    return _file_lock(_devices_lock, "devices-json.lock")
+
+
+def _ai_sub_file_lock():
+    """Сериализует чтение и обновление подписки Xray."""
+    return _file_lock(_ai_sub_lock, "ai-sub.lock")
+
+
+def agh_file_lock():
+    """Сериализует правки AdGuardHome.yaml и перезапуск AdGuardHome между процессами."""
+    return _file_lock(_agh_lock, "agh.lock")
+
+
+def ai_node_file_lock():
+    """Сериализует переключение узлов и обновление config.json синхронно с ai-node.sh."""
+    return _file_lock(_ai_lock, "ai-node.lock")
+
+
+def is_ipv4(val):
+    """Проверяет, является ли строка валидным IPv4-адресом."""
+    try:
+        ipaddress.IPv4Address(val.strip())
+        return True
+    except Exception:
+        return False
+
+
+def parse_domain(raw):
+    """Извлекает и валидирует доменное имя (с поддержкой IDNA) из строки или URL."""
+    if not raw:
+        return ""
+    s = raw.strip().lower()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    for sep in ("/", "?", "#"):
+        s = s.split(sep, 1)[0]
+    if "@" in s:
+        s = s.rsplit("@", 1)[1]
+    s = s.split(":", 1)[0].rstrip(".")
+    if not s:
+        return ""
+    try:
+        s = s.encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""
+    return s if _DOMAIN_RE.match(s) else ""
+
+
+_IGNORED_XRAY_EXTS = (".sh", ".json", ".md", ".txt", ".py", ".conf", ".yaml", ".yml", ".log", ".bak")
+
+
+def is_xray_target(text):
+    """Определяет, является ли ввод доменом или ссылкой для рентген-диагностики."""
+    parts = text.split()
+    if len(parts) != 1:
+        return False
+    d = parse_domain(parts[0])
+    if not d:
+        return False
+    raw_low = parts[0].strip().lower()
+    if "://" not in raw_low and "/" not in raw_low and d.endswith(_IGNORED_XRAY_EXTS):
+        return False
+    return True
+
+
+def _run_out(cmd, timeout=8):
+    try:
+        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=timeout)
+        return res.stdout.strip()
+    except Exception:
+        return ""
+
+
+def _atomic_write(path, content, mode=None, root_own=False):
+    dname = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=dname)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        else:
+            st_mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+            os.fchmod(fd, st_mode)
+        if root_own and hasattr(os, "geteuid") and os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _write_secret(path, content):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with f:
+        f.write(content)
+
+
+def q_dns_all(d):
+    """Возвращает список всех уникальных IPv4 A-записей домена через локальный AdGuard Home."""
+    ips = []
+    seen = set()
+    try:
+        res = sp.run(["dig", "+short", "+time=3", "+tries=2", "A", d, "@127.0.0.1"], capture_output=True, text=True, timeout=8)
+        for line in res.stdout.splitlines():
+            ip = line.strip()
+            if is_ipv4(ip) and ip != "0.0.0.0" and ip not in seen:
+                seen.add(ip)
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+def q_dns(d):
+    """Возвращает первый IPv4 из A-записи домена через локальный AdGuard Home."""
+    try:
+        res = sp.run(["dig", "+short", "+time=3", "+tries=2", "A", d, "@127.0.0.1"], capture_output=True, text=True, timeout=8)
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if is_ipv4(line):
+                return line
+        return ""
+    except Exception:
+        return ""
+
+
+def _wg_probe():
+    for target in ("https://8.8.8.8", "https://1.1.1.1"):
+        try:
+            rc = sp.run(
+                ["curl", "-4", "--interface", "wg0", "-skIm3", "-o", "/dev/null", target],
+                stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5
+            ).returncode
+            if rc == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _wg_refresh_endpoint_unlocked():
+    try:
+        with open(WG_CONF, encoding="utf-8") as f:
+            c = f.read()
+        pk = re.search(r"^\s*PublicKey\s*=\s*(\S+)", c, re.M)
+        ep = re.search(r"^\s*Endpoint\s*=\s*(\S+)", c, re.M)
+        if pk and ep:
+            sp.run(["wg", "set", "wg0", "peer", pk.group(1), "endpoint", ep.group(1)], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+    except Exception:
+        pass
+
+
+def _wg_ok_unlocked():
+    if _wg_probe():
+        return True
+    _wg_refresh_endpoint_unlocked()
+    return _wg_probe()
+
+
+def wg_ok():
+    """Проверяет связность через wg0 и при необходимости обновляет endpoint."""
+    if _wg_probe():
+        return True
+    with _wg_file_lock():
+        _wg_refresh_endpoint_unlocked()
+    return _wg_probe()
+
+
+def _curl_head(iface, domain, ip, timeout=4):
+    out = _run_out([
+        "curl", "-4", "--interface", iface, "-skI",
+        "-m", str(timeout), "--resolve", f"{domain}:443:{ip}",
+        f"https://{domain}"
+    ], timeout=timeout + 2)
+    return out.splitlines()[0].strip() if out else ""
+
+
+def _resolve_ipv4s(d, bd):
+    ips = set()
+    for dom in (d, bd):
+        for x in q_dns_all(dom):
+            ips.add(x)
+    return sorted(ips)
+
+
+def _apply_ip_route(ip, mode):
+    sp.run(["ipset", "del", "ai_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    if mode == "впн":
+        sp.run(["ipset", "add", "vpn_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ip", "route", "replace", f"{ip}/32", "dev", "wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    elif mode == "мимо":
+        sp.run(["ipset", "add", "ru_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ip", "route", "del", f"{ip}/32", "dev", "wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    else:
+        sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ip", "route", "del", f"{ip}/32", "dev", "wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+
+
+def gateway_ok():
+    """Проверяет доступность локального шлюза 192.168.0.1."""
+    try:
+        return sp.run(
+            ["ping", "-c1", "-W2", "192.168.0.1"],
+            stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=4
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+def diag(msg, edit=None):
+    """Проверяет роутер, VPN, ИИ-прокси, nf_conntrack и питание Pi с выводом в чат."""
+    mid = msg(chr(0x23f3) + " Проверяю контуры...")
+    r1 = "ОК" if gateway_ok() else "СБОЙ"
+    r2 = "ОК" if wg_ok() else "СБОЙ"
+    mode = ai_get_mode()
+    mode_lbl = AI_MODES.get(mode, mode)
+    xray_ok = "ОК" if ai_service_active() else "СБОЙ"
+    if mode == "dns":
+        _, ai_head, _ = ai_probe(timeout=8)
+        ai_line = f"ИИ ({mode_lbl}): Gemini: {ai_head or 'СБОЙ'}"
+    else:
+        ai_head = ""
+        if xray_ok == "ОК":
+            ai_out = _run_out(["curl", "-4", "-sI", "-m", "8", "--proxy", AI_SOCKS, "https://gemini.google.com/app"], timeout=10)
+            ai_head = ai_out.splitlines()[0].strip() if ai_out else ""
+        ai_line = f"Xray ИИ ({mode_lbl}): {xray_ok} | Gemini: {ai_head or 'СБОЙ'}"
+    cn = "0"
+    if os.path.exists("/proc/sys/net/netfilter/nf_conntrack_count"):
+        try:
+            with open("/proc/sys/net/netfilter/nf_conntrack_count") as f:
+                cn = f.read().strip()
+        except Exception:
+            pass
+    thr = _run_out(["vcgencmd", "get_throttled"], timeout=3)
+    m_thr = re.search(r"0x([0-9a-fA-F]+)", thr)
+    pw = "ОК" if (m_thr and int(m_thr.group(1), 16) == 0) else "ПРОСАДКА"
+    btns = [
+        [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🌍 Тест скорости", "callback_data": "st:speed"}],
+        [{"text": "🤖 ИИ-узел", "callback_data": "ai:node:status"}],
+    ]
+    out = f"{chr(0x1fa7a)} ДИАГНОСТИКА:{N}{N}Роутер: {r1} | VPN: {r2}{N}{ai_line}{N}Сессий NAT: {cn} | Питание: {pw}"
+    (edit(mid, out, inline_kb=btns) if (edit and mid) else msg(out, inline_kb=btns))
+
+
+def load_env_file(path="/etc/default/tg-bot"):
+    """Читает KEY=VALUE пары из EnvironmentFile без запуска shell."""
+    env = {}
+    if not os.path.exists(path):
+        return env
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            env[k] = v
+    return env
+
+
+def backup(tok=None, adm=None):
+    """Собирает tar.gz-бэкап конфигов, скриптов и служб и отправляет администратору в Telegram."""
+    if not tok or not adm:
+        env = load_env_file("/etc/default/tg-bot")
+        tok = (tok or os.environ.get("TG_BOT_TOKEN") or env.get("TG_BOT_TOKEN", "")).strip()
+        adm = (adm or os.environ.get("TG_ADMIN_ID") or env.get("TG_ADMIN_ID", "")).strip()
+    if not tok or not adm:
+        return
+    candidates = [
+        "/etc/wireguard",
+        "/etc/xray",
+        "/usr/local/bin/ai-node.sh",
+        "/opt/AdGuardHome/AdGuardHome.yaml",
+        "/opt/AdGuardHome/data/leases.json",
+        *glob.glob("/opt/*.py"),
+        "/etc/default/tg-bot",
+        "/etc/default/pi-dash",
+        "/etc/default/ai-sub",
+        "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection",
+        "/etc/devices.json",
+        "/etc/bot-links.txt",
+        *glob.glob("/etc/bot-*.txt"),
+        "/etc/modules-load.d/nf_conntrack.conf",
+        "/etc/sysctl.d/98-rpi.conf",
+        "/etc/sysctl.d/99-net-tune.conf",
+        "/etc/systemd/system.conf",
+        "/etc/systemd/journald.conf.d/00-volatile.conf",
+        *glob.glob("/etc/systemd/system/tg-bot*"),
+        *glob.glob("/etc/systemd/system/pi-dash*"),
+        "/etc/systemd/system/xray-ai.service",
+        "/etc/systemd/system/xray-ai.service.d",
+        "/etc/systemd/system/AdGuardHome.service",
+        "/etc/systemd/system/AdGuardHome.service.d",
+        "/etc/ssh/sshd_config.d/00-no-password.conf",
+        "/var/lib/tailscale/tailscaled.state",
+    ]
+    existing = sorted({p for p in candidates if os.path.exists(p)})
+    targets = [p for p in existing if os.path.dirname(p) not in existing]
+    if not targets:
+        return
+    try:
+        with tempfile.TemporaryDirectory(prefix="vpnpi-bak-", dir="/tmp") as tmpdir:
+            f = os.path.join(tmpdir, "vpnpi-backup.tar.gz")
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+            tar_args = ["tar", "-czf", f, *targets]
+            cron_res = sp.run(["crontab", "-l"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
+            if cron_res.returncode == 0 and cron_res.stdout.strip():
+                cron_dir = os.path.join(tmpdir, "etc")
+                os.makedirs(cron_dir, exist_ok=True)
+                _write_secret(os.path.join(cron_dir, "vpnpi-root.crontab"), cron_res.stdout.rstrip("\n") + "\n")
+                tar_args.extend(["-C", tmpdir, "etc/vpnpi-root.crontab"])
+            res = sp.run(tar_args, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+            os.chmod(f, 0o600)
+            if res.returncode != 0:
+                sys.stderr.write(f"[backup] tar завершился с кодом {res.returncode}: {res.stderr.strip()}\n")
+                return
+            boundary = f"----WebKitFormBoundary{int(time.time() * 1000)}"
+            with open(f, "rb") as bf:
+                file_data = bf.read()
+            filename = os.path.basename(f)
+            body = [
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{adm}\r\n".encode(),
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{chr(0x1f4be)} Бэкап настроек vpnpi\r\n".encode(),
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\nContent-Type: application/gzip\r\n\r\n".encode(),
+                file_data,
+                f"\r\n--{boundary}--\r\n".encode(),
+            ]
+            payload = b"".join(body)
+            headers = {
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(payload)),
+                "Connection": "close",
+            }
+            path = f"/bot{tok}/sendDocument"
+            use_proxy = (tg_get_mode() != "wg0")
+            conn = None
+            try:
+                if use_proxy:
+                    try:
+                        conn = ProxyHTTPSConnection(TG_PROXY_HOST, TG_HTTP_PORT, TG_HOST, 443, timeout=30.0)
+                        conn.connect()
+                    except Exception:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            conn = None
+                if conn is None:
+                    conn = IPv4HTTPSConnection(TG_HOST, 443, timeout=30.0)
+                    conn.connect()
+                conn.timeout = 30.0
+                if conn.sock is not None:
+                    conn.sock.settimeout(30.0)
+                conn.request("POST", path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                resp_raw = resp.read().decode("utf-8", errors="replace")
+                if resp.status >= 400:
+                    raise RuntimeError(f"HTTP {resp.status}: {resp_raw[:200]}")
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+    except Exception as e:
+        err = str(e).replace(tok, "***") if tok else str(e)
+        sys.stderr.write(f"[backup] Ошибка отправки бэкапа: {err}\n")
+
+
+t_ai = 0.0
+_ai_alert_ts = -1800.0
+
+
+def ai_check(msg):
+    """Раз в 15 минут проверяет активность xray-ai и перезапускает службу при падении."""
+    global t_ai, _ai_alert_ts
+    now = time.monotonic()
+    if t_ai and (now - t_ai < 900):
+        return
+    t_ai = now
+    sp.run(["ipset", "create", "ai_ips", "hash:net", "maxelem", "10000", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    if not ai_service_active():
+        sys.stderr.write("[ai_check] xray-ai.service не запущена! Перезапуск...\n")
+        sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=15)
+        time.sleep(2)
+        if not ai_service_active() and (now - _ai_alert_ts >= 1800):
+            _ai_alert_ts = now
+            msg(f"{chr(0x26a0)} Авто-сторож: служба xray-ai не запущена!")
+
+
+def _sync_agh_after_ag_ipset_change_unlocked():
+    """Перезапускает AdGuardHome или синхронизирует доменный список malw.link при уже взятом agh.lock."""
+    if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) and os.path.exists(AGH_YAML):
+        with open(AGH_YAML, encoding="utf-8") as f:
+            old_text = f.read()
+        new_text = _build_agh_ai_dns_yaml(old_text, True)
+        if new_text is not None and new_text != old_text:
+            ok_agh, err_agh = _update_agh_ai_dns(True)
+            if not ok_agh:
+                sys.stderr.write(f"[ag_ipset] Ошибка обновления malw.link: {err_agh}\n")
+            return
+    sp.run(["systemctl", "restart", "AdGuardHome"], timeout=20)
+
+
+def route_cmd(t, msg):
+    """Добавляет или обновляет пользовательское правило маршрутизации домена (впн/мимо)."""
+    p = t.split()
+    if len(p) < 2:
+        msg("❌ Укажи домен: впн site.com | мимо site.com")
+        return
+    m = p[0].lower()
+    if m not in ("впн", "мимо"):
+        msg("❌ Неизвестная команда маршрутизации.")
+        return
+    d = parse_domain(p[1])
+    bd = d[4:] if d.startswith("www.") else d
+    if not d or not _DOMAIN_RE.match(bd):
+        msg("❌ Некорректный домен.")
+        return
+    af = "/etc/wireguard/ag-ipset.txt"
+    grp = "vpn_ips" if m == "впн" else "ru_ips"
+    with agh_file_lock():
+        with vpn_route_file_lock():
+            raw_lines = []
+            if os.path.exists(af):
+                with open(af, encoding="utf-8") as f:
+                    raw_lines = [l.strip() for l in f.read().splitlines() if l.strip()]
+            if any(l in (f"{bd}/ai_ips", f"{d}/ai_ips") for l in raw_lines):
+                msg(f"{chr(0x26a0)} {bd} закреплён за ИИ-маршрутизацией (ai_ips). Правило не изменено.")
+                return
+            lines = [l for l in raw_lines if not l.startswith(bd + "/")]
+            _atomic_write(af, N.join(lines + [f"{bd}/{grp}"]) + N)
+            for ip in _resolve_ipv4s(d, bd):
+                _apply_ip_route(ip, m)
+        _sync_agh_after_ag_ipset_change_unlocked()
+    msg(f"{chr(0x2705)} {bd} (+поддомены) -> " + ("ВНУТРЬ VPN" if m == "впн" else "МИМО VPN"))
+
+
+def xray(t, msg, edit=None):
+    """Выполняет рентген-проверку DNS, маршрута и доступности сайта через VPN, ИИ и РФ."""
+    parts = t.split()
+    d = parse_domain(parts[-1]) if parts else ""
+    if not d:
+        msg("❌ Некорректный домен или ссылка.")
+        return
+    mid = msg(f"{chr(0x1f50e)} Проверяю {d}...")
+    ip = q_dns(d)
+
+    def _out(text, kb=None):
+        (edit(mid, text, inline_kb=kb) if (edit and mid) else msg(text, inline_kb=kb))
+
+    if ip == "0.0.0.0":
+        return _out(f"{chr(0x1f6d1)} {d} заблокирован AdGuard!{N}Причина: фильтр рекламы.{N}{chr(0x1f527)} Фикс: нажми «Пауза AdGuard».")
+    if not ip:
+        return _out(f"{chr(0x274c)} {d}: DNS не найден! Проверь адрес.")
+    in_ai = sp.run(["ipset", "test", "ai_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+    in_vpn = sp.run(["ipset", "test", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+    in_ru = sp.run(["ipset", "test", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+    via_wg0 = "dev wg0" in _run_out(["ip", "route", "get", ip], timeout=5)
+    vp = in_vpn or via_wg0 or not in_ru
+    if in_ai:
+        cur_ai_mode = ai_get_mode()
+        mode_lbl = AI_MODES.get(cur_ai_mode, "Xray")
+        t0 = time.monotonic()
+        if cur_ai_mode == "dns":
+            rt = f"{chr(0x1f310)} ИИ-обход (wg0 + DNS malw.link)"
+            st = _curl_head("wg0", d, ip, timeout=6)
+        else:
+            rt = f"{chr(0x1f916)} ИИ-прокси (Xray: {mode_lbl})"
+            raw_st = _run_out(["curl", "-4", "-sI", "-m", "6", "--proxy", AI_SOCKS, f"https://{d}"], timeout=8)
+            st = raw_st.splitlines()[0].strip() if raw_st else ""
+        ms = round((time.monotonic() - t0) * 1000)
+        fx = ""
+        if not st or " 403" in st or " 451" in st:
+            fx = f"{N}{N}{chr(0x26a0)} Возможна блокировка со стороны сайта или сбой узла ИИ. Попробуй другой режим в «🤖 ИИ-режим»."
+    else:
+        rt = (chr(0x1f30d) + " Внутри VPN (wg0)") if vp else chr(0x1f1f7) + chr(0x1f1fa) + " Напрямую (РФ)"
+        primary_if = "wg0" if vp else "eth0"
+        alt_if = primary_if.replace("wg0", "eth0", 1) if vp else "wg0"
+        t0 = time.monotonic()
+        st = _curl_head(primary_if, d, ip, timeout=4)
+        ms = round((time.monotonic() - t0) * 1000)
+        fx = ""
+        if not st or " 403" in st or " 451" in st:
+            al = _curl_head(alt_if, d, ip, timeout=4)
+            if al and " 403" not in al and " 451" not in al:
+                m = "мимо" if vp else "впн"
+                fx = f"{N}{N}{chr(0x1f6e0)} Причина: " + ("сайт режет VPN!" if vp else "блок провайдера!") + f"{N}{chr(0x1f4a1)} Нажми кнопку ниже для переключения -> {m.upper()} VPN ({al})."
+            elif not wg_ok():
+                fx = f"{N}{N}{chr(0x26a0)} Причина: сбой VPN (wg0 не отвечает).{N}{chr(0x1f527)} Нажми «Рестарт VPN»."
+            else:
+                fx = f"{N}{N}{chr(0x26a0)} Причина: сайт не отвечает ни из VPN, ни из РФ.{N}{chr(0x1f527)} Фикс: впн {d} | мимо {d}"
+    btns = []
+    if not in_ai:
+        route_row = []
+        for label, cb in (("🌐 Внутрь VPN", f"route:впн:{d}"), ("🇷🇺 Мимо VPN", f"route:мимо:{d}")):
+            if len(cb.encode("utf-8")) <= 64:
+                route_row.append({"text": label, "callback_data": cb})
+        if route_row:
+            btns.append(route_row)
+    retry_cb = f"xray:{d}"
+    last_row = []
+    if len(retry_cb.encode("utf-8")) <= 64:
+        last_row.append({"text": "🔄 Повторить тест", "callback_data": retry_cb})
+    if in_ai:
+        last_row.append({"text": "🤖 ИИ-узлы", "callback_data": "ai:node:status"})
+    if last_row:
+        btns.append(last_row)
+    ok_hint = (
+        f"{N}{N}{chr(0x2705)} ИИ-домен работает через {'DNS malw.link' if cur_ai_mode == 'dns' else 'Xray'}."
+        if in_ai else
+        f"{N}{N}{chr(0x2705)} Сайт работает! Не грузит в браузере -> нажми «Сброс DNS».{N}{chr(0x1f4a1)} впн {d} | мимо {d}"
+    )
+    _out(
+        f"{chr(0x1f50e)} РЕНТГЕН: {d}{N}{N}DNS: {ip}{N}Путь: {rt}{N}Ответ: {st or 'Нет ответа'} ({ms} мс)" +
+        (fx or ok_hint),
+        btns or None
+    )
+
+
+def get_rules():
+    """Возвращает список пользовательских правил (домен, впн/мимо) из ag-ipset.txt."""
+    af = "/etc/wireguard/ag-ipset.txt"
+    if not os.path.exists(af):
+        return []
+    res = []
+    with open(af, encoding="utf-8") as f:
+        for l in f.read().splitlines():
+            l = l.strip()
+            if "/" in l:
+                bd, grp = l.split("/", 1)
+                if grp in ("vpn_ips", "ru_ips"):
+                    res.append((bd, "впн" if grp == "vpn_ips" else "мимо"))
+    return res
+
+
+def del_rule(d):
+    """Удаляет пользовательское правило домена (без ai_ips) и синхронизирует ipset/AdGuard."""
+    d_clean = parse_domain(d)
+    if not d_clean:
+        return False
+    bd = d_clean[4:] if d_clean.startswith("www.") else d_clean
+    if not _DOMAIN_RE.match(bd):
+        return False
+    af = "/etc/wireguard/ag-ipset.txt"
+    with agh_file_lock():
+        with vpn_route_file_lock():
+            if not os.path.exists(af):
+                return False
+            with open(af, encoding="utf-8") as f:
+                lines = [
+                    l.strip() for l in f.read().splitlines()
+                    if l.strip() and l.strip() not in (f"{bd}/vpn_ips", f"{bd}/ru_ips")
+                ]
+            _atomic_write(af, N.join(lines) + (N if lines else ""))
+            for ip in _resolve_ipv4s(d_clean, bd):
+                _apply_ip_route(ip, "del")
+        _sync_agh_after_ag_ipset_change_unlocked()
+    return True
+
+
+def _get_ai_domains():
+    domains = []
+    seen = set()
+    if os.path.exists(AG_IPSET_FILE):
+        try:
+            with open(AG_IPSET_FILE, encoding="utf-8") as f:
+                for raw in f:
+                    s = raw.strip()
+                    if s.endswith("/ai_ips"):
+                        d = parse_domain(s.rsplit("/", 1)[0])
+                        if d and d not in seen:
+                            seen.add(d)
+                            domains.append(d)
+        except Exception as e:
+            sys.stderr.write(f"[ai_domains] Ошибка чтения {AG_IPSET_FILE}: {e}\n")
+    return domains
+
+
+def _agh_has_malw_dns(path=AGH_YAML):
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            in_dns = False
+            in_up = False
+            for raw in f:
+                s = raw.rstrip()
+                st = s.strip()
+                if not st or st.startswith("#"):
+                    continue
+                ind = len(s) - len(s.lstrip(" "))
+                if ind == 0:
+                    if in_dns:
+                        break
+                    in_dns = (st == "dns:")
+                    in_up = False
+                    continue
+                if in_dns:
+                    if ind == 2:
+                        in_up = (st == "upstream_dns:")
+                    elif in_up and "dns.malw.link" in st:
+                        return True
+    except Exception:
+        pass
+    return False
+
+
+def _build_agh_ai_dns_yaml(raw_text, enable):
+    lines = raw_text.splitlines()
+    out = []
+    in_dns = False
+    in_up = False
+    up_indent = 2
+    item_indent = "    "
+    up_items = []
+    found_up = False
+
+    def _flush_up():
+        filtered = [x for x in up_items if "dns.malw.link" not in x]
+        if enable:
+            domains = _get_ai_domains()
+            dom_part = ("/" + "/".join(domains)) if domains else ""
+            malw_entry = f"{item_indent}- '[/info.dns.malw.link{dom_part}/]{AI_MALW_DOH}'"
+            filtered.insert(0, malw_entry)
+        elif not filtered:
+            filtered.append(f"{item_indent}- https://dns.google/dns-query")
+        out.extend(filtered)
+
+    for line in lines:
+        stripped = line.strip()
+        ind = len(line) - len(line.lstrip(" ")) if stripped else 999
+        if stripped and not stripped.startswith("#") and ind == 0:
+            if in_up:
+                _flush_up()
+                in_up = False
+            in_dns = (stripped == "dns:")
+            out.append(line)
+            continue
+        if in_dns:
+            if stripped and not stripped.startswith("#") and ind <= up_indent:
+                if in_up:
+                    _flush_up()
+                    in_up = False
+                if stripped == "upstream_dns:":
+                    found_up = True
+                    in_up = True
+                    up_indent = ind
+                    up_items = []
+                    out.append(line)
+                    continue
+            elif in_up:
+                if stripped.startswith("- "):
+                    item_indent = line[:len(line) - len(line.lstrip(" "))]
+                    up_items.append(line)
+                    continue
+                if stripped == "[]":
+                    up_items = []
+                    continue
+                if stripped and not stripped.startswith("#"):
+                    _flush_up()
+                    in_up = False
+        out.append(line)
+    if in_up:
+        _flush_up()
+    if not found_up:
+        return None
+    return N.join(out) + N
+
+
+def _update_agh_ai_dns(enable):
+    """Включает или убирает условный DoH dns.malw.link в AdGuardHome.yaml по регламенту stop -> check -> start."""
+    if not os.path.exists(AGH_YAML):
+        return False, f"Не найден {AGH_YAML}"
+    with open(AGH_YAML, encoding="utf-8") as f:
+        old_text = f.read()
+    new_text = _build_agh_ai_dns_yaml(old_text, enable)
+    if new_text is None:
+        return False, "В AdGuardHome.yaml не найдена секция dns.upstream_dns"
+    if new_text == old_text:
+        return True, ""
+
+    fd, tmp_path = tempfile.mkstemp(prefix="agh-ai-", suffix=".yaml", dir="/tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        chk = sp.run([AGH_BIN, "--check-config", "-c", tmp_path], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15)
+        if chk.returncode != 0:
+            return False, f"AdGuardHome --check-config: {(chk.stderr or chk.stdout).strip()}"
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+    sp.run(["systemctl", "stop", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+    try:
+        _atomic_write(AGH_YAML, new_text, mode=0o600, root_own=True)
+        chk2 = sp.run([AGH_BIN, "--check-config", "-c", AGH_YAML], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15)
+        if chk2.returncode != 0:
+            _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
+            sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+            return False, f"Ошибка валидации AdGuardHome.yaml: {(chk2.stderr or chk2.stdout).strip()}"
+        sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+        deadline = time.monotonic() + 8.0
+        ready = False
+        while time.monotonic() < deadline:
+            if sp.run(["systemctl", "is-active", "--quiet", "AdGuardHome"], timeout=5).returncode != 0:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", 53), timeout=0.3):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.25)
+        if not ready and sp.run(["systemctl", "is-active", "--quiet", "AdGuardHome"], timeout=5).returncode != 0:
+            _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
+            sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+            return False, "AdGuardHome не запустился после обновления (выполнен откат)"
+    except Exception as e:
+        try:
+            _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
+            sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+        except Exception:
+            pass
+        return False, str(e)
+    return True, ""
+
+
+def _lan_if_name():
+    out = _run_out(["ip", "route", "show", "default"], timeout=3)
+    for line in out.splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            idx = parts.index("dev")
+            if idx + 1 < len(parts):
+                return parts[idx + 1]
+    return "eth0"
+
+
+def _sync_ai_nat_redirect(enable):
+    lan_if = _lan_if_name()
+    for iface in (lan_if, "tailscale+"):
+        rule = [
+            "PREROUTING", "-i", iface, "-p", "tcp",
+            "-m", "mark", "!", "--mark", "255/0xff",
+            "-m", "set", "--match-set", "ai_ips", "dst",
+            "-j", "REDIRECT", "--to-ports", "12345",
+        ]
+        if enable:
+            chk = sp.run(["iptables", "-t", "nat", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            if chk.returncode != 0:
+                res = sp.run(["iptables", "-t", "nat", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+                if res.returncode != 0:
+                    return False, res.stderr.strip() or f"Ошибка iptables nat ({iface})"
+        else:
+            while sp.run(["iptables", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+                pass
+    return True, ""
+
+
+def _mangle_ai_fallback_insert_pos():
+    """Возвращает 1-based позицию в mangle PREROUTING после mark 255/BYPASS_MAC и до правил MARK."""
+    out = _run_out(["iptables", "-t", "mangle", "-S", "PREROUTING"], timeout=4)
+    rules = [l.strip() for l in out.splitlines() if l.strip().startswith("-A PREROUTING ")]
+    after_guard = 1
+    first_mark = None
+    for idx, line in enumerate(rules, 1):
+        if "--mark 0xff/0xff" in line or "--mark 255/0xff" in line or "-j BYPASS_MAC" in line:
+            after_guard = idx + 1
+        elif first_mark is None and ("-j MARK" in line or "--set-mark" in line or "--set-xmark" in line):
+            first_mark = idx
+    if first_mark is not None and after_guard > first_mark:
+        return first_mark
+    if first_mark is None and after_guard > len(rules):
+        return None
+    return after_guard
+
+
+def _sync_ai_mangle_direct(enable):
+    """Управляет обходом wg0 для ai_ips в mangle (в DNS-режиме трафик malw.link идёт через wg0)."""
+    chk_chain = sp.run(["iptables", "-t", "mangle", "-L", "AI_DIRECT", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    if chk_chain.returncode == 0:
+        sp.run(["iptables", "-t", "mangle", "-F", "AI_DIRECT"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        if enable:
+            res = sp.run(
+                ["iptables", "-t", "mangle", "-A", "AI_DIRECT", "-p", "tcp", "-m", "set", "--match-set", "ai_ips", "dst", "-j", "ACCEPT"],
+                stdout=sp.DEVNULL, stderr=sp.PIPE, text=True
+            )
+            if res.returncode != 0:
+                return False, res.stderr.strip() or "Ошибка iptables mangle (AI_DIRECT)"
+        return True, ""
+
+    lan_if = _lan_if_name()
+    for iface in (lan_if, "tailscale+"):
+        rule = ["PREROUTING", "-i", iface, "-p", "tcp", "-m", "set", "--match-set", "ai_ips", "dst", "-j", "ACCEPT"]
+        while sp.run(["iptables", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+            pass
+        if enable:
+            pos = _mangle_ai_fallback_insert_pos()
+            cmd = ["iptables", "-t", "mangle"] + (["-I", "PREROUTING", str(pos)] if pos else ["-A", "PREROUTING"]) + rule[1:]
+            res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+            if res.returncode != 0:
+                return False, res.stderr.strip() or f"Ошибка iptables mangle ({iface})"
+    return True, ""
+
+
+def _flush_ai_ipset():
+    sp.run(["ipset", "create", "ai_ips", "hash:net", "maxelem", "10000", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    sp.run(["ipset", "flush", "ai_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+
+
+def _sync_vpn_out_ips(enable):
+    """Наполняет или очищает ipset vpn_out_ips (адреса dns.malw.link для mangle OUTPUT -> wg0)."""
+    sp.run(["ipset", "create", "vpn_out_ips", "hash:ip", "maxelem", "1024", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    sp.run(["ipset", "flush", "vpn_out_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    if not enable:
+        return
+    rule = ["OUTPUT", "-m", "mark", "!", "--mark", "255/0xff", "-p", "tcp", "--dport", "443", "-m", "set", "--match-set", "vpn_out_ips", "dst", "-j", "MARK", "--set-mark", "100"]
+    if sp.run(["iptables", "-t", "mangle", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode != 0:
+        sp.run(["iptables", "-t", "mangle", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    for ip in q_dns_all("dns.malw.link"):
+        sp.run(["ipset", "add", "vpn_out_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+
+
+def _ensure_tg_ipset():
+    """Создаёт и наполняет ipset tg_ips (9 официальных подсетей Telegram)."""
+    sp.run(["ipset", "create", "tg_ips", "hash:net", "maxelem", "1024", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    for cidr in TG_CIDRS:
+        sp.run(["ipset", "add", "tg_ips", cidr, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+
+
+def _sync_tg_mangle_direct(enable):
+    """Управляет обходом wg0 для tg_ips в mangle PREROUTING (только TCP; UDP-звонки идут в wg0)."""
+    chk_chain = sp.run(["iptables", "-t", "mangle", "-L", "TG_DIRECT", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    if chk_chain.returncode == 0:
+        sp.run(["iptables", "-t", "mangle", "-F", "TG_DIRECT"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        if enable:
+            res = sp.run(
+                ["iptables", "-t", "mangle", "-A", "TG_DIRECT", "-p", "tcp", "-m", "set", "--match-set", "tg_ips", "dst", "-j", "ACCEPT"],
+                stdout=sp.DEVNULL, stderr=sp.PIPE, text=True,
+            )
+            if res.returncode != 0:
+                return False, res.stderr.strip() or "Ошибка iptables mangle (TG_DIRECT)"
+        return True, ""
+
+    lan_if = _lan_if_name()
+    for iface in (lan_if, "tailscale+"):
+        rule = ["PREROUTING", "-i", iface, "-p", "tcp", "-m", "set", "--match-set", "tg_ips", "dst", "-j", "ACCEPT"]
+        while sp.run(["iptables", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+            pass
+        if enable:
+            pos = _mangle_ai_fallback_insert_pos()
+            cmd = ["iptables", "-t", "mangle"] + (["-I", "PREROUTING", str(pos)] if pos else ["-A", "PREROUTING"]) + rule[1:]
+            res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+            if res.returncode != 0:
+                return False, res.stderr.strip() or f"Ошибка iptables mangle ({iface})"
+    return True, ""
+
+
+def _sync_tg_nat_redirect(enable):
+    """Управляет перенаправлением TCP Telegram клиентов (tg_ips) в порт 12345 (redir-in)."""
+    lan_if = _lan_if_name()
+    for iface in (lan_if, "tailscale+"):
+        rule = [
+            "PREROUTING", "-i", iface, "-p", "tcp",
+            "-m", "mark", "!", "--mark", "255/0xff",
+            "-m", "set", "--match-set", "tg_ips", "dst",
+            "-j", "REDIRECT", "--to-ports", "12345",
+        ]
+        if enable:
+            chk = sp.run(["iptables", "-t", "nat", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            if chk.returncode != 0:
+                res = sp.run(["iptables", "-t", "nat", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+                if res.returncode != 0:
+                    return False, res.stderr.strip() or f"Ошибка iptables nat tg_ips ({iface})"
+        else:
+            while sp.run(["iptables", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+                pass
+    return True, ""
+
+
+def tg_get_mode():
+    """Возвращает текущий маршрут Telegram: 'wg0' (при наличии флага tg-via-wg) или 'xray'."""
+    return "wg0" if os.path.exists(TG_WG_FLAG) else "xray"
+
+
+def tg_set_mode(mode):
+    """Переключает маршрут Telegram между 'xray' (bal-tg) и 'wg0' (напрямую) без сброса режима ИИ и YouTube."""
+    if mode not in ("xray", "wg0"):
+        return False, f"Неизвестный режим Telegram: {mode}"
+    with vpn_route_file_lock():
+        prev_wg = os.path.exists(TG_WG_FLAG)
+        if mode == "wg0":
+            _atomic_write(TG_WG_FLAG, "1" + N, mode=0o644, root_own=True)
+            ok_nat, err_nat = _sync_tg_nat_redirect(False)
+            if not ok_nat:
+                if not prev_wg:
+                    try:
+                        os.unlink(TG_WG_FLAG)
+                    except OSError:
+                        pass
+                    _sync_tg_nat_redirect(True)
+                return False, err_nat
+            ok_mng, err_mng = _sync_tg_mangle_direct(False)
+            if not ok_mng:
+                if not prev_wg:
+                    try:
+                        os.unlink(TG_WG_FLAG)
+                    except OSError:
+                        pass
+                    _sync_tg_mangle_direct(True)
+                    _sync_tg_nat_redirect(True)
+                return False, err_mng
+            return True, "Telegram переключён напрямую на wg0"
+
+        _ensure_tg_ipset()
+        if prev_wg:
+            try:
+                os.unlink(TG_WG_FLAG)
+            except OSError as e:
+                return False, str(e)
+        ok_mng, err_mng = _sync_tg_mangle_direct(True)
+        if not ok_mng:
+            if prev_wg:
+                _atomic_write(TG_WG_FLAG, "1" + N, mode=0o644, root_own=True)
+                _sync_tg_mangle_direct(False)
+            return False, err_mng
+        ok_nat, err_nat = _sync_tg_nat_redirect(True)
+        if not ok_nat:
+            if prev_wg:
+                _atomic_write(TG_WG_FLAG, "1" + N, mode=0o644, root_own=True)
+                _sync_tg_nat_redirect(False)
+                _sync_tg_mangle_direct(False)
+            return False, err_nat
+        return True, "Telegram переключён на выделенный канал Xray (bal-tg)"
+
+
+def _sanitize_outbound(ob, tag=None):
+    """Возвращает копию outbound Xray с sockopt.mark=255 и без allowInsecure."""
+    clean = json.loads(json.dumps(ob))
+    if tag:
+        clean["tag"] = tag
+    ss = dict(clean.get("streamSettings") or {})
+    if isinstance(ss.get("tlsSettings"), dict):
+        t_cfg = dict(ss["tlsSettings"])
+        t_cfg.pop("allowInsecure", None)
+        ss["tlsSettings"] = t_cfg
+    ss["sockopt"] = {"mark": 255}
+    clean["streamSettings"] = ss
+    return clean
+
+
+_XRAY_WG_DIRECT_OUTBOUND = {
+    "tag": "wg-direct",
+    "protocol": "freedom",
+    "streamSettings": {"sockopt": {"mark": 100, "domainStrategy": "UseIPv4"}},
+}
+
+_XRAY_TG_HTTP_INBOUND = {
+    "tag": "tg-http-in",
+    "listen": "127.0.0.1",
+    "port": TG_HTTP_PORT,
+    "protocol": "http",
+}
+
+_XRAY_TG_BALANCER = {
+    "tag": "bal-tg",
+    "selector": list(TG_NODE_TAGS),
+    "strategy": {"type": "leastPing"},
+    "fallbackTag": "wg-direct",
+}
+
+_XRAY_YOUTUBE_RULE = {
+    "type": "field",
+    "inboundTag": ["redir-in"],
+    "domain": [
+        "domain:youtube.com",
+        "domain:youtu.be",
+        "domain:googlevideo.com",
+        "domain:ytimg.com",
+        "domain:ggpht.com",
+        "domain:youtubei.googleapis.com",
+        "domain:youtube-nocookie.com",
+    ],
+    "outboundTag": "wg-direct",
+}
+
+_XRAY_TG_HTTP_RULE = {
+    "type": "field",
+    "inboundTag": ["tg-http-in"],
+    "balancerTag": "bal-tg",
+}
+
+_XRAY_TG_IP_RULE = {
+    "type": "field",
+    "inboundTag": ["redir-in"],
+    "ip": list(TG_CIDRS),
+    "balancerTag": "bal-tg",
+}
+
+
+def _detect_xray_cfg_mode(cfg):
+    """Определяет активный режим маршрутизации внутри уже загруженного dict конфига Xray."""
+    for rule in (cfg.get("routing") or {}).get("rules", []):
+        if not isinstance(rule, dict):
+            continue
+        inb = rule.get("inboundTag", [])
+        if "redir-in" in inb and "socks-in" in inb:
+            if rule.get("outboundTag"):
+                return str(rule["outboundTag"])
+    return "unknown"
+
+
+def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None):
+    """Гарантирует наличие wg-direct, tg-http-in, bal-tg, observatory и правил YouTube/Telegram выше основного правила."""
+    before = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
+
+    inbounds = list(cfg.get("inbounds") or [])
+    new_inbounds = []
+    has_tg_http = False
+    for inb in inbounds:
+        if not isinstance(inb, dict):
+            new_inbounds.append(inb)
+            continue
+        if inb.get("tag") == "redir-in":
+            snf = dict(inb.get("sniffing") or {})
+            snf["enabled"] = True
+            snf.setdefault("destOverride", ["http", "tls", "quic"])
+            snf["routeOnly"] = True
+            inb["sniffing"] = snf
+            new_inbounds.append(inb)
+        elif inb.get("tag") == "tg-http-in":
+            if not has_tg_http:
+                new_inbounds.append(json.loads(json.dumps(_XRAY_TG_HTTP_INBOUND)))
+                has_tg_http = True
+        else:
+            new_inbounds.append(inb)
+    if not has_tg_http:
+        new_inbounds.append(json.loads(json.dumps(_XRAY_TG_HTTP_INBOUND)))
+    cfg["inbounds"] = new_inbounds
+
+    outbounds = list(cfg.get("outbounds") or [])
+    wg_direct = json.loads(json.dumps(_XRAY_WG_DIRECT_OUTBOUND))
+    new_outbounds = []
+    replaced_wg = False
+    for ob in outbounds:
+        if isinstance(ob, dict) and ob.get("tag") == "wg-direct":
+            if not replaced_wg:
+                new_outbounds.append(wg_direct)
+                replaced_wg = True
+        elif isinstance(ob, dict) and ob.get("tag") in TG_NODE_TAGS:
+            new_outbounds.append(_sanitize_outbound(ob, tag=ob.get("tag")))
+        else:
+            new_outbounds.append(ob)
+    if not replaced_wg:
+        blk_idx = next((i for i, ob in enumerate(new_outbounds) if isinstance(ob, dict) and ob.get("tag") == "block"), None)
+        if blk_idx is None:
+            new_outbounds.append(wg_direct)
+        else:
+            new_outbounds.insert(blk_idx, wg_direct)
+    cfg["outbounds"] = new_outbounds
+
+    ob_tags = {ob.get("tag") for ob in new_outbounds if isinstance(ob, dict) and ob.get("tag")}
+    present_tg = [tg_tag for tg_tag in TG_NODE_TAGS if tg_tag in ob_tags]
+
+    obs = cfg.get("observatory")
+    if isinstance(obs, dict):
+        obs["subjectSelector"] = list(present_tg)
+
+    routing = dict(cfg.get("routing") or {})
+    if present_tg:
+        bal = json.loads(json.dumps(_XRAY_TG_BALANCER))
+        bal["selector"] = list(present_tg)
+        routing["balancers"] = [bal]
+        tg_http_rule = json.loads(json.dumps(_XRAY_TG_HTTP_RULE))
+        tg_ip_rule = json.loads(json.dumps(_XRAY_TG_IP_RULE))
+    else:
+        routing["balancers"] = []
+        tg_http_rule = {"type": "field", "inboundTag": ["tg-http-in"], "outboundTag": "wg-direct"}
+        tg_ip_rule = {"type": "field", "inboundTag": ["redir-in"], "ip": list(TG_CIDRS), "outboundTag": "wg-direct"}
+
+    rules = [
+        r for r in (routing.get("rules") or [])
+        if not (isinstance(r, dict) and (
+            r.get("outboundTag") == "wg-direct"
+            or r.get("balancerTag") == "bal-tg"
+            or r.get("inboundTag") == ["tg-http-in"]
+        ))
+    ]
+    protected_rules = [
+        json.loads(json.dumps(_XRAY_YOUTUBE_RULE)),
+        tg_http_rule,
+        tg_ip_rule,
+    ]
+
+    block_idx = next(
+        (
+            i for i, r in enumerate(rules)
+            if isinstance(r, dict) and r.get("outboundTag") == "block" and "redir-in" in (r.get("inboundTag") or [])
+        ),
+        None,
+    )
+    main_idx = next(
+        (
+            i for i, r in enumerate(rules)
+            if isinstance(r, dict)
+            and "redir-in" in (r.get("inboundTag") or [])
+            and "socks-in" in (r.get("inboundTag") or [])
+        ),
+        None,
+    )
+    if main_idx is not None and block_idx is not None and block_idx < main_idx:
+        insert_idx = block_idx + 1
+    elif main_idx is not None:
+        insert_idx = main_idx
+    elif block_idx is not None:
+        insert_idx = block_idx + 1
+    else:
+        insert_idx = 0
+    for offset, pr in enumerate(protected_rules):
+        rules.insert(insert_idx + offset, pr)
+    routing["rules"] = rules
+    cfg["routing"] = routing
+
+    after = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
+    return before != after
+
+
+def _apply_xray_cfg_unlocked(old_text, new_text):
+    """Валидирует, атомарно сохраняет и применяет новый /etc/xray/config.json с автооткатом."""
+    ok_v, err_v = _validate_xray_cfg_text(new_text)
+    if not ok_v:
+        return False, f"Ошибка валидации xray: {err_v}"
+    _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
+    _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
+    res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
+    time.sleep(1)
+    if res.returncode != 0 or not ai_service_active():
+        _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
+        sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+        return False, "Служба xray-ai не запустилась — выполнен откат"
+    return True, ""
+
+
+def _switch_xray_node_unlocked(mode):
+    """Переключает активный outbound в /etc/xray/config.json под уже взятым /run/ai-node.lock."""
+    if mode != "best":
+        return False, f"Недопустимый узел Xray: {mode} (доступен только best)."
+    if not os.path.exists(XRAY_CFG):
+        return False, f"Не найден {XRAY_CFG}"
+    with open(XRAY_CFG, encoding="utf-8") as f:
+        old_text = f.read()
+    cfg = json.loads(old_text)
+    tags = {ob.get("tag") for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag")}
+    if "best" not in tags:
+        return False, "Слот best пуст — запусти «🔎 Найти живой узел»."
+    updated = False
+    for rule in cfg.get("routing", {}).get("rules", []):
+        inb = rule.get("inboundTag", [])
+        if "redir-in" in inb and "socks-in" in inb:
+            rule.pop("balancerTag", None)
+            rule["outboundTag"] = "best"
+            updated = True
+            break
+    if not updated:
+        return False, "Не найдено правило маршрутизации для redir-in/socks-in"
+    _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=mode)
+
+    new_text = json.dumps(cfg, indent=2, ensure_ascii=False) + N
+    ok_app, err_app = _apply_xray_cfg_unlocked(old_text, new_text)
+    if not ok_app:
+        return False, err_app
+    return True, f"Активен режим {AI_MODES.get(mode, mode)}"
+
+
+def ai_get_mode():
+    """Возвращает активный режим ИИ-маршрутизации ('dns', 'best' или 'unknown')."""
+    if os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns():
+        return "dns"
+    try:
+        with open(XRAY_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return _detect_xray_cfg_mode(cfg)
+    except Exception as e:
+        sys.stderr.write(f"[ai_get_mode] Ошибка чтения {XRAY_CFG}: {e}\n")
+    return "unknown"
+
+
+def ai_service_active():
+    """Возвращает True, если служба xray-ai.service активна."""
+    try:
+        return sp.run(["systemctl", "is-active", "--quiet", "xray-ai"], timeout=3).returncode == 0
+    except Exception:
+        return False
+
+
+def _sync_xray_observatory_unlocked(mode):
+    """Синхронизирует observatory/wg-direct в config.json под взятым ai_node.lock (например, при переходе в dns)."""
+    if not os.path.exists(XRAY_CFG):
+        return True, ""
+    with open(XRAY_CFG, encoding="utf-8") as f:
+        old_text = f.read()
+    cfg = json.loads(old_text)
+    if not _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=mode):
+        return True, ""
+    new_text = json.dumps(cfg, indent=2, ensure_ascii=False) + N
+    return _apply_xray_cfg_unlocked(old_text, new_text)
+
+
+def _ai_set_mode_unlocked(mode):
+    """Переключает режим ИИ под уже взятыми замками ai_node, _route_lock и agh_file_lock."""
+    if mode not in AI_MODES:
+        return False, f"Неизвестный режим: {mode} (доступны: best, dns)"
+    try:
+        prev_dns = os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()
+        if mode == "dns":
+            _sync_vpn_out_ips(True)
+            _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+            ok_nat, err_nat = _sync_ai_nat_redirect(False)
+            if not ok_nat:
+                if not prev_dns:
+                    if os.path.exists(AI_DNS_FLAG):
+                        os.unlink(AI_DNS_FLAG)
+                    _sync_ai_nat_redirect(True)
+                    _sync_vpn_out_ips(False)
+                return False, err_nat
+            ok_mng, err_mng = _sync_ai_mangle_direct(False)
+            if not ok_mng:
+                if not prev_dns:
+                    if os.path.exists(AI_DNS_FLAG):
+                        os.unlink(AI_DNS_FLAG)
+                    _sync_ai_mangle_direct(True)
+                    _sync_ai_nat_redirect(True)
+                    _sync_vpn_out_ips(False)
+                return False, err_mng
+            ok_agh, err_agh = _update_agh_ai_dns(True)
+            if not ok_agh:
+                if not prev_dns:
+                    if os.path.exists(AI_DNS_FLAG):
+                        os.unlink(AI_DNS_FLAG)
+                    _sync_ai_mangle_direct(True)
+                    _sync_ai_nat_redirect(True)
+                    _sync_vpn_out_ips(False)
+                return False, err_agh
+            if not prev_dns:
+                _flush_ai_ipset()
+            ok_obs, err_obs = _sync_xray_observatory_unlocked("dns")
+            if not ok_obs:
+                sys.stderr.write(f"[ai_set_mode] Предупреждение observatory (dns): {err_obs}\n")
+            return True, f"Активен обход через wg0 + DNS ({AI_MALW_DOH})"
+
+        ok_x, out = _switch_xray_node_unlocked(mode)
+        if not ok_x:
+            return False, out
+        if prev_dns:
+            _flush_ai_ipset()
+            _sync_vpn_out_ips(False)
+        if os.path.exists(AI_DNS_FLAG):
+            os.unlink(AI_DNS_FLAG)
+        ok_mng, err_mng = _sync_ai_mangle_direct(True)
+        if not ok_mng:
+            if prev_dns:
+                _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+                _sync_ai_mangle_direct(False)
+                _sync_vpn_out_ips(True)
+            return False, err_mng
+        ok_nat, err_nat = _sync_ai_nat_redirect(True)
+        if not ok_nat:
+            if prev_dns:
+                _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+                _sync_ai_nat_redirect(False)
+                _sync_ai_mangle_direct(False)
+                _sync_vpn_out_ips(True)
+            return False, err_nat
+        ok_agh, err_agh = _update_agh_ai_dns(False)
+        if not ok_agh:
+            if prev_dns:
+                _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+                _sync_ai_nat_redirect(False)
+                _sync_ai_mangle_direct(False)
+                _sync_vpn_out_ips(True)
+            return False, err_agh
+        hint = f"{N}Если нейронка не открылась сразу — подожди ~60 сек или переподключи Wi-Fi (сброс кэша malw.link)." if prev_dns else ""
+        return True, (out or f"Активен режим {AI_MODES[mode]}") + hint
+    except Exception as e:
+        return False, str(e)
+
+
+def ai_set_mode(mode):
+    """Переключает режим ИИ-обхода ('best' или 'dns') под полной иерархией файл-локов."""
+    if mode not in AI_MODES:
+        return False, f"Неизвестный режим: {mode} (доступны: best, dns)"
+    with ai_node_file_lock():
+        with agh_file_lock():
+            with vpn_route_file_lock():
+                return _ai_set_mode_unlocked(mode)
+
+
+def ai_probe(timeout=8):
+    """Проверяет внешний IP и отклик Gemini в текущем режиме ИИ (Xray или DNS malw.link)."""
+    mode = ai_get_mode()
+    t0 = time.monotonic()
+    if mode == "dns":
+        ip = q_dns("gemini.google.com")
+        gem = ""
+        if ip and ip != "0.0.0.0":
+            gem = _run_out([
+                "curl", "-4", "--interface", "wg0", "-sI", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}",
+                "-m", str(timeout), "--resolve", f"gemini.google.com:443:{ip}",
+                "https://gemini.google.com/app"
+            ], timeout=timeout + 2).strip()
+        ms = round((time.monotonic() - t0) * 1000)
+        return ip, gem, ms
+    raw_ip = _run_out(["curl", "-4", "-s", "-m", str(timeout), "--proxy", AI_SOCKS, "https://ifconfig.me"], timeout=timeout + 2).strip()
+    ip = raw_ip if is_ipv4(raw_ip) else ""
+    gem = _run_out([
+        "curl", "-4", "-sI", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}",
+        "-m", str(timeout), "--proxy", AI_SOCKS, "https://gemini.google.com/app"
+    ], timeout=timeout + 2).strip()
+    ms = round((time.monotonic() - t0) * 1000)
+    return ip, gem, ms
+
+
+def _alloc_local_ports(count):
+    socks = []
+    ports = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+            socks.append(s)
+        return ports
+    finally:
+        for s in socks:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _curl_head_probe(url, proxy_url=None, interface=None, timeout=7, resolve=None):
+    """Выполняет HEAD-запрос через curl и возвращает (final_code, location, ms)."""
+    cmd = [
+        "curl", "-4", "-sI", "-D", "-", "-o", "/dev/null",
+        "-w", "\n__TIME__:%{time_total}\n__LOC__:%{redirect_url}",
+        "-m", str(timeout), "-A", _PROBE_UA,
+    ]
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+    if interface:
+        cmd.extend(["--interface", interface])
+    if resolve:
+        cmd.extend(["--resolve", resolve])
+    cmd.append(url)
+    t0 = time.monotonic()
+    try:
+        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, errors="replace", timeout=timeout + 2)
+        raw = res.stdout or ""
+    except Exception:
+        return "000", "", round((time.monotonic() - t0) * 1000)
+
+    statuses = []
+    hdr_loc = ""
+    w_loc = ""
+    w_ms = None
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("__TIME__:"):
+            try:
+                w_ms = round(float(s.split(":", 1)[1]) * 1000)
+            except ValueError:
+                pass
+        elif s.startswith("__LOC__:"):
+            w_loc = s.split(":", 1)[1].strip()
+        elif s.startswith("HTTP/"):
+            parts = s.split()
+            if len(parts) > 1 and parts[1].isdigit():
+                statuses.append(parts[1])
+        elif s.lower().startswith("location:"):
+            hdr_loc = s.split(":", 1)[1].strip()
+    ms = w_ms if w_ms is not None else round((time.monotonic() - t0) * 1000)
+    code = statuses[-1] if statuses else "000"
+    if res.returncode != 0 and not statuses:
+        code = "000"
+    return code, (w_loc or hdr_loc), ms
+
+
+_TG_OK_CODES = ("200", "301", "302", "401", "404")
+
+
+def _is_tg_probe_code_ok(code):
+    s = str(code or "").strip()
+    return (s.isdigit() and 200 <= int(s) < 400) or s in _TG_OK_CODES
+
+
+def _probe_tg_head(proxy_url, timeout=6):
+    """Проверяет доступность api.telegram.org через локальный SOCKS5-прокси."""
+    code, _, ms = _curl_head_probe(
+        "https://api.telegram.org/",
+        proxy_url=proxy_url,
+        timeout=max(1, int(timeout)),
+    )
+    return _is_tg_probe_code_ok(code), code, ms
+
+
+def _probe_tg_slots_temp(proxy_outbounds, timeout=6):
+    """Поднимает временный xray (GOMEMLIMIT=24MiB) и параллельно проверяет переданные TG-outbounds."""
+    if not proxy_outbounds:
+        return {}
+    with _ai_probe_lock:
+        cleanup_stale_probe_files(min_age_sec=300)
+        proc, tmp_cfg, node_ports = _start_temp_xray(proxy_outbounds, gomemlimit="24MiB")
+        try:
+            if proc.poll() is not None:
+                return {ob["tag"]: {"ok": False, "code": "000", "ms": 0} for ob in proxy_outbounds}
+
+            def _one(item):
+                tag, port = item
+                ok, code, ms = _probe_tg_head(f"socks5h://127.0.0.1:{port}", timeout=timeout)
+                return tag, {"ok": ok, "code": code, "ms": ms}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(node_ports))) as pool:
+                return dict(pool.map(_one, node_ports))
+        finally:
+            _stop_temp_xray(proc, tmp_cfg)
+
+
+def _build_dns_a_query(domain):
+    """Строит минимальный бинарный DNS A-запрос (RFC 1035 / RFC 8484)."""
+    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.strip(".").split(".") if p)
+    return b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + b"\x00\x00\x01\x00\x01"
+
+
+def _skip_dns_name(data, pos):
+    n = len(data)
+    steps = 0
+    while pos < n and steps < n:
+        ln = data[pos]
+        if ln == 0:
+            return pos + 1
+        if (ln & 0xC0) == 0xC0:
+            return pos + 2 if pos + 2 <= n else n
+        pos += 1 + ln
+        steps += 1
+    return n
+
+
+def _parse_dns_a_response(data):
+    """Извлекает IPv4 A-записи из бинарного DNS-ответа RFC 1035."""
+    if not data or len(data) < 12:
+        return []
+    if (data[3] & 0x0F) != 0:
+        return []
+    qdcount, ancount = struct.unpack(">HH", data[4:8])
+    pos = 12
+    for _ in range(qdcount):
+        pos = _skip_dns_name(data, pos) + 4
+        if pos > len(data):
+            return []
+    ips = []
+    for _ in range(ancount):
+        pos = _skip_dns_name(data, pos)
+        if pos + 10 > len(data):
+            break
+        rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[pos:pos + 10])
+        pos += 10
+        if pos + rdlen > len(data):
+            break
+        if rtype == 1 and rdlen == 4:
+            ip_s = ".".join(str(b) for b in data[pos:pos + 4])
+            if ip_s != "0.0.0.0":
+                ips.append(ip_s)
+        pos += rdlen
+    return ips
+
+
+def check_malw_dns_health(timeout=5):
+    """Проверяет резерв malw.link (RFC 8484 POST A-запись + HEAD gemini.google.com/app через wg0)."""
+    t = max(1, int(timeout))
+    try:
+        q_wire = _build_dns_a_query("gemini.google.com")
+        doh_cmd = [
+            "curl", "-4", "-sS", "-m", str(t), "--interface", "wg0",
+            "-X", "POST",
+            "-H", "Content-Type: application/dns-message",
+            "-H", "Accept: application/dns-message",
+            "--data-binary", "@-",
+            "-w", "\n__HTTP__:%{http_code}",
+            AI_MALW_DOH,
+        ]
+        res = sp.run(doh_cmd, input=q_wire, stdout=sp.PIPE, stderr=sp.PIPE, timeout=t + 2)
+        raw = res.stdout or b""
+        body, sep, code_bytes = raw.rpartition(b"\n__HTTP__:")
+        http_code = code_bytes.decode("ascii", errors="ignore").strip() if sep else ""
+        if res.returncode != 0 and (not sep or http_code == "000"):
+            err_s = (res.stderr or b"").decode("utf-8", errors="ignore").strip()
+            return False, (f"DoH curl rc={res.returncode}: {err_s[:80]}" if err_s else f"DoH curl rc={res.returncode}")
+        if http_code != "200":
+            return False, f"DoH HTTP {http_code or '000'}"
+        ips = _parse_dns_a_response(body)
+        if not ips:
+            return False, "DoH не вернул A-запись"
+        proxy_ip = ips[0]
+        code = "000"
+        for attempt in range(2):
+            code, _, _ = _curl_head_probe(
+                "https://gemini.google.com/app",
+                interface="wg0",
+                timeout=t,
+                resolve=f"gemini.google.com:443:{proxy_ip}",
+            )
+            if code in ("200", "301", "302"):
+                return True, "OK"
+            if code != "000" or attempt == 1:
+                break
+            time.sleep(0.5)
+        return False, f"TLS/HTTP {code}"
+    except Exception as e:
+        return False, str(e)[:120]
+
+
+def _classify_google_probe(nb_code, nb_loc, gem_code, gem_loc):
+    """Классифицирует результат откалиброванных Google-маркеров (notebooklm + gemini)."""
+    nb_low = (nb_loc or "").lower()
+    gem_low = (gem_loc or "").lower()
+    if "location=unsupported" in nb_low:
+        return {"google_ok": False, "google_ru": True, "google_captcha": False, "status": "ru_block"}
+    if (
+        "sorry/index" in gem_low
+        or "sorry/index" in nb_low
+        or nb_code in ("403", "429", "451")
+        or gem_code in ("403", "429", "451")
+    ):
+        return {"google_ok": False, "google_ru": False, "google_captcha": True, "status": "captcha_cf"}
+    if nb_code == "301" and gem_code == "200":
+        return {"google_ok": True, "google_ru": False, "google_captcha": False, "status": "clean"}
+    return {"google_ok": False, "google_ru": False, "google_captcha": False, "status": "fail"}
+
+
+def _parse_chatgpt_response(raw_stdout, returncode=0):
+    """Разбирает ответ curl -D - https://chatgpt.com/ на предмет OK, CF challenge или geo-блока."""
+    raw = raw_stdout or ""
+    hdr, sep, body = raw.partition("\r\n\r\n")
+    if not sep:
+        hdr, _, body = raw.partition("\n\n")
+    hdr_lines = [l.strip() for l in hdr.splitlines() if l.strip()]
+    statuses = [l.split()[1] for l in hdr_lines if l.startswith("HTTP/") and len(l.split()) > 1]
+    code = statuses[-1] if statuses else "000"
+    if returncode != 0 and not statuses:
+        code = "000"
+    cf_mit = any("cf-mitigated" in l.lower() and "challenge" in l.lower() for l in hdr_lines)
+    body_low = body[:32000].lower()
+    if "unsupported_country" in body_low or "not available in your country" in body_low:
+        return {"ok": False, "status": "geo", "code": code}
+    if cf_mit or "just a moment" in body_low or "challenge-platform" in body_low or "cf-browser-verification" in body_low:
+        return {"ok": False, "status": "cf", "code": code}
+    if code == "200":
+        return {"ok": True, "status": "ok", "code": code}
+    if code in ("403", "451"):
+        return {"ok": False, "status": "block", "code": code}
+    return {"ok": False, "status": "fail", "code": code}
+
+
+def _probe_chatgpt(proxy_url=None, interface=None, timeout=8):
+    cmd = ["curl", "-4", "-sS", "-D", "-", "-m", str(timeout), "-A", _PROBE_UA]
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+    if interface:
+        cmd.extend(["--interface", interface])
+    cmd.append("https://chatgpt.com/")
+    try:
+        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, errors="replace", timeout=timeout + 2)
+        return _parse_chatgpt_response(res.stdout, res.returncode)
+    except Exception:
+        return {"ok": False, "status": "fail", "code": "000"}
+
+
+def _parse_claude_codes(plat_code, api_code=None):
+    """Определяет доступность Claude по platform.claude.com (200) и fallback api.anthropic.com (405)."""
+    p = str(plat_code or "000")
+    if p == "200":
+        return {"ok": True, "status": "ok", "code": p, "source": "platform"}
+    if p == "403":
+        return {"ok": False, "status": "block", "code": p, "source": "platform"}
+    if api_code is not None:
+        a = str(api_code or "000")
+        if a == "405":
+            return {"ok": True, "status": "ok", "code": a, "source": "api"}
+        if a == "403":
+            return {"ok": False, "status": "block", "code": a, "source": "api"}
+        return {"ok": False, "status": "fail", "code": a, "source": "api"}
+    return {"ok": False, "status": "fail", "code": p, "source": "platform"}
+
+
+def _probe_claude(proxy_url=None, interface=None, timeout=7):
+    plat_code, _, _ = _curl_head_probe("https://platform.claude.com/", proxy_url=proxy_url, interface=interface, timeout=timeout)
+    if plat_code in ("200", "403"):
+        return _parse_claude_codes(plat_code)
+    api_code, _, _ = _curl_head_probe("https://api.anthropic.com/v1/models", proxy_url=proxy_url, interface=interface, timeout=timeout)
+    return _parse_claude_codes(plat_code, api_code=api_code)
+
+
+def probe_node_quality(proxy_url=None, interface=None, timeout=7, attempts=1, check_chatgpt=True, check_claude=True):
+    """Единая проверка качества узла по откалиброванным HTTP-маркерам Google, ChatGPT и Claude."""
+    attempts = max(1, int(attempts))
+    clean_count = 0
+    ru_count = 0
+    captcha_count = 0
+    reach_count = 0
+    ok_times = []
+    all_times = []
+    nb_codes = []
+    gem_codes = []
+
+    for _ in range(attempts):
+        nb_code, nb_loc, nb_ms = _curl_head_probe(
+            "https://notebooklm.google.com/", proxy_url=proxy_url, interface=interface, timeout=timeout
+        )
+        gem_code, gem_loc, gem_ms = _curl_head_probe(
+            "https://gemini.google.com/app", proxy_url=proxy_url, interface=interface, timeout=timeout
+        )
+        cls = _classify_google_probe(nb_code, nb_loc, gem_code, gem_loc)
+        nb_codes.append(nb_code)
+        gem_codes.append(gem_code)
+        lat = nb_ms or gem_ms
+        all_times.append(lat)
+        if nb_code != "000" or gem_code != "000":
+            reach_count += 1
+        if cls["google_ok"]:
+            clean_count += 1
+            ok_times.append(lat)
+        elif cls["google_ru"]:
+            ru_count += 1
+            ok_times.append(lat)
+        elif cls["google_captcha"]:
+            captcha_count += 1
+            ok_times.append(lat)
+
+    gpt = {"ok": False, "status": "skip", "code": "-"}
+    claude = {"ok": False, "status": "skip", "code": "-"}
+    if reach_count > 0:
+        if check_chatgpt:
+            gpt = _probe_chatgpt(proxy_url=proxy_url, interface=interface, timeout=timeout)
+        if check_claude:
+            claude = _probe_claude(proxy_url=proxy_url, interface=interface, timeout=timeout)
+
+    avg_ms = round(sum(ok_times) / len(ok_times)) if ok_times else (round(sum(all_times) / len(all_times)) if all_times else 0)
+    if reach_count == 0:
+        status = "fail"
+    elif ru_count > 0 and clean_count == 0 and (reach_count == attempts or ru_count == reach_count):
+        status = "ru_block" if reach_count == attempts else "unstable"
+    elif captcha_count > 0:
+        status = "captcha_cf"
+    elif clean_count == attempts:
+        status = "captcha_cf" if (check_chatgpt and gpt["status"] == "cf") else "clean"
+    elif clean_count > 0 or reach_count > 0:
+        status = "unstable"
+    else:
+        status = "fail"
+
+    rep_nb = next((c for c in nb_codes if c != "000"), "000")
+    rep_gem = next((c for c in gem_codes if c != "000"), "000")
+    return {
+        "status": status,
+        "google_ok": clean_count == attempts,
+        "google_ru": ru_count > 0 and clean_count == 0,
+        "google_captcha": captcha_count > 0,
+        "nb_code": rep_nb,
+        "gem_code": rep_gem,
+        "chatgpt_ok": gpt["ok"],
+        "chatgpt_status": gpt["status"],
+        "chatgpt_code": gpt["code"],
+        "claude_ok": claude["ok"],
+        "claude_status": claude["status"],
+        "claude_code": claude["code"],
+        "ok_count": clean_count,
+        "reach_count": reach_count,
+        "total": attempts,
+        "ms": avg_ms,
+    }
+
+
+def _probe_tmp_dir():
+    """Возвращает каталог в tmpfs (/run при доступности записи) для временных конфигов Xray."""
+    return "/run" if os.access("/run", os.W_OK) else tempfile.gettempdir()
+
+
+def _active_xray_probe_configs():
+    """Возвращает множество путей к конфигам xray-probe-*.json, занятых живыми процессами xray."""
+    active = set()
+    if not os.path.isdir("/proc"):
+        return active
+    try:
+        for pid_dir in os.listdir("/proc"):
+            if not pid_dir.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid_dir}/cmdline", "rb") as f:
+                    raw = f.read()
+                if not raw:
+                    continue
+                args = [a.decode("utf-8", errors="ignore") for a in raw.split(b"\x00") if a]
+                if not args or "xray" not in os.path.basename(args[0]):
+                    continue
+                for a in args:
+                    if "xray-probe-" in a and a.endswith(".json"):
+                        active.add(os.path.abspath(a))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return active
+
+
+def cleanup_stale_probe_files(min_age_sec=300):
+    """Удаляет осиротевшие xray-probe-*.json в /run и /tmp, не занятые активными процессами xray."""
+    dirs = []
+    for d in (_probe_tmp_dir(), "/tmp", tempfile.gettempdir()):
+        if d and os.path.isdir(d) and d not in dirs:
+            dirs.append(d)
+    active = _active_xray_probe_configs()
+    now = time.time()
+    removed = 0
+    for d in dirs:
+        for path in glob.glob(os.path.join(d, "xray-probe-*.json")):
+            abs_p = os.path.abspath(path)
+            if abs_p in active:
+                continue
+            try:
+                if min_age_sec > 0 and (now - os.stat(path).st_mtime) < min_age_sec:
+                    continue
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _start_temp_xray(outbounds, gomemlimit="24MiB"):
+    """Поднимает временный процесс xray с отдельным SOCKS5-портом на каждый outbound."""
+    ports = _alloc_local_ports(len(outbounds))
+    inbounds = []
+    rules = []
+    node_ports = []
+    for ob, port in zip(outbounds, ports):
+        tag = ob["tag"]
+        inb_tag = f"probe-{tag}"
+        inbounds.append({
+            "tag": inb_tag,
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "socks",
+            "settings": {"auth": "noauth", "udp": False},
+        })
+        rules.append({
+            "type": "field",
+            "inboundTag": [inb_tag],
+            "outboundTag": tag,
+        })
+        node_ports.append((tag, port))
+
+    probe_cfg = {
+        "log": {"loglevel": "none", "access": "none"},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {"domainStrategy": "AsIs", "rules": rules},
+    }
+    probe_dir = _probe_tmp_dir()
+    fd, tmp_cfg = tempfile.mkstemp(prefix="xray-probe-", suffix=".json", dir=probe_dir)
+    stderr_f = None
+    try:
+        os.fchmod(fd, 0o600)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(probe_cfg, f, ensure_ascii=False)
+        env = dict(os.environ)
+        env["GOMEMLIMIT"] = gomemlimit
+        stderr_f = tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=probe_dir)
+        proc = sp.Popen([XRAY_BIN, "run", "-c", tmp_cfg], stdout=sp.DEVNULL, stderr=stderr_f, text=True, env=env)
+        proc._stderr_file = stderr_f
+    except Exception:
+        if stderr_f is not None:
+            try:
+                stderr_f.close()
+            except Exception:
+                pass
+        try:
+            os.unlink(tmp_cfg)
+        except OSError:
+            pass
+        raise
+    deadline = time.monotonic() + 3.5
+    pending = set(ports)
+    while pending and time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        for p in list(pending):
+            try:
+                with socket.create_connection(("127.0.0.1", p), timeout=0.2):
+                    pending.discard(p)
+            except OSError:
+                pass
+        if pending:
+            time.sleep(0.06)
+    return proc, tmp_cfg, node_ports
+
+
+def _stop_temp_xray(proc, tmp_cfg):
+    if proc is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        sf = getattr(proc, "_stderr_file", None)
+        if sf is not None:
+            try:
+                sf.close()
+            except Exception:
+                pass
+    if tmp_cfg:
+        try:
+            os.unlink(tmp_cfg)
+        except OSError:
+            pass
+
+
+def ai_probe_all_nodes(timeout=7):
+    """Запускает временный xray для best (качество ИИ) и tg1/tg2 (доступность api.telegram.org)."""
+    if not os.path.exists(XRAY_CFG):
+        return False, [], f"Не найден {XRAY_CFG}"
+    with _ai_probe_lock:
+        cleanup_stale_probe_files(min_age_sec=300)
+        try:
+            with open(XRAY_CFG, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception as e:
+            return False, [], f"Ошибка чтения {XRAY_CFG}: {e}"
+
+        by_tag = {
+            ob.get("tag"): ob
+            for ob in cfg.get("outbounds", [])
+            if isinstance(ob, dict) and ob.get("tag") and ob.get("protocol") not in ("blackhole", "freedom")
+        }
+        probe_tags = [t for t in ("best", *TG_NODE_TAGS) if t in by_tag]
+        proxy_outbounds = [_sanitize_outbound(by_tag[t]) for t in probe_tags]
+        if not proxy_outbounds:
+            return False, [], "В конфиге Xray нет узлов для проверки (best / tg1..tg2)"
+
+        proc, tmp_cfg, node_ports = _start_temp_xray(proxy_outbounds, gomemlimit="24MiB")
+        try:
+            if proc.poll() is not None:
+                err = ""
+                sf = getattr(proc, "_stderr_file", None)
+                if sf is not None:
+                    try:
+                        sf.seek(0)
+                        err = sf.read(512)
+                    except Exception:
+                        pass
+                return False, [], f"Временный xray завершился: {err.strip()[:160]}"
+
+            def _check_one(item):
+                tag, port = item
+                proxy_url = f"socks5h://127.0.0.1:{port}"
+                if tag in TG_NODE_TAGS:
+                    ok, code, ms = _probe_tg_head(proxy_url, timeout=min(6, max(1, int(timeout))))
+                    return {
+                        "tag": tag,
+                        "kind": "tg",
+                        "ok": ok,
+                        "status": "ok" if ok else "fail",
+                        "code": code,
+                        "ms": ms,
+                    }
+                q = probe_node_quality(
+                    proxy_url=proxy_url,
+                    timeout=timeout,
+                    attempts=3,
+                    check_chatgpt=True,
+                    check_claude=True,
+                )
+                q["tag"] = tag
+                q["kind"] = "ai"
+                return q
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(node_ports))) as pool:
+                results = list(pool.map(_check_one, node_ports))
+            return True, results, ""
+        finally:
+            _stop_temp_xray(proc, tmp_cfg)
+
+
+_EXTRA_SUB_KEY_RE = re.compile(r"^AI_SUB_URL_EXTRA_(\d+)$")
+_SUB_BAD_COUNTRY_RE = re.compile(
+    r"(?:🇷🇺|🇧🇾|🇨🇳|🇭🇰|🇮🇷|росси|russia|moscow|москв|spb|питер|санкт-петербург|"
+    r"беларус|belarus|minsk|минск|кита|china|hong\s*kong|гонконг|iran|иран|"
+    r"(?<![a-z0-9])(?:ru|by|cn|hk|ir)\d*(?![a-z0-9]))",
+    re.I,
+)
+
+
+def _ai_sub_sources(env):
+    """Возвращает упорядоченный список (key, url) для всех заданных ключей AI_SUB_URL / AI_SUB_URL_{AI,PL,US}."""
+    items = []
+    for k in _NAMED_SUB_URL_KEYS:
+        u = str((env or {}).get(k, "")).strip()
+        if u.startswith(("http://", "https://")) and not any(c.isspace() for c in u):
+            items.append((k, u))
+    return items
+
+
+def _ai_sub_extra_entries(env):
+    """Возвращает отсортированный список (key, url) для всех AI_SUB_URL_EXTRA_N."""
+    items = []
+    for k, v in (env or {}).items():
+        m = _EXTRA_SUB_KEY_RE.match(str(k).strip())
+        if not m:
+            continue
+        u = str(v or "").strip()
+        if u.startswith(("http://", "https://")) and not any(c.isspace() for c in u):
+            items.append((int(m.group(1)), str(k).strip(), u))
+    items.sort(key=lambda x: x[0])
+    return [(k, u) for _, k, u in items]
+
+
+def ai_sub_configured():
+    """Возвращает True, если в /etc/default/ai-sub задан хотя бы один URL подписки."""
+    env = load_env_file(AI_SUB_ENV)
+    return bool(_ai_sub_sources(env) or _ai_sub_extra_entries(env))
+
+
+def ai_sub_describe():
+    """Возвращает текстовое описание числа настроенных источников подписок."""
+    env = load_env_file(AI_SUB_ENV)
+    cnt = len(_collect_all_sub_jobs(env))
+    if not cnt:
+        return ""
+    if 11 <= (cnt % 100) <= 14:
+        word = "источников"
+    elif cnt % 10 == 1:
+        word = "источник"
+    elif cnt % 10 in (2, 3, 4):
+        word = "источника"
+    else:
+        word = "источников"
+    return f"{cnt} {word}"
+
+
+def ai_sub_status():
+    """Читает статус последнего обновления подписок из /run/ai-sub-status.json."""
+    if not os.path.exists(AI_SUB_STATUS_FILE):
+        return {}
+    try:
+        with open(AI_SUB_STATUS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_ai_sub_status(ok, changed, message):
+    try:
+        payload = {"ts": int(time.time()), "ok": bool(ok), "changed": bool(changed), "msg": str(message)}
+        _atomic_write(AI_SUB_STATUS_FILE, json.dumps(payload, ensure_ascii=False) + N, mode=0o600, root_own=True)
+    except Exception:
+        pass
+
+
+def set_ai_sub_url(raw_url):
+    """Сохраняет или сбрасывает основной URL подписки AI_SUB_URL в /etc/default/ai-sub (0600, root:root)."""
+    key = "AI_SUB_URL"
+    url = (raw_url or "").strip()
+    is_reset = url.lower() in ("сброс", "reset", "off", "удалить", "-")
+    if not is_reset and (not url.startswith(("http://", "https://")) or any(c.isspace() for c in url)):
+        return False, "Некорректный URL подписки (нужен http:// или https:// без пробелов, либо «сброс»)."
+    with _ai_sub_file_lock():
+        raw_lines = []
+        if os.path.exists(AI_SUB_ENV):
+            with open(AI_SUB_ENV, encoding="utf-8") as f:
+                raw_lines = f.read().splitlines()
+        out_lines = []
+        found = False
+        for line in raw_lines:
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                out_lines.append(line)
+                continue
+            k = s.split("=", 1)[0].strip()
+            if k == key:
+                if not is_reset and not found:
+                    out_lines.append(f"{key}={url}")
+                    found = True
+                continue
+            out_lines.append(line)
+        if not is_reset and not found:
+            out_lines.append(f"{key}={url}")
+        _atomic_write(AI_SUB_ENV, (N.join(out_lines) + N) if out_lines else "", mode=0o600, root_own=True)
+    return True, f"URL основной подписки {'удалён' if is_reset else 'сохранён'}."
+
+
+def add_ai_sub_extra_url(raw_url):
+    """Добавляет новую доп. подписку AI_SUB_URL_EXTRA_N, сохраняя комментарии и существующие ключи."""
+    url = (raw_url or "").strip()
+    if not url.startswith(("http://", "https://")) or any(c.isspace() for c in url):
+        return False, "Некорректный URL доп. подписки (нужен http:// или https:// без пробелов)."
+    with _ai_sub_file_lock():
+        raw_lines = []
+        if os.path.exists(AI_SUB_ENV):
+            with open(AI_SUB_ENV, encoding="utf-8") as f:
+                raw_lines = f.read().splitlines()
+        used_nums = set()
+        for line in raw_lines:
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            m = _EXTRA_SUB_KEY_RE.match(k)
+            if m:
+                used_nums.add(int(m.group(1)))
+                if v == url:
+                    return True, f"Эта доп. подписка уже сохранена ({k})."
+        next_num = 1
+        while next_num in used_nums:
+            next_num += 1
+        new_key = f"AI_SUB_URL_EXTRA_{next_num}"
+        out_lines = list(raw_lines) + [f"{new_key}={url}"]
+        _atomic_write(AI_SUB_ENV, N.join(out_lines) + N, mode=0o600, root_own=True)
+    return True, f"Доп. подписка сохранена ({new_key})."
+
+
+def clear_ai_sub_extra_urls():
+    """Удаляет только ключи AI_SUB_URL_EXTRA_* из /etc/default/ai-sub, сохраняя комментарии и прочие ключи."""
+    with _ai_sub_file_lock():
+        if not os.path.exists(AI_SUB_ENV):
+            return True, "Доп. подписок не найдено."
+        with open(AI_SUB_ENV, encoding="utf-8") as f:
+            raw_lines = f.read().splitlines()
+        out_lines = []
+        removed = 0
+        for line in raw_lines:
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                out_lines.append(line)
+                continue
+            k = s.split("=", 1)[0].strip()
+            if k.startswith("AI_SUB_URL_EXTRA_"):
+                removed += 1
+                continue
+            out_lines.append(line)
+        if removed:
+            _atomic_write(AI_SUB_ENV, (N.join(out_lines) + N) if out_lines else "", mode=0o600, root_own=True)
+    return True, f"Удалены доп. подписки ({removed} шт.)." if removed else "Доп. подписок не найдено."
+
+
+_SUB_STUB_WORDS = (
+    "не поддерживается",
+    "hwid",
+    "откройте настройки happ",
+    "лимит устройств",
+    "device limit",
+    "подписка истекла",
+    "unsupported",
+)
+_SUB_INFO_WORDS = (
+    "трафик",
+    "осталось",
+    "истекает",
+    "traffic",
+    "remaining",
+    "expire",
+)
+_SUB_INFO_PREFIXES = ("📅", "📢", "⚠️", "⚠", "ℹ️", "ℹ")
+_SUB_DUMMY_HOSTS = ("127.0.0.1", "0.0.0.0", "localhost", "::1", "example.com", "example.org", "example.net")
+_SUB_STUB_CTX_WORDS = (
+    "как починить",
+    "раздел подписки",
+    "передавать hwid",
+    "обновите подписку",
+)
+
+
+def _is_valid_vless_uuid(uid):
+    s = str(uid or "").strip()
+    if not s:
+        return False
+    try:
+        u = uuid.UUID(s)
+    except ValueError:
+        return False
+    return str(u) != "00000000-0000-0000-0000-000000000000"
+
+
+def _ai_sub_hwid(env=None):
+    """Возвращает HWID из AI_SUB_HWID или стабильный детерминированный хэш на базе /etc/machine-id."""
+    if env:
+        custom = (env.get("AI_SUB_HWID") or "").strip()
+        if custom:
+            return custom
+    mid = ""
+    for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    mid = f.read().strip()
+                if mid:
+                    break
+            except Exception:
+                pass
+    if not mid:
+        mid = socket.gethostname() or "vpnpi"
+    return hashlib.sha256(f"vpnpi-sub:{mid}".encode("utf-8")).hexdigest()[:24]
+
+
+_UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_URL_RE = re.compile(r"(?:https?|vless)://[^\s'\"<>]+", re.I)
+AI_SUB_RETRY_BTN_TEXT = f"{chr(0x1f504)} Обновить подписки"
+AI_SUB_RETRY_CB = "ai:sub:retry"
+AI_SUB_RETRY_KB = [[{"text": AI_SUB_RETRY_BTN_TEXT, "callback_data": AI_SUB_RETRY_CB}]]
+
+
+def _redact_sub_secrets(text, env=None):
+    """Удаляет секретные URL подписок, vless://-ссылки и UUID из текста ошибок."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    if isinstance(env, dict):
+        for k, v in env.items():
+            if str(k).startswith("AI_SUB_") and isinstance(v, str):
+                val = v.strip()
+                if val and (val.startswith(("http://", "https://")) or len(val) >= 8):
+                    s = s.replace(val, "<url>")
+    s = _URL_RE.sub("<url>", s)
+    s = _UUID_RE.sub("<uuid>", s)
+    return s
+
+
+def _sanitize_sub_err(err_text, url):
+    s = str(err_text or "").strip()
+    if url and url in s:
+        s = s.replace(url, "<url>")
+    return _redact_sub_secrets(s)
+
+
+def _format_sub_job_label(job):
+    """Возвращает короткое название и ключ подписки для отчёта об ошибке."""
+    src_label = str(job.get("src_label") or "").strip()
+    sub_keys = [str(k).strip() for k in (job.get("sub_keys") or []) if str(k).strip()]
+    keys_str = "/".join(sub_keys)
+    if src_label and keys_str and src_label != keys_str:
+        return f"{src_label} [{keys_str}]"
+    return src_label or keys_str or "подписка"
+
+
+def format_ai_sub_error_alert(info, attempt_ts=None):
+    """Форматирует постоянное уведомление об ошибке автообновления подписок без секретов."""
+    reason = _redact_sub_secrets(info) or "неизвестная ошибка"
+    lines = [f"{chr(0x26a0)} Ошибка обновления подписок ИИ (Xray):", reason]
+    if attempt_ts is not None:
+        ts_str = time.strftime("%d.%m %H:%M:%S", time.localtime(attempt_ts))
+        lines.append(f"Попытка: {ts_str}")
+    return N.join(lines)
+
+
+def _build_curl_stdin_config(url):
+    """Формирует конфиг curl (-K -) для безопасной передачи секретного URL через stdin вместо argv."""
+    u = str(url or "").strip()
+    if not u or "\r" in u or "\n" in u or "\x00" in u or any(c.isspace() for c in u):
+        raise ValueError("Некорректный URL подписки")
+    escaped = u.replace("\\", "\\\\").replace('"', '\\"')
+    return f'url = "{escaped}"\n'
+
+
+def _fetch_sub_text(url, user_agent="v2rayN/6.45", extra_headers=None):
+    last_err = ""
+    try:
+        cfg_stdin = _build_curl_stdin_config(url)
+    except ValueError as e:
+        return False, str(e)
+    hdr_args = []
+    if extra_headers:
+        for k, v in extra_headers.items():
+            hdr_args.extend(["-H", f"{k}: {v}"])
+    for iface_args in ([], ["--interface", "wg0"]):
+        try:
+            res = sp.run(
+                ["curl", "-4fsSL", *iface_args, "-m", "12", "-A", user_agent, *hdr_args, "-K", "-"],
+                input=cfg_stdin, stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return True, res.stdout.strip()
+            last_err = _sanitize_sub_err(res.stderr, url) or f"curl код {res.returncode}"
+        except Exception as e:
+            last_err = _sanitize_sub_err(e, url)
+    return False, last_err or "Не удалось загрузить подписку"
+
+
+def _filter_stub_nodes(parsed):
+    """Отсеивает фейковые vless://-заглушки и инфо-баннеры по remark/UUID/хосту и возвращает (valid_nodes, stub_reason)."""
+    if not parsed:
+        return [], ""
+    stub_reasons = []
+    has_stub_words = False
+    for p in parsed:
+        rem = (p.get("remark") or "").strip()
+        rem_low = rem.lower()
+        if any(w in rem_low for w in _SUB_STUB_WORDS) or any(w in rem_low for w in _SUB_INFO_WORDS) or rem.lstrip().startswith(_SUB_INFO_PREFIXES):
+            has_stub_words = True
+            if rem and rem not in stub_reasons:
+                stub_reasons.append(rem)
+
+    valid = []
+    for p in parsed:
+        rem = (p.get("remark") or "").strip()
+        rem_low = rem.lower()
+        addr = (p.get("address") or "").strip().lower()
+        vnext = ((p.get("outbound") or {}).get("settings") or {}).get("vnext") or []
+        users = (vnext[0].get("users") or []) if (vnext and isinstance(vnext[0], dict)) else []
+        uid = users[0].get("id") if (users and isinstance(users[0], dict)) else ""
+
+        is_stub = (
+            any(w in rem_low for w in _SUB_STUB_WORDS)
+            or any(w in rem_low for w in _SUB_INFO_WORDS)
+            or rem.lstrip().startswith(_SUB_INFO_PREFIXES)
+        )
+        if not is_stub and has_stub_words and (not rem or any(w in rem_low for w in _SUB_STUB_CTX_WORDS)):
+            is_stub = True
+        if not is_stub and (
+            addr in _SUB_DUMMY_HOSTS
+            or addr.endswith((".example.com", ".example.org", ".example.net", ".invalid", ".local"))
+        ):
+            is_stub = True
+            if rem and rem not in stub_reasons:
+                stub_reasons.append(rem)
+        if not is_stub and not _is_valid_vless_uuid(uid):
+            is_stub = True
+            if rem and rem not in stub_reasons:
+                stub_reasons.append(rem)
+        if not is_stub:
+            valid.append(p)
+
+    reason = "; ".join(stub_reasons[:3]) if stub_reasons else ""
+    if not valid and not reason and has_stub_words:
+        reason = "подписка вернула заглушку клиента/HWID"
+    return valid, reason
+
+
+def _extract_xray_json_nodes(raw):
+    """Извлекает VLESS-узлы, если сервер подписки (например, Happ/2.0.0) отдал JSON-массив конфигов Xray."""
+    text = (raw or "").strip()
+    if not text.startswith(("[", "{")):
+        return []
+    try:
+        data = json.loads(text)
+    except Exception:
+        return []
+    items = data if isinstance(data, list) else [data]
+    nodes = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        remark = str(entry.get("remarks") or entry.get("remark") or entry.get("name") or "").strip()
+        for ob in entry.get("outbounds", []):
+            if not isinstance(ob, dict) or ob.get("protocol") != "vless":
+                continue
+            vnext = (ob.get("settings") or {}).get("vnext") or []
+            if not vnext or not isinstance(vnext[0], dict):
+                continue
+            addr = str(vnext[0].get("address") or "").strip()
+            if not addr:
+                continue
+            ss = dict(ob.get("streamSettings") or {})
+            if isinstance(ss.get("tlsSettings"), dict):
+                t_cfg = dict(ss["tlsSettings"])
+                t_cfg.pop("allowInsecure", None)
+                ss["tlsSettings"] = t_cfg
+            ss["sockopt"] = {"mark": 255}
+            sni = str((ss.get("realitySettings") or {}).get("serverName") or (ss.get("tlsSettings") or {}).get("serverName") or addr)
+            clean_ob = {
+                "protocol": "vless",
+                "settings": json.loads(json.dumps(ob["settings"])),
+                "streamSettings": ss,
+            }
+            nodes.append({"remark": remark or ob.get("tag") or addr, "address": addr, "sni": sni, "outbound": clean_ob})
+            break
+    return nodes
+
+
+def _fetch_sub_nodes(url, env):
+    """Загружает и парсит подписку; при заглушках или 0 узлах повторяет с заголовками Happ + HWID."""
+    hwid = _ai_sub_hwid(env)
+    happ_headers = {
+        "x-hwid": hwid,
+        "x-device-os": "Linux",
+        "x-ver-os": "6.18",
+        "x-device-model": "RaspberryPi",
+    }
+    attempts = (
+        ("v2rayN/6.45", None),
+        ("Happ", happ_headers),
+        ("Happ/2.0.0", happ_headers),
+    )
+    last_reason = ""
+    for ua, hdrs in attempts:
+        ok_f, raw_or_err = _fetch_sub_text(url, user_agent=ua, extra_headers=hdrs)
+        if not ok_f:
+            last_reason = f"ошибка загрузки ({raw_or_err})"
+            continue
+        uris = _decode_vless_links(raw_or_err)
+        parsed = [p for p in (_parse_vless_uri(uri) for uri in uris) if p]
+        if not parsed:
+            parsed = _extract_xray_json_nodes(raw_or_err)
+        if not parsed:
+            last_reason = "не найдено валидных vless://"
+            continue
+        valid, stub_reason = _filter_stub_nodes(parsed)
+        if valid:
+            return True, valid, _redact_sub_secrets(stub_reason, env)
+        last_reason = (
+            f"заглушка ({_redact_sub_secrets(stub_reason, env)})"
+            if stub_reason
+            else "только заглушки без рабочих узлов"
+        )
+    return False, [], _redact_sub_secrets(last_reason or "не удалось загрузить подписку", env)
+
+
+def _decode_vless_links(raw):
+    text = raw.strip()
+    if "vless://" not in text:
+        compact = re.sub(r"\s+", "", text)
+        pad = (-len(compact)) % 4
+        if pad:
+            compact += "=" * pad
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                decoded = decoder(compact).decode("utf-8", errors="ignore")
+                if "vless://" in decoded:
+                    text = decoded
+                    break
+            except Exception:
+                continue
+    return [line.strip() for line in text.splitlines() if line.strip().startswith("vless://")]
+
+
+def _parse_vless_uri(uri):
+    try:
+        u = urllib.parse.urlparse(uri)
+        if u.scheme.lower() != "vless" or not u.username or not u.hostname:
+            return None
+        port = u.port or 443
+    except ValueError:
+        return None
+    if not (1 <= int(port) <= 65535):
+        return None
+    remark = urllib.parse.unquote(u.fragment or "").strip()
+    q = {k: vals[0] for k, vals in urllib.parse.parse_qs(u.query, keep_blank_values=True).items() if vals}
+
+    net = q.get("type", "tcp").lower()
+    if net == "raw":
+        net = "tcp"
+    elif net == "splithttp":
+        net = "xhttp"
+    sec = q.get("security", "none").lower()
+
+    user_obj = {"id": urllib.parse.unquote(u.username), "encryption": q.get("encryption", "none") or "none"}
+    if q.get("flow"):
+        user_obj["flow"] = q["flow"]
+    elif net == "tcp" and sec == "reality":
+        user_obj["flow"] = ""
+
+    stream = {"network": net, "security": sec}
+    sni = q.get("sni", "") or q.get("host", "") or u.hostname
+    fp = q.get("fp", "") or "firefox"
+
+    if sec == "reality":
+        r_cfg = {
+            "serverName": sni,
+            "fingerprint": fp,
+            "publicKey": q.get("pbk", ""),
+            "shortId": q.get("sid", ""),
+        }
+        if q.get("spx"):
+            r_cfg["spiderX"] = q["spx"]
+        stream["realitySettings"] = r_cfg
+    elif sec == "tls":
+        t_cfg = {"serverName": sni, "fingerprint": fp}
+        if q.get("alpn"):
+            alpn = [x.strip() for x in q["alpn"].split(",") if x.strip()]
+            if alpn:
+                t_cfg["alpn"] = alpn
+        stream["tlsSettings"] = t_cfg
+
+    if net == "grpc":
+        g_cfg = {"serviceName": q.get("serviceName", "")}
+        if q.get("authority"):
+            g_cfg["authority"] = q["authority"]
+        stream["grpcSettings"] = g_cfg
+    elif net == "xhttp":
+        x_cfg = {"path": q.get("path", "/") or "/", "mode": q.get("mode", "auto") or "auto"}
+        if q.get("host"):
+            x_cfg["host"] = q["host"]
+        if q.get("extra"):
+            try:
+                x_cfg["extra"] = json.loads(q["extra"])
+            except Exception:
+                pass
+        stream["xhttpSettings"] = x_cfg
+    elif net == "ws":
+        w_cfg = {"path": q.get("path", "/") or "/"}
+        if q.get("host"):
+            w_cfg["headers"] = {"Host": q["host"]}
+        stream["wsSettings"] = w_cfg
+    elif net == "httpupgrade":
+        h_cfg = {"path": q.get("path", "/") or "/"}
+        if q.get("host"):
+            h_cfg["host"] = q["host"]
+        stream["httpupgradeSettings"] = h_cfg
+
+    stream["sockopt"] = {"mark": 255}
+    outbound = {
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": u.hostname, "port": int(port), "users": [user_obj]}]},
+        "streamSettings": stream,
+    }
+    return {"remark": remark, "address": u.hostname, "sni": sni, "outbound": outbound}
+
+
+def _outbound_cmp_key(ob):
+    data = json.loads(json.dumps(ob))
+    vnext = (data.get("settings") or {}).get("vnext") or []
+    if vnext and isinstance(vnext[0], dict):
+        for u in vnext[0].get("users", []):
+            if isinstance(u, dict) and u.get("flow") == "":
+                u.pop("flow", None)
+    return data
+
+
+def _node_endpoint_key(node):
+    """Возвращает ключ дедупликации эндпоинта (host, port, transport, path/serviceName)."""
+    ob = node.get("outbound") or {}
+    vnext = (ob.get("settings") or {}).get("vnext") or []
+    vn = vnext[0] if (vnext and isinstance(vnext[0], dict)) else {}
+    host = str(vn.get("address") or node.get("address") or "").lower().strip()
+    try:
+        port = int(vn.get("port") or 443)
+    except (TypeError, ValueError):
+        port = 443
+    ss = ob.get("streamSettings") or {}
+    net = str(ss.get("network") or "tcp").lower()
+    path = ""
+    if net == "grpc":
+        path = str((ss.get("grpcSettings") or {}).get("serviceName") or "")
+    elif net == "xhttp":
+        path = str((ss.get("xhttpSettings") or {}).get("path") or "/")
+    elif net == "ws":
+        path = str((ss.get("wsSettings") or {}).get("path") or "/")
+    elif net == "httpupgrade":
+        path = str((ss.get("httpupgradeSettings") or {}).get("path") or "/")
+    return (host, port, net, path)
+
+
+def _node_transport_label(node):
+    ss = (node.get("outbound") or {}).get("streamSettings") or {}
+    return f"{ss.get('network', 'tcp')}/{ss.get('security', 'none')}"
+
+
+def _collect_all_sub_jobs(env):
+    """Собирает уникальные URL всех подписок (AI_SUB_URL*, включая legacy PL/US/AI и EXTRA_*) с дедупликацией."""
+    url_map = {}
+    for sub_key, u in _ai_sub_sources(env):
+        lbl = _NAMED_SUB_LABELS.get(sub_key, sub_key)
+        entry = url_map.setdefault(u, {"url": u, "labels": [], "sub_keys": []})
+        if lbl not in entry["labels"]:
+            entry["labels"].append(lbl)
+        if sub_key not in entry["sub_keys"]:
+            entry["sub_keys"].append(sub_key)
+
+    for extra_key, u in _ai_sub_extra_entries(env):
+        m = _EXTRA_SUB_KEY_RE.match(extra_key)
+        lbl = f"доп#{m.group(1)}" if m else "доп"
+        entry = url_map.setdefault(u, {"url": u, "labels": [], "sub_keys": []})
+        if lbl not in entry["labels"]:
+            entry["labels"].append(lbl)
+        if extra_key not in entry["sub_keys"]:
+            entry["sub_keys"].append(extra_key)
+
+    jobs = []
+    for entry in url_map.values():
+        entry["src_label"] = "/".join(entry["labels"])
+        entry["primary_key"] = entry["sub_keys"][0]
+        jobs.append(entry)
+    return jobs
+
+
+def _compute_sub_fingerprint(nodes):
+    """Вычисляет детерминированный SHA256-отпечаток уникальных эндпоинтов из списка валидных узлов."""
+    items = set()
+    for n in nodes or []:
+        host, port, net, path = _node_endpoint_key(n)
+        if not host:
+            continue
+        sni = str(n.get("sni") or "").lower().strip()
+        items.add(f"{host}:{port}|{net}|{path}|{sni}")
+    sorted_items = sorted(items)
+    payload = json.dumps(sorted_items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest(), len(sorted_items)
+
+
+def _load_sub_fingerprint():
+    if not os.path.exists(AI_SUB_FP_FILE):
+        return {}
+    try:
+        with open(AI_SUB_FP_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_sub_fingerprint(fp_hash, count):
+    try:
+        payload = {"hash": str(fp_hash), "count": int(count), "ts": int(time.time())}
+        _atomic_write(AI_SUB_FP_FILE, json.dumps(payload, ensure_ascii=False) + N, mode=0o644, root_own=True)
+    except Exception as e:
+        sys.stderr.write(f"[sub_fp] Ошибка сохранения {AI_SUB_FP_FILE}: {e}\n")
+
+
+def refresh_sub_fingerprint(env=None):
+    """Загружает подписки без запуска Xray и сравнивает отпечаток состава серверов с сохранённым."""
+    env = env if env is not None else load_env_file(AI_SUB_ENV)
+    jobs = _collect_all_sub_jobs(env)
+    if not jobs:
+        return False, False, 0, 0, "Подписки не настроены"
+    all_valid = []
+    any_ok = False
+    for job in jobs:
+        ok_f, valid_nodes, _ = _fetch_sub_nodes(job["url"], env)
+        if ok_f and valid_nodes:
+            any_ok = True
+            all_valid.extend(valid_nodes)
+    if not any_ok:
+        return False, False, 0, 0, "Не удалось загрузить ни одну подписку"
+    new_hash, new_count = _compute_sub_fingerprint(all_valid)
+    old = _load_sub_fingerprint()
+    old_hash = str(old.get("hash") or "")
+    old_count = int(old.get("count") or 0)
+    _save_sub_fingerprint(new_hash, new_count)
+    if not old_hash:
+        return True, False, 0, new_count, ""
+    return True, (old_hash != new_hash), old_count, new_count, ""
+
+
+_LIMITED_NODE_RE = re.compile(r"(?:бел\w*\s+спис|whitelist|\bwl\b|(?<!без)лимит|\blimit\b)", re.I)
+
+
+def is_limited_node(remark):
+    """Определяет лимитный узел («Белые списки», WL, limit) по remark."""
+    return bool(_LIMITED_NODE_RE.search(str(remark or "").strip()))
+
+
+def ai_best_meta():
+    """Читает метаданные слота best из /etc/wireguard/ai-best-meta.json (без секретов)."""
+    if not os.path.exists(AI_BEST_META_FILE):
+        return {}
+    try:
+        with open(AI_BEST_META_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+            if not isinstance(data, dict) or not data:
+                return {}
+            if not isinstance(data.get("limited"), bool):
+                data["limited"] = is_limited_node(data.get("remark") or "")
+            return data
+    except Exception:
+        return {}
+
+
+def ai_best_is_limited():
+    """Возвращает True, если активный узел best помечен как лимитный."""
+    meta = ai_best_meta()
+    return bool(meta.get("limited")) if meta else False
+
+
+def ai_tg_meta():
+    """Читает метаданные слотов tg1/tg2 из /etc/wireguard/ai-tg-meta.json (без секретов)."""
+    if not os.path.exists(AI_TG_META_FILE):
+        return {}
+    try:
+        with open(AI_TG_META_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        src = data.get("nodes") if isinstance(data.get("nodes"), dict) else data
+        res = {}
+        for tg_tag in TG_NODE_TAGS:
+            entry = src.get(tg_tag)
+            if not isinstance(entry, dict):
+                continue
+            item = dict(entry)
+            rem = str(item.get("remark") or "").strip()
+            if not rem:
+                continue
+            item["remark"] = rem
+            if not isinstance(item.get("limited"), bool):
+                item["limited"] = is_limited_node(rem)
+            res[tg_tag] = item
+        return res
+    except Exception:
+        return {}
+
+
+def _build_tg_meta_payload(tg_candidates):
+    payload = {"updated_at": int(time.time())}
+    for tg_tag, item in zip(TG_NODE_TAGS, tg_candidates):
+        rem = str(item.get("remark") or tg_tag).strip()
+        lim = item["limited"] if isinstance(item.get("limited"), bool) else is_limited_node(rem)
+        payload[tg_tag] = {
+            "remark": rem,
+            "sub_key": str(item.get("sub_key") or "").strip(),
+            "src_label": str(item.get("src_label") or "").strip(),
+            "transport": str(item.get("transport") or "").strip(),
+            "limited": bool(lim),
+        }
+    return payload
+
+
+def ai_best_exists():
+    """Проверяет, есть ли outbound с тегом 'best' в /etc/xray/config.json."""
+    if not os.path.exists(XRAY_CFG):
+        return False
+    try:
+        with open(XRAY_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return any(isinstance(ob, dict) and ob.get("tag") == "best" for ob in cfg.get("outbounds", []))
+    except Exception:
+        return False
+
+
+def ai_best_label():
+    """Возвращает короткое имя выбранного узла best для меню."""
+    rem = str(ai_best_meta().get("remark") or "").strip()
+    return rem or "Найденный"
+
+
+def _validate_xray_cfg_text(cfg_text):
+    """Проверяет JSON-конфиг Xray через xray run -test."""
+    cfg_dir = os.path.dirname(XRAY_CFG)
+    target_dir = cfg_dir if (cfg_dir and os.path.isdir(cfg_dir) and os.access(cfg_dir, os.W_OK)) else "/tmp"
+    fd, tmp_cfg = tempfile.mkstemp(prefix=".xray-chk-", suffix=".json", dir=target_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(cfg_text)
+        chk = sp.run([XRAY_BIN, "run", "-test", "-format", "json", "-c", tmp_cfg], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15)
+        if chk.returncode != 0:
+            return False, (chk.stderr or chk.stdout).strip()[:180]
+        return True, ""
+    finally:
+        try:
+            os.unlink(tmp_cfg)
+        except OSError:
+            pass
+
+
+def _filter_valid_xray_batch(batch_items):
+    """Проверяет пачку outbounds через xray run -test; при ошибке отсеивает только битые записи."""
+    if not batch_items:
+        return []
+
+    def _test_list(sub_items):
+        obs = [_sanitize_outbound(item["node"]["outbound"], tag=f"t{i}") for i, item in enumerate(sub_items)]
+        cfg = {
+            "log": {"loglevel": "none", "access": "none"},
+            "inbounds": [{"tag": "in0", "listen": "127.0.0.1", "port": 19999, "protocol": "socks", "settings": {"auth": "noauth"}}],
+            "outbounds": obs,
+            "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "inboundTag": ["in0"], "outboundTag": "t0"}]},
+        }
+        ok, _ = _validate_xray_cfg_text(json.dumps(cfg, ensure_ascii=False))
+        return ok
+
+    if _test_list(batch_items):
+        return batch_items
+    return [it for it in batch_items if _test_list([it])]
+
+
+def _select_tg_candidates(tg_pool, limit=2):
+    """Выбирает до 2 живых TG-узлов: строго безлимитные с разными хостами, иначе фолбэк на лимитные."""
+    if not tg_pool:
+        return []
+    unlimited = [c for c in tg_pool if not c.get("limited")]
+    source = unlimited if unlimited else [c for c in tg_pool if c.get("limited")]
+    ordered = sorted(source, key=lambda c: int(c.get("tg_ms") or 99999))
+    chosen = []
+    seen_hosts = set()
+    for cand in ordered:
+        host = str(cand.get("address") or "").strip().lower()
+        if not host:
+            vnext = ((cand.get("outbound") or {}).get("settings") or {}).get("vnext") or []
+            if vnext and isinstance(vnext[0], dict):
+                host = str(vnext[0].get("address") or "").strip().lower()
+        if host and host in seen_hosts:
+            continue
+        if host:
+            seen_hosts.add(host)
+        entry = dict(cand)
+        entry["tag"] = TG_NODE_TAGS[len(chosen)]
+        chosen.append(entry)
+        if len(chosen) >= limit:
+            break
+    return chosen
+
+
+def _cand_host(item_or_cand):
+    """Извлекает адрес хоста (address) узла в нижнем регистре."""
+    if not isinstance(item_or_cand, dict):
+        return ""
+    node = item_or_cand.get("node") if isinstance(item_or_cand.get("node"), dict) else item_or_cand
+    host = str(node.get("address") or "").strip().lower()
+    if not host:
+        vnext = ((node.get("outbound") or {}).get("settings") or {}).get("vnext") or []
+        if vnext and isinstance(vnext[0], dict):
+            host = str(vnext[0].get("address") or "").strip().lower()
+    return host
+
+
+def _collect_scan_candidates():
+    """Загружает подписки, фильтрует страны, дедуплицирует узлы и сохраняет отпечаток."""
+    env = load_env_file(AI_SUB_ENV)
+    jobs = _collect_all_sub_jobs(env)
+    if not jobs:
+        return False, {"err": "Подписки не настроены. Задай URL командой «подписка ...» или «подписка доп ...»."}
+
+    all_valid_nodes = []
+    fetch_errors = []
+    dedup = {}
+    total_valid = 0
+    skipped_country = 0
+
+    for job in jobs:
+        ok_f, valid_nodes, note = _fetch_sub_nodes(job["url"], env)
+        if not ok_f:
+            fetch_errors.append(f"{job['src_label']}: {note}")
+            continue
+        all_valid_nodes.extend(valid_nodes)
+        total_valid += len(valid_nodes)
+        for node in valid_nodes:
+            rem = (node.get("remark") or "").strip()
+            if _SUB_BAD_COUNTRY_RE.search(rem):
+                skipped_country += 1
+                continue
+            k = _node_endpoint_key(node)
+            if k not in dedup:
+                dedup[k] = {
+                    "node": node,
+                    "src_label": job["src_label"],
+                    "sub_key": job["primary_key"],
+                }
+            else:
+                prev_lbl = dedup[k]["src_label"]
+                if job["src_label"] not in prev_lbl.split(", "):
+                    dedup[k]["src_label"] = f"{prev_lbl}, {job['src_label']}"
+
+    if not all_valid_nodes:
+        err = "; ".join(fetch_errors) or "Не удалось загрузить ни одну подписку"
+        return False, {"err": err}
+
+    fp_hash, fp_cnt = _compute_sub_fingerprint(all_valid_nodes)
+    _save_sub_fingerprint(fp_hash, fp_cnt)
+
+    candidates = list(dedup.values())
+    if not candidates:
+        return False, {"err": f"После фильтра стран из {total_valid} записей не осталось кандидатов."}
+
+    return True, {
+        "candidates": candidates,
+        "total_valid": total_valid,
+        "skipped_country": skipped_country,
+        "fetch_errors": fetch_errors,
+    }
+
+
+def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
+    """Сканирует уникальные валидные узлы подписок и сохраняет топ-5 ИИ + до 2 TG-кандидатов в /run."""
+    if not _ai_scan_lock.acquire(blocking=False):
+        return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подожди..."}
+    try:
+        cleanup_stale_probe_files(min_age_sec=300)
+        ok_c, col = _collect_scan_candidates()
+        if not ok_c:
+            return False, col
+
+        candidates = col["candidates"]
+        total_valid = col["total_valid"]
+        skipped_country = col["skipped_country"]
+        fetch_errors = col["fetch_errors"]
+
+        total = len(candidates)
+        tested = 0
+        google_clean = []
+        tg_pool = []
+        alt_only_count = 0
+        batch_size = max(1, min(7, int(batch_size)))
+
+        for start in range(0, total, batch_size):
+            raw_batch = candidates[start:start + batch_size]
+            valid_batch = _filter_valid_xray_batch(raw_batch)
+            if not valid_batch:
+                tested += len(raw_batch)
+                if progress_cb:
+                    progress_cb(tested, total, len(google_clean))
+                continue
+
+            batch_obs = []
+            meta_by_tag = {}
+            for idx, item in enumerate(valid_batch):
+                tag = f"s{start + idx}"
+                batch_obs.append(_sanitize_outbound(item["node"]["outbound"], tag=tag))
+                meta_by_tag[tag] = item
+
+            proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit="24MiB")
+            try:
+                if proc.poll() is None:
+                    def _scan_one(np_item):
+                        t, p = np_item
+                        proxy_url = f"socks5h://127.0.0.1:{p}"
+                        q = probe_node_quality(
+                            proxy_url=proxy_url,
+                            timeout=timeout,
+                            attempts=1,
+                            check_chatgpt=True,
+                            check_claude=True,
+                        )
+                        tg_res = {"ok": False, "code": "000", "ms": 0}
+                        if q.get("reach_count", 0) > 0:
+                            tg_code, _, tg_ms = _curl_head_probe(
+                                "https://api.telegram.org/",
+                                proxy_url=proxy_url,
+                                timeout=5,
+                            )
+                            tg_res = {
+                                "ok": tg_code in ("200", "301", "302", "401", "404"),
+                                "code": tg_code,
+                                "ms": tg_ms,
+                            }
+                        return t, q, tg_res
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(node_ports))) as pool:
+                        for t, q, tg_res in pool.map(_scan_one, node_ports):
+                            item = meta_by_tag[t]
+                            node = item["node"]
+                            rem = (node.get("remark") or node.get("address") or "Узел").strip()
+                            limited = is_limited_node(rem)
+                            clean_ob = _sanitize_outbound(node["outbound"])
+                            if q["google_ok"]:
+                                google_clean.append({
+                                    "remark": rem,
+                                    "sub_key": item["sub_key"],
+                                    "src_label": item["src_label"],
+                                    "transport": _node_transport_label(node),
+                                    "limited": limited,
+                                    "google_ok": True,
+                                    "chatgpt_ok": q["chatgpt_ok"],
+                                    "chatgpt_status": q.get("chatgpt_status", ""),
+                                    "claude_ok": q["claude_ok"],
+                                    "claude_status": q.get("claude_status", ""),
+                                    "ms": q["ms"],
+                                    "outbound": clean_ob,
+                                })
+                            elif q["chatgpt_ok"] or q["claude_ok"]:
+                                alt_only_count += 1
+                            if tg_res.get("ok"):
+                                tg_pool.append({
+                                    "remark": rem,
+                                    "address": str(node.get("address") or "").strip(),
+                                    "sub_key": item["sub_key"],
+                                    "src_label": item["src_label"],
+                                    "transport": _node_transport_label(node),
+                                    "limited": limited,
+                                    "tg_ms": tg_res["ms"],
+                                    "tg_code": tg_res["code"],
+                                    "outbound": clean_ob,
+                                })
+            finally:
+                _stop_temp_xray(proc, tmp_cfg)
+
+            tested += len(raw_batch)
+            if progress_cb:
+                progress_cb(tested, total, len(google_clean))
+
+        def _rank_key(cand):
+            score = (2 if cand["chatgpt_ok"] else 0) + (1 if cand["claude_ok"] else 0)
+            return (bool(cand.get("limited")), -score, int(cand.get("ms") or 99999))
+
+        google_clean.sort(key=_rank_key)
+        top5 = []
+        for idx, cand in enumerate(google_clean[:5], 1):
+            entry = dict(cand)
+            entry["idx"] = idx
+            top5.append(entry)
+
+        tg_selected = _select_tg_candidates(tg_pool, limit=len(TG_NODE_TAGS))
+        payload = {"ts": int(time.time()), "candidates": top5, "tg_candidates": tg_selected}
+        _atomic_write(AI_SCAN_CANDIDATES_FILE, json.dumps(payload, ensure_ascii=False) + N, mode=0o600, root_own=True)
+        return True, {
+            "total_valid": total_valid,
+            "skipped_country": skipped_country,
+            "unique_tested": total,
+            "clean_total": len(google_clean),
+            "top": [{k: v for k, v in c.items() if k != "outbound"} for c in top5],
+            "tg_candidates": [{k: v for k, v in c.items() if k not in ("outbound", "address")} for c in tg_selected],
+            "alt_only_count": alt_only_count,
+            "fetch_errors": fetch_errors,
+        }
+    finally:
+        _ai_scan_lock.release()
+
+
+def _tg_transport_tier(item):
+    """Возвращает приоритет транспорта для TG-скана: 0=tcp/reality, 1=прочий reality, 2=остальные."""
+    ss = ((item.get("node") or {}).get("outbound") or {}).get("streamSettings") or {}
+    sec = str(ss.get("security") or "none").lower()
+    net = str(ss.get("network") or "tcp").lower()
+    if sec == "reality" and net == "tcp":
+        return 0
+    if sec == "reality":
+        return 1
+    return 2
+
+
+def _sort_tg_fast_candidates(cands):
+    """Сортирует кандидатов: tcp/reality -> прочий reality -> прочие, с чередованием источников."""
+    buckets = {0: {}, 1: {}, 2: {}}
+    for item in cands:
+        tier = _tg_transport_tier(item)
+        src = str(item.get("sub_key") or item.get("src_label") or "").strip()
+        buckets[tier].setdefault(src, []).append(item)
+    ordered = []
+    for tier in (0, 1, 2):
+        by_src = buckets[tier]
+        if not by_src:
+            continue
+        queues = list(by_src.values())
+        while any(queues):
+            for q in queues:
+                if q:
+                    ordered.append(q.pop(0))
+    return ordered
+
+
+def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6):
+    """Быстро ищет до 2 живых TG-узлов (только HEAD api.telegram.org) и устанавливает их в tg1/tg2."""
+    t0 = time.monotonic()
+    if not _ai_scan_lock.acquire(blocking=False):
+        return False, "Сканирование узлов уже выполняется, подожди...", [], 0.0
+    try:
+        cleanup_stale_probe_files(min_age_sec=300)
+        ok_c, col = _collect_scan_candidates()
+        if not ok_c:
+            return False, col.get("err", "Ошибка загрузки подписок"), [], round(time.monotonic() - t0, 1)
+
+        candidates = col["candidates"]
+        fetch_errors = col["fetch_errors"]
+        batch_size = max(1, min(7, int(batch_size)))
+        timeout = max(1, int(timeout))
+
+        unlimited_cands = []
+        limited_cands = []
+        for item in candidates:
+            node = item["node"]
+            rem = (node.get("remark") or node.get("address") or "Узел").strip()
+            if is_limited_node(rem):
+                limited_cands.append(item)
+            else:
+                unlimited_cands.append(item)
+
+        unlimited_cands = _sort_tg_fast_candidates(unlimited_cands)
+        limited_cands = _sort_tg_fast_candidates(limited_cands)
+
+        def _scan_phase(phase_cands):
+            pool_res = []
+            fast_count = 0
+            fast_hosts = set()
+            phase_total = len(phase_cands)
+            tested = 0
+            for start in range(0, phase_total, batch_size):
+                raw_batch = phase_cands[start:start + batch_size]
+                valid_batch = _filter_valid_xray_batch(raw_batch)
+                if not valid_batch:
+                    tested += len(raw_batch)
+                    if progress_cb:
+                        progress_cb(tested, phase_total, len(pool_res))
+                    continue
+
+                batch_obs = []
+                meta_by_tag = {}
+                for idx, item in enumerate(valid_batch):
+                    tag = f"tgf{start + idx}"
+                    batch_obs.append(_sanitize_outbound(item["node"]["outbound"], tag=tag))
+                    meta_by_tag[tag] = item
+
+                proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit="24MiB")
+                try:
+                    if proc.poll() is None:
+                        def _probe_tg_one(np_item):
+                            t, p = np_item
+                            ok_tg, code, ms = _probe_tg_head(f"socks5h://127.0.0.1:{p}", timeout=timeout)
+                            return t, ok_tg, code, ms
+
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(node_ports))) as pool:
+                            for t, ok_tg, code, ms in pool.map(_probe_tg_one, node_ports):
+                                if not ok_tg:
+                                    continue
+                                item = meta_by_tag[t]
+                                node = item["node"]
+                                rem = (node.get("remark") or node.get("address") or "Узел").strip()
+                                addr = _cand_host(item)
+                                pool_res.append({
+                                    "remark": rem,
+                                    "address": str(node.get("address") or addr).strip(),
+                                    "sub_key": item["sub_key"],
+                                    "src_label": item["src_label"],
+                                    "transport": _node_transport_label(node),
+                                    "limited": is_limited_node(rem),
+                                    "tg_ms": ms,
+                                    "tg_code": code,
+                                    "outbound": _sanitize_outbound(node["outbound"]),
+                                })
+                                if int(ms) <= TG_FAST_MS:
+                                    fast_count += 1
+                                    if addr:
+                                        fast_hosts.add(addr)
+                finally:
+                    _stop_temp_xray(proc, tmp_cfg)
+
+                tested += len(raw_batch)
+                if progress_cb:
+                    progress_cb(tested, phase_total, len(pool_res))
+                if fast_count >= 3 and len(fast_hosts) >= 2:
+                    break
+            return pool_res
+
+        # Фаза 1: безлимитные узлы с ранним выходом при >=3 быстрых (<=700 мс) на >=2 разных хостах
+        tg_pool = _scan_phase(unlimited_cands)
+        # Фаза 2 (фолбэк): только если Фаза 1 не нашла ни одного живого узла
+        if not tg_pool and limited_cands:
+            tg_pool = _scan_phase(limited_cands)
+
+        tg_selected = _select_tg_candidates(tg_pool, limit=len(TG_NODE_TAGS))
+        if not tg_selected:
+            elapsed = round(time.monotonic() - t0, 1)
+            err_extra = f" (ошибки подписок: {'; '.join(fetch_errors[:2])})" if fetch_errors else ""
+            return False, f"Рабочие узлы для Telegram не найдены{err_extra}.", [], elapsed
+
+        ok_inst, inst_msg = ai_install_tg_candidates(tg_selected)
+        elapsed = round(time.monotonic() - t0, 1)
+        if not ok_inst:
+            return False, inst_msg, [], elapsed
+
+        installed_list = [
+            {
+                "tag": c.get("tag", TG_NODE_TAGS[i]),
+                "remark": str(c.get("remark") or "").strip(),
+                "tg_ms": int(c.get("tg_ms") or 0),
+                "limited": bool(c.get("limited")),
+                "src_label": str(c.get("src_label") or "").strip(),
+                "transport": str(c.get("transport") or "").strip(),
+            }
+            for i, c in enumerate(tg_selected)
+        ]
+        parts = [
+            f"{it['tag']}: {it['remark']}{' ⚠️ лимит' if it['limited'] else ''} (~{it['tg_ms']} мс)"
+            for it in installed_list
+        ]
+        summary_text = f"TG-пул обновлён за {elapsed:.1f} с: " + ", ".join(parts)
+        return True, summary_text, installed_list, elapsed
+    finally:
+        _ai_scan_lock.release()
+
+
+def ai_load_scan_payload():
+    """Загружает сохранённые ИИ и TG-кандидаты из /run/ai-scan-candidates.json с проверкой TTL 30 мин."""
+    if not os.path.exists(AI_SCAN_CANDIDATES_FILE):
+        return False, {}, "Список кандидатов не найден. Запусти «🔎 Найти живой узел»."
+    try:
+        with open(AI_SCAN_CANDIDATES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        ts = int(data.get("ts") or 0)
+        if not ts or (time.time() - ts > _AI_SCAN_TTL):
+            return False, {}, "Список кандидатов устарел (>30 мин). Запусти «🔎 Найти живой узел» заново."
+        cands = data.get("candidates") or []
+        tg_cands = data.get("tg_candidates") or []
+        ok = bool(cands or tg_cands)
+        return ok, {"candidates": cands, "tg_candidates": tg_cands}, ("" if ok else "Список кандидатов пуст.")
+    except Exception as e:
+        return False, {}, f"Ошибка чтения кандидатов: {e}"
+
+
+def _apply_tg_outbounds_to_cfg(cfg, tg_candidates):
+    """Заменяет tg1/tg2 (и удаляет устаревший tg3) в списке outbounds конфига Xray."""
+    items = [c for c in (tg_candidates or [])[:len(TG_NODE_TAGS)] if isinstance(c, dict) and isinstance(c.get("outbound"), dict)]
+    if not items:
+        return False
+    tg_obs = [_sanitize_outbound(c["outbound"], tag=TG_NODE_TAGS[i]) for i, c in enumerate(items)]
+    old_obs = list(cfg.get("outbounds") or [])
+    drop_tags = set(TG_NODE_TAGS) | {"tg3"}
+    new_obs = []
+    inserted = False
+    for ob in old_obs:
+        tag = ob.get("tag") if isinstance(ob, dict) else None
+        if tag in drop_tags:
+            if not inserted:
+                new_obs.extend(tg_obs)
+                inserted = True
+            continue
+        if not inserted and tag in ("wg-direct", "block"):
+            new_obs.extend(tg_obs)
+            inserted = True
+        new_obs.append(ob)
+    if not inserted:
+        new_obs.extend(tg_obs)
+    cfg["outbounds"] = new_obs
+    return True
+
+
+def ai_install_tg_candidates(tg_candidates):
+    """Устанавливает 1–2 TG-узла в слоты tg1/tg2, сохраняет ai-tg-meta.json и перезапускает xray-ai."""
+    valid_cands = [c for c in (tg_candidates or [])[:len(TG_NODE_TAGS)] if isinstance(c, dict) and isinstance(c.get("outbound"), dict)]
+    if not valid_cands:
+        return False, "Не найдено рабочих TG-кандидатов для установки."
+
+    tg_meta_payload = _build_tg_meta_payload(valid_cands)
+    with ai_node_file_lock():
+        if not os.path.exists(XRAY_CFG):
+            return False, f"Не найден {XRAY_CFG}"
+        try:
+            with open(XRAY_CFG, encoding="utf-8") as f:
+                old_text = f.read()
+            cfg = json.loads(old_text)
+        except Exception as e:
+            return False, f"Ошибка чтения {XRAY_CFG}: {e}"
+
+        new_cfg = json.loads(json.dumps(cfg))
+        _apply_tg_outbounds_to_cfg(new_cfg, valid_cands)
+        sub_mode = "dns" if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) else None
+        _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=sub_mode)
+        new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
+
+        ok_app, err_app = _apply_xray_cfg_unlocked(old_text, new_text)
+        if not ok_app:
+            return False, f"Сбой обновления TG-узлов: {err_app}"
+
+        _atomic_write(AI_TG_META_FILE, json.dumps(tg_meta_payload, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+        names = [tg_meta_payload[t]["remark"] for t in TG_NODE_TAGS if t in tg_meta_payload]
+        any_lim = any(tg_meta_payload[t].get("limited") for t in TG_NODE_TAGS if t in tg_meta_payload)
+        lim_s = " (⚠️ лимит)" if any_lim else ""
+        return True, f"TG-пул обновлён: {', '.join(names)}{lim_s}"
+
+
+def ai_install_tg_from_scan():
+    """Устанавливает подобранный TG-пул из последнего скана (/run/ai-scan-candidates.json)."""
+    ok_p, payload, err_p = ai_load_scan_payload()
+    if not ok_p:
+        return False, err_p
+    tg_cands = payload.get("tg_candidates") or []
+    if not tg_cands:
+        return False, "В последнем скане нет рабочих TG-кандидатов."
+    return ai_install_tg_candidates(tg_cands)
+
+
+def ai_install_best_candidate(idx):
+    """Записывает выбранный узел #idx в слот best (и свежие tg1/tg2 при наличии), сохраняет метаданные и включает best."""
+    ok_p, payload, err_p = ai_load_scan_payload()
+    if not ok_p:
+        return False, err_p
+    cands = payload.get("candidates") or []
+    if not cands:
+        return False, "Список ИИ-кандидатов пуст. Запусти «🔎 Найти живой узел»."
+    try:
+        idx_num = int(idx)
+    except (TypeError, ValueError):
+        return False, "Некорректный номер кандидата."
+    chosen = next((c for c in cands if int(c.get("idx") or 0) == idx_num), None)
+    if not chosen or not isinstance(chosen.get("outbound"), dict):
+        return False, f"Кандидат #{idx_num} не найден."
+
+    best_ob = _sanitize_outbound(chosen["outbound"], tag="best")
+    best_rem = str(chosen.get("remark") or "Найденный").strip()
+    best_lim = bool(chosen["limited"]) if isinstance(chosen.get("limited"), bool) else is_limited_node(best_rem)
+    meta = {
+        "remark": best_rem,
+        "sub_key": str(chosen.get("sub_key") or "").strip(),
+        "src_label": str(chosen.get("src_label") or "").strip(),
+        "transport": str(chosen.get("transport") or "").strip(),
+        "limited": best_lim,
+        "updated_at": int(time.time()),
+    }
+    tg_cands = [
+        c for c in (payload.get("tg_candidates") or [])[:len(TG_NODE_TAGS)]
+        if isinstance(c, dict) and isinstance(c.get("outbound"), dict)
+    ]
+    tg_meta_payload = _build_tg_meta_payload(tg_cands) if tg_cands else None
+
+    with ai_node_file_lock():
+        with agh_file_lock():
+            with vpn_route_file_lock():
+                if not os.path.exists(XRAY_CFG):
+                    return False, f"Не найден {XRAY_CFG}"
+                with open(XRAY_CFG, encoding="utf-8") as f:
+                    old_text = f.read()
+                old_meta = None
+                if os.path.exists(AI_BEST_META_FILE):
+                    try:
+                        with open(AI_BEST_META_FILE, encoding="utf-8") as mf:
+                            old_meta = mf.read()
+                    except Exception:
+                        old_meta = None
+                old_tg_meta = None
+                if os.path.exists(AI_TG_META_FILE):
+                    try:
+                        with open(AI_TG_META_FILE, encoding="utf-8") as tmf:
+                            old_tg_meta = tmf.read()
+                    except Exception:
+                        old_tg_meta = None
+                try:
+                    cfg = json.loads(old_text)
+                except Exception as e:
+                    return False, f"Ошибка чтения {XRAY_CFG}: {e}"
+
+                outbounds = list(cfg.get("outbounds", []))
+                new_outbounds = []
+                replaced = False
+                for ob in outbounds:
+                    if isinstance(ob, dict) and ob.get("tag") == "best":
+                        new_outbounds.append(best_ob)
+                        replaced = True
+                    else:
+                        new_outbounds.append(ob)
+                if not replaced:
+                    new_outbounds.insert(0, best_ob)
+                new_cfg = dict(cfg)
+                new_cfg["outbounds"] = new_outbounds
+                if tg_cands:
+                    _apply_tg_outbounds_to_cfg(new_cfg, tg_cands)
+                _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode="best")
+                new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
+
+                ok_v, err_v = _validate_xray_cfg_text(new_text)
+                if not ok_v:
+                    return False, f"Ошибка проверки xray: {err_v}"
+
+                _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
+                _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
+                _atomic_write(AI_BEST_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+                if tg_meta_payload is not None:
+                    _atomic_write(AI_TG_META_FILE, json.dumps(tg_meta_payload, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+
+                ok_sw, info_sw = _ai_set_mode_unlocked("best")
+                if not ok_sw:
+                    _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
+                    if old_meta is not None:
+                        _atomic_write(AI_BEST_META_FILE, old_meta, mode=0o644, root_own=True)
+                    elif os.path.exists(AI_BEST_META_FILE):
+                        try:
+                            os.unlink(AI_BEST_META_FILE)
+                        except OSError:
+                            pass
+                    if tg_meta_payload is not None:
+                        if old_tg_meta is not None:
+                            _atomic_write(AI_TG_META_FILE, old_tg_meta, mode=0o644, root_own=True)
+                        elif os.path.exists(AI_TG_META_FILE):
+                            try:
+                                os.unlink(AI_TG_META_FILE)
+                            except OSError:
+                                pass
+                    sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                    return False, f"Сбой активации best (выполнен откат): {info_sw}"
+                lim_note = " (⚠️ лимит)" if best_lim else ""
+                tg_note = ""
+                if tg_meta_payload is not None:
+                    tg_names = [tg_meta_payload[t]["remark"] for t in TG_NODE_TAGS if t in tg_meta_payload]
+                    tg_lim = " (⚠️ лимит)" if any(tg_meta_payload[t].get("limited") for t in TG_NODE_TAGS if t in tg_meta_payload) else ""
+                    tg_note = f"{N}✈️ TG-пул: {', '.join(tg_names)}{tg_lim}"
+                return True, f"Установлен и активирован: {meta['remark']}{lim_note}{tg_note}{N}{info_sw}"
+
+
+def _find_node_by_meta(parsed_by_key, meta):
+    """Ищет актуальный сервер строго по сохранённому remark (сначала в исходной подписке)."""
+    rem = str((meta or {}).get("remark") or "").strip()
+    if not rem:
+        return None
+    rem_low = rem.lower()
+    sub_key = str((meta or {}).get("sub_key") or "").strip()
+
+    search_lists = []
+    if sub_key and sub_key in parsed_by_key:
+        search_lists.append(parsed_by_key[sub_key])
+    for k, nodes in parsed_by_key.items():
+        if k != sub_key:
+            search_lists.append(nodes)
+
+    for nodes in search_lists:
+        for item in nodes:
+            if (item.get("remark") or "").strip() == rem:
+                return item
+        for item in nodes:
+            if (item.get("remark") or "").strip().lower() == rem_low:
+                return item
+    return None
+
+
+def ai_sub_update():
+    """Проверяет подписки Xray (основные и доп.), обновляет best и tg1/tg2 строго по remark из метаданных."""
+    with _ai_sub_run_lock:
+        with _ai_sub_file_lock():
+            env = load_env_file(AI_SUB_ENV)
+            sources = _ai_sub_sources(env)
+            extras = _ai_sub_extra_entries(env)
+            if not sources and not extras:
+                msg_txt = "Подписка не настроена. Задай URL: подписка https://... или подписка доп https://..."
+                _save_ai_sub_status(False, False, msg_txt)
+                return False, False, msg_txt
+            all_jobs = _collect_all_sub_jobs(env)
+
+        parsed_by_url = {}
+        parsed_by_key = {}
+        all_valid_nodes = []
+        fetch_errors = []
+        for job in all_jobs:
+            u = job["url"]
+            ok_f, valid_nodes, note = _fetch_sub_nodes(u, env)
+            if not ok_f:
+                clean_note = _redact_sub_secrets(note, env)[:140]
+                fetch_errors.append(f"{_format_sub_job_label(job)}: {clean_note}")
+                continue
+            parsed_by_url[u] = valid_nodes
+            all_valid_nodes.extend(valid_nodes)
+            for sk in job["sub_keys"]:
+                parsed_by_key[sk] = valid_nodes
+
+        if not parsed_by_url:
+            err = _redact_sub_secrets("; ".join(fetch_errors) or "Не удалось загрузить ни одну подписку", env)
+            with _ai_sub_file_lock():
+                _save_ai_sub_status(False, False, err)
+            return False, False, err
+
+        fp_hash, fp_cnt = _compute_sub_fingerprint(all_valid_nodes)
+        with _ai_sub_file_lock():
+            _save_sub_fingerprint(fp_hash, fp_cnt)
+
+        res_tuple = None
+        with ai_node_file_lock():
+            try:
+                with open(XRAY_CFG, encoding="utf-8") as f:
+                    cfg = json.load(f)
+            except Exception as e:
+                res_tuple = (False, False, _redact_sub_secrets(f"Ошибка чтения {XRAY_CFG}: {e}", env))
+
+            if res_tuple is None:
+                outbounds = cfg.get("outbounds", [])
+                cur_by_tag = {ob.get("tag"): ob for ob in outbounds if isinstance(ob, dict) and ob.get("tag")}
+                selected = {}
+
+                if "best" in cur_by_tag:
+                    best_item = _find_node_by_meta(parsed_by_key, ai_best_meta())
+                    if best_item:
+                        selected["best"] = (best_item.get("remark") or best_item.get("address") or "best", _sanitize_outbound(best_item["outbound"], tag="best"))
+
+                tg_meta_map = ai_tg_meta()
+                for tg_tag in TG_NODE_TAGS:
+                    if tg_tag in cur_by_tag and tg_tag in tg_meta_map:
+                        tg_item = _find_node_by_meta(parsed_by_key, tg_meta_map[tg_tag])
+                        if tg_item:
+                            selected[tg_tag] = (
+                                tg_item.get("remark") or tg_item.get("address") or tg_tag,
+                                _sanitize_outbound(tg_item["outbound"], tag=tg_tag),
+                            )
+
+                if not selected:
+                    if fetch_errors:
+                        res_tuple = (False, False, _redact_sub_secrets("; ".join(fetch_errors), env))
+                    else:
+                        res_tuple = (True, False, f"Подписок проверено: {len(parsed_by_url)} (изменений нет).")
+                else:
+                    changed_tags = []
+                    new_outbounds = []
+                    seen_tags = set()
+                    for ob in outbounds:
+                        tag = ob.get("tag") if isinstance(ob, dict) else None
+                        if tag in selected:
+                            seen_tags.add(tag)
+                            _, new_ob = selected[tag]
+                            if _outbound_cmp_key(ob) != _outbound_cmp_key(new_ob):
+                                changed_tags.append(tag)
+                            new_outbounds.append(new_ob)
+                        else:
+                            new_outbounds.append(ob)
+                    for tag, (_, new_ob) in selected.items():
+                        if tag not in seen_tags:
+                            changed_tags.append(tag)
+                            new_outbounds.insert(0, new_ob)
+
+                    new_cfg = json.loads(json.dumps(cfg))
+                    new_cfg["outbounds"] = new_outbounds
+                    sub_mode = "dns" if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) else None
+                    healed_yt = _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=sub_mode)
+
+                    if not changed_tags and not healed_yt:
+                        if fetch_errors:
+                            res_tuple = (
+                                False,
+                                False,
+                                _redact_sub_secrets(
+                                    f"Частичная ошибка ({'; '.join(fetch_errors)}); загружено подписок: {len(parsed_by_url)}/{len(all_jobs)}",
+                                    env,
+                                ),
+                            )
+                        else:
+                            res_tuple = (True, False, f"Изменений нет (проверено {len(selected)} узлов).")
+                    else:
+                        new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
+                        ok_v, err_v = _validate_xray_cfg_text(new_text)
+                        if not ok_v:
+                            res_tuple = (False, False, _redact_sub_secrets(f"Ошибка проверки xray run -test: {err_v}", env))
+                        else:
+                            old_text = json.dumps(cfg, indent=2, ensure_ascii=False) + N
+                            _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
+                            _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
+
+                            res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
+                            time.sleep(1.5)
+                            if res.returncode != 0 or not ai_service_active():
+                                _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
+                                sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                                res_tuple = (False, False, "Сбой запуска xray-ai с новой подпиской — выполнен откат")
+                            elif fetch_errors:
+                                res_tuple = (
+                                    False,
+                                    True,
+                                    _redact_sub_secrets(
+                                        f"Обновлены: {', '.join(changed_tags)}; ошибки: {'; '.join(fetch_errors)}",
+                                        env,
+                                    ),
+                                )
+                            else:
+                                res_tuple = (
+                                    True,
+                                    True,
+                                    f"Обновлены узлы: {', '.join(changed_tags) if changed_tags else 'wg-direct'} (проверено {len(selected)} узлов)",
+                                )
+
+        with _ai_sub_file_lock():
+            _save_ai_sub_status(*res_tuple)
+        return res_tuple
+
+
+def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
+    """Один 12-часовой шаг сторожа ИИ: парашют на malw.link при 2/2 сбоях Xray или слежение за подписками в DNS-режиме."""
+    mode = ai_get_mode()
+    if mode == "dns":
+        if not ai_sub_configured():
+            return "no_sub"
+        ok_fp, changed, old_cnt, new_cnt, _ = refresh_sub_fingerprint()
+        if ok_fp and changed:
+            notify_fn(
+                f"{chr(0x1f504)} В подписках ИИ обновился список серверов ({old_cnt} -> {new_cnt} уник.).{N}"
+                f"Сейчас активен 🌐 DNS (malw.link). Можешь поискать чистый Xray-узел.",
+                k=True,
+                silent=True,
+                inline_kb=[[{"text": "🔎 Найти живой узел", "callback_data": "ai:scan"}]],
+            )
+            return "sub_changed"
+        return "dns_ok"
+
+    if mode not in ("best",):
+        return "unknown_mode"
+
+    q1 = probe_node_quality(proxy_url=AI_SOCKS, timeout=8, attempts=1, check_chatgpt=False, check_claude=False)
+    if q1["google_ok"]:
+        return "xray_ok"
+
+    sleep_fn(60)
+    cur_mode = ai_get_mode()
+    if cur_mode == "dns" or cur_mode != mode:
+        return "mode_changed"
+
+    q2 = probe_node_quality(proxy_url=AI_SOCKS, timeout=8, attempts=1, check_chatgpt=False, check_claude=False)
+    if q2["google_ok"]:
+        return "xray_recovered"
+
+    if q2["google_ru"]:
+        reason = "RU-блок Google"
+    elif q2["google_captcha"]:
+        reason = "Капча/блок Google"
+    else:
+        reason = f"обрыв/сбой (nb:{q2['nb_code']}, gem:{q2['gem_code']})"
+
+    mode_lbl = f"{AI_MODES.get(mode, mode)} ({ai_best_label()})" if mode == "best" else AI_MODES.get(mode, mode)
+    ok_sw, err_sw = ai_set_mode("dns")
+    if ok_sw:
+        malw_ok, malw_info = check_malw_dns_health(timeout=5)
+        malw_line = (
+            "Резерв malw.link: ✅ работает"
+            if malw_ok
+            else f"⚠️ Резерв malw.link НЕ отвечает ({malw_info}) — срочно нужен новый узел!"
+        )
+        notify_fn(
+            f"{chr(0x1fa82)} Парашют ИИ: узел {mode_lbl} дважды провалил проверку ({reason}).{N}"
+            f"Автоматически включён резервный режим 🌐 DNS (malw.link).{N}"
+            f"{malw_line}",
+            k=True,
+            inline_kb=[[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]],
+        )
+        return "parachute_dns"
+    notify_fn(
+        f"{chr(0x26a0)} Узел {mode_lbl} провалил проверку ({reason}), но переключить на malw.link не удалось: {err_sw}",
+        k=True,
+        inline_kb=[[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]],
+    )
+    return "parachute_failed"
+
+
+def ai_tg_health_step(timeout=6, retry_delay=15, sleep_fn=None):
+    """Проверяет tg1/tg2 через временный xray (GOMEMLIMIT=24MiB) и при подтверждённом падении лечит через ai_scan_tg_fast()."""
+    if tg_get_mode() != "xray":
+        return "skip", ""
+    if not os.path.exists(XRAY_CFG):
+        return "fail", f"Не найден {XRAY_CFG}"
+    try:
+        with open(XRAY_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        return "fail", f"Ошибка чтения {XRAY_CFG}: {e}"
+
+    by_tag = {
+        ob.get("tag"): ob
+        for ob in cfg.get("outbounds", [])
+        if isinstance(ob, dict) and ob.get("tag") and ob.get("protocol") not in ("blackhole", "freedom")
+    }
+    present_tags = [t for t in TG_NODE_TAGS if t in by_tag]
+    missing_tags = [t for t in TG_NODE_TAGS if t not in by_tag]
+
+    failed_tags = []
+    if present_tags:
+        res1 = _probe_tg_slots_temp([_sanitize_outbound(by_tag[t]) for t in present_tags], timeout=timeout)
+        failed_tags = [t for t in present_tags if not res1.get(t, {}).get("ok")]
+
+    if not failed_tags and not missing_tags:
+        return "ok", ""
+
+    if retry_delay and retry_delay > 0:
+        (sleep_fn or time.sleep)(retry_delay)
+    if tg_get_mode() != "xray":
+        return "skip", ""
+
+    still_failed = []
+    if failed_tags:
+        res2 = _probe_tg_slots_temp([_sanitize_outbound(by_tag[t]) for t in failed_tags], timeout=timeout)
+        still_failed = [t for t in failed_tags if not res2.get(t, {}).get("ok")]
+
+    if not still_failed and not missing_tags:
+        return "ok", ""
+
+    bad_lbl = ", ".join(t for t in TG_NODE_TAGS if t in still_failed or t in missing_tags)
+    ok_scan, summary, installed, _elapsed = ai_scan_tg_fast()
+    if ok_scan:
+        parts = [
+            f"{it.get('tag', 'tg')}: {it.get('remark', 'Узел')}{' (лимит)' if it.get('limited') else ''} ~{int(it.get('tg_ms') or 0)} мс"
+            for it in (installed or [])
+        ]
+        detail = ", ".join(parts) if parts else _redact_sub_secrets(str(summary or "TG-пул обновлён"))
+        return "healed", f"после сбоя ({bad_lbl}) -> {detail}"
+
+    if "уже выполняется" in str(summary):
+        return "skip", ""
+    clean_err = _redact_sub_secrets(str(summary or "Рабочие узлы для Telegram не найдены.")).strip()
+    return "fail", f"Сбой {bad_lbl}: {clean_err}"
+
+
+_t_ai_sub = 0.0
+_ai_sub_err_ts = 0.0
+
+
+def ai_sub_tick(msg):
+    """Раз в 12 часов проверяет обновление подписки Xray: успех пишет только в лог, ошибку шлёт в чат с кнопкой повтора."""
+    global _t_ai_sub, _ai_sub_err_ts
+    if not ai_sub_configured():
+        return
+    now = time.monotonic()
+    if _t_ai_sub and (now - _t_ai_sub < 43200):
+        return
+    _t_ai_sub = now
+    ok, changed, info = ai_sub_update()
+    if ok:
+        _ai_sub_err_ts = 0.0
+        state_lbl = "обновлено" if changed else "без изменений"
+        sys.stdout.write(f"[ai_sub_tick] OK ({state_lbl}): {_redact_sub_secrets(info)}\n")
+        sys.stdout.flush()
+    else:
+        clean_info = _redact_sub_secrets(info)
+        sys.stderr.write(f"[ai_sub_tick] Ошибка: {clean_info}\n")
+        if not _ai_sub_err_ts or (now - _ai_sub_err_ts >= 21600):
+            _ai_sub_err_ts = now
+            msg(format_ai_sub_error_alert(clean_info), k=True, inline_kb=AI_SUB_RETRY_KB)
+
+
+def clean_wg(raw):
+    """Очищает конфиг WireGuard от DNS/IPv6/скриптов и добавляет Table=off, PostUp и MTU=1280."""
+    raw_lines = (raw or "").lstrip("\ufeff").splitlines()
+    has_mtu = any(
+        ln.lstrip("\ufeff").strip().split("=", 1)[0].strip().lower() == "mtu"
+        for ln in raw_lines
+        if "=" in ln and not ln.strip().startswith("#")
+    )
+    o = []
+    for raw_line in raw_lines:
+        l = raw_line.lstrip("\ufeff")
+        s = l.strip()
+        k = s.split("=", 1)[0].strip().lower()
+        if k in ("dns", "table", "postup", "preup", "postdown", "predown", "saveconfig", "fwmark"):
+            continue
+        if k in ("address", "allowedips") and "=" in s:
+            val_part = s.split("=", 1)[1].split("#", 1)[0]
+            v = ",".join(x.strip() for x in val_part.split(",") if x.strip() and ":" not in x)
+            if not v:
+                continue
+            l = s.split("=", 1)[0].strip() + " = " + v
+        o.append(l)
+        if s.split("#", 1)[0].strip().lower() == "[interface]":
+            o += ["Table = off", "PostUp = /etc/wireguard/vpn-route.sh"]
+            if not has_mtu:
+                o.append("MTU = 1280")
+    return N.join(o) + N
+
+
+def _validate_wg(text):
+    checks = (
+        ("[Interface]", r"^\s*\[interface\]\s*(?:#.*)?$"),
+        ("PrivateKey", r"^\s*PrivateKey\s*=\s*\S+"),
+        ("[Peer]", r"^\s*\[peer\]\s*(?:#.*)?$"),
+        ("PublicKey", r"^\s*PublicKey\s*=\s*\S+"),
+        ("Endpoint", r"^\s*Endpoint\s*=\s*\S+"),
+    )
+    return [name for name, pat in checks if not re.search(pat, text, re.I | re.M)]
+
+
+def _wg_endpoint(text):
+    m = re.search(r"^\s*Endpoint\s*=\s*([^\s#]+)", text, re.I | re.M)
+    return m.group(1) if m else "—"
+
+
+def save_backup_wg(text):
+    """Прогоняет конфиг через clean_wg(), проверяет секции/ключи и атомарно сохраняет в wg0-backup.conf (0600, root:root)."""
+    cleaned = clean_wg(text)
+    missing = _validate_wg(cleaned)
+    if missing:
+        return False, f"Некорректный .conf WireGuard (нет {', '.join(missing)})."
+    with _wg_file_lock():
+        _atomic_write(WG_BACKUP_CONF, cleaned, mode=0o600, root_own=True)
+    return True, f"Резервный конфиг WireGuard сохранён (сервер: {_wg_endpoint(cleaned)})."
+
+
+def _swap_wg_pair(primary_cfg, backup_cfg):
+    dname = os.path.dirname(WG_CONF) or "/etc/wireguard"
+    fd_wg, tmp_wg = tempfile.mkstemp(prefix=".wg0-", dir=dname)
+    tmp_bak = None
+    try:
+        os.fchmod(fd_wg, 0o600)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            os.fchown(fd_wg, 0, 0)
+        with os.fdopen(fd_wg, "w", encoding="utf-8") as f:
+            f.write(primary_cfg)
+
+        if backup_cfg:
+            fd_bak, tmp_bak = tempfile.mkstemp(prefix=".wg0-bak-", dir=dname)
+            os.fchmod(fd_bak, 0o600)
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.fchown(fd_bak, 0, 0)
+            with os.fdopen(fd_bak, "w", encoding="utf-8") as f:
+                f.write(backup_cfg)
+
+        os.replace(tmp_wg, WG_CONF)
+        tmp_wg = None
+        if tmp_bak:
+            os.replace(tmp_bak, WG_BACKUP_CONF)
+            tmp_bak = None
+        elif os.path.exists(WG_BACKUP_CONF):
+            os.unlink(WG_BACKUP_CONF)
+
+        os.chmod(WG_CONF, 0o600)
+        if os.path.exists(WG_BACKUP_CONF):
+            os.chmod(WG_BACKUP_CONF, 0o600)
+    except Exception:
+        for tp in (tmp_wg, tmp_bak):
+            if tp and os.path.exists(tp):
+                try:
+                    os.unlink(tp)
+                except OSError:
+                    pass
+        raise
+
+
+def switch_to_backup_wg():
+    """Атомарно меняет местами wg0.conf и wg0-backup.conf (0600, root:root) и перезапускает wg-quick@wg0 с автооткатом."""
+    with _wg_file_lock():
+        if not os.path.exists(WG_BACKUP_CONF):
+            return False, "Резервный конфиг wg0-backup.conf не найден."
+        try:
+            with open(WG_BACKUP_CONF, encoding="utf-8") as f:
+                bak_cfg = f.read()
+        except Exception as e:
+            return False, f"Не удалось прочитать wg0-backup.conf: {e}"
+        missing = _validate_wg(bak_cfg)
+        if missing:
+            return False, f"Некорректный резервный конфиг (нет {', '.join(missing)})."
+
+        cur_cfg = ""
+        if os.path.exists(WG_CONF):
+            try:
+                with open(WG_CONF, encoding="utf-8") as f:
+                    cur_cfg = f.read()
+            except Exception as e:
+                return False, f"Не удалось прочитать wg0.conf: {e}"
+
+        try:
+            _swap_wg_pair(bak_cfg, cur_cfg)
+        except Exception as e:
+            return False, f"Ошибка замены конфигов: {e}"
+
+        ep = _wg_endpoint(bak_cfg)
+        fail_reason = ""
+        try:
+            res = sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=30)
+            if res.returncode != 0:
+                fail_reason = res.stderr.strip() or f"код {res.returncode}"
+        except Exception as e:
+            fail_reason = str(e)
+
+        if not fail_reason:
+            time.sleep(3)
+            if _wg_ok_unlocked():
+                return True, f"Активирован резервный сервер VPN ({ep})."
+            fail_reason = "туннель wg0 не отвечает"
+
+        if cur_cfg:
+            try:
+                _swap_wg_pair(cur_cfg, bak_cfg)
+                sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+                return False, f"Сбой резервного сервера {ep} ({fail_reason}) — выполнен откат на прежний VPN."
+            except Exception as rb_err:
+                return False, f"Сбой резервного сервера {ep} ({fail_reason}); ошибка отката: {rb_err}"
+        return False, f"Ошибка запуска резервного сервера {ep}: {fail_reason}"
+
+
+def swap_wg(raw, m, g, edit=None, mid=None):
+    """Проверяет и атомарно применяет новый wg0.conf с перезапуском и автооткатом при сбое."""
+    cleaned = clean_wg(raw)
+    missing = _validate_wg(cleaned)
+    if missing:
+        out = f"❌ Некорректный .conf WireGuard (нет {', '.join(missing)})."
+        (edit(mid, out) if (edit and mid) else m(out))
+        return
+    p = WG_CONF
+    b = p + ".bak"
+    with _wg_file_lock():
+        old_cfg = ""
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as f:
+                old_cfg = f.read()
+            _atomic_write(b, old_cfg, mode=0o600, root_own=True)
+
+        def _restart():
+            try:
+                sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+            except Exception:
+                pass
+            time.sleep(3)
+
+        _atomic_write(p, cleaned, mode=0o600, root_own=True)
+        _restart()
+        if _wg_ok_unlocked():
+            out = chr(0x2705) + " Новый VPN запущен!" + N + N + g()
+        else:
+            if old_cfg:
+                _atomic_write(p, old_cfg, mode=0o600, root_own=True)
+                _restart()
+            out = chr(0x26a0) + " Сбой нового VPN — авто-откат!" + N + N + g()
+    (edit(mid, out) if (edit and mid) else m(out))
+
+
+def norm_mac(raw):
+    """Нормализует и проверяет MAC-адрес (aa:bb:cc:dd:ee:ff в нижнем регистре)."""
+    if not raw:
+        return ""
+    s = str(raw).strip().lower().replace("-", ":")
+    return s if _MAC_RE.match(s) else ""
+
+
+def _read_bypass_macs_unlocked():
+    if not os.path.exists(BYPASS_MACS_FILE):
+        return set()
+    macs = set()
+    try:
+        with open(BYPASS_MACS_FILE, encoding="utf-8") as f:
+            for line in f:
+                s = line.split("#", 1)[0].strip()
+                mac = norm_mac(s)
+                if mac:
+                    macs.add(mac)
+    except Exception as e:
+        sys.stderr.write(f"[bypass_macs] Ошибка чтения {BYPASS_MACS_FILE}: {e}\n")
+    return macs
+
+
+def _write_bypass_macs_unlocked(macs):
+    lines = [_BYPASS_HEADER, *sorted(macs)]
+    _atomic_write(BYPASS_MACS_FILE, N.join(lines) + N, mode=0o644)
+
+
+def get_bypass_macs():
+    """Возвращает множество MAC-адресов из /etc/wireguard/bypass-macs.txt без эксклюзивного лока."""
+    return _read_bypass_macs_unlocked()
+
+
+def new_devices_muted():
+    """Возвращает True, если push-уведомления о новых устройствах отключены флагом."""
+    return os.path.exists(MUTE_NEW_DEVICES_FLAG)
+
+
+def set_new_devices_muted(muted):
+    """Включает или отключает push-уведомления о новых устройствах через файл-флаг."""
+    muted = bool(muted)
+    with _devices_file_lock():
+        if muted:
+            _atomic_write(MUTE_NEW_DEVICES_FLAG, "1\n", mode=0o644)
+        elif os.path.exists(MUTE_NEW_DEVICES_FLAG):
+            try:
+                os.unlink(MUTE_NEW_DEVICES_FLAG)
+            except FileNotFoundError:
+                pass
+    return muted
+
+
+def _sync_bypass_mac_iptables(mac, add):
+    for tbl in ("mangle", "nat"):
+        chk_chain = sp.run(["iptables", "-t", tbl, "-L", "BYPASS_MAC", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        if chk_chain.returncode != 0:
+            env = dict(os.environ)
+            env["VPN_ROUTE_LOCK_HELD"] = "1"
+            res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30, env=env)
+            if res.returncode != 0:
+                return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
+            return True, ""
+    for tbl in ("mangle", "nat"):
+        rule = ["BYPASS_MAC", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"]
+        if add:
+            chk = sp.run(["iptables", "-t", tbl, "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            if chk.returncode != 0:
+                res = sp.run(["iptables", "-t", tbl, "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+                if res.returncode != 0:
+                    return False, res.stderr.strip() or f"Ошибка iptables ({tbl})"
+        else:
+            while sp.run(["iptables", "-t", tbl, "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+                pass
+    return True, ""
+
+
+def toggle_bypass_mac(mac):
+    """Переключает обход VPN/Xray для устройства по MAC без перезапуска служб."""
+    mac = norm_mac(mac)
+    if not mac:
+        return False, None, "Некорректный MAC-адрес."
+    with _bypass_file_lock():
+        old_macs = _read_bypass_macs_unlocked()
+        bypass_now = mac not in old_macs
+        new_macs = set(old_macs)
+        if bypass_now:
+            new_macs.add(mac)
+        else:
+            new_macs.discard(mac)
+        _write_bypass_macs_unlocked(new_macs)
+        ok, err = _sync_bypass_mac_iptables(mac, bypass_now)
+        if not ok:
+            _write_bypass_macs_unlocked(old_macs)
+            _sync_bypass_mac_iptables(mac, not bypass_now)
+            return False, not bypass_now, err
+    return True, bypass_now, "Напрямую (мимо VPN)" if bypass_now else "Через VPN"
+
+
+def get_dhcp_enabled(path=AGH_YAML):
+    """Читает статус dhcp.enabled из AdGuardHome.yaml."""
+    if not os.path.exists(path):
+        return False
+    in_dhcp = False
+    child_indent = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.split("#", 1)[0].rstrip()
+                if not line.strip():
+                    continue
+                indent = len(line) - len(line.lstrip(" "))
+                stripped = line.strip()
+                if indent == 0:
+                    if in_dhcp:
+                        break
+                    if stripped == "dhcp:":
+                        in_dhcp = True
+                    continue
+                if not in_dhcp:
+                    continue
+                if child_indent is None:
+                    child_indent = indent
+                if indent == child_indent and stripped.startswith("enabled:"):
+                    val = stripped.split(":", 1)[1].strip().lower()
+                    return val in ("true", "yes", "1", "on")
+    except Exception as e:
+        sys.stderr.write(f"[get_dhcp_enabled] Ошибка чтения {path}: {e}\n")
+    return False
+
+
+def mac_from_hex12(raw):
+    """Преобразует 12 hex-символов (aabbccddeeff) в нормализованный MAC."""
+    if not raw:
+        return ""
+    s = str(raw).strip().lower()
+    if len(s) != 12 or not all(c in "0123456789abcdef" for c in s):
+        return ""
+    return ":".join(s[i:i + 2] for i in range(0, 12, 2))
+
+
+def is_random_mac(mac):
+    """Проверяет бит локального администрирования (случайный MAC) в первом байте."""
+    m = norm_mac(mac)
+    if not m:
+        return False
+    return bool(int(m[:2], 16) & 0x02)
+
+
+def describe_mac(mac):
+    """Возвращает метку случайного MAC или производителя по встроенному OUI-словарю / кэшу."""
+    m = norm_mac(mac)
+    if not m:
+        return ""
+    if is_random_mac(m):
+        return f"{chr(0x1f3b2)} Случайный MAC"
+    local_v = OUI_VENDORS.get(m[:8], "")
+    if local_v:
+        return local_v
+    with _vendor_cache_lock:
+        return _vendor_cache.get(m[:8], "")
+
+
+_VENDOR_ALIASES = (
+    (re.compile(r"\bqingdao\s+intelligent|\bhisense\b", re.I), "Hisense"),
+    (re.compile(r"\bapple\b", re.I), "Apple"),
+    (re.compile(r"\bxiaomi\b", re.I), "Xiaomi"),
+    (re.compile(r"\bsamsung\b", re.I), "Samsung"),
+    (re.compile(r"\basustek\b|\basus\b", re.I), "ASUS"),
+    (re.compile(r"\bespressif\b", re.I), "ESP"),
+    (re.compile(r"\btp[- ]?link\b", re.I), "TP-Link"),
+    (re.compile(r"\bintel\b", re.I), "Intel"),
+    (re.compile(r"\bhewlett[- ]packard\b|\bhp\b", re.I), "HP"),
+    (re.compile(r"\braspberry\s+pi\b", re.I), "Raspberry Pi"),
+    (re.compile(r"\brealtek\b", re.I), "Realtek"),
+    (re.compile(r"\bd[- ]?link\b", re.I), "D-Link"),
+    (re.compile(r"\bsony\b", re.I), "Sony"),
+    (re.compile(r"\bnintendo\b", re.I), "Nintendo"),
+    (re.compile(r"\blenovo\b", re.I), "Lenovo"),
+    (re.compile(r"\bmotorola\b", re.I), "Motorola"),
+    (re.compile(r"\bgoogle\b", re.I), "Google"),
+    (re.compile(r"\bbrother\b", re.I), "Brother"),
+    (re.compile(r"\bhuawei\b", re.I), "Huawei"),
+    (re.compile(r"\blg\s+(?:electronics|innotek)\b|\blg\b", re.I), "LG"),
+    (re.compile(r"\bmicrosoft\b", re.I), "Microsoft"),
+    (re.compile(r"\bsynology\b", re.I), "Synology"),
+    (re.compile(r"\bubiquiti\b", re.I), "Ubiquiti"),
+    (re.compile(r"\bmikrotik(?:ls)?\b", re.I), "MikroTik"),
+    (re.compile(r"\bkeenetic\b", re.I), "Keenetic"),
+    (re.compile(r"\btuya\b", re.I), "Tuya"),
+    (re.compile(r"\bbroadlink\b", re.I), "BroadLink"),
+    (re.compile(r"\bamazon\b", re.I), "Amazon"),
+    (re.compile(r"\byandex\b", re.I), "Yandex"),
+    (re.compile(r"\bphilips\b", re.I), "Philips"),
+    (re.compile(r"\bmediatek\b", re.I), "MediaTek"),
+    (re.compile(r"\bqualcomm\b", re.I), "Qualcomm"),
+    (re.compile(r"\bbroadcom\b", re.I), "Broadcom"),
+    (re.compile(r"\bhon\s+hai\b", re.I), "Foxconn"),
+)
+_VENDOR_LEGAL_WORDS = {
+    "co", "ltd", "inc", "corp", "corporation", "llc", "gmbh", "plc",
+    "limited", "corporate", "company", "pte", "pty", "sa", "ag", "bv",
+    "nv", "ab", "oy", "kk", "asa", "srl",
+}
+_VENDOR_STOP_WORDS = _VENDOR_LEGAL_WORDS | {
+    "intl", "international", "industries", "group", "holding", "holdings",
+    "technologies", "technology", "electronics", "electronic", "communications",
+    "communication", "semiconductor", "systems", "solutions", "devices",
+    "iot", "and",
+}
+_IP_LIKE_NAME_RE = re.compile(
+    r"^(?:192[-_.]168[-_.]\d{1,3}[-_.]\d{1,3}(?:\..*)?|(?:\d{1,3}[-_.]){3}\d{1,3})$",
+    re.I,
+)
+
+
+def _clean_vendor_name(raw: str) -> str:
+    """Приводит OUI-название производителя к короткому читаемому бренду."""
+    s = str(raw or "").strip()
+    if not s or s[0] in "{[<":
+        return ""
+    low = s.lower()
+    if low in ("not found", "unknown", "none", "null", "n/a") or ("errors" in low and "detail" in low):
+        return ""
+    for pat, brand in _VENDOR_ALIASES:
+        if pat.search(s):
+            return brand
+    cleaned = re.sub(r"\([^)]*\)", " ", s)
+    cleaned = re.sub(r"[,;&/]+", " ", cleaned)
+    tokens = []
+    fallback_tokens = []
+    for tok in cleaned.split():
+        t = tok.strip(" .:-_")
+        if not t:
+            continue
+        t_low = t.lower()
+        if t_low not in _VENDOR_LEGAL_WORDS:
+            fallback_tokens.append(t)
+        if t_low not in _VENDOR_STOP_WORDS:
+            tokens.append(t)
+    chosen = tokens or fallback_tokens
+    if not chosen:
+        return ""
+    return " ".join(chosen[:2])[:32]
+
+
+def _fetch_macvendor_api(mac, timeout=3.0):
+    """Выполняет однократный HTTPS-запрос к api.macvendors.com по IPv4."""
+    conn = None
+    try:
+        conn = IPv4HTTPSConnection("api.macvendors.com", 443, timeout=timeout)
+        conn.request("GET", f"/{urllib.parse.quote(mac)}", headers={"User-Agent": _PROBE_UA})
+        resp = conn.getresponse()
+        body = resp.read(512).decode("utf-8", errors="ignore").strip()
+        if resp.status == 200 and body:
+            return body
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return ""
+
+
+def lookup_vendor_name(mac: str) -> str:
+    """Возвращает бренд производителя по локальному OUI_VENDORS или кэшируемому запросу к api.macvendors.com."""
+    m = norm_mac(mac)
+    if not m or is_random_mac(m):
+        return ""
+    prefix = m[:8]
+    local_v = OUI_VENDORS.get(prefix)
+    if local_v:
+        return _clean_vendor_name(local_v) or local_v
+    with _vendor_cache_lock:
+        if prefix in _vendor_cache:
+            return _vendor_cache[prefix]
+    raw = _fetch_macvendor_api(m, timeout=3.0)
+    cleaned = _clean_vendor_name(raw) if raw else ""
+    with _vendor_cache_lock:
+        _vendor_cache[prefix] = cleaned
+    return cleaned
+
+
+def _is_ip_like_name(val):
+    s = str(val or "").strip()
+    if not s:
+        return False
+    return is_ipv4(s) or bool(_IP_LIKE_NAME_RE.match(s))
+
+
+def _is_meaningful_hostname(hn):
+    s = str(hn or "").strip()
+    if len(s) < 2:
+        return False
+    if s.lower() in ("*", "?", "-", "localhost", "localhost.localdomain", "unknown", "(none)", "none"):
+        return False
+    if "*" in s or _is_ip_like_name(s):
+        return False
+    return True
+
+
+def auto_name_device(mac, ip, hostname, devices):
+    """Подбирает имя для устройства с реальным MAC (без перезаписи ручных и не-IP имён)."""
+    m = norm_mac(mac)
+    if not m or is_random_mac(m):
+        return ""
+    rec = devices.get(m) if isinstance(devices, dict) else None
+    if isinstance(rec, dict):
+        if rec.get("manual") or rec.get("ignored"):
+            return ""
+        cur_name = str(rec.get("name") or "").strip()
+        if cur_name and not _is_ip_like_name(cur_name):
+            return ""
+
+    hn = str(hostname or (rec.get("hostname") if isinstance(rec, dict) else "") or "").strip()
+    if _is_meaningful_hostname(hn):
+        cand = hn[:64]
+    else:
+        cand = lookup_vendor_name(m)
+    if not cand:
+        return ""
+
+    taken = set()
+    if isinstance(devices, dict):
+        for k, v in devices.items():
+            if norm_mac(k) == m or not isinstance(v, dict):
+                continue
+            other_name = str(v.get("name") or "").strip()
+            if other_name:
+                taken.add(other_name.lower())
+    if cand.lower() in taken:
+        ip_s = str(ip or (rec.get("ip") if isinstance(rec, dict) else "") or "").strip()
+        if is_ipv4(ip_s):
+            last_octet = ip_s.rsplit(".", 1)[-1]
+            cand = f"{cand[:56]} (.{last_octet})"
+    return cand[:64]
+
+
+def _is_lease_expired(item, now_utc=None):
+    """Возвращает True, если динамическая DHCP-аренда имеет валидный expires в прошлом."""
+    if item.get("static"):
+        return False
+    raw_exp = item.get("expires")
+    if not raw_exp or not isinstance(raw_exp, str):
+        return False
+    s = raw_exp.strip()
+    if not s:
+        return False
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        exp_dt = datetime.fromisoformat(s)
+    except ValueError:
+        return False
+    if exp_dt.tzinfo is None:
+        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    return exp_dt < now_utc
+
+
+def _read_agh_leases(include_gateway=False):
+    """Читает активные/статические DHCP-аренды AdGuard Home, индексируя по MAC."""
+    leases = {}
+    if not os.path.exists(AGH_LEASES):
+        return leases
+    try:
+        with open(AGH_LEASES, encoding="utf-8") as f:
+            raw_leases = json.load(f)
+        entries = raw_leases if isinstance(raw_leases, list) else (
+            raw_leases.get("leases") or raw_leases.get("dhcp_leases") or []
+            if isinstance(raw_leases, dict) else []
+        )
+        now_utc = datetime.now(timezone.utc)
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            if _is_lease_expired(item, now_utc=now_utc):
+                continue
+            mac = norm_mac(item.get("mac") or item.get("hwaddr") or "")
+            ip = str(item.get("ip") or "").strip()
+            hostname = str(item.get("hostname") or item.get("name") or "").strip()
+            if not mac or (not include_gateway and ip == "192.168.0.1") or (ip and not is_ipv4(ip)):
+                continue
+            leases[mac] = {"mac": mac, "ip": ip, "hostname": hostname, "static": bool(item.get("static"))}
+    except Exception as e:
+        sys.stderr.write(f"[leases] Ошибка чтения {AGH_LEASES}: {e}\n")
+    return leases
+
+
+def read_ip_neigh(include_gateway=False, states=("REACHABLE", "DELAY", "STALE", "PROBE", "PERMANENT")):
+    """Читает ARP-таблицу eth0 и возвращает записи с валидными IPv4 и MAC."""
+    res = []
+    neigh_out = _run_out(["ip", "neigh", "show", "dev", "eth0"], timeout=5)
+    for line in neigh_out.splitlines():
+        parts = line.split()
+        if not parts or "FAILED" in parts or "INCOMPLETE" in parts:
+            continue
+        ip = parts[0]
+        if (not include_gateway and ip == "192.168.0.1") or not is_ipv4(ip) or "lladdr" not in parts:
+            continue
+        idx = parts.index("lladdr")
+        if idx + 1 >= len(parts):
+            continue
+        mac = norm_mac(parts[idx + 1])
+        if not mac:
+            continue
+        matched_state = next((st for st in states if st in parts), None)
+        if states and not matched_state:
+            continue
+        online = any(st in parts for st in ("REACHABLE", "DELAY", "PROBE", "PERMANENT"))
+        res.append({"mac": mac, "ip": ip, "state": matched_state or "", "online": online})
+    return res
+
+
+def _norm_device_record(raw_rec, now_ts=None):
+    now_ts = int(now_ts or time.time())
+    rec = raw_rec if isinstance(raw_rec, dict) else {}
+    out = {
+        "name": str(rec.get("name") or "").strip()[:64],
+        "ip": str(rec.get("ip") or "").strip(),
+        "hostname": str(rec.get("hostname") or "").strip()[:64],
+        "known": bool(rec.get("known", False)),
+        "ignored": bool(rec.get("ignored", False)),
+        "first_seen": int(rec.get("first_seen") or now_ts),
+        "last_seen": int(rec.get("last_seen") or now_ts),
+    }
+    if rec.get("manual"):
+        out["manual"] = True
+    if rec.get("last_alert"):
+        out["last_alert"] = int(rec["last_alert"])
+    return out
+
+
+def _needs_devices_migration(raw_dict):
+    for k, v in raw_dict.items():
+        if not norm_mac(k) or not isinstance(v, dict):
+            return True
+    return False
+
+
+def _migrate_legacy_devices(raw_dict):
+    """Мигрирует /etc/devices.json со старых ключей IPv4 на MAC через leases.json и ip neigh."""
+    now_ts = int(time.time())
+    leases = _read_agh_leases(include_gateway=True)
+    neighs = read_ip_neigh(include_gateway=True)
+    ip_map = {}
+    for n in neighs:
+        hn = leases.get(n["mac"], {}).get("hostname", "")
+        ip_map[n["ip"]] = {"mac": n["mac"], "ip": n["ip"], "hostname": hn}
+    for mac, l in leases.items():
+        if l["ip"]:
+            ip_map.setdefault(l["ip"], {"mac": mac, "ip": l["ip"], "hostname": l["hostname"]})
+
+    migrated = {}
+    for k, v in raw_dict.items():
+        mac = norm_mac(k)
+        if mac and isinstance(v, dict):
+            migrated[mac] = _norm_device_record(v, now_ts=now_ts)
+    for k, v in raw_dict.items():
+        if norm_mac(k):
+            continue
+        if is_ipv4(k) and isinstance(v, str):
+            info = ip_map.get(k.strip())
+            if not info:
+                continue
+            mac = info["mac"]
+            if mac in migrated:
+                continue
+            migrated[mac] = _norm_device_record({
+                "name": v.strip()[:64],
+                "ip": info["ip"],
+                "hostname": info["hostname"],
+                "known": True,
+                "ignored": False,
+                "first_seen": now_ts,
+                "last_seen": now_ts,
+            }, now_ts=now_ts)
+    _atomic_write(DEVICES_JSON, json.dumps(migrated, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+    return migrated
+
+
+def _load_devices_unlocked():
+    if not os.path.exists(DEVICES_JSON):
+        return {}
+    try:
+        with open(DEVICES_JSON, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        if _needs_devices_migration(data):
+            return _migrate_legacy_devices(data)
+        now_ts = int(time.time())
+        return {norm_mac(k): _norm_device_record(v, now_ts=now_ts) for k, v in data.items() if norm_mac(k)}
+    except Exception as e:
+        sys.stderr.write(f"[devices] Ошибка чтения {DEVICES_JSON}: {e}\n")
+        return {}
+
+
+def load_devices():
+    """Загружает /etc/devices.json (при необходимости автоматически мигрирует формат по MAC)."""
+    with _devices_file_lock():
+        return _load_devices_unlocked()
+
+
+def save_devices_updates(updates):
+    """Атомарно обновляет словарь устройств /etc/devices.json под flock."""
+    if not updates:
+        return load_devices()
+    now_ts = int(time.time())
+    with _devices_file_lock():
+        dv = _load_devices_unlocked()
+        changed = False
+        for raw_mac, patch in updates.items():
+            mac = norm_mac(raw_mac)
+            if not mac or not isinstance(patch, dict):
+                continue
+            cur = dict(dv.get(mac) or _norm_device_record({}, now_ts=now_ts))
+            for field in ("name", "ip", "hostname", "known", "ignored", "manual", "first_seen", "last_seen", "last_alert"):
+                if field in patch and patch[field] is not None:
+                    cur[field] = patch[field]
+            normed = _norm_device_record(cur, now_ts=now_ts)
+            if dv.get(mac) != normed:
+                dv[mac] = normed
+                changed = True
+        if changed:
+            _atomic_write(DEVICES_JSON, json.dumps(dv, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+        return dv
+
+
+def save_device_record(mac, **fields):
+    """Обновляет одну запись в /etc/devices.json и возвращает её."""
+    m = norm_mac(mac)
+    if not m:
+        return None
+    dv = save_devices_updates({m: fields})
+    return dv.get(m)
+
+
+def remove_bypass_mac(mac):
+    """Удаляет MAC из bypass-macs.txt и цепочек BYPASS_MAC, если он там присутствует."""
+    m = norm_mac(mac)
+    if not m:
+        return False, False, "Некорректный MAC-адрес."
+    with _bypass_file_lock():
+        old_macs = _read_bypass_macs_unlocked()
+        if m not in old_macs:
+            return True, False, ""
+        new_macs = set(old_macs)
+        new_macs.discard(m)
+        _write_bypass_macs_unlocked(new_macs)
+        ok, err = _sync_bypass_mac_iptables(m, False)
+        if not ok:
+            _write_bypass_macs_unlocked(old_macs)
+            _sync_bypass_mac_iptables(m, True)
+            return False, True, err
+    return True, True, ""
+
+
+def delete_device_record(ip_or_mac):
+    """Удаляет устройство из /etc/devices.json и при необходимости снимает с обхода VPN."""
+    target = str(ip_or_mac or "").strip()
+    mac = resolve_device_mac(target)
+    if not mac:
+        return False, None, f"Устройство {target} не найдено в базе/ARP/DHCP."
+    with _devices_file_lock():
+        dv = _load_devices_unlocked()
+        rec = dv.pop(mac, None)
+        if rec is not None:
+            _atomic_write(DEVICES_JSON, json.dumps(dv, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+    ok_byp, was_bypass, err_byp = remove_bypass_mac(mac)
+    if rec is None and not was_bypass:
+        return False, None, f"Устройство {target} ({mac}) не найдено в /etc/devices.json."
+    if not ok_byp:
+        return True, {"mac": mac, "rec": rec or {}, "bypass_removed": False, "bypass_err": err_byp}, (
+            f"Удалено из базы, но не удалось снять обход VPN ({err_byp})."
+        )
+    return True, {"mac": mac, "rec": rec or {}, "bypass_removed": was_bypass, "bypass_err": ""}, ""
+
+
+def prune_stale_devices(max_age_days=7):
+    """Удаляет из /etc/devices.json мёртвые устройства с last_seen старше max_age_days дней (под flock)."""
+    max_age_sec = max(0.0, float(max_age_days)) * 86400.0
+    protected = set(get_bypass_macs())
+    for mac in _read_agh_leases(include_gateway=True):
+        protected.add(mac)
+    for n in read_ip_neigh(include_gateway=True, states=("REACHABLE", "DELAY")):
+        protected.add(n["mac"])
+    for n in read_ip_neigh(include_gateway=True):
+        if n.get("ip") == "192.168.0.1":
+            protected.add(n["mac"])
+
+    now_ts = int(time.time())
+    removed = []
+    with _devices_file_lock():
+        dv = _load_devices_unlocked()
+        if not dv:
+            return []
+        for mac in sorted(list(dv.keys())):
+            rec = dv[mac]
+            if mac in protected or rec.get("ip") == "192.168.0.1":
+                continue
+            last_seen = int(rec.get("last_seen") or 0)
+            if last_seen and (now_ts - last_seen > max_age_sec):
+                dv.pop(mac, None)
+                removed.append(mac)
+        if removed:
+            _atomic_write(DEVICES_JSON, json.dumps(dv, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+    return removed
+
+
+def resolve_device_mac(ip_or_mac):
+    """Определяет MAC по переданному MAC или IPv4 через ip neigh, leases.json и devices.json."""
+    target = str(ip_or_mac or "").strip()
+    m = norm_mac(target) or mac_from_hex12(target)
+    if m:
+        return m
+    if not is_ipv4(target):
+        return ""
+    for n in read_ip_neigh(include_gateway=True):
+        if n["ip"] == target:
+            return n["mac"]
+    for mac, l in _read_agh_leases(include_gateway=True).items():
+        if l["ip"] == target:
+            return mac
+    for mac, rec in load_devices().items():
+        if rec.get("ip") == target:
+            return mac
+    return ""
+
+
+def get_device_display_name(devices, mac="", ip="", hostname="", default=""):
+    """Возвращает имя устройства по MAC с fallback на IP и DHCP hostname."""
+    m = norm_mac(mac)
+    rec = devices.get(m) if (m and isinstance(devices, dict)) else None
+    if isinstance(rec, dict):
+        name = str(rec.get("name") or "").strip()
+        if name:
+            return name
+    if ip and isinstance(devices, dict):
+        for item in devices.values():
+            if isinstance(item, dict) and item.get("ip") == ip:
+                name = str(item.get("name") or "").strip()
+                if name:
+                    return name
+    hn = str(hostname or (rec.get("hostname") if isinstance(rec, dict) else "") or "").strip()
+    return hn or default
+
+
+def get_lan_devices():
+    """Собирает список LAN-устройств из AdGuard leases.json и ip neigh show dev eth0."""
+    bypass_macs = get_bypass_macs()
+    saved_devices = load_devices()
+    devices = {}
+
+    for mac, lease in _read_agh_leases(include_gateway=False).items():
+        devices[mac] = {
+            "mac": mac,
+            "ip": lease["ip"],
+            "hostname": lease["hostname"],
+            "bypass": mac in bypass_macs,
+            "online": False,
+        }
+
+    for n in read_ip_neigh(include_gateway=False):
+        mac = n["mac"]
+        entry = devices.setdefault(mac, {
+            "mac": mac,
+            "ip": n["ip"],
+            "hostname": "",
+            "bypass": mac in bypass_macs,
+            "online": n["online"],
+        })
+        entry["ip"] = n["ip"]
+        entry["online"] = n["online"]
+
+    for mac in bypass_macs:
+        devices.setdefault(mac, {
+            "mac": mac,
+            "ip": "",
+            "hostname": "",
+            "bypass": True,
+            "online": False,
+        })
+
+    result = []
+    for dev in devices.values():
+        dev["name"] = get_device_display_name(
+            saved_devices,
+            mac=dev["mac"],
+            ip=dev["ip"],
+            hostname=dev["hostname"],
+            default=dev["ip"] or dev["mac"],
+        )
+        result.append(dev)
+
+    result.sort(key=lambda d: (
+        0 if d["ip"] else 1,
+        int(ipaddress.IPv4Address(d["ip"])) if d["ip"] else 0,
+        d["mac"],
+    ))
+    return result

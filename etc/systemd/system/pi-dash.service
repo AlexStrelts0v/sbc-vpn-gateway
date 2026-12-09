@@ -1,0 +1,13 @@
+[Unit]
+Description=Pi Web Dashboard
+Wants=network-online.target
+After=network-online.target
+[Service]
+EnvironmentFile=-/etc/default/pi-dash
+ExecStart=/usr/bin/python3 /opt/pi-dash.py
+Restart=always
+RestartSec=5
+MemoryHigh=35M
+MemoryMax=48M
+[Install]
+WantedBy=multi-user.target

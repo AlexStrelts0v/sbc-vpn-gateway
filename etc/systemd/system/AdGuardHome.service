@@ -1,0 +1,31 @@
+[Unit]
+Description=AdGuard Home: Network-level blocker
+ConditionFileIsExecutable=/opt/AdGuardHome/AdGuardHome
+
+After=syslog.target network-online.target wg-quick@wg0.service
+
+[Service]
+StartLimitInterval=5
+StartLimitBurst=10
+ExecStartPre=+/usr/sbin/ipset create ai_ips hash:net maxelem 10000 -exist
+ExecStartPre=+/usr/sbin/ipset create ru_ips hash:net maxelem 100000 -exist
+ExecStartPre=+/usr/sbin/ipset create vpn_ips hash:net maxelem 10000 -exist
+ExecStartPre=+/usr/sbin/ipset create tg_ips hash:net maxelem 1024 -exist
+ExecStartPre=+/usr/sbin/ipset create vpn_out_ips hash:ip maxelem 1024 -exist
+ExecStart=/opt/AdGuardHome/AdGuardHome "-s" "run"
+
+WorkingDirectory=/home/vpnpi
+
+
+
+StandardOutput=journal
+StandardError=journal
+
+Restart=always
+
+RestartSec=10
+MemoryHigh=120M
+MemoryMax=180M
+
+[Install]
+WantedBy=multi-user.target

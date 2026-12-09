@@ -1,0 +1,11 @@
+🔗 ПОЛЕЗНЫЕ ССЫЛКИ (замените IP при иной подсети и укажите свой Tailscale IP):
+
+🍓 Дашборд: http://192.168.0.2:8888
+🌍 Дашборд (Tailscale): http://<TAILSCALE_IP>:8888
+🛡 AdGuard Home: http://192.168.0.2
+🌍 AdGuard Home (Tailscale): http://<TAILSCALE_IP>
+🌐 Роутер: http://192.168.0.1
+
+🔍 Проверка DNS и IP:
+• https://ipleak.net
+• https://dnsleaktest.com

@@ -1,0 +1,61 @@
+# Примеры пользовательских правил (раскомментируйте или добавьте через бота: впн/мимо site.com):
+# example.ru/ru_ips
+# example.org/ru_ips
+
+# Домены Telegram (направляются через выделенный балансировщик bal-tg в Xray)
+telegram.org/tg_ips
+t.me/tg_ips
+telegram.me/tg_ips
+web.telegram.org/tg_ips
+api.telegram.org/tg_ips
+
+# Нейросети, IDE и смежные домены аутентификации (направляются в ipset ai_ips -> Xray)
+antigravity.google/ai_ips
+antigravity.google.com/ai_ips
+antigravity-unleash.goog/ai_ips
+antigravity-pa.googleapis.com/ai_ips
+daily-cloudcode-pa.googleapis.com/ai_ips
+cloudcode-pa.googleapis.com/ai_ips
+aicode.googleapis.com/ai_ips
+businessaicode.googleapis.com/ai_ips
+aiplatform.googleapis.com/ai_ips
+oauth2.googleapis.com/ai_ips
+accounts.google.com/ai_ips
+play.googleapis.com/ai_ips
+sts.googleapis.com/ai_ips
+iamcredentials.googleapis.com/ai_ips
+gemini.google.com/ai_ips
+bard.google.com/ai_ips
+aistudio.google.com/ai_ips
+makersuite.google.com/ai_ips
+alkalimakersuite-pa.clients6.google.com/ai_ips
+webchannel-alkalimakersuite-pa.clients6.google.com/ai_ips
+geminiweb-pa.clients6.google.com/ai_ips
+generativelanguage.googleapis.com/ai_ips
+aisandbox-pa.googleapis.com/ai_ips
+assistant-s3-pa.googleapis.com/ai_ips
+proactivebackend-pa.googleapis.com/ai_ips
+robinfrontend-pa.googleapis.com/ai_ips
+alkaliminig-pa.googleapis.com/ai_ips
+ai.google.dev/ai_ips
+notebooklm.google.com/ai_ips
+notebook.google.com/ai_ips
+notebooklm.google/ai_ips
+labs.google/ai_ips
+jules.google.com/ai_ips
+chatgpt.com/ai_ips
+openai.com/ai_ips
+oaistatic.com/ai_ips
+oaiusercontent.com/ai_ips
+claude.ai/ai_ips
+claude.com/ai_ips
+anthropic.com/ai_ips
+copilot.microsoft.com/ai_ips
+grok.com/ai_ips
+x.ai/ai_ips
+challenges.cloudflare.com/ai_ips
+gemini.gstatic.com/ai_ips
+gemini.app.google/ai_ips
+auth0.com/ai_ips
+chat.com/ai_ips
+sora.com/ai_ips
