@@ -1,4 +1,4 @@
-# vpnpi — домашний VPN/AI/DNS-шлюз на одноплатнике
+# sbc-vpn-gateway — домашний VPN/AI/DNS-шлюз на одноплатнике
 
 Автономный сетевой шлюз на базе Linux (Raspberry Pi / Orange Pi / мини-ПК) для всей домашней сети и удалённых устройств через Tailscale. Объединяет split-tunnel WireGuard, точечное проксирование нейросетей и Telegram через Xray-core, фильтрацию рекламы и DHCP на AdGuard Home, веб-дашборд и управление через Telegram-бота — при потреблении **~250–270 МБ RAM**.
 
