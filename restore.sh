@@ -13,7 +13,7 @@ fi
 
 ARCHIVE="$1"
 if [ -z "$ARCHIVE" ]; then
-    for candidate in ./vpnpi-backup.tar.gz /home/vpnpi/vpnpi-backup.tar.gz /tmp/vpnpi-backup.tar.gz; do
+    for candidate in ./vpnpi-backup.tar.gz /tmp/vpnpi-backup.tar.gz; do
         if [ -f "$candidate" ]; then
             ARCHIVE="$candidate"
             break

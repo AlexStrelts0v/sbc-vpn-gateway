@@ -153,15 +153,18 @@ BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все оста
      "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
    sudo chmod 600 "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
    sudo nmcli connection reload
+   sudo nmcli connection up "Wired connection 1"
    ```
+   > **Примечание:** если адрес шлюза при этом сменился на `192.168.0.2`, текущая SSH-сессия оборвётся — переподключайтесь уже на новый статический IP.
 3. **Отключите DHCP-сервер на домашнем роутере**, чтобы адреса и DNS (`192.168.0.2`) раздавал только AdGuard Home на шлюзе.
 
 ### 2. Установка системных пакетов и тюнинг ядра
 
 ```bash
 sudo apt update && sudo apt install -y \
-  wireguard iptables ipset curl dnsutils python3 git apache2-utils zram-tools
+  wireguard iptables ipset curl dnsutils python3 git unzip apache2-utils zram-tools
 
+sudo mkdir -p /etc/systemd/journald.conf.d
 sudo cp etc/modules-load.d/nf_conntrack.conf /etc/modules-load.d/
 sudo cp etc/sysctl.d/99-net-tune.conf /etc/sysctl.d/
 sudo cp etc/systemd/journald.conf.d/00-volatile.conf /etc/systemd/journald.conf.d/
@@ -235,6 +238,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
 ```
 
+База подсетей РФ (`/etc/wireguard/ru.zone`) скачивается автоматически при первом запуске `wg-quick@wg0` скриптом `/etc/wireguard/vpn-route.sh` (при желании можно проверить наполнение вручную: `sudo ipset -t list ru_ips`).
+
 Добавьте в root-crontab (`sudo crontab -e`) обновление базы подсетей РФ и еженедельный авто-бэкап в Telegram:
 ```cron
 30 4 * * * /etc/wireguard/vpn-route.sh >/dev/null 2>&1
@@ -260,8 +265,8 @@ sudo systemctl enable --now wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
 
 ## Бэкап, восстановление и тесты
 
-- **Бэкап:** через кнопку `💾 Бэкап в чат` в боте (или по cron раз в неделю) формируется зашифрованный транспортно Telegram-ботом `tar.gz`-архив конфигов, скриптов, systemd-юнитов, `/etc/devices.json`, `leases.json`, `tailscaled.state` и root-crontab.
-- **Восстановление:** положите `vpnpi-backup.tar.gz` рядом со скриптом `restore.sh` (или в `/home/vpnpi/`) и выполните:
+- **Бэкап:** через кнопку `💾 Бэкап в чат` в боте (или по cron раз в неделю) формируется обычный `tar.gz`-архив конфигов, скриптов, systemd-юнитов, `/etc/devices.json`, `leases.json`, `tailscaled.state` и root-crontab (без пароля на самом файле — содержит ключи и токены, поэтому хранить его нужно аккуратно). Бот отправляет архив напрямую в личный чат администратора.
+- **Восстановление:** положите `vpnpi-backup.tar.gz` рядом со скриптом `restore.sh` (или в `/tmp/`), либо передайте путь к архиву аргументом:
   ```bash
   sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz
   ```

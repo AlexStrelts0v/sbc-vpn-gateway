@@ -14,7 +14,7 @@ ExecStartPre=+/usr/sbin/ipset create tg_ips hash:net maxelem 1024 -exist
 ExecStartPre=+/usr/sbin/ipset create vpn_out_ips hash:ip maxelem 1024 -exist
 ExecStart=/opt/AdGuardHome/AdGuardHome "-s" "run"
 
-WorkingDirectory=/home/vpnpi
+WorkingDirectory=/opt/AdGuardHome
 
 
 
