@@ -44,6 +44,12 @@ AI_SUB_FP_FILE = "/etc/wireguard/ai-sub-fp.json"
 AI_SUB_ENV = "/etc/default/ai-sub"
 AI_SUB_STATUS_FILE = "/run/ai-sub-status.json"
 AI_SCAN_CANDIDATES_FILE = "/run/ai-scan-candidates.json"
+TG_ALERTS_FILE = "/run/tg-alerts.json"
+TG_ALERT_TTL_SEC = 300
+TG_DELETE_MAX_AGE_SEC = 48 * 3600
+TG_ALERTS_MAX_ITEMS = 100
+TG_ALERT_ACK_CB = "alert:ack"
+TG_ALERT_ACK_BTN = {"text": f"{chr(0x2705)} Прочитано", "callback_data": TG_ALERT_ACK_CB}
 AI_MALW_DOH = "https://dns.malw.link/dns-query"
 AI_SOCKS = "socks5h://127.0.0.1:10808"
 TG_NODE_TAGS = ("tg1", "tg2")
@@ -86,6 +92,8 @@ _ai_sub_run_lock = threading.Lock()
 _wg_lock = threading.Lock()
 _bypass_lock = threading.Lock()
 _devices_lock = threading.Lock()
+_alerts_lock = threading.Lock()
+_mem_tg_alerts = {}
 _vendor_cache_lock = threading.Lock()
 _vendor_cache = {}
 _AI_SCAN_TTL = 1800
@@ -200,6 +208,11 @@ class ProxyHTTPSConnection(http.client.HTTPSConnection):
 def _devices_file_lock():
     """Сериализует чтение, миграцию и запись /etc/devices.json."""
     return _file_lock(_devices_lock, "devices-json.lock")
+
+
+def _alerts_file_lock():
+    """Сериализует чтение и обновление /run/tg-alerts.json между потоками и процессами."""
+    return _file_lock(_alerts_lock, "tg-alerts.lock")
 
 
 def _ai_sub_file_lock():
@@ -475,6 +488,317 @@ def load_env_file(path="/etc/default/tg-bot"):
     return env
 
 
+def _open_tg_https_conn(use_proxy=True, timeout=30.0):
+    """Открывает IPv4 HTTPS-соединение к api.telegram.org (через Xray HTTP-прокси с откатом на wg0)."""
+    conn = None
+    if use_proxy:
+        try:
+            conn = ProxyHTTPSConnection(TG_PROXY_HOST, TG_HTTP_PORT, TG_HOST, 443, timeout=timeout)
+            conn.connect()
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+    if conn is None:
+        conn = IPv4HTTPSConnection(TG_HOST, 443, timeout=timeout)
+        conn.connect()
+    conn.timeout = timeout
+    if conn.sock is not None:
+        conn.sock.settimeout(timeout)
+    return conn
+
+
+def _split_tg_chunks(text):
+    """Разбивает длинный текст для Telegram Bot API на фрагменты не длиннее 4096 символов."""
+    s = str(text or "")
+    if len(s) <= 4096:
+        return [s]
+    chunks = []
+    cur = []
+    cur_len = 0
+    for line in s.splitlines(True):
+        if cur and cur_len + len(line) > 4000:
+            chunks.append("".join(cur).rstrip(N))
+            cur = [line]
+            cur_len = len(line)
+        else:
+            cur.append(line)
+            cur_len += len(line)
+    if cur:
+        chunks.append("".join(cur).rstrip(N))
+    return chunks or [s[:4096]]
+
+
+def strip_alert_ack_from_kb(inline_kb=None):
+    """Возвращает копию inline-клавиатуры без кнопки подтверждения прочтения."""
+    cleaned = []
+    for row in (inline_kb or []):
+        if not isinstance(row, list):
+            continue
+        new_row = [
+            dict(btn)
+            for btn in row
+            if isinstance(btn, dict) and btn.get("callback_data") != TG_ALERT_ACK_CB
+        ]
+        if new_row:
+            cleaned.append(new_row)
+    return cleaned
+
+
+def build_alert_inline_kb(inline_kb=None):
+    """Возвращает копию inline-клавиатуры с компактной кнопкой «✅ Прочитано» внизу."""
+    kb = strip_alert_ack_from_kb(inline_kb)
+    kb.append([dict(TG_ALERT_ACK_BTN)])
+    return kb
+
+
+def _alerts_use_mem_store():
+    return TG_ALERTS_FILE == "/run/tg-alerts.json" and not os.path.isdir("/run")
+
+
+def _load_tg_alerts_unlocked(now_ts=None):
+    now_int = int(time.time() if now_ts is None else now_ts)
+    if _alerts_use_mem_store():
+        raw = _mem_tg_alerts
+    else:
+        if not os.path.exists(TG_ALERTS_FILE):
+            return {}, False
+        try:
+            with open(TG_ALERTS_FILE, encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception as e:
+            sys.stderr.write(f"[alerts] Ошибка чтения {TG_ALERTS_FILE}: {e}\n")
+            return {}, False
+    if not isinstance(raw, dict):
+        return {}, bool(raw)
+
+    cleaned = {}
+    changed = False
+    for k, rec in raw.items():
+        if not isinstance(rec, dict):
+            changed = True
+            continue
+        try:
+            mid = int(rec.get("mid") or k)
+        except (TypeError, ValueError):
+            changed = True
+            continue
+        if mid <= 0:
+            changed = True
+            continue
+        sent_ts = int(rec.get("sent_ts") or now_int)
+        if now_int - sent_ts >= TG_DELETE_MAX_AGE_SEC:
+            changed = True
+            continue
+        state = "read" if rec.get("state") == "read" else "unread"
+        ack_ts = int(rec.get("ack_ts") or 0)
+        delete_ts = int(rec.get("delete_ts") or 0)
+        if state == "read" and delete_ts <= 0:
+            delete_ts = (ack_ts or now_int) + TG_ALERT_TTL_SEC
+            changed = True
+        cleaned[str(mid)] = {
+            "mid": mid,
+            "sent_ts": sent_ts,
+            "state": state,
+            "ack_ts": ack_ts,
+            "delete_ts": delete_ts,
+            "has_btn": bool(rec.get("has_btn", True)),
+            "base_kb": strip_alert_ack_from_kb(rec.get("base_kb")),
+        }
+
+    if len(cleaned) > TG_ALERTS_MAX_ITEMS:
+        ordered = sorted(cleaned.items(), key=lambda kv: (kv[1]["sent_ts"], kv[1]["mid"]))
+        cleaned = dict(ordered[-TG_ALERTS_MAX_ITEMS:])
+        changed = True
+    return cleaned, changed
+
+
+def _save_tg_alerts_unlocked(alerts):
+    if _alerts_use_mem_store():
+        _mem_tg_alerts.clear()
+        _mem_tg_alerts.update(alerts)
+        return
+    try:
+        _atomic_write(TG_ALERTS_FILE, json.dumps(alerts, ensure_ascii=False) + N, mode=0o600, root_own=True)
+    except Exception as e:
+        sys.stderr.write(f"[alerts] Ошибка записи {TG_ALERTS_FILE}: {e}\n")
+
+
+def register_tg_alert(mid, base_kb=None, has_btn=True, sent_ts=None):
+    """Сохраняет message_id отправленного уведомления в очередь непрочитанных (/run/tg-alerts.json)."""
+    try:
+        mid_int = int(mid or 0)
+    except (TypeError, ValueError):
+        return False
+    if mid_int <= 0:
+        return False
+    now_int = int(time.time() if sent_ts is None else sent_ts)
+    with _alerts_file_lock():
+        alerts, _ = _load_tg_alerts_unlocked(now_ts=now_int)
+        alerts[str(mid_int)] = {
+            "mid": mid_int,
+            "sent_ts": now_int,
+            "state": "unread",
+            "ack_ts": 0,
+            "delete_ts": 0,
+            "has_btn": bool(has_btn),
+            "base_kb": strip_alert_ack_from_kb(base_kb),
+        }
+        if len(alerts) > TG_ALERTS_MAX_ITEMS:
+            ordered = sorted(alerts.items(), key=lambda kv: (kv[1]["sent_ts"], kv[1]["mid"]))
+            alerts = dict(ordered[-TG_ALERTS_MAX_ITEMS:])
+        _save_tg_alerts_unlocked(alerts)
+    return True
+
+
+def ack_tg_alerts(mids=None, delay_sec=TG_ALERT_TTL_SEC, now_ts=None):
+    """Переводит непрочитанные уведомления в состояние read и назначает удаление через delay_sec секунд."""
+    now_int = int(time.time() if now_ts is None else now_ts)
+    delay_int = max(0, int(delay_sec))
+    target_set = None
+    if mids is not None:
+        target_set = set()
+        for m in mids:
+            try:
+                mi = int(m)
+                if mi > 0:
+                    target_set.add(mi)
+            except (TypeError, ValueError):
+                continue
+        if not target_set:
+            return []
+
+    acked = []
+    with _alerts_file_lock():
+        alerts, changed = _load_tg_alerts_unlocked(now_ts=now_int)
+        for key, rec in alerts.items():
+            if rec["state"] != "unread":
+                continue
+            if target_set is not None and rec["mid"] not in target_set:
+                continue
+            rec["state"] = "read"
+            rec["ack_ts"] = now_int
+            rec["delete_ts"] = now_int + delay_int
+            changed = True
+            acked.append({
+                "mid": rec["mid"],
+                "sent_ts": rec["sent_ts"],
+                "ack_ts": rec["ack_ts"],
+                "delete_ts": rec["delete_ts"],
+                "has_btn": rec["has_btn"],
+                "base_kb": strip_alert_ack_from_kb(rec.get("base_kb")),
+            })
+        if changed:
+            _save_tg_alerts_unlocked(alerts)
+    acked.sort(key=lambda item: (item["sent_ts"], item["mid"]))
+    return acked
+
+
+def remove_tg_alerts(mids):
+    """Удаляет message_id из очереди отслеживаемых уведомлений."""
+    keys = []
+    for m in (mids or []):
+        try:
+            mi = int(m)
+            if mi > 0:
+                keys.append(str(mi))
+        except (TypeError, ValueError):
+            continue
+    if not keys:
+        return
+    with _alerts_file_lock():
+        alerts, changed = _load_tg_alerts_unlocked()
+        for k in keys:
+            if k in alerts:
+                alerts.pop(k, None)
+                changed = True
+        if changed:
+            _save_tg_alerts_unlocked(alerts)
+
+
+def get_pending_read_alerts(now_ts=None):
+    """Возвращает прочитанные уведомления моложе 48 часов, ожидающие отложенного удаления."""
+    now_int = int(time.time() if now_ts is None else now_ts)
+    with _alerts_file_lock():
+        alerts, changed = _load_tg_alerts_unlocked(now_ts=now_int)
+        if changed:
+            _save_tg_alerts_unlocked(alerts)
+        pending = [
+            {
+                "mid": rec["mid"],
+                "sent_ts": rec["sent_ts"],
+                "ack_ts": rec["ack_ts"],
+                "delete_ts": rec["delete_ts"],
+                "has_btn": rec["has_btn"],
+                "base_kb": strip_alert_ack_from_kb(rec.get("base_kb")),
+            }
+            for rec in alerts.values()
+            if rec["state"] == "read"
+        ]
+    pending.sort(key=lambda item: (item["delete_ts"], item["mid"]))
+    return pending
+
+
+def _tg_post_api(method, payload, tok, use_proxy=True, timeout=15.0):
+    body = urllib.parse.urlencode(payload).encode() if payload else b""
+    headers = {"Content-Type": "application/x-www-form-urlencoded", "Connection": "close"}
+    conn = None
+    try:
+        conn = _open_tg_https_conn(use_proxy=use_proxy, timeout=timeout)
+        conn.request("POST", f"/bot{tok}/{method}", body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except Exception:
+            parsed = {}
+        if resp.status >= 400:
+            desc = str(parsed.get("description", "")) if isinstance(parsed, dict) else ""
+            err = f"HTTP {resp.status}: {desc or raw[:200]}".replace(tok, "***") if tok else f"HTTP {resp.status}"
+            sys.stderr.write(f"[alerts] Метод {method} завершился с ошибкой: {err}\n")
+        return parsed if isinstance(parsed, dict) else {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def send_tg_alert(text, k=True, inline_kb=None, silent=False, tok=None, adm=None):
+    """Отправляет уведомление администратору из внешнего модуля/cron с кнопкой «✅ Прочитано» и трекером."""
+    if not tok or not adm:
+        env = load_env_file("/etc/default/tg-bot")
+        tok = (tok or os.environ.get("TG_BOT_TOKEN") or env.get("TG_BOT_TOKEN", "")).strip()
+        adm = (adm or os.environ.get("TG_ADMIN_ID") or env.get("TG_ADMIN_ID", "")).strip()
+    if not tok or not adm:
+        return None
+    chunks = _split_tg_chunks(text)
+    use_proxy = (tg_get_mode() != "wg0")
+    last_mid = None
+    sent_ts = int(time.time())
+    try:
+        for idx, chunk in enumerate(chunks):
+            is_last = idx == len(chunks) - 1
+            payload = {"chat_id": adm, "text": chunk[:4096]}
+            if is_last:
+                payload["reply_markup"] = json.dumps({"inline_keyboard": build_alert_inline_kb(inline_kb)})
+            if silent:
+                payload["disable_notification"] = True
+            res = _tg_post_api("sendMessage", payload, tok, use_proxy=use_proxy, timeout=15.0)
+            mid = (res.get("result") or {}).get("message_id") if res.get("ok") else None
+            if mid:
+                register_tg_alert(mid, base_kb=inline_kb if is_last else None, has_btn=is_last, sent_ts=sent_ts)
+                last_mid = mid
+    except Exception as e:
+        err = str(e).replace(tok, "***") if tok else str(e)
+        sys.stderr.write(f"[alerts] Ошибка отправки уведомления: {err}\n")
+    return last_mid
+
+
 def backup(tok=None, adm=None):
     """Собирает tar.gz-бэкап конфигов, скриптов и служб и отправляет администратору в Telegram."""
     if not tok or not adm:
@@ -553,23 +877,7 @@ def backup(tok=None, adm=None):
             use_proxy = (tg_get_mode() != "wg0")
             conn = None
             try:
-                if use_proxy:
-                    try:
-                        conn = ProxyHTTPSConnection(TG_PROXY_HOST, TG_HTTP_PORT, TG_HOST, 443, timeout=30.0)
-                        conn.connect()
-                    except Exception:
-                        if conn is not None:
-                            try:
-                                conn.close()
-                            except Exception:
-                                pass
-                            conn = None
-                if conn is None:
-                    conn = IPv4HTTPSConnection(TG_HOST, 443, timeout=30.0)
-                    conn.connect()
-                conn.timeout = 30.0
-                if conn.sock is not None:
-                    conn.sock.settimeout(30.0)
+                conn = _open_tg_https_conn(use_proxy=use_proxy, timeout=30.0)
                 conn.request("POST", path, body=payload, headers=headers)
                 resp = conn.getresponse()
                 resp_raw = resp.read().decode("utf-8", errors="replace")
@@ -4376,7 +4684,7 @@ def _is_lease_expired(item, now_utc=None):
     if exp_dt.tzinfo is None:
         exp_dt = exp_dt.replace(tzinfo=timezone.utc)
     if now_utc is None:
-        now_utc = datetime.now(timezone.utc)
+        now_utc = datetime.fromtimestamp(time.time(), timezone.utc)
     return exp_dt < now_utc
 
 
@@ -4392,7 +4700,7 @@ def _read_agh_leases(include_gateway=False):
             raw_leases.get("leases") or raw_leases.get("dhcp_leases") or []
             if isinstance(raw_leases, dict) else []
         )
-        now_utc = datetime.now(timezone.utc)
+        now_utc = datetime.fromtimestamp(time.time(), timezone.utc)
         for item in entries:
             if not isinstance(item, dict):
                 continue

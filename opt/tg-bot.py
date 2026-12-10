@@ -242,6 +242,22 @@ def api(m, d=None):
     return {}
 
 
+_BENIGN_400_BY_METHOD = {
+    "deleteMessage": ("message to delete not found", "message can't be deleted"),
+    "editMessageReplyMarkup": ("message to edit not found", "message can't be edited", "message is not modified"),
+    "editMessageText": ("message to edit not found", "message is not modified"),
+}
+
+
+def _is_benign_api_400(method, status, desc):
+    if status != 400:
+        return False
+    low = (desc or "").lower()
+    if "not modified" in low:
+        return True
+    return any(pat in low for pat in _BENIGN_400_BY_METHOD.get(method, ()))
+
+
 def _parse_api_response(m, status, raw):
     try:
         parsed = json.loads(raw) if raw else {}
@@ -250,7 +266,7 @@ def _parse_api_response(m, status, raw):
     if status >= 400:
         if isinstance(parsed, dict):
             desc = str(parsed.get("description", ""))
-            if "not modified" not in desc.lower():
+            if not _is_benign_api_400(m, status, desc):
                 err = _mask_tok(f"HTTP {status}: {desc or raw}")
                 sys.stderr.write(f"[api] Метод {m} завершился с ошибкой: {err}\n")
             return parsed
@@ -262,9 +278,49 @@ def _parse_api_response(m, status, raw):
 
 # Единый фоновый поток для отложенного удаления сообщений через min-heap
 del_heap = []
+del_deadlines = {}
 del_seq = 0
 del_cv = threading.Condition()
 _DEL_HEAP_MAX = 256
+_DEL_RETRY_DELAYS = (30, 60, 120, 300)
+
+
+def _is_too_old_for_delete(sent_ts, now_ts=None):
+    if sent_ts is None:
+        return False
+    now_val = time.time() if now_ts is None else float(now_ts)
+    return (now_val - float(sent_ts)) >= bot_ext.TG_DELETE_MAX_AGE_SEC
+
+
+def _delete_one_message(mid, tries=0, sent_ts=None):
+    """Удаляет сообщение в Telegram с проверкой 48ч-лимита, 429 retry_after и тихой очисткой 400."""
+    if not mid:
+        return
+    if _is_too_old_for_delete(sent_ts):
+        bot_ext.remove_tg_alerts([mid])
+        return
+    r = api("deleteMessage", {"chat_id": ADM, "message_id": mid})
+    if isinstance(r, dict) and r.get("ok"):
+        bot_ext.remove_tg_alerts([mid])
+        return
+    if isinstance(r, dict) and r.get("error_code") == 400:
+        bot_ext.remove_tg_alerts([mid])
+        return
+    if isinstance(r, dict) and r.get("error_code") == 429:
+        if tries < len(_DEL_RETRY_DELAYS):
+            try:
+                retry_after = int((r.get("parameters") or {}).get("retry_after") or 10)
+            except (TypeError, ValueError):
+                retry_after = 10
+            retry_after = max(1, min(300, retry_after))
+            dl(mid, delay=retry_after + 1, tries=tries + 1, sent_ts=sent_ts)
+        else:
+            bot_ext.remove_tg_alerts([mid])
+        return
+    if tries < len(_DEL_RETRY_DELAYS):
+        dl(mid, delay=_DEL_RETRY_DELAYS[tries], tries=tries + 1, sent_ts=sent_ts)
+    else:
+        bot_ext.remove_tg_alerts([mid])
 
 
 def dl_worker():
@@ -272,76 +328,187 @@ def dl_worker():
     while True:
         mid = None
         tries = 0
+        sent_ts = None
         try:
             with del_cv:
                 while not del_heap:
                     del_cv.wait()
-                delete_at, _, mid, tries = del_heap[0]
+                delete_at, seq, mid, tries = del_heap[0]
+                cur = del_deadlines.get(mid)
+                if cur is None or cur[1] != seq:
+                    heapq.heappop(del_heap)
+                    continue
                 wait_sec = delete_at - time.monotonic()
                 if wait_sec > 0:
                     del_cv.wait(timeout=wait_sec)
                     continue
                 heapq.heappop(del_heap)
-            r = api("deleteMessage", {"chat_id": ADM, "message_id": mid})
-            if not r and tries == 0:
-                dl(mid, delay=30, tries=1)
+                del_deadlines.pop(mid, None)
+                sent_ts = cur[2]
+            _delete_one_message(mid, tries=tries, sent_ts=sent_ts)
         except Exception as e:
             sys.stderr.write(f"[dl_worker] Ошибка удаления сообщения {mid}: {e}\n")
 
 
-def dl(mid, delay=300, tries=0):
-    """Планирует удаление сообщения mid через delay секунд."""
-    global del_seq
-    if mid:
-        with del_cv:
-            if len(del_heap) >= _DEL_HEAP_MAX:
-                return
-            del_seq += 1
-            heapq.heappush(del_heap, (time.monotonic() + delay, del_seq, mid, tries))
-            del_cv.notify()
-
-
-def msg(t, k=False, inline_kb=None, silent=False):
-    """Отправляет сообщение администратору с разбивкой длинного текста и автоудалением при k=False."""
+def cancel_dl(mid):
+    """Отменяет запланированное удаление сообщения mid."""
+    if not mid:
+        return
     try:
-        chunks = [t]
-        if len(t) > 4096:
-            chunks = []
-            cur = []
-            cur_len = 0
-            for line in t.splitlines(True):
-                if cur and cur_len + len(line) > 4000:
-                    chunks.append("".join(cur).rstrip(N))
-                    cur = [line]
-                    cur_len = len(line)
-                else:
-                    cur.append(line)
-                    cur_len += len(line)
-            if cur:
-                chunks.append("".join(cur).rstrip(N))
+        mid_int = int(mid)
+    except (TypeError, ValueError):
+        return
+    with del_cv:
+        del_deadlines.pop(mid_int, None)
+        del_cv.notify()
+
+
+def dl(mid, delay=300, tries=0, sent_ts=None):
+    """Планирует удаление сообщения mid через delay секунд с дедупликацией по message_id."""
+    global del_seq
+    if not mid:
+        return
+    try:
+        mid_int = int(mid)
+    except (TypeError, ValueError):
+        return
+    if mid_int <= 0:
+        return
+    delay_sec = max(0.0, float(delay))
+    delete_at = time.monotonic() + delay_sec
+    expired = False
+    with del_cv:
+        prev = del_deadlines.get(mid_int)
+        if sent_ts is None and prev is not None:
+            sent_ts = prev[2]
+        if _is_too_old_for_delete(sent_ts):
+            del_deadlines.pop(mid_int, None)
+            expired = True
+        else:
+            if prev is not None and tries == 0 and prev[0] >= delete_at - 5.0:
+                return
+            if len(del_heap) >= _DEL_HEAP_MAX:
+                del_heap[:] = [
+                    item for item in del_heap
+                    if del_deadlines.get(item[2], (None, None))[1] == item[1]
+                ]
+                heapq.heapify(del_heap)
+                if len(del_heap) >= _DEL_HEAP_MAX:
+                    return
+            del_seq += 1
+            del_deadlines[mid_int] = (delete_at, del_seq, sent_ts)
+            heapq.heappush(del_heap, (delete_at, del_seq, mid_int, tries))
+            del_cv.notify()
+    if expired:
+        bot_ext.remove_tg_alerts([mid_int])
+
+
+def _strip_ack_markup(mid, base_kb):
+    r = api(
+        "editMessageReplyMarkup",
+        {
+            "chat_id": ADM,
+            "message_id": mid,
+            "reply_markup": json.dumps({"inline_keyboard": base_kb or []}),
+        },
+    )
+    if isinstance(r, dict) and r.get("error_code") == 400:
+        desc = str(r.get("description", "")).lower()
+        if "message to edit not found" in desc:
+            bot_ext.remove_tg_alerts([mid])
+            cancel_dl(mid)
+
+
+def _strip_ack_buttons_for_alerts(items):
+    for item in items:
+        try:
+            _strip_ack_markup(item["mid"], item.get("base_kb") or [])
+        except Exception as e:
+            sys.stderr.write(f"[alerts] Ошибка снятия кнопки с {item.get('mid')}: {e}\n")
+
+
+def _ack_single_alert(cq_id, cq_mid, cq_msg=None):
+    """Отмечает конкретное уведомление прочитанным, снимает кнопку и ставит удаление через 5 минут."""
+    acked = bot_ext.ack_tg_alerts(mids=[cq_mid] if cq_mid else None)
+    api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"{chr(0x2705)} Прочитано · удалится через 5 мин"})
+    if not cq_mid:
+        return
+    if acked:
+        item = acked[0]
+        base_kb = item.get("base_kb") or []
+        sent_ts = item.get("sent_ts")
+        has_btn = item.get("has_btn", True)
+    else:
+        raw_kb = ((cq_msg or {}).get("reply_markup") or {}).get("inline_keyboard")
+        base_kb = bot_ext.strip_alert_ack_from_kb(raw_kb)
+        sent_ts = (cq_msg or {}).get("date")
+        has_btn = raw_kb is not None
+    dl(cq_mid, delay=bot_ext.TG_ALERT_TTL_SEC, sent_ts=sent_ts)
+    if has_btn:
+        _strip_ack_markup(cq_mid, base_kb)
+
+
+def _ack_alerts_on_interaction(skip_markup_mid=None):
+    """Запускает 5-минутное удаление всех непрочитанных уведомлений при любом действии админа."""
+    acked = bot_ext.ack_tg_alerts()
+    if not acked:
+        return
+    to_strip = []
+    for item in acked:
+        dl(item["mid"], delay=bot_ext.TG_ALERT_TTL_SEC, sent_ts=item.get("sent_ts"))
+        if item.get("has_btn") and item["mid"] != skip_markup_mid:
+            to_strip.append(item)
+    if to_strip:
+        _ui(_strip_ack_buttons_for_alerts, to_strip)
+
+
+def _init_alerts_tracker():
+    """Восстанавливает таймеры удаления прочитанных уведомлений после перезапуска бота."""
+    now_ts = time.time()
+    for item in bot_ext.get_pending_read_alerts(now_ts=now_ts):
+        delay = max(1.0, float(item["delete_ts"] - now_ts))
+        dl(item["mid"], delay=delay, sent_ts=item["sent_ts"])
+
+
+def msg(t, k=False, inline_kb=None, silent=False, alert=None):
+    """Отправляет сообщение администратору с разбивкой длинного текста, трекером алертов и автоудалением."""
+    try:
+        is_alert = bool(k and inline_kb is not None) if alert is None else bool(alert)
+        chunks = bot_ext._split_tg_chunks(t)
         last_mid = None
+        sent_ts = int(time.time())
         for idx, chunk in enumerate(chunks):
             is_last = idx == len(chunks) - 1
             d = {"chat_id": ADM, "text": chunk[:4096]}
-            if is_last and inline_kb:
+            if is_last and is_alert:
+                d["reply_markup"] = json.dumps({"inline_keyboard": bot_ext.build_alert_inline_kb(inline_kb)})
+            elif is_last and inline_kb:
                 d["reply_markup"] = json.dumps({"inline_keyboard": inline_kb})
             elif is_last and k:
                 d["reply_markup"] = KB
             if silent:
                 d["disable_notification"] = True
             r = api("sendMessage", d)
-            mid = r.get("result", {}).get("message_id")
-            if not k and mid:
-                dl(mid)
-            last_mid = mid
+            mid = (r.get("result") or {}).get("message_id") if r.get("ok") else None
+            if mid:
+                if is_alert:
+                    bot_ext.register_tg_alert(mid, base_kb=inline_kb if is_last else None, has_btn=is_last, sent_ts=sent_ts)
+                elif not k:
+                    dl(mid, sent_ts=sent_ts)
+                last_mid = mid
         return last_mid
     except Exception as e:
         sys.stderr.write(f"[msg] Ошибка отправки сообщения: {e}\n")
         return None
 
 
+def send_alert(t, k=True, inline_kb=None, silent=False):
+    """Отправляет фоновое уведомление/алерт с кнопкой «✅ Прочитано» и удалением через 5 мин после чтения."""
+    return msg(t, k=k, inline_kb=inline_kb, silent=silent, alert=True)
+
+
 def edit_msg(mid, t, inline_kb=None):
-    """Редактирует сообщение mid и отправляет новое лишь при явной ошибке Telegram API."""
+    """Редактирует сообщение mid, продлевает автоудаление и отправляет новое лишь при явной ошибке API."""
     if not mid:
         return msg(t, inline_kb=inline_kb)
     try:
@@ -349,12 +516,15 @@ def edit_msg(mid, t, inline_kb=None):
         if inline_kb is not None:
             d["reply_markup"] = json.dumps({"inline_keyboard": inline_kb})
         r = api("editMessageText", d)
-        if r.get("ok"):
-            return
-        if "not modified" in str(r.get("description", "")).lower():
+        desc = str(r.get("description", "")).lower()
+        if r.get("ok") or "not modified" in desc:
+            bot_ext.ack_tg_alerts(mids=[mid])
+            dl(mid)
             return
         # При сетевом сбое/таймауте api() возвращает {}: не плодим дубликаты в чат
         if r:
+            cancel_dl(mid)
+            bot_ext.remove_tg_alerts([mid])
             msg(t, inline_kb=inline_kb)
     except Exception as e:
         sys.stderr.write(f"[edit_msg] Ошибка редактирования сообщения: {e}\n")
@@ -951,7 +1121,7 @@ def _run_ai_sub_tick_bg():
     if not _ai_sub_tick_lock.acquire(blocking=False):
         return
     try:
-        bot_ext.ai_sub_tick(msg)
+        bot_ext.ai_sub_tick(send_alert)
     finally:
         _ai_sub_tick_lock.release()
 
@@ -1100,7 +1270,7 @@ def guard():
         time.sleep(120)
         try:
             now_m = time.monotonic()
-            _check_new_devices(first_tick, last_alert_mem, notify_fn=msg)
+            _check_new_devices(first_tick, last_alert_mem, notify_fn=send_alert)
             first_tick = False
             if now_m - last_prune >= 21600:
                 last_prune = now_m
@@ -1115,22 +1285,22 @@ def guard():
                     fail += 1
                     if fail == 3:
                         subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=30)
-                        msg("Авто-сторож: VPN перезапущен!")
+                        send_alert("Авто-сторож: VPN перезапущен!")
                     elif fail >= 6:
                         if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - last_wg_switch >= 1200):
                             last_wg_switch = now_m
                             ok, info = bot_ext.switch_to_backup_wg()
                             if ok:
                                 fail = 0
-                                msg(f"{chr(0x1f504)} Авто-сторож: активирован резервный сервер VPN!{N}{info}")
+                                send_alert(f"{chr(0x1f504)} Авто-сторож: активирован резервный сервер VPN!{N}{info}")
                             else:
-                                msg(f"{chr(0x26a0)} Авто-сторож: сбой переключения на резервный VPN ({info})")
+                                send_alert(f"{chr(0x26a0)} Авто-сторож: сбой переключения на резервный VPN ({info})")
                         elif fail % 15 == 0:
                             subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=30)
-                            msg("Авто-сторож: VPN перезапущен!")
+                            send_alert("Авто-сторож: VPN перезапущен!")
             else:
                 fail = 0
-            bot_ext.ai_check(msg)
+            bot_ext.ai_check(send_alert)
             _heavy(_run_ai_sub_tick_bg)
             if os.path.exists("/sys/class/thermal/thermal_zone0/temp"):
                 with open("/sys/class/thermal/thermal_zone0/temp", encoding="utf-8") as f:
@@ -1138,10 +1308,10 @@ def guard():
                 if tp > 70 and (now_m - last_heat_alert >= 1800):
                     last_heat_alert = now_m
                     last_warm_alert = now_m
-                    msg(f"{chr(0x1f525)} Перегрев CPU: {tp} C!", inline_kb=_heat_kb())
+                    send_alert(f"{chr(0x1f525)} Перегрев CPU: {tp} C!", inline_kb=_heat_kb())
                 elif tp >= 60 and (now_m - last_warm_alert >= 1800):
                     last_warm_alert = now_m
-                    msg(f"{chr(0x1f321)} Температура CPU достигла {tp} C!", inline_kb=_heat_kb())
+                    send_alert(f"{chr(0x1f321)} Температура CPU достигла {tp} C!", inline_kb=_heat_kb())
         except Exception as e:
             sys.stderr.write(f"[guard] Ошибка сторожа: {e}\n")
 
@@ -1199,7 +1369,7 @@ def ai_watchdog_loop():
             next_ai = time.monotonic() + _AI_WATCHDOG_INTERVAL
             ran = True
             try:
-                bot_ext.ai_watchdog_step(msg)
+                bot_ext.ai_watchdog_step(send_alert)
             except Exception as e:
                 sys.stderr.write(f"[ai_watchdog] Ошибка сторожа ИИ: {e}\n")
         if not ran:
@@ -1293,7 +1463,10 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
             except OSError:
                 pass
     if notify:
-        edit_msg(mid, chr(0x1f6e1) + " Защита AdGuard снова включена!")
+        if mid:
+            edit_msg(mid, chr(0x1f6e1) + " Защита AdGuard снова включена!")
+        else:
+            send_alert(chr(0x1f6e1) + " Защита AdGuard снова включена!")
 
 
 def pause_ag(sec=300, mid=None):
@@ -1406,6 +1579,21 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Доступ запрещен"})
         return
     data = cq.get("data", "")
+    if data == bot_ext.TG_ALERT_ACK_CB:
+        _ack_single_alert(cq_id, cq_mid, cq.get("message"))
+        return
+    _will_edit_cq_mid = (
+        data in (
+            "vpn:restart", "vpn:bak_do", "pi:reboot", "pi:poweroff", "ui:cancel",
+            "sys:manage", "ag:flush", "nd:mute:toggle", "st:refresh",
+            "ag:resume", "ag:resume:mgr", "who:refresh", "rule:list", "ai:scan:tg",
+            "ai:test", "ai:ping", "ai:sub", "devmac:refresh",
+        )
+        or data.startswith(("dev:", "ag:pause:", "rule:", "ai:node:", "tg:mode:", "ai:pick:", "devmac:", "nd:"))
+        or (data in ("ai:scan", "ai:scan:tgfast") and not bot_ext._ai_scan_lock.locked())
+        or (data == bot_ext.AI_SUB_RETRY_CB and not _ai_sub_retry_lock.locked())
+    )
+    _ack_alerts_on_interaction(skip_markup_mid=cq_mid if _will_edit_cq_mid else None)
     if data.startswith("route:") and data.count(":") >= 2:
         _, mode, domain = data.split(":", 2)
         if mode not in ("впн", "мимо") or not bot_ext.parse_domain(domain):
@@ -2063,7 +2251,9 @@ def handle_text(t, mid=None):
 
         def _ai_set_sub():
             if mid:
-                api("deleteMessage", {"chat_id": ADM, "message_id": mid})
+                r = api("deleteMessage", {"chat_id": ADM, "message_id": mid})
+                if not (isinstance(r, dict) and (r.get("ok") or r.get("error_code") == 400)):
+                    dl(mid, delay=15)
             parts = rest.split(None, 1)
             head = parts[0].lower() if parts else ""
             if head in ("доп", "extra"):
@@ -2103,6 +2293,7 @@ def handle_text(t, mid=None):
 
 def _process_text_msg(t, in_mid):
     try:
+        _ack_alerts_on_interaction()
         already_deleted = handle_text(t, in_mid)
         if in_mid and not already_deleted:
             dl(in_mid)
@@ -2114,6 +2305,7 @@ def run_bot():
     """Запускает фоновые потоки и цикл long-polling Telegram getUpdates."""
     bot_ext.cleanup_stale_probe_files(min_age_sec=0)
     threading.Thread(target=dl_worker, daemon=True).start()
+    _init_alerts_tracker()
     threading.Thread(target=guard, daemon=True).start()
     threading.Thread(target=ai_watchdog_loop, daemon=True).start()
     _init_ag_pause()
@@ -2140,12 +2332,14 @@ def run_bot():
                 t = m.get("text", "").strip()
                 in_mid = m.get("message_id")
                 if "document" in m:
+                    _ui(_ack_alerts_on_interaction)
                     if in_mid:
                         dl(in_mid)
                     _ui(handle_document, m["document"], m.get("caption", ""))
                 elif t:
                     _ui(_process_text_msg, t, in_mid)
                 elif in_mid:
+                    _ui(_ack_alerts_on_interaction)
                     dl(in_mid)
         except Exception as e:
             sys.stderr.write(f"[main] Ошибка в цикле опроса: {_mask_tok(e)}\n")
