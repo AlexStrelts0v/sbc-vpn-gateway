@@ -44,6 +44,8 @@ dns:
     - hostname.bind
   bogus_nxdomain: []
   bootstrap_dns:
+    - 77.88.8.8
+    - 192.168.0.1
     - 8.8.8.8
     - 1.1.1.1
   disallowed_clients: []
@@ -57,6 +59,7 @@ dns:
   upstream_dns:
     - https://dns.google/dns-query
     - https://cloudflare-dns.com/dns-query
+    - https://dns.quad9.net/dns-query
   cache_optimistic_answer_ttl: 30s
   cache_optimistic_max_age: 12h
   fastest_timeout: 1s

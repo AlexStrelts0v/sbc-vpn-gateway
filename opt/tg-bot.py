@@ -548,12 +548,16 @@ def manage_menu_data():
     else:
         ag_line = f"{chr(0x1f6e1)} AdGuard: {chr(0x1f7e2)} Активен"
         ag_btn = {"text": "⏸ Пауза AdGuard", "callback_data": "ag:menu"}
+    xall = bot_ext.xray_all_get_mode()
+    xall_line = "🌐 Режим сети: 🚨 Всё через Xray (аварийный)" if xall else "🌐 Режим сети: 🛡 Штатный (WG + Xray)"
+    xall_btn = {"text": "🛡 Вернуть штатный WG" if xall else "🚨 Всё через Xray", "callback_data": "vpn:xall:toggle"}
     muted = bot_ext.new_devices_muted()
     nd_line = f"🔔 Новые устройства: {'ВЫКЛ' if muted else 'ВКЛ'}"
     nd_btn = {"text": f"🔔 Новые устр.: {'ВЫКЛ' if muted else 'ВКЛ'}", "callback_data": "nd:mute:toggle"}
-    txt = f"{BTN_MANAGE} шлюзом{N}{N}{ag_line}{N}{nd_line}"
+    txt = f"{BTN_MANAGE} шлюзом{N}{N}{xall_line}{N}{ag_line}{N}{nd_line}"
     btns = [
         [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "🔀 Резервный VPN", "callback_data": "vpn:bak_ask"}],
+        [xall_btn],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
         [{"text": "💾 Бэкап в чат", "callback_data": "sys:backup"}, nd_btn],
         [{"text": "♻️ Перезагрузить Pi", "callback_data": "pi:ask"}],
@@ -648,8 +652,10 @@ def get_status_text():
         )
     else:
         wg_block = f"{chr(0x1f6e1)} WireGuard: {chr(0x1f534)} Не активен"
+    net_line = "🚨 Всё через Xray (аварийный)" if bot_ext.xray_all_get_mode() else "🛡 Штатный (WG)"
     return (
         f"{chr(0x1f353)} Малинка: {tp} °C | RAM {mu}/{mt} МБ | {chr(0x23f1)} {up}{N}{N}"
+        f"🌐 Режим сети: {net_line}{N}"
         f"{wg_block}{N}"
         f"🤖 ИИ-шлюз: {_format_ai_status_line()}{N}"
         f"✈️ Telegram: {_format_tg_status_line()}{N}"
@@ -734,8 +740,10 @@ def ai_menu_data():
             tg_lbl = "✈️ Xray (bal-tg: tg1/tg2)"
     else:
         tg_lbl = "🛡 Напрямую (wg0)"
+    xall_note = f"⚠️ Активен аварийный режим: Всё через Xray{N}" if bot_ext.xray_all_get_mode() else ""
     txt = (
         f"{chr(0x1f916)} ИИ-прокси (Xray): {st_str}{N}"
+        f"{xall_note}"
         f"Активный режим: {mode_lbl}{N}"
         f"Канал Telegram: {tg_lbl}{N}"
         f"Подписка: {sub_line}{N}{N}"
@@ -1584,7 +1592,7 @@ def handle_callback(cq):
         return
     _will_edit_cq_mid = (
         data in (
-            "vpn:restart", "vpn:bak_do", "pi:reboot", "pi:poweroff", "ui:cancel",
+            "vpn:restart", "vpn:bak_do", "vpn:xall:toggle", "pi:reboot", "pi:poweroff", "ui:cancel",
             "sys:manage", "ag:flush", "nd:mute:toggle", "st:refresh",
             "ag:resume", "ag:resume:mgr", "who:refresh", "rule:list", "ai:scan:tg",
             "ai:test", "ai:ping", "ai:sub", "devmac:refresh",
@@ -1653,6 +1661,18 @@ def handle_callback(cq):
             edit_msg(cq_mid, f"{icon} {info}{N}{N}{get_wg()}")
 
         _heavy(_sw_wg_cb)
+    elif data == "vpn:xall:toggle":
+        target = not bot_ext.xray_all_get_mode()
+        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Переключаю режим сети..."})
+        edit_msg(cq_mid, f"⏳ {'Включаю аварийный режим «Всё через Xray»' if target else 'Возвращаю штатный режим WG'}...")
+
+        def _xall_cb():
+            ok, info = bot_ext.xray_all_set_mode(target)
+            txt, kb = manage_menu_data()
+            prefix = info if ok else f"❌ {info}"
+            edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+
+        _ui(_xall_cb)
     elif data == "pi:ask":
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         msg("⚠️ Точно перезагрузить Raspberry Pi? Связь пропадёт на ~30-60 сек.", inline_kb=[[{"text": "✅ Да", "callback_data": "pi:reboot"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
@@ -2215,6 +2235,17 @@ def handle_text(t, mid=None):
         lbl = "Xray (bal-tg)" if target == "xray" else "wg0 напрямую"
         sw_mid = msg(f"⏳ Переключаю канал Telegram на {lbl}...")
         _ui(_switch_tg_mode_and_reply, sw_mid, target)
+    elif t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall", "штатный режим", "вернуть wg", "выкл xray-all", "/wgmode"):
+        target = t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall")
+        sw_mid = msg(f"⏳ {'Включаю аварийный режим «Всё через Xray»' if target else 'Возвращаю штатный режим WG'}...")
+
+        def _xall_txt():
+            ok, info = bot_ext.xray_all_set_mode(target)
+            txt, kb = manage_menu_data()
+            prefix = info if ok else f"❌ {info}"
+            edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+
+        _ui(_xall_txt)
     elif t_low in ("найти узел", "скан ии", "/aiscan"):
         if bot_ext._ai_scan_lock.locked():
             msg("⏳ Сканирование узлов уже выполняется, подожди...")

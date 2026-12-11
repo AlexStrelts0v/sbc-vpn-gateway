@@ -18,6 +18,7 @@ _cache_refresh_lock = threading.Lock()
 _switch_wg_lock = threading.Lock()
 _restart_wg_lock = threading.Lock()
 _routes_lock = threading.Lock()
+_xray_all_lock = threading.Lock()
 _PIN_MAX_FAILS = 5
 _PIN_BLOCK_SEC = 300.0
 _pin_fail_lock = threading.Lock()
@@ -273,6 +274,7 @@ def _collect_ai_tg_status():
     return {
         "ai": {"mode": ai_mode, "node": ai_node, "limited": ai_limited},
         "tg": {"mode": tg_mode, "nodes": tg_nodes, "limited": tg_limited},
+        "xray_all": bool(bot_ext.xray_all_get_mode()),
     }
 
 
@@ -293,6 +295,7 @@ _cache = {
     "wg_info": {"active": False, "handshake": "нет", "rx_total": "0 B", "tx_total": "0 B"},
     "ai": {"mode": "unknown", "node": "", "limited": False},
     "tg": {"mode": "xray", "nodes": [], "limited": False},
+    "xray_all": False,
     "services": {u: False for u, _ in _SERVICES},
     "ru": "0",
     "pw": "ОК",
@@ -338,6 +341,7 @@ def refresh_cache():
         ai_tg = _collect_ai_tg_status()
         snap["ai"] = ai_tg["ai"]
         snap["tg"] = ai_tg["tg"]
+        snap["xray_all"] = bool(ai_tg.get("xray_all"))
 
         ipset_out = bot_ext._run_out(["ipset", "-t", "list", "ru_ips"], timeout=5)
         for line in ipset_out.splitlines():
@@ -392,6 +396,8 @@ def dat():
     return {
         "t": t, "up": up, "mem": mem_str, "mu": mu, "mt": mt, "mp": mp,
         "wg_info": c["wg_info"], "ai": c["ai"], "tg": c["tg"], "services": c["services"],
+        "xray_all": bool(c.get("xray_all")),
+        "net_mode": "Xray-All" if c.get("xray_all") else "WG",
         "ru": c["ru"], "cn": cn, "pw": c["pw"], "ag": c["ag"], "dl": c["dl"],
         "wb": os.path.exists(bot_ext.WG_BACKUP_CONF),
         **cur_st
@@ -468,13 +474,14 @@ button:disabled{cursor:not-allowed}
 <div class=card>
 <h2>&#x1f6e1; Состояние шлюза и управление</h2>
 <div class=grid3>
-<div class=box><b>WireGuard (wg0)</b><div id=wgs class=sub>--</div><div id=wgh class=sub></div><div id=wgt class=sub></div></div>
+<div class=box><b>WireGuard (wg0)</b><div id=wgs class=sub>--</div><div id=wgh class=sub></div><div id=wgt class=sub></div><div id=netmode class=sub style="margin-top:4px;font-weight:bold"></div></div>
 <div class=box><b>ИИ-шлюз (Xray)</b><div id=aim class=sub>--</div><div id=ain class=sub></div></div>
 <div class=box><b>Telegram</b><div id=tgm class=sub>--</div><div id=tgn class=sub></div></div>
 </div>
 <div id=svcs class=svcs></div>
 <button onclick=act("/restart",this)>&#x1f504; Рестарт VPN</button>
 <button id=swbtn onclick=act("/switch_wg",this) style="background:#7b1fa2;opacity:.45" disabled title="Резервный конфиг wg0-backup.conf не найден">&#x1f500; Сменить сервер VPN</button>
+<button id=xallbtn onclick=act("/xray_all",this) style="background:#b71c1c" title="Аварийный режим маршрутизации всего зарубежного TCP через Xray (без wg0)">&#x1f6a8; Всё через Xray: ВЫКЛ</button>
 <button onclick=act("/dns",this) style="background:#388e3c">&#x1f9f9; Сброс DNS</button>
 <button onclick=act("/routes",this) style="background:#f57c00">&#x26a1; Маршруты</button>
 <div id=actmsg style="margin-top:8px;font-size:13px;color:#90caf9"></div>
@@ -493,9 +500,10 @@ function act(u_url,b){
   fetch(u_url,{method:"POST",headers:{"X-Auth-Token":p}}).then(async r=>{
     if(r.status===401){localStorage.removeItem("dash_pin");alert("❌ Неверный PIN!");b.innerText=o;return}
     let d=null;try{d=await r.json()}catch(_){}
-    if(r.ok){b.innerText="OK!";if(m&&d&&d.info)m.innerText=d.info;u()}
+    let keep=(b.id==="xallbtn"&&r.ok);
+    if(r.ok){if(!keep)b.innerText="OK!";if(m&&d&&d.info)m.innerText=d.info;u()}
     else{b.innerText="Сбой!";if(m&&d&&d.info)m.innerText=d.info}
-    setTimeout(()=>b.innerText=o,1500);
+    if(!keep)setTimeout(()=>b.innerText=o,1500);
   }).catch(()=>{b.innerText="Сбой!";setTimeout(()=>b.innerText=o,1500)});
 }
 
@@ -526,6 +534,17 @@ function renderGateway(d){
   wgs.style.color=wg.active?"#81c784":"#e57373";
   document.getElementById("wgh").textContent="Handshake: "+(wg.handshake||"нет");
   document.getElementById("wgt").textContent="↓ "+(wg.rx_total||"0 B")+" · ↑ "+(wg.tx_total||"0 B");
+  let xall=!!d.xray_all;
+  let nm=document.getElementById("netmode");
+  if(nm){
+    nm.textContent=xall?"Режим сети: 🚨 Xray-All (аварийный)":"Режим сети: 🛡 WG (штатный)";
+    nm.style.color=xall?"#ffb74d":"#81c784";
+  }
+  let xb=document.getElementById("xallbtn");
+  if(xb){
+    xb.textContent=xall?"🛡 Вернуть штатный WG (Xray-All ВКЛ)":"🚨 Всё через Xray: ВЫКЛ";
+    xb.style.background=xall?"#e65100":"#b71c1c";
+  }
 
   let ai=d.ai||{};
   let aiModeTxt=ai.mode==="best"?"⚡ Найденный":(ai.mode==="dns"?"🌐 DNS (malw.link)":(ai.mode||"—"));
@@ -944,6 +963,36 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
             _invalidate_cache()
             _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock)
+        elif path == "/xray_all":
+            if not _xray_all_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Переключение режима уже выполняется..."}, status=409)
+                return
+            try:
+                target = None
+                try:
+                    clen = int(s.headers.get("Content-Length") or 0)
+                except ValueError:
+                    clen = 0
+                if 0 < clen <= 4096 and getattr(s, "rfile", None) is not None:
+                    raw_body = s.rfile.read(clen)
+                    try:
+                        body_obj = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(body_obj, dict) and "enable" in body_obj:
+                            target = bool(body_obj["enable"])
+                    except Exception:
+                        pass
+                if target is None:
+                    target = not bot_ext.xray_all_get_mode()
+                ok_x, info_x = bot_ext.xray_all_set_mode(target)
+                cur_x = bool(bot_ext.xray_all_get_mode())
+                _invalidate_cache()
+                s._send_json(
+                    {"ok": bool(ok_x), "xray_all": cur_x, "net_mode": "Xray-All" if cur_x else "WG", "info": info_x},
+                    status=200 if ok_x else 500,
+                )
+            finally:
+                _xray_all_lock.release()
+            return
         elif path == "/dns":
             _invalidate_cache()
             _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35)

@@ -1,9 +1,14 @@
 #!/bin/bash
 LAN_IF=$(ip route | grep default | awk "{print \$5}" | head -n1)
 LAN_IF=${LAN_IF:-eth0}
+GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '/via /{print $3; exit}')
+GW_IP=${GW_IP:-192.168.0.1}
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 ip link set dev wg0 mtu 1280 2>/dev/null || true
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+XRAY_ALL=0
+[ -f /etc/wireguard/xray-all.flag ] && XRAY_ALL=1
 
 U="https://www.ipdeny.com/ipblocks/data/countries/ru.zone"
 RU_TMP=$(mktemp /tmp/ru.XXXXXX)
@@ -11,11 +16,13 @@ RU_CLEAN=$(mktemp /tmp/ru-clean.XXXXXX)
 RU_STAGE=""
 RU_READY=0
 trap 'rm -f "$RU_TMP" "$RU_CLEAN" "$RU_STAGE"' EXIT
-if curl -4fsSLm10 "$U" -o "$RU_TMP" || curl -4fsSLm10 --interface wg0 "$U" -o "$RU_TMP"; then
-    grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' "$RU_TMP" > "$RU_CLEAN" || true
-    cnt=$(wc -l < "$RU_CLEAN")
-    if [ "${cnt:-0}" -gt 5000 ]; then
-        RU_READY=1
+if [ "${SKIP_RU_DOWNLOAD:-0}" != "1" ] || [ ! -s /etc/wireguard/ru.zone ]; then
+    if curl -4fsSLm10 "$U" -o "$RU_TMP" || curl -4fsSLm10 --interface wg0 "$U" -o "$RU_TMP"; then
+        grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' "$RU_TMP" > "$RU_CLEAN" || true
+        cnt=$(wc -l < "$RU_CLEAN")
+        if [ "${cnt:-0}" -gt 5000 ]; then
+            RU_READY=1
+        fi
     fi
 fi
 
@@ -79,29 +86,33 @@ iptables -t mangle -F TG_DIRECT
 iptables -t mangle -F AI_DIRECT
 iptables -t mangle -A PREROUTING -m mark --mark 255/0xff -j ACCEPT
 iptables -t mangle -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC
-iptables -t mangle -A PREROUTING -i "$LAN_IF" -j TG_DIRECT
-iptables -t mangle -A PREROUTING -i tailscale+ -j TG_DIRECT
-iptables -t mangle -A PREROUTING -i "$LAN_IF" -j AI_DIRECT
-iptables -t mangle -A PREROUTING -i tailscale+ -j AI_DIRECT
-if [ ! -f /etc/wireguard/tg-via-wg ]; then
-    iptables -t mangle -A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT
+if [ "$XRAY_ALL" -eq 0 ]; then
+    iptables -t mangle -A PREROUTING -i "$LAN_IF" -j TG_DIRECT
+    iptables -t mangle -A PREROUTING -i tailscale+ -j TG_DIRECT
+    iptables -t mangle -A PREROUTING -i "$LAN_IF" -j AI_DIRECT
+    iptables -t mangle -A PREROUTING -i tailscale+ -j AI_DIRECT
+    if [ ! -f /etc/wireguard/tg-via-wg ]; then
+        iptables -t mangle -A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT
+    fi
+    if [ ! -f /etc/wireguard/ai-dns-bypass ]; then
+        iptables -t mangle -A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT
+    fi
+    iptables -t mangle -A PREROUTING -i "$LAN_IF" -m set ! --match-set ru_ips dst -j MARK --set-mark 100
+    iptables -t mangle -A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-mark 100
+    iptables -t mangle -A PREROUTING -i "$LAN_IF" -m set --match-set vpn_ips dst -j MARK --set-mark 100
+    iptables -t mangle -A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-mark 100
+    for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do
+        iptables -t mangle -A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -d "$ip" -j MARK --set-mark 100
+    done
+    iptables -t mangle -A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -m set --match-set vpn_out_ips dst -j MARK --set-mark 100
 fi
-if [ ! -f /etc/wireguard/ai-dns-bypass ]; then
-    iptables -t mangle -A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT
-fi
-iptables -t mangle -A PREROUTING -i "$LAN_IF" -m set ! --match-set ru_ips dst -j MARK --set-mark 100
-iptables -t mangle -A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-mark 100
-iptables -t mangle -A PREROUTING -i "$LAN_IF" -m set --match-set vpn_ips dst -j MARK --set-mark 100
-iptables -t mangle -A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-mark 100
-for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do
-    iptables -t mangle -A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -d "$ip" -j MARK --set-mark 100
-done
 iptables -t mangle -A OUTPUT -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j MARK --set-mark 100
-iptables -t mangle -A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -m set --match-set vpn_out_ips dst -j MARK --set-mark 100
 iptables -t mangle -A POSTROUTING -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
 iptables -t nat -N BYPASS_MAC 2>/dev/null || true
+iptables -t nat -N BYPASS_MAC_DNS 2>/dev/null || true
 iptables -t nat -F PREROUTING
+iptables -t nat -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC_DNS
 if [ -s /run/ag-pause.ts ]; then
     ag_until=$(cat /run/ag-pause.ts 2>/dev/null || true)
     ag_until=${ag_until%%.*}
@@ -116,21 +127,38 @@ for i in "$LAN_IF" tailscale+; do
     iptables -t nat -A PREROUTING -i "$i" -p tcp --dport 53 -j REDIRECT --to-ports 53
 done
 iptables -t nat -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC
-if [ ! -f /etc/wireguard/tg-via-wg ]; then
-    iptables -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
-    iptables -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
-fi
-if [ ! -f /etc/wireguard/ai-dns-bypass ]; then
-    iptables -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
-    iptables -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
+if [ "$XRAY_ALL" -eq 1 ]; then
+    iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j ACCEPT
+    iptables -t nat -A PREROUTING -d 224.0.0.0/4 -j ACCEPT
+    for i in "$LAN_IF" tailscale+; do
+        iptables -t nat -A PREROUTING -i "$i" -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
+        iptables -t nat -A PREROUTING -i "$i" -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
+        iptables -t nat -A PREROUTING -i "$i" -p tcp -m mark ! --mark 255/0xff -m set --match-set vpn_ips dst -j REDIRECT --to-ports 12345
+        iptables -t nat -A PREROUTING -i "$i" -p tcp -m mark ! --mark 255/0xff -m set ! --match-set ru_ips dst -j REDIRECT --to-ports 12345
+    done
+else
+    if [ ! -f /etc/wireguard/tg-via-wg ]; then
+        iptables -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
+        iptables -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
+    fi
+    if [ ! -f /etc/wireguard/ai-dns-bypass ]; then
+        iptables -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
+        iptables -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
+    fi
 fi
 
 iptables -t mangle -F BYPASS_MAC
 iptables -t nat -F BYPASS_MAC
+iptables -t nat -F BYPASS_MAC_DNS
+iptables -t filter -N BYPASS_MAC 2>/dev/null || true
+iptables -t filter -F BYPASS_MAC
 if [ -s /etc/wireguard/bypass-macs.txt ]; then
     while IFS= read -r mac; do
         iptables -t mangle -A BYPASS_MAC -m mac --mac-source "$mac" -j ACCEPT
         iptables -t nat -A BYPASS_MAC -m mac --mac-source "$mac" -j ACCEPT
+        iptables -t nat -A BYPASS_MAC_DNS -p udp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"
+        iptables -t nat -A BYPASS_MAC_DNS -p tcp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"
+        iptables -t filter -A BYPASS_MAC -m mac --mac-source "$mac" -j ACCEPT
     done < <(sed 's/#.*//; s/[[:space:]]//g' /etc/wireguard/bypass-macs.txt | grep -Eix '([0-9a-f]{2}:){5}[0-9a-f]{2}' | tr 'A-F' 'a-f' | awk '!seen[$0]++')
 fi
 
@@ -154,6 +182,12 @@ iptables -A FORWARD -p udp --dport 853 -j REJECT --reject-with icmp-port-unreach
 iptables -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 iptables -A FORWARD -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -A FORWARD -i wg0 -j DROP
+iptables -A FORWARD -i "$LAN_IF" -j BYPASS_MAC
+if [ "$XRAY_ALL" -eq 1 ]; then
+    for i in "$LAN_IF" tailscale+; do
+        iptables -A FORWARD -i "$i" -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable
+    done
+fi
 if iptables -L ts-forward -n >/dev/null 2>&1; then
     iptables -A FORWARD -j ts-forward
 fi
@@ -172,7 +206,13 @@ if [ "$oif_cnt" -ne 1 ]; then
     while ip -4 rule del oif wg0 table 100 2>/dev/null; do :; done
     ip rule add oif wg0 table 100
 fi
-ip route replace default dev wg0 table 100
+ip route replace blackhole default metric 1000 table 100
+ip route del default dev wg0 metric 0 table 100 2>/dev/null || true
+if ip link show dev wg0 >/dev/null 2>&1; then
+    ip route replace default dev wg0 metric 100 table 100
+else
+    ip route del default dev wg0 metric 100 table 100 2>/dev/null || true
+fi
 ip route del 149.154.160.0/20 dev wg0 2>/dev/null || true
 ip route del 91.108.4.0/22 dev wg0 2>/dev/null || true
 [ -f /etc/sysctl.d/99-net-tune.conf ] && sysctl -p /etc/sysctl.d/99-net-tune.conf >/dev/null 2>&1 || true

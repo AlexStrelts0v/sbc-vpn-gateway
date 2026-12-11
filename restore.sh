@@ -59,6 +59,7 @@ fi
 [ -f /etc/wireguard/bypass-macs.txt ] && chmod 644 /etc/wireguard/bypass-macs.txt && chown root:root /etc/wireguard/bypass-macs.txt
 [ -f /etc/wireguard/ai-dns-bypass ] && chmod 644 /etc/wireguard/ai-dns-bypass && chown root:root /etc/wireguard/ai-dns-bypass
 [ -f /etc/wireguard/tg-via-wg ] && chmod 644 /etc/wireguard/tg-via-wg && chown root:root /etc/wireguard/tg-via-wg
+[ -f /etc/wireguard/xray-all.flag ] && chmod 644 /etc/wireguard/xray-all.flag && chown root:root /etc/wireguard/xray-all.flag
 [ -f /etc/wireguard/ai-best-meta.json ] && chmod 644 /etc/wireguard/ai-best-meta.json && chown root:root /etc/wireguard/ai-best-meta.json
 [ -f /etc/wireguard/ai-tg-meta.json ] && chmod 644 /etc/wireguard/ai-tg-meta.json && chown root:root /etc/wireguard/ai-tg-meta.json
 [ -f /etc/wireguard/ai-sub-fp.json ] && chmod 644 /etc/wireguard/ai-sub-fp.json && chown root:root /etc/wireguard/ai-sub-fp.json

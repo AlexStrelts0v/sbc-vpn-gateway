@@ -37,6 +37,7 @@ XRAY_CFG = "/etc/xray/config.json"
 XRAY_BIN = "/usr/local/bin/xray"
 AI_DNS_FLAG = "/etc/wireguard/ai-dns-bypass"
 TG_WG_FLAG = "/etc/wireguard/tg-via-wg"
+XRAY_ALL_FLAG = "/etc/wireguard/xray-all.flag"
 MUTE_NEW_DEVICES_FLAG = "/etc/wireguard/mute-new-devices"
 AI_BEST_META_FILE = "/etc/wireguard/ai-best-meta.json"
 AI_TG_META_FILE = "/etc/wireguard/ai-tg-meta.json"
@@ -1266,6 +1267,19 @@ def _lan_if_name():
     return "eth0"
 
 
+def _lan_gateway_ip(lan_if=None):
+    """Возвращает IPv4-шлюз по умолчанию для LAN-интерфейса (по умолчанию 192.168.0.1)."""
+    iface = lan_if or _lan_if_name()
+    out = _run_out(["ip", "-4", "route", "show", "default", "dev", iface], timeout=3)
+    for line in out.splitlines():
+        parts = line.split()
+        if "via" in parts:
+            idx = parts.index("via")
+            if idx + 1 < len(parts) and is_ipv4(parts[idx + 1]):
+                return parts[idx + 1]
+    return "192.168.0.1"
+
+
 def _sync_ai_nat_redirect(enable):
     lan_if = _lan_if_name()
     for iface in (lan_if, "tailscale+"):
@@ -1540,9 +1554,15 @@ def _detect_xray_cfg_mode(cfg):
     return "unknown"
 
 
-def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None):
+def xray_all_get_mode():
+    """Возвращает True, если активен аварийный режим «Всё через Xray»."""
+    return os.path.exists(XRAY_ALL_FLAG)
+
+
+def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
     """Гарантирует наличие wg-direct, tg-http-in, bal-tg, observatory и правил YouTube/Telegram выше основного правила."""
     before = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
+    is_xray_all = xray_all_get_mode() if xray_all is None else bool(xray_all)
 
     inbounds = list(cfg.get("inbounds") or [])
     new_inbounds = []
@@ -1591,6 +1611,7 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None):
 
     ob_tags = {ob.get("tag") for ob in new_outbounds if isinstance(ob, dict) and ob.get("tag")}
     present_tg = [tg_tag for tg_tag in TG_NODE_TAGS if tg_tag in ob_tags]
+    direct_or_best = "best" if (is_xray_all and "best" in ob_tags) else "wg-direct"
 
     obs = cfg.get("observatory")
     if isinstance(obs, dict):
@@ -1600,24 +1621,29 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None):
     if present_tg:
         bal = json.loads(json.dumps(_XRAY_TG_BALANCER))
         bal["selector"] = list(present_tg)
+        bal["fallbackTag"] = direct_or_best
         routing["balancers"] = [bal]
         tg_http_rule = json.loads(json.dumps(_XRAY_TG_HTTP_RULE))
         tg_ip_rule = json.loads(json.dumps(_XRAY_TG_IP_RULE))
     else:
         routing["balancers"] = []
-        tg_http_rule = {"type": "field", "inboundTag": ["tg-http-in"], "outboundTag": "wg-direct"}
-        tg_ip_rule = {"type": "field", "inboundTag": ["redir-in"], "ip": list(TG_CIDRS), "outboundTag": "wg-direct"}
+        tg_http_rule = {"type": "field", "inboundTag": ["tg-http-in"], "outboundTag": direct_or_best}
+        tg_ip_rule = {"type": "field", "inboundTag": ["redir-in"], "ip": list(TG_CIDRS), "outboundTag": direct_or_best}
 
+    yt_domains = set(_XRAY_YOUTUBE_RULE["domain"])
     rules = [
         r for r in (routing.get("rules") or [])
         if not (isinstance(r, dict) and (
             r.get("outboundTag") == "wg-direct"
             or r.get("balancerTag") == "bal-tg"
             or r.get("inboundTag") == ["tg-http-in"]
+            or (r.get("inboundTag") == ["redir-in"] and set(r.get("domain") or []) == yt_domains)
         ))
     ]
+    yt_rule = json.loads(json.dumps(_XRAY_YOUTUBE_RULE))
+    yt_rule["outboundTag"] = direct_or_best
     protected_rules = [
-        json.loads(json.dumps(_XRAY_YOUTUBE_RULE)),
+        yt_rule,
         tg_http_rule,
         tg_ip_rule,
     ]
@@ -1823,6 +1849,66 @@ def ai_set_mode(mode):
         with agh_file_lock():
             with vpn_route_file_lock():
                 return _ai_set_mode_unlocked(mode)
+
+
+def xray_all_set_mode(enable):
+    """Переключает аварийный режим «Всё через Xray» (/etc/wireguard/xray-all.flag + iptables + xray-ai)."""
+    enable = bool(enable)
+    with ai_node_file_lock():
+        with agh_file_lock():
+            with vpn_route_file_lock():
+                prev = os.path.exists(XRAY_ALL_FLAG)
+                if enable:
+                    if not os.path.exists(XRAY_CFG):
+                        return False, f"Не найден {XRAY_CFG}"
+                    try:
+                        with open(XRAY_CFG, encoding="utf-8") as f:
+                            cfg = json.load(f)
+                    except Exception as e:
+                        return False, f"Ошибка чтения {XRAY_CFG}: {e}"
+                    ob_tags = {ob.get("tag") for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag")}
+                    if "best" not in ob_tags:
+                        return False, "Слот best пуст — сначала выбери узел через «Найти живой узел»."
+                    _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
+                elif prev:
+                    try:
+                        os.unlink(XRAY_ALL_FLAG)
+                    except OSError as e:
+                        return False, str(e)
+
+                def _rollback_flag():
+                    if enable and not prev:
+                        try:
+                            os.unlink(XRAY_ALL_FLAG)
+                        except OSError:
+                            pass
+                    elif not enable and prev:
+                        _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
+
+                ok_obs, err_obs = _sync_xray_observatory_unlocked(None)
+                if not ok_obs:
+                    _rollback_flag()
+                    return False, err_obs
+
+                if enable and not ai_service_active():
+                    sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=20)
+                    if not ai_service_active():
+                        _rollback_flag()
+                        _sync_xray_observatory_unlocked(None)
+                        return False, "Не удалось запустить xray-ai — аварийный режим не включён."
+
+                env = dict(os.environ)
+                env["VPN_ROUTE_LOCK_HELD"] = "1"
+                env["SKIP_RU_DOWNLOAD"] = "1"
+                res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=45, env=env)
+                if res.returncode != 0:
+                    _rollback_flag()
+                    _sync_xray_observatory_unlocked(None)
+                    return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
+
+                if enable:
+                    return True, f"{chr(0x1f6a8)} Аварийный режим «Всё через Xray» ВКЛЮЧЁН (зарубежный TCP идёт через Xray)."
+                return True, f"{chr(0x1f6e1)} Штатный режим (WireGuard + Xray) восстановлен."
 
 
 def ai_probe(timeout=8):
@@ -4378,16 +4464,17 @@ def set_new_devices_muted(muted):
 
 
 def _sync_bypass_mac_iptables(mac, add):
-    for tbl in ("mangle", "nat"):
-        chk_chain = sp.run(["iptables", "-t", tbl, "-L", "BYPASS_MAC", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    for tbl, chain in (("mangle", "BYPASS_MAC"), ("nat", "BYPASS_MAC"), ("nat", "BYPASS_MAC_DNS"), ("filter", "BYPASS_MAC")):
+        chk_chain = sp.run(["iptables", "-t", tbl, "-L", chain, "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         if chk_chain.returncode != 0:
             env = dict(os.environ)
             env["VPN_ROUTE_LOCK_HELD"] = "1"
+            env["SKIP_RU_DOWNLOAD"] = "1"
             res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30, env=env)
             if res.returncode != 0:
                 return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
             return True, ""
-    for tbl in ("mangle", "nat"):
+    for tbl in ("mangle", "nat", "filter"):
         rule = ["BYPASS_MAC", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"]
         if add:
             chk = sp.run(["iptables", "-t", tbl, "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
@@ -4397,6 +4484,22 @@ def _sync_bypass_mac_iptables(mac, add):
                     return False, res.stderr.strip() or f"Ошибка iptables ({tbl})"
         else:
             while sp.run(["iptables", "-t", tbl, "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+                pass
+    gw_ip = _lan_gateway_ip()
+    for proto in ("udp", "tcp"):
+        dns_rule = [
+            "BYPASS_MAC_DNS", "-p", proto, "--dport", "53",
+            "-m", "mac", "--mac-source", mac,
+            "-j", "DNAT", "--to-destination", f"{gw_ip}:53",
+        ]
+        if add:
+            chk = sp.run(["iptables", "-t", "nat", "-C", *dns_rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            if chk.returncode != 0:
+                res = sp.run(["iptables", "-t", "nat", "-A", *dns_rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+                if res.returncode != 0:
+                    return False, res.stderr.strip() or f"Ошибка iptables nat BYPASS_MAC_DNS ({proto})"
+        else:
+            while sp.run(["iptables", "-t", "nat", "-D", *dns_rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
                 pass
     return True, ""
 

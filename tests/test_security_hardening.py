@@ -1,0 +1,330 @@
+import copy
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+OPT_DIR = os.path.join(REPO_ROOT, "opt")
+if OPT_DIR not in sys.path:
+    sys.path.insert(0, OPT_DIR)
+
+os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN")
+os.environ.setdefault("TG_ADMIN_ID", "99999999")
+os.environ.setdefault("DASH_PIN", "1234")
+
+import bot_ext  # noqa: E402
+
+
+def _load_mod(name, filename):
+    path = os.path.join(OPT_DIR, filename)
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+pi_dash = _load_mod("pi_dash_sec_mod", "pi-dash.py")
+tg_bot = _load_mod("tg_bot_sec_mod", "tg-bot.py")
+
+
+def _load_example_cfg():
+    path = os.path.join(REPO_ROOT, "etc", "xray", "config.example.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
+    def test_vpn_route_sh_has_kill_switch_bypass_dns_and_xray_all(self):
+        path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
+        with open(path, encoding="utf-8") as f:
+            script = f.read()
+        self.assertNotIn("\r\n", script)
+
+        # Table 100 Kill Switch with lower-metric wg0 route and higher-metric blackhole
+        self.assertIn("ip route replace blackhole default metric 1000 table 100", script)
+        self.assertIn("ip route replace default dev wg0 metric 100 table 100", script)
+
+        # Clean ISP DNS for bypass-macs BEFORE AdGuard REDIRECT 53
+        dns_chain_idx = script.index('iptables -t nat -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC_DNS')
+        agh_redir_idx = script.index("iptables -t nat -A PREROUTING -i \"$i\" -p udp --dport 53 -j REDIRECT --to-ports 53")
+        self.assertLess(dns_chain_idx, agh_redir_idx)
+        self.assertIn('iptables -t nat -A BYPASS_MAC_DNS -p udp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"', script)
+        self.assertIn('iptables -t nat -A BYPASS_MAC_DNS -p tcp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"', script)
+
+        # Xray-All mode safeguards: local addrtype protection, !ru_ips TCP redirect, non-RU UDP reject in FORWARD
+        self.assertIn("/etc/wireguard/xray-all.flag", script)
+        self.assertIn("iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j ACCEPT", script)
+        self.assertIn('-p tcp -m mark ! --mark 255/0xff -m set ! --match-set ru_ips dst -j REDIRECT --to-ports 12345', script)
+        self.assertIn('-p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable', script)
+        self.assertIn("SKIP_RU_DOWNLOAD", script)
+
+    def test_agh_yaml_resilient_bootstrap_and_three_doh_upstreams(self):
+        agh_path = os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.yaml")
+        if not os.path.exists(agh_path):
+            agh_path = os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.example.yaml")
+        with open(agh_path, encoding="utf-8") as f:
+            agh = f.read()
+        self.assertIn("- 77.88.8.8", agh)
+        self.assertIn("- 192.168.0.1", agh)
+        self.assertIn("- https://dns.google/dns-query", agh)
+        self.assertIn("- https://cloudflare-dns.com/dns-query", agh)
+        self.assertIn("- https://dns.quad9.net/dns-query", agh)
+
+        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=["gemini.google.com"]):
+            on_malw = bot_ext._build_agh_ai_dns_yaml(agh, True)
+            off_malw = bot_ext._build_agh_ai_dns_yaml(on_malw, False)
+        self.assertIn("https://dns.quad9.net/dns-query", on_malw)
+        self.assertIn("https://dns.quad9.net/dns-query", off_malw)
+
+    def test_restore_sh_handles_xray_all_flag(self):
+        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
+            rsh = f.read()
+        self.assertIn("/etc/wireguard/xray-all.flag", rsh)
+
+
+class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
+    def test_sync_bypass_mac_iptables_updates_bypass_mac_and_dns_chains(self):
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            # Chain checks (-L) pass; rule existence checks (-C) fail when adding so -A runs
+            if "-L" in cmd:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if "-C" in cmd:
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            if "-D" in cmd:
+                # Simulate 1 existing rule per chain/proto then stop
+                key = tuple(cmd)
+                cnt = sum(1 for c in calls if tuple(c) == key)
+                return mock.Mock(returncode=0 if cnt == 1 else 1, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
+            ok_add, err_add = bot_ext._sync_bypass_mac_iptables("aa:bb:cc:dd:ee:ff", True)
+            self.assertTrue(ok_add, msg=err_add)
+            self.assertIn(
+                ["iptables", "-t", "nat", "-A", "BYPASS_MAC_DNS", "-p", "udp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
+                calls,
+            )
+            self.assertIn(
+                ["iptables", "-t", "nat", "-A", "BYPASS_MAC_DNS", "-p", "tcp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
+                calls,
+            )
+            self.assertIn(
+                ["iptables", "-t", "filter", "-A", "BYPASS_MAC", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "ACCEPT"],
+                calls,
+            )
+
+            calls.clear()
+            ok_del, err_del = bot_ext._sync_bypass_mac_iptables("aa:bb:cc:dd:ee:ff", False)
+            self.assertTrue(ok_del, msg=err_del)
+            self.assertIn(
+                ["iptables", "-t", "nat", "-D", "BYPASS_MAC_DNS", "-p", "udp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
+                calls,
+            )
+            self.assertIn(
+                ["iptables", "-t", "nat", "-D", "BYPASS_MAC_DNS", "-p", "tcp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
+                calls,
+            )
+
+    def test_sync_bypass_mac_falls_back_to_vpn_route_when_dns_chain_missing(self):
+        ran = []
+
+        def fake_run(cmd, **kw):
+            ran.append((cmd, kw.get("env")))
+            if cmd[:3] == ["iptables", "-t", "nat"] and "BYPASS_MAC_DNS" in cmd:
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
+            ok, err = bot_ext._sync_bypass_mac_iptables("aa:bb:cc:dd:ee:ff", True)
+        self.assertTrue(ok, msg=err)
+        vr_calls = [c for c in ran if c[0] == ["/etc/wireguard/vpn-route.sh"]]
+        self.assertEqual(len(vr_calls), 1)
+        self.assertEqual(vr_calls[0][1].get("VPN_ROUTE_LOCK_HELD"), "1")
+        self.assertEqual(vr_calls[0][1].get("SKIP_RU_DOWNLOAD"), "1")
+
+    def test_xray_all_set_mode_toggles_flag_updates_youtube_rule_and_rolls_back_on_error(self):
+        base_cfg = _load_example_cfg()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            flag_path = os.path.join(tmpdir, "xray-all.flag")
+            cfg_path = os.path.join(tmpdir, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(base_cfg, f)
+
+            sp_calls = []
+
+            def fake_sp_run(cmd, **kw):
+                sp_calls.append((cmd, kw.get("env")))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_atomic(path, content, mode=0o600, root_own=True):
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content)
+
+            with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_path), \
+                 mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_atomic), \
+                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+                 mock.patch.object(bot_ext.sp, "run", side_effect=fake_sp_run):
+                ok_on, msg_on = bot_ext.xray_all_set_mode(True)
+                self.assertTrue(ok_on, msg=msg_on)
+                self.assertTrue(bot_ext.xray_all_get_mode())
+                with open(cfg_path, encoding="utf-8") as f:
+                    cfg_on = json.load(f)
+                yt_rule_on = next(r for r in cfg_on["routing"]["rules"] if "domain:youtube.com" in r.get("domain", []))
+                self.assertEqual(yt_rule_on["outboundTag"], "best")
+                self.assertEqual(cfg_on["routing"]["balancers"][0]["fallbackTag"], "best")
+
+                # Disable returns YouTube & fallbackTag back to wg-direct and removes flag
+                ok_off, msg_off = bot_ext.xray_all_set_mode(False)
+                self.assertTrue(ok_off, msg=msg_off)
+                self.assertFalse(bot_ext.xray_all_get_mode())
+                with open(cfg_path, encoding="utf-8") as f:
+                    cfg_off = json.load(f)
+                yt_rule_off = next(r for r in cfg_off["routing"]["rules"] if "domain:youtube.com" in r.get("domain", []))
+                self.assertEqual(yt_rule_off["outboundTag"], "wg-direct")
+                self.assertEqual(cfg_off["routing"]["balancers"][0]["fallbackTag"], "wg-direct")
+
+                # Rollback if vpn-route.sh fails
+                def fail_route(cmd, **kw):
+                    if cmd == ["/etc/wireguard/vpn-route.sh"]:
+                        return mock.Mock(returncode=1, stdout="", stderr="iptables failed")
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                with mock.patch.object(bot_ext.sp, "run", side_effect=fail_route):
+                    ok_fail, msg_fail = bot_ext.xray_all_set_mode(True)
+                self.assertFalse(ok_fail)
+                self.assertIn("iptables failed", msg_fail)
+                self.assertFalse(os.path.exists(flag_path))
+
+
+class TestPiDashAndBotXrayAllUI(unittest.TestCase):
+    def _make_post_handler(self, path, pin=None, body=b""):
+        h = pi_dash.H.__new__(pi_dash.H)
+        h.path = path
+        h.client_address = ("192.168.0.160", 55560)
+        h.headers = {}
+        if pin is not None:
+            h.headers["X-Auth-Token"] = pin
+        if body:
+            h.headers["Content-Length"] = str(len(body))
+        h.rfile = io.BytesIO(body)
+        h.wfile = io.BytesIO()
+        h._status = None
+        h._resp_headers = {}
+        h.send_response = lambda code: setattr(h, "_status", code)
+        h.send_header = lambda k, v: h._resp_headers.__setitem__(k.lower(), v)
+        h.end_headers = lambda: None
+        return h
+
+    def test_pi_dash_xray_all_requires_pin_toggles_and_respects_lock(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+
+        # Missing/wrong PIN -> 401
+        h_no_pin = self._make_post_handler("/xray_all", pin=None)
+        h_no_pin.do_POST()
+        self.assertEqual(h_no_pin._status, 401)
+
+        h_bad_pin = self._make_post_handler("/xray_all", pin="9999")
+        h_bad_pin.do_POST()
+        self.assertEqual(h_bad_pin._status, 401)
+
+        # Valid PIN toggles mode and returns JSON status
+        state = {"xall": False}
+
+        def fake_set(val):
+            state["xall"] = bool(val)
+            return True, ("ON" if state["xall"] else "OFF")
+
+        with mock.patch.object(bot_ext, "xray_all_get_mode", side_effect=lambda: state["xall"]), \
+             mock.patch.object(bot_ext, "xray_all_set_mode", side_effect=fake_set):
+            h_ok = self._make_post_handler("/xray_all", pin=os.environ["DASH_PIN"])
+            h_ok.do_POST()
+            self.assertEqual(h_ok._status, 200)
+            body = json.loads(h_ok.wfile.getvalue().decode("utf-8"))
+            self.assertEqual(body, {"ok": True, "xray_all": True, "net_mode": "Xray-All", "info": "ON"})
+
+            # Explicit enable=False body
+            h_off = self._make_post_handler("/xray_all", pin=os.environ["DASH_PIN"], body=b'{"enable":false}')
+            h_off.do_POST()
+            self.assertEqual(h_off._status, 200)
+            body2 = json.loads(h_off.wfile.getvalue().decode("utf-8"))
+            self.assertEqual(body2, {"ok": True, "xray_all": False, "net_mode": "WG", "info": "OFF"})
+
+        # Locked -> 409
+        pi_dash._xray_all_lock.acquire()
+        try:
+            h_busy = self._make_post_handler("/xray_all", pin=os.environ["DASH_PIN"])
+            h_busy.do_POST()
+            self.assertEqual(h_busy._status, 409)
+        finally:
+            pi_dash._xray_all_lock.release()
+
+    def test_pi_dash_html_and_api_expose_xray_all(self):
+        with pi_dash._cache_lock:
+            pi_dash._cache["ts"] = -999.0
+        with mock.patch.object(bot_ext, "_run_out", return_value=""), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_meta", return_value={}), \
+             mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+             mock.patch.object(bot_ext, "ai_tg_meta", return_value={}), \
+             mock.patch.object(bot_ext, "load_devices", return_value={}), \
+             mock.patch.object(bot_ext, "read_ip_neigh", return_value=[]), \
+             mock.patch.object(pi_dash.sp, "run", return_value=mock.Mock(stdout="throttled=0x0")):
+            h_api = pi_dash.H.__new__(pi_dash.H)
+            h_api.path = "/api"
+            h_api.client_address = ("192.168.0.160", 55561)
+            h_api.headers = {}
+            h_api.wfile = io.BytesIO()
+            h_api._status = None
+            h_api._resp_headers = {}
+            h_api.send_response = lambda code: setattr(h_api, "_status", code)
+            h_api.send_header = lambda k, v: h_api._resp_headers.__setitem__(k.lower(), v)
+            h_api.end_headers = lambda: None
+            h_api.do_GET()
+        data = json.loads(h_api.wfile.getvalue().decode("utf-8"))
+        self.assertTrue(data["xray_all"])
+        self.assertEqual(data["net_mode"], "Xray-All")
+        self.assertIn("/xray_all", pi_dash.P)
+        self.assertIn("xallbtn", pi_dash.P)
+
+    def test_tg_bot_status_manage_menu_and_callback_reflect_xray_all(self):
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "new_devices_muted", return_value=False):
+            mgr_txt, mgr_kb = tg_bot.manage_menu_data()
+        self.assertIn("Всё через Xray", mgr_txt)
+        flat = [b for row in mgr_kb for b in row]
+        self.assertTrue(any(b["callback_data"] == "vpn:xall:toggle" and "Вернуть штатный WG" in b["text"] for b in flat))
+
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "ON")) as m_set, \
+             mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg") as m_edit, \
+             mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a, **kw: fn(*a, **kw)), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
+            tg_bot.handle_callback({
+                "id": "cq1",
+                "from": {"id": os.environ["TG_ADMIN_ID"]},
+                "message": {"message_id": 77},
+                "data": "vpn:xall:toggle",
+            })
+        m_set.assert_called_once_with(False)
+        self.assertTrue(any("ON" in call.args[1] for call in m_edit.call_args_list))
+
+
+if __name__ == "__main__":
+    unittest.main()
