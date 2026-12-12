@@ -58,6 +58,7 @@ ipset flush ru_ips
     echo "add ru_ips 100.64.0.0/10 -exist"
     echo "add ru_ips 172.16.0.0/12 -exist"
     echo "add ru_ips 192.168.0.0/16 -exist"
+    echo "add ru_ips 169.254.0.0/16 -exist"
     echo "add ru_ips 127.0.0.0/8 -exist"
     [ -s /etc/wireguard/ru.zone ] && grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' /etc/wireguard/ru.zone | sed 's/^/add ru_ips /; s/$/ -exist/'
 } | ipset restore
@@ -175,6 +176,20 @@ while iptables -D INPUT -i wg0 -j DROP 2>/dev/null; do :; done
 iptables -A INPUT -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -A INPUT -i wg0 -j DROP
 
+iptables -N TS_ISOLATE 2>/dev/null || true
+iptables -F TS_ISOLATE
+while iptables -D FORWARD -j TS_ISOLATE 2>/dev/null; do :; done
+iptables -A TS_ISOLATE -i tailscale+ -p udp --dport 443 -m set ! --match-set ru_ips dst -j REJECT --reject-with icmp-port-unreachable
+iptables -A TS_ISOLATE -i tailscale+ -p tcp --dport 853 -j REJECT --reject-with tcp-reset
+iptables -A TS_ISOLATE -i tailscale+ -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable
+if [ "$XRAY_ALL" -eq 1 ]; then
+    iptables -A TS_ISOLATE -i tailscale+ -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable
+fi
+iptables -A TS_ISOLATE -i tailscale+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 169.254.0.0/16; do
+    iptables -A TS_ISOLATE -i tailscale+ -d "$net" -j REJECT --reject-with icmp-admin-prohibited
+done
+
 iptables -F FORWARD
 iptables -A FORWARD -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
 iptables -A FORWARD -p tcp --dport 853 -j REJECT --reject-with tcp-reset
@@ -192,6 +207,15 @@ if iptables -L ts-forward -n >/dev/null 2>&1; then
     iptables -A FORWARD -j ts-forward
 fi
 iptables -A FORWARD -j ACCEPT
+iptables -I FORWARD 1 -j TS_ISOLATE
+
+if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -N TS_ISOLATE6 2>/dev/null || true
+    ip6tables -F TS_ISOLATE6
+    while ip6tables -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done
+    ip6tables -A TS_ISOLATE6 -i tailscale+ -o "$LAN_IF" -j REJECT --reject-with icmp6-adm-prohibited
+    ip6tables -I FORWARD 1 -j TS_ISOLATE6
+fi
 
 if ip -4 rule show | grep -qE 'lookup 200([[:space:]]|$)'; then
     while ip -4 rule del lookup 200 2>/dev/null; do :; done
