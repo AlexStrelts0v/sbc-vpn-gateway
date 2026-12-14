@@ -21,6 +21,8 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
             "/opt/AdGuardHome/data/leases.json",
             "/etc/sysctl.d/98-rpi.conf",
             "/etc/sysctl.d/99-net-tune.conf",
+            "/etc/systemd/system/tailscaled.service.d",
+            "/etc/systemd/system/wg-quick@wg0.service.d",
             "/etc/ssh/sshd_config.d/00-no-password.conf",
             "/var/lib/tailscale/tailscaled.state",
         }
@@ -54,6 +56,8 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
         tar_args = tar_calls[0]
         self.assertIn("/var/lib/tailscale/tailscaled.state", tar_args)
         self.assertIn("/etc/sysctl.d/98-rpi.conf", tar_args)
+        self.assertIn("/etc/systemd/system/tailscaled.service.d", tar_args)
+        self.assertIn("/etc/systemd/system/wg-quick@wg0.service.d", tar_args)
         self.assertIn("/etc/ssh/sshd_config.d/00-no-password.conf", tar_args)
         self.assertNotIn("/etc/ssh/sshd_config.d/99-no-password.conf", tar_args)
 

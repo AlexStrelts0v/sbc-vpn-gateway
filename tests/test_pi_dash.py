@@ -168,7 +168,7 @@ class TestPiDashEndpoints(unittest.TestCase):
                 return "Name: ru_ips\nNumber of entries: 12345\n"
             if cmd[:2] == ["systemctl", "is-active"]:
                 return svc_raw
-            if cmd[:3] == ["iptables", "-t", "nat"]:
+            if cmd[0] == "iptables" and "nat" in cmd:
                 return "-P PREROUTING ACCEPT\n"
             return ""
 

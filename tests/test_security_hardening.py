@@ -219,15 +219,15 @@ class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
             ok_add, err_add = bot_ext._sync_bypass_mac_iptables("aa:bb:cc:dd:ee:ff", True)
             self.assertTrue(ok_add, msg=err_add)
             self.assertIn(
-                ["iptables", "-t", "nat", "-A", "BYPASS_MAC_DNS", "-p", "udp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
+                ["iptables", "-w", "5", "-t", "nat", "-A", "BYPASS_MAC_DNS", "-p", "udp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
                 calls,
             )
             self.assertIn(
-                ["iptables", "-t", "nat", "-A", "BYPASS_MAC_DNS", "-p", "tcp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
+                ["iptables", "-w", "5", "-t", "nat", "-A", "BYPASS_MAC_DNS", "-p", "tcp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
                 calls,
             )
             self.assertIn(
-                ["iptables", "-t", "filter", "-A", "BYPASS_MAC", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "ACCEPT"],
+                ["iptables", "-w", "5", "-t", "filter", "-A", "BYPASS_MAC", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "ACCEPT"],
                 calls,
             )
 
@@ -235,11 +235,11 @@ class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
             ok_del, err_del = bot_ext._sync_bypass_mac_iptables("aa:bb:cc:dd:ee:ff", False)
             self.assertTrue(ok_del, msg=err_del)
             self.assertIn(
-                ["iptables", "-t", "nat", "-D", "BYPASS_MAC_DNS", "-p", "udp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
+                ["iptables", "-w", "5", "-t", "nat", "-D", "BYPASS_MAC_DNS", "-p", "udp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
                 calls,
             )
             self.assertIn(
-                ["iptables", "-t", "nat", "-D", "BYPASS_MAC_DNS", "-p", "tcp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
+                ["iptables", "-w", "5", "-t", "nat", "-D", "BYPASS_MAC_DNS", "-p", "tcp", "--dport", "53", "-m", "mac", "--mac-source", "aa:bb:cc:dd:ee:ff", "-j", "DNAT", "--to-destination", "192.168.0.1:53"],
                 calls,
             )
 
@@ -248,7 +248,7 @@ class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
 
         def fake_run(cmd, **kw):
             ran.append((cmd, kw.get("env")))
-            if cmd[:3] == ["iptables", "-t", "nat"] and "BYPASS_MAC_DNS" in cmd:
+            if cmd[0] == "iptables" and "nat" in cmd and "BYPASS_MAC_DNS" in cmd:
                 return mock.Mock(returncode=1, stdout="", stderr="")
             return mock.Mock(returncode=0, stdout="", stderr="")
 

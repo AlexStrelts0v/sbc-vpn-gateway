@@ -177,9 +177,10 @@ def api(m, d=None):
             global _POLL_CONN
             last_err = None
             try_proxy = want_proxy
-            for attempt in range(2):
+            for attempt in range(3):
                 conn = _POLL_CONN
                 _POLL_CONN = None
+                from_pool = False
                 if conn is not None and getattr(conn, "_via_proxy", None) != try_proxy:
                     _close_conn(conn)
                     conn = None
@@ -187,6 +188,8 @@ def api(m, d=None):
                     if conn is None or conn.sock is None:
                         _close_conn(conn)
                         conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=try_proxy)
+                    else:
+                        from_pool = True
                     status, will_close, raw = _do_tg_post(conn, path, body, read_to)
                     if not will_close and getattr(conn, "_via_proxy", None) == want_proxy:
                         _POLL_CONN = conn
@@ -194,11 +197,11 @@ def api(m, d=None):
                         _close_conn(conn)
                     return _parse_api_response(m, status, raw)
                 except Exception as e:
-                    if getattr(conn, "_via_proxy", False):
+                    if getattr(conn, "_via_proxy", False) and not from_pool:
                         try_proxy = False
                     _close_conn(conn)
                     last_err = e
-                    if attempt == 0:
+                    if attempt < 2:
                         time.sleep(0.15)
             sys.stderr.write(f"[api] Метод {m} завершился с ошибкой: {_mask_tok(last_err)}\n")
             return {}
@@ -1292,7 +1295,8 @@ def guard():
                 else:
                     fail += 1
                     if fail == 3:
-                        subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=30)
+                        with bot_ext._wg_file_lock():
+                            subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
                         send_alert("Авто-сторож: VPN перезапущен!")
                     elif fail >= 6:
                         if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - last_wg_switch >= 1200):
@@ -1304,7 +1308,8 @@ def guard():
                             else:
                                 send_alert(f"{chr(0x26a0)} Авто-сторож: сбой переключения на резервный VPN ({info})")
                         elif fail % 15 == 0:
-                            subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=30)
+                            with bot_ext._wg_file_lock():
+                                subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
                             send_alert("Авто-сторож: VPN перезапущен!")
             else:
                 fail = 0
@@ -1421,10 +1426,35 @@ ag_pause_until = 0
 ag_pause_gen = 0
 
 
+def _nat_pause_insert_pos():
+    """Возвращает 1-based позицию в nat PREROUTING строго после BYPASS_MAC_DNS."""
+    out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=4)
+    rules = [l.strip() for l in out.splitlines() if l.strip().startswith("-A PREROUTING ")]
+    after_bypass = 1
+    for idx, line in enumerate(rules, 1):
+        if "-j BYPASS_MAC_DNS" in line:
+            after_bypass = idx + 1
+    return after_bypass
+
+
+def _ensure_ag_pause_iptables():
+    for p in ("udp", "tcp"):
+        chk = subprocess.run(
+            ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+        )
+        if chk.returncode != 0:
+            pos = _nat_pause_insert_pos()
+            subprocess.run(
+                ["iptables", "-w", "5", "-t", "nat", "-I", "PREROUTING", str(pos), "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+            )
+
+
 def _has_ag_pause_rules():
     for p in ("udp", "tcp"):
         if subprocess.run(
-            ["iptables", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+            ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         ).returncode == 0:
             return True
@@ -1463,7 +1493,7 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
         ag_pause_until = 0
         ag_pause_gen += 1
         for p in ("udp", "tcp"):
-            while subprocess.run(["iptables", "-t", "nat", "-D", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            while subprocess.run(["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                 pass
         if os.path.exists(AG_PAUSE_FILE):
             try:
@@ -1481,10 +1511,7 @@ def pause_ag(sec=300, mid=None):
     """Временно переводит DNS-трафик в обход AdGuard Home на sec секунд с автовозвратом."""
     global ag_pause_until, ag_pause_gen
     with bot_ext.vpn_route_file_lock():
-        for p in ("udp", "tcp"):
-            chk = subprocess.run(["iptables", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if chk.returncode != 0:
-                subprocess.run(["iptables", "-t", "nat", "-I", "PREROUTING", "1", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"])
+        _ensure_ag_pause_iptables()
         ag_pause_until = time.time() + sec
         ag_pause_gen += 1
         gen = ag_pause_gen
@@ -1509,10 +1536,7 @@ def _init_ag_pause():
     rem = until - time.time()
     if rem > 1.0:
         with bot_ext.vpn_route_file_lock():
-            for p in ("udp", "tcp"):
-                chk = subprocess.run(["iptables", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if chk.returncode != 0:
-                    subprocess.run(["iptables", "-t", "nat", "-I", "PREROUTING", "1", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"])
+            _ensure_ag_pause_iptables()
             ag_pause_until = until
             ag_pause_gen += 1
             gen = ag_pause_gen
@@ -1528,8 +1552,12 @@ def handle_document(doc, caption=""):
     if fsize > 65536:
         msg("❌ Файл слишком большой (максимум 64 КБ).")
         return
-    file_info = api("getFile", {"file_id": doc["file_id"]})
-    fp = file_info.get("result", {}).get("file_path")
+    file_id = (doc or {}).get("file_id")
+    if not file_id:
+        msg("❌ Не удалось получить file_id от Telegram.")
+        return
+    file_info = api("getFile", {"file_id": file_id})
+    fp = ((file_info or {}).get("result") or {}).get("file_path")
     if not fp:
         msg("❌ Не удалось получить файл от Telegram.")
         return
@@ -1618,6 +1646,10 @@ def handle_callback(cq):
         _heavy(bot_ext.xray, domain, msg, edit_msg)
     elif data.startswith("dev:") and data.count(":") >= 2:
         _, dev_target, dev_name = data.split(":", 2)
+        dev_name = dev_name.strip()[:64]
+        if not dev_name:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Пустое имя"})
+            return
         if not (bot_ext.is_ipv4(dev_target) or bot_ext.norm_mac(dev_target) or bot_ext.mac_from_hex12(dev_target)):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректный адрес"})
             return
@@ -1635,7 +1667,16 @@ def handle_callback(cq):
         edit_msg(cq_mid, "⏳ Перезапускаю VPN...")
 
         def _vpn_r():
-            subprocess.run(["systemctl", "restart", "wg-quick@wg0"])
+            try:
+                with bot_ext._wg_file_lock():
+                    res = subprocess.run(["systemctl", "restart", "wg-quick@wg0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
+            except Exception as e:
+                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {e}")
+                return
+            if res.returncode != 0:
+                err_s = (res.stderr or "").strip() or f"код {res.returncode}"
+                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {err_s}")
+                return
             time.sleep(3)
             edit_msg(cq_mid, chr(0x2705) + " VPN перезапущен!" + N + N + get_wg())
 
@@ -2087,7 +2128,7 @@ def handle_text(t, mid=None):
     """Обрабатывает текстовые команды и кнопки главного меню от администратора."""
     t_low = t.lower()
     if t_low.startswith("имя "):
-        p = t.split(" ", 2)
+        p = t.split(None, 2)
         if len(p) == 3 and p[2].strip():
             target = p[1].strip()
             if not (bot_ext.is_ipv4(target) or bot_ext.norm_mac(target) or bot_ext.mac_from_hex12(target)):

@@ -19,6 +19,7 @@ _switch_wg_lock = threading.Lock()
 _restart_wg_lock = threading.Lock()
 _routes_lock = threading.Lock()
 _xray_all_lock = threading.Lock()
+_dns_lock = threading.Lock()
 _PIN_MAX_FAILS = 5
 _PIN_BLOCK_SEC = 300.0
 _pin_fail_lock = threading.Lock()
@@ -357,12 +358,12 @@ def refresh_cache():
             else:
                 snap["pw"] = "Н/Д"
         except Exception:
-            pass
+            snap["pw"] = "Н/Д"
 
         services, has_svc_out = _collect_services_status()
         snap["services"] = services
 
-        nat_out = bot_ext._run_out(["iptables", "-t", "nat", "-S", "PREROUTING"], timeout=5)
+        nat_out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=5)
         if nat_out or has_svc_out:
             ag_active = services.get("AdGuardHome", False)
             snap["ag"] = "Пауза" if ("8.8.8.8:53" in nat_out or not ag_active) else "Активен"
@@ -882,11 +883,14 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(s, *a):
         pass
 
-    def _send_json(s, payload, status=200):
+    def _send_json(s, payload, status=200, extra_headers=None):
         s.send_response(status)
         s.send_header("Content-type", "application/json; charset=utf-8")
         s.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         s.send_header("Pragma", "no-cache")
+        s.send_header("X-Frame-Options", "DENY")
+        for k, v in (extra_headers or {}).items():
+            s.send_header(k, v)
         s.end_headers()
         s.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
@@ -894,36 +898,29 @@ class H(http.server.BaseHTTPRequestHandler):
         client_ip = s.client_address[0]
         retry_after = _pin_retry_after(client_ip)
         if retry_after > 0:
-            s.send_response(429)
-            s.send_header("Content-type", "application/json; charset=utf-8")
-            s.send_header("Retry-After", str(retry_after))
-            s.end_headers()
-            s.wfile.write(json.dumps({"error": "Too Many Requests", "info": "Слишком много неверных попыток PIN. Повтори через 5 мин."}, ensure_ascii=False).encode())
+            sys.stderr.write(f"[dash] 429 rate-limit PIN from {client_ip} (retry_after={retry_after}s)\n")
+            s._send_json(
+                {"error": "Too Many Requests", "info": "Слишком много неверных попыток PIN. Повтори через 5 мин."},
+                status=429,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
             return
 
         token = s.headers.get("X-Auth-Token", "").strip()
         if not hmac.compare_digest(token.encode("utf-8"), DASH_PIN.encode("utf-8")):
             _record_pin_failure(client_ip)
-            s.send_response(401)
-            s.send_header("Content-type", "application/json")
-            s.end_headers()
-            s.wfile.write(b'{"error":"Unauthorized"}')
+            sys.stderr.write(f"[dash] 401 unauthorized PIN from {client_ip}\n")
+            s._send_json({"error": "Unauthorized"}, status=401)
             return
 
         _clear_pin_failures(client_ip)
         path = s.path.split("?", 1)[0]
         if path == "/switch_wg":
             if not os.path.exists(bot_ext.WG_BACKUP_CONF):
-                s.send_response(400)
-                s.send_header("Content-type", "application/json; charset=utf-8")
-                s.end_headers()
-                s.wfile.write(json.dumps({"ok": False, "info": "Резервный конфиг wg0-backup.conf не найден."}, ensure_ascii=False).encode())
+                s._send_json({"ok": False, "info": "Резервный конфиг wg0-backup.conf не найден."}, status=400)
                 return
             if not _switch_wg_lock.acquire(blocking=False):
-                s.send_response(409)
-                s.send_header("Content-type", "application/json; charset=utf-8")
-                s.end_headers()
-                s.wfile.write(json.dumps({"ok": False, "info": "Переключение VPN уже выполняется..."}, ensure_ascii=False).encode())
+                s._send_json({"ok": False, "info": "Переключение VPN уже выполняется..."}, status=409)
                 return
 
             def _bg_switch_wg():
@@ -940,26 +937,17 @@ class H(http.server.BaseHTTPRequestHandler):
             except Exception:
                 _switch_wg_lock.release()
                 raise
-            s.send_response(202)
-            s.send_header("Content-type", "application/json; charset=utf-8")
-            s.end_headers()
-            s.wfile.write(json.dumps({"ok": True, "info": "Переключаю VPN на резервный сервер в фоне..."}, ensure_ascii=False).encode())
+            s._send_json({"ok": True, "info": "Переключаю VPN на резервный сервер в фоне..."}, status=202)
             return
         if path == "/restart":
             if not _restart_wg_lock.acquire(blocking=False):
-                s.send_response(409)
-                s.send_header("Content-type", "application/json; charset=utf-8")
-                s.end_headers()
-                s.wfile.write(json.dumps({"ok": False, "info": "Перезапуск VPN уже выполняется..."}, ensure_ascii=False).encode())
+                s._send_json({"ok": False, "info": "Перезапуск VPN уже выполняется..."}, status=409)
                 return
             _invalidate_cache()
             _run_bg_action(["systemctl", "restart", "wg-quick@wg0"], use_wg_lock=True, timeout=35, release_lock=_restart_wg_lock)
         elif path == "/routes":
             if not _routes_lock.acquire(blocking=False):
-                s.send_response(409)
-                s.send_header("Content-type", "application/json; charset=utf-8")
-                s.end_headers()
-                s.wfile.write(json.dumps({"ok": False, "info": "Обновление маршрутов уже выполняется..."}, ensure_ascii=False).encode())
+                s._send_json({"ok": False, "info": "Обновление маршрутов уже выполняется..."}, status=409)
                 return
             _invalidate_cache()
             _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock)
@@ -968,6 +956,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Переключение режима уже выполняется..."}, status=409)
                 return
             try:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(60.0)
+                    except Exception:
+                        pass
                 target = None
                 try:
                     clen = int(s.headers.get("Content-Length") or 0)
@@ -994,9 +987,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 _xray_all_lock.release()
             return
         elif path == "/dns":
+            if not _dns_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}, status=409)
+                return
             _invalidate_cache()
-            _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35)
+            _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock)
         s.send_response(204)
+        s.send_header("X-Frame-Options", "DENY")
         s.end_headers()
 
     def do_GET(s):
@@ -1008,11 +1005,13 @@ class H(http.server.BaseHTTPRequestHandler):
         elif path == "/":
             s.send_response(200)
             s.send_header("Content-type", "text/html; charset=utf-8")
+            s.send_header("X-Frame-Options", "DENY")
             s.end_headers()
             s.wfile.write(P.encode())
         else:
             s.send_response(404)
             s.send_header("Content-type", "text/plain; charset=utf-8")
+            s.send_header("X-Frame-Options", "DENY")
             s.end_headers()
             s.wfile.write(b"Not Found")
 
@@ -1029,6 +1028,7 @@ class ThreadedDashServer(http.server.ThreadingHTTPServer):
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\n"
                     b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"X-Frame-Options: DENY\r\n"
                     b"Connection: close\r\n\r\n"
                     b"Server busy"
                 )
