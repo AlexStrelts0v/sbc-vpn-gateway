@@ -51,6 +51,7 @@ echo "🔒 Настройка прав доступа к файлам и сек�
 [ -f /etc/wireguard/custom.sh ] && chmod 755 /etc/wireguard/custom.sh && chown root:root /etc/wireguard/custom.sh
 [ -f /usr/local/bin/ai-node.sh ] && chmod +x /usr/local/bin/ai-node.sh && chown root:root /usr/local/bin/ai-node.sh
 [ -f /etc/xray/config.json ] && chmod 600 /etc/xray/config.json && chown root:root /etc/xray/config.json
+[ -f /etc/xray/config.json.bak ] && chmod 600 /etc/xray/config.json.bak && chown root:root /etc/xray/config.json.bak
 [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/ag-ipset.txt ] && touch /etc/wireguard/ag-ipset.txt
 [ -f /etc/wireguard/ag-ipset.txt ] && chmod 644 /etc/wireguard/ag-ipset.txt && chown root:root /etc/wireguard/ag-ipset.txt
 if [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/bypass-macs.txt ]; then
@@ -100,6 +101,8 @@ chmod 755 /etc/systemd/system/*.service.d 2>/dev/null || true
 chown root:root /etc/systemd/system/*.service.d 2>/dev/null || true
 chmod 644 /etc/systemd/system/*.service.d/*.conf 2>/dev/null || true
 chown root:root /etc/systemd/system/*.service.d/*.conf 2>/dev/null || true
+[ -f /etc/systemd/system/tailscaled.service.d/vpn-route.conf ] && chmod 644 /etc/systemd/system/tailscaled.service.d/vpn-route.conf && chown root:root /etc/systemd/system/tailscaled.service.d/vpn-route.conf
+[ -f /etc/systemd/system/wg-quick@wg0.service.d/restart.conf ] && chmod 644 /etc/systemd/system/wg-quick@wg0.service.d/restart.conf && chown root:root /etc/systemd/system/wg-quick@wg0.service.d/restart.conf
 [ -d /opt/AdGuardHome ] && chmod 755 /opt/AdGuardHome
 
 if [ -s /etc/vpnpi-root.crontab ]; then
@@ -115,9 +118,10 @@ sysctl --system >/dev/null 2>&1 || true
 echo "🔄 Перезапуск служб..."
 systemctl daemon-reload
 systemctl restart systemd-journald 2>/dev/null || true
-systemctl enable wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled 2>/dev/null || true
+systemctl enable tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash 2>/dev/null || true
+systemctl restart tailscaled || true
 systemctl restart wg-quick@wg0 || true
-systemctl restart AdGuardHome xray-ai tg-bot pi-dash tailscaled || true
+systemctl restart AdGuardHome xray-ai tg-bot pi-dash || true
 
 echo "✅ Проверка статуса служб:"
 for svc in wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled; do

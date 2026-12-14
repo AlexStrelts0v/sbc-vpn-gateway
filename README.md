@@ -78,14 +78,14 @@ BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все оста
 ```
 
 Ключевые принципы маршрутизации:
-- **`ru_ips`:** около 11 500 российских подсетей из `ipdeny.com` + RFC1918/CGNAT/`169.254.0.0/16`/`127.0.0.0/8` — идут напрямую через `eth0` (`LAN_IF`).
+- **`ru_ips`:** около 11 500 российских подсетей из `ipdeny.com` + RFC1918/CGNAT/`169.254.0.0/16`/`127.0.0.0/8` — идут напрямую через `eth0` (`LAN_IF`). Скрипт [`vpn-route.sh`](etc/wireguard/vpn-route.sh) работает со `strict`-режимом (`set -euo pipefail`, блокировка `-w 5` во всех `iptables`/`ip6tables`), по умолчанию использует локальный кэш `/etc/wireguard/ru.zone` без обращения в сеть (качает базу только при отсутствии файла или с `UPDATE_RU_ZONE=1` в ночном кроне), проверяет октеты/маску CIDR и `cmp -s`, а саму таблицу `ru_ips` обновляет атомарно через `ipset swap ru_ips_new ru_ips`.
 - **Остальной мир и Kill Switch (`table 100`):** трафик вне `ru_ips` (и из `vpn_ips`) маркируется `fwmark 100` и уходит в `table 100` через `wg0` (`metric 100`). В `table 100` всегда держится `blackhole default metric 1000`: при падении `wg0` зарубежный трафик дропается, а не утекает в `eth0`.
 - **Аварийный режим `xray-all`:** включается из веб-дашборда (`#xallbtn`) или бота (`⚙️ Управление` / `всё через xray`, `/xrayall`; возврат — `штатный режим` / `/wgmode`). Снимает `MARK 100` в `PREROUTING`, перенаправляет весь не-РФ TCP (`! ru_ips`, `tg_ips`, `ai_ips`, `vpn_ips`) через Xray `:12345` (включая YouTube и fallback `bal-tg`), а лишний не-РФ UDP (кроме `53, 123`, `224.0.0.0/4`) реджектит в `FORWARD`.
 - **YouTube (`wg-direct`):** из-за общих edge-IP Google трафик YouTube иногда попадает в `ai_ips`; правило Xray с `sniffing.routeOnly: true` и доменами YouTube в штатном режиме отправляет его обратно в `wg0` с `mark 100` (без рекламы).
 - **Нейросети (`ai_ips`):** Gemini, ChatGPT, Claude, NotebookLM, Copilot, Grok, Antigravity и др. идут через слот `best` в Xray. Раз в 12 ч фоновый сторож проверяет доступность Google/Gemini через `127.0.0.1:10808`: при 2/2 сбоях с интервалом 60 с автоматически включает резервный режим `DNS (malw.link)` и проверяет его работоспособность реальным DoH-запросом + TLS/HEAD.
 - **Telegram (`tg_ips` + `127.0.0.1:10809`):** 9 официальных подсетей Telegram и HTTP-соединения самого бота направляются в балансировщик `bal-tg` (`tg1`/`tg2`, `leastPing`, fallback `wg-direct` или `best` в `xray-all`). Раз в 6 ч сторож проверяет `tg1`/`tg2` через временный `xray` (`GOMEMLIMIT=24MiB`) и при подтверждённом падении автоматически запускает быстрый TG-сканер (`tcp/reality` в приоритете).
 - **Обход по MAC (`bypass-macs.txt`):** устройства из списка идут мимо `wg0` и `Xray` через цепочки `BYPASS_MAC` (`xt_mac`), а их DNS-запросы (UDP/TCP 53) через `BYPASS_MAC_DNS` (первое правило в `nat PREROUTING`) направляются напрямую на шлюз (`192.168.0.1:53`) в обход AdGuard Home и DoH — чтобы российские сервисы (например, MAX) не определяли использование DoH.
-- **Изоляция Tailscale Exit Node (`TS_ISOLATE` / `TS_ISOLATE6`):** клиентский трафик `-i tailscale+` проходит через перехват DNS (`:53`), `AI_DIRECT`/`TG_DIRECT`, `:12345` и Kill Switch `MARK 100`. До системной цепочки `ts-forward` в `filter FORWARD` стоят идемпотентные цепочки:
+- **Изоляция Tailscale Exit Node (`TS_ISOLATE` / `TS_ISOLATE6`):** клиентский трафик `-i tailscale+` проходит через перехват DNS (`:53`), `AI_DIRECT`/`TG_DIRECT`, `:12345` и Kill Switch `MARK 100`. Собственные правила пересылки вынесены в идемпотентную цепочку `VPN_FORWARD` без широкого сброса `iptables -F FORWARD`; до системной цепочки `ts-forward` в `filter FORWARD` стоят цепочки `TS_ISOLATE` / `TS_ISOLATE6`, а drop-in `tailscaled.service.d/vpn-route.conf` (`ExecStartPost=+/etc/wireguard/vpn-route.sh`) гарантирует возврат их приоритета при любом рестарте/обновлении `tailscaled` (дополнительно `wg-quick@wg0.service.d/restart.conf` включает автоперезапуск туннеля при затяжном старте роутера):
   - `TS_ISOLATE` (IPv4): блокирует утечку не-РФ QUIC (`udp/443`), DoT/DoQ (`tcp,udp/853`) и не-РФ UDP в `xray-all`, затем (пропуская `ESTABLISHED,RELATED`) запрещает форвардинг в частные сети LAN (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`, `169.254.0.0/16`) через `REJECT --reject-with icmp-admin-prohibited`;
   - `TS_ISOLATE6` (IPv6 `ip6tables`): блокирует утечку IPv6-трафика клиентов Exit Node в `eth0` (`-i tailscale+ -o "$LAN_IF" -j REJECT --reject-with icmp6-adm-prohibited`), не затрагивая `INPUT`/`OUTPUT` самого `tailscaled` и трафик внутри `tailscale+`.
 
@@ -95,7 +95,7 @@ BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все оста
 
 ## Ключевые возможности
 
-- **Сплит-туннелирование, Kill Switch и тюнинг ядра:** `TCP BBR`, `fq_codel`, `TCPMSS` clamping, `table 100` (`blackhole` при падении `wg0`), аварийный режим `xray-all`, блокировка QUIC (`UDP 443`) и DoT/DoQ (`853`) в `FORWARD`, изоляция `tailscale+` (`TS_ISOLATE` / `TS_ISOLATE6`), `nf_conntrack` на 32 768 записей, volatile-журналы в RAM (`RuntimeMaxUse=16M`) и ZRAM — минимизируют износ SD-карты (~20 МБ записи/сутки).
+- **Сплит-туннелирование, Kill Switch и тюнинг ядра:** `TCP BBR`, `fq_codel`, `TCPMSS` clamping, `table 100` (`blackhole` при падении `wg0`), аварийный режим `xray-all`, блокировка QUIC (`UDP 443`) и DoT/DoQ (`853`) в `VPN_FORWARD`, изоляция `tailscale+` (`TS_ISOLATE` / `TS_ISOLATE6` + `ExecStartPost` drop-in `tailscaled`), автоперезапуск `wg-quick@wg0.service.d/restart.conf`, тюнинг ядра (`98-rpi.conf`, `99-net-tune.conf`, `nf_conntrack` на 32 768 записей), лимиты памяти (`GOMEMLIMIT=95MiB` в `AdGuardHome`, `56MiB` в `xray-ai`, `MALLOC_ARENA_MAX=2` в `tg-bot`/`pi-dash`), volatile-журналы в RAM (`RuntimeMaxUse=16M`) и ZRAM — минимизируют износ SD-карты (~20 МБ записи/сутки).
 - **Xray-сканер и менеджер подписок:** загрузка VLESS-подписок (v2rayN/Happ JSON/base64, передача URL в `curl` строго через stdin `-K -`), фильтр нежелательных стран (`RU/BY/CN/HK/IR`), проверка узлов пачками по 6 во временном `xray` (`GOMEMLIMIT=24MiB`), приоритет безлимитных узлов и пометка лимитных (`⚠️ лимит`), быстрый TG-скан и автообновление подписок каждые 12 ч.
 - **AdGuard Home + DHCP:** встроенный DHCPv4-сервер, три независимых DoH-апстрима (`https://dns.google/dns-query`, `https://cloudflare-dns.com/dns-query`, `https://dns.quad9.net/dns-query`), устойчивый `bootstrap_dns` (`77.88.8.8` первым, затем `192.168.0.1`, `8.8.8.8`, `1.1.1.1`) и `fallback_dns` (Яндекс DNS), подавление `TYPE65 (HTTPS)` для ИИ-доменов (`$dnstype=HTTPS`) и перехват порта `53` в `nat PREROUTING` (с обходом через `BYPASS_MAC_DNS` для устройств в `bypass-macs.txt`).
 - **Telegram-пульт (`opt/tg-bot.py`):** 6-кнопочное главное меню 3×2:
@@ -130,11 +130,13 @@ BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все оста
 │   │   └── tg-bot.example                   # Шаблон токена и ID админа Telegram-бота
 │   ├── modules-load.d/nf_conntrack.conf     # Автозагрузка модуля conntrack
 │   ├── ssh/sshd_config.d/00-no-password.conf # Запрет парольного входа по SSH
-│   ├── sysctl.d/99-net-tune.conf            # Сетевой тюнинг ядра (BBR, conntrack, swappiness)
+│   ├── sysctl.d/
+│   │   ├── 98-rpi.conf                      # Параметры консоли, резерва памяти (min_free_kbytes) и ping
+│   │   └── 99-net-tune.conf                 # Сетевой тюнинг ядра (BBR, conntrack, swappiness)
 │   ├── systemd/
 │   │   ├── journald.conf.d/00-volatile.conf # Журнал systemd в RAM (до 16 МБ)
 │   │   ├── system.conf                      # Аппаратный watchdog systemd
-│   │   └── system/*.service                 # Юниты и drop-in респавна (AdGuard, Xray, бот, дашборд)
+│   │   └── system/*.service{,.d/*.conf}     # Юниты и drop-in'ы (AdGuard, Xray, бот, дашборд, Tailscale, WG)
 │   ├── wireguard/
 │   │   ├── ag-ipset.example.txt             # Шаблон доменов для ipset (ai_ips / tg_ips / ru_ips)
 │   │   ├── bypass-macs.txt                  # Список MAC-адресов устройств, идущих мимо VPN/Xray
@@ -179,7 +181,7 @@ sudo apt update && sudo apt install -y \
 
 sudo mkdir -p /etc/systemd/journald.conf.d
 sudo cp etc/modules-load.d/nf_conntrack.conf /etc/modules-load.d/
-sudo cp etc/sysctl.d/99-net-tune.conf /etc/sysctl.d/
+sudo cp etc/sysctl.d/98-rpi.conf etc/sysctl.d/99-net-tune.conf /etc/sysctl.d/
 sudo cp etc/systemd/journald.conf.d/00-volatile.conf /etc/systemd/journald.conf.d/
 sudo cp etc/systemd/system.conf /etc/systemd/system.conf
 
@@ -251,11 +253,11 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
 ```
 
-База подсетей РФ (`/etc/wireguard/ru.zone`) скачивается автоматически при первом запуске `wg-quick@wg0` скриптом `/etc/wireguard/vpn-route.sh` (при желании можно проверить наполнение вручную: `sudo ipset -t list ru_ips`).
+База подсетей РФ (`/etc/wireguard/ru.zone`) скачивается автоматически при первом запуске `wg-quick@wg0` (если файл отсутствует или пуст) или при явном запуске с `UPDATE_RU_ZONE=1`; в штатном режиме `vpn-route.sh` использует локальный кэш без обращения в сеть и обновляет `ru_ips` атомарно через `ipset swap` (проверить наполнение вручную: `sudo ipset -t list ru_ips`).
 
-Добавьте в root-crontab (`sudo crontab -e`) обновление базы подсетей РФ и еженедельный авто-бэкап в Telegram:
+Добавьте в root-crontab (`sudo crontab -e`) ночное обновление базы подсетей РФ и еженедельный авто-бэкап в Telegram:
 ```cron
-30 4 * * * /etc/wireguard/vpn-route.sh >/dev/null 2>&1
+0 4 * * * UPDATE_RU_ZONE=1 /etc/wireguard/vpn-route.sh >/dev/null 2>&1
 0 12 * * 0 /usr/bin/python3 -c 'import sys; sys.path.insert(0, "/opt"); import bot_ext; bot_ext.backup()' >/dev/null 2>&1
 ```
 
@@ -283,7 +285,7 @@ sudo systemctl enable --now wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
   ```bash
   sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz
   ```
-- **Запуск unit-тестов (84 теста в 10 файлах, без сторонних библиотек):**
+- **Запуск unit-тестов (85 тестов в 10 файлах, без сторонних библиотек):**
   ```bash
   python3 -m unittest discover -s tests -v
   ```

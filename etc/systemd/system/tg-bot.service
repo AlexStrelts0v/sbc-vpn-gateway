@@ -4,6 +4,7 @@ Wants=network-online.target
 After=network-online.target AdGuardHome.service xray-ai.service
 
 [Service]
+Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=-/etc/default/tg-bot
 ExecStart=/usr/bin/python3 /opt/tg-bot.py
 Restart=always

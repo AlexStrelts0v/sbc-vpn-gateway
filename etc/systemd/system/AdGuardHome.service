@@ -5,8 +5,7 @@ ConditionFileIsExecutable=/opt/AdGuardHome/AdGuardHome
 After=syslog.target network-online.target wg-quick@wg0.service
 
 [Service]
-StartLimitInterval=5
-StartLimitBurst=10
+Environment=GOMEMLIMIT=95MiB
 ExecStartPre=+/usr/sbin/ipset create ai_ips hash:net maxelem 10000 -exist
 ExecStartPre=+/usr/sbin/ipset create ru_ips hash:net maxelem 100000 -exist
 ExecStartPre=+/usr/sbin/ipset create vpn_ips hash:net maxelem 10000 -exist

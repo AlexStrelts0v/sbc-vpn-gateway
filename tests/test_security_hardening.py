@@ -41,27 +41,42 @@ def _load_example_cfg():
 class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
     def test_vpn_route_sh_has_kill_switch_bypass_dns_and_xray_all(self):
         path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", newline="") as f:
             script = f.read()
         self.assertNotIn("\r\n", script)
+        self.assertIn("set -euo pipefail", script)
+
+        # Every iptables/ip6tables invocation must pass xtables wait lock (-w 5)
+        import re
+        for raw_line in script.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            for m in re.finditer(r"(?<!command -v )\b(ip6?tables)(?:\s+([^\n;]+))?", line):
+                cmd_line = m.group(0)
+                self.assertRegex(cmd_line, r"^ip6?tables\s+-w\s+5\b", msg=f"Missing -w 5 in: {cmd_line}")
+
+        # Default offline behavior (no network fetch unless UPDATE_RU_ZONE=1 or missing/empty cache), cmp -s, atomic swap
+        self.assertIn('UPDATE_RU_ZONE:-0', script)
+        self.assertIn("cmp -s", script)
+        self.assertNotIn("ipset flush ru_ips\n", script)
+        self.assertIn("ipset swap ru_ips_new ru_ips", script)
+        self.assertIn("ipset destroy ru_ips_new", script)
 
         # Table 100 Kill Switch with lower-metric wg0 route and higher-metric blackhole
         self.assertIn("ip route replace blackhole default metric 1000 table 100", script)
         self.assertIn("ip route replace default dev wg0 metric 100 table 100", script)
 
         # Clean ISP DNS for bypass-macs BEFORE AdGuard REDIRECT 53
-        dns_chain_idx = script.index('iptables -t nat -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC_DNS')
-        agh_redir_idx = script.index("iptables -t nat -A PREROUTING -i \"$i\" -p udp --dport 53 -j REDIRECT --to-ports 53")
+        dns_chain_idx = script.index('iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC_DNS')
+        agh_redir_idx = script.index('iptables -w 5 -t nat -A PREROUTING -i "$i" -p udp --dport 53 -j REDIRECT --to-ports 53')
         self.assertLess(dns_chain_idx, agh_redir_idx)
-        self.assertIn('iptables -t nat -A BYPASS_MAC_DNS -p udp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"', script)
-        self.assertIn('iptables -t nat -A BYPASS_MAC_DNS -p tcp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"', script)
+        self.assertIn('iptables -w 5 -t nat -A BYPASS_MAC_DNS -p udp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"', script)
+        self.assertIn('iptables -w 5 -t nat -A BYPASS_MAC_DNS -p tcp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"', script)
 
-        # Xray-All mode safeguards: local addrtype protection, !ru_ips TCP redirect, non-RU UDP reject in FORWARD
+        # Xray-All mode safeguards: local addrtype protection, !ru_ips TCP redirect, non-RU UDP reject in VPN_FORWARD
         self.assertIn("/etc/wireguard/xray-all.flag", script)
-        self.assertIn("iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j ACCEPT", script)
+        self.assertIn("iptables -w 5 -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j ACCEPT", script)
         self.assertIn('-p tcp -m mark ! --mark 255/0xff -m set ! --match-set ru_ips dst -j REDIRECT --to-ports 12345', script)
         self.assertIn('-p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable', script)
-        self.assertIn("SKIP_RU_DOWNLOAD", script)
 
     def test_vpn_route_sh_tailscale_isolation_and_ipv6_leak_guard(self):
         path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
@@ -71,31 +86,39 @@ class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
 
         # Ensure tailscale+ traffic passes through DNS intercept, AI_DIRECT, TG_DIRECT, REDIRECT 12345, and MARK 100
         self.assertIn('for i in "$LAN_IF" tailscale+; do', script)
-        self.assertIn('iptables -t nat -A PREROUTING -i "$i" -p udp --dport 53 -j REDIRECT --to-ports 53', script)
-        self.assertIn('iptables -t nat -A PREROUTING -i "$i" -p tcp --dport 53 -j REDIRECT --to-ports 53', script)
-        self.assertIn("iptables -t mangle -A PREROUTING -i tailscale+ -j TG_DIRECT", script)
-        self.assertIn("iptables -t mangle -A PREROUTING -i tailscale+ -j AI_DIRECT", script)
-        self.assertIn("iptables -t mangle -A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-mark 100", script)
-        self.assertIn("iptables -t mangle -A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-mark 100", script)
-        self.assertIn("iptables -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345", script)
-        self.assertIn("iptables -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345", script)
-        self.assertIn('echo "add ru_ips 169.254.0.0/16 -exist"', script)
+        self.assertIn('iptables -w 5 -t nat -A PREROUTING -i "$i" -p udp --dport 53 -j REDIRECT --to-ports 53', script)
+        self.assertIn('iptables -w 5 -t nat -A PREROUTING -i "$i" -p tcp --dport 53 -j REDIRECT --to-ports 53', script)
+        self.assertIn("iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -j TG_DIRECT", script)
+        self.assertIn("iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -j AI_DIRECT", script)
+        self.assertIn("iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-mark 100", script)
+        self.assertIn("iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-mark 100", script)
+        self.assertIn("iptables -w 5 -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345", script)
+        self.assertIn("iptables -w 5 -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345", script)
+        self.assertIn('echo "add ru_ips_new 169.254.0.0/16 -exist"', script)
 
-        # TS_ISOLATE idempotent setup in IPv4 filter FORWARD, strictly before ts-forward without touching ts-forward chain
+        # TS_ISOLATE & VPN_FORWARD idempotent setup without broad FORWARD flush or touching ts-forward chain
+        self.assertNotIn("iptables -F FORWARD", script)
+        self.assertNotIn("iptables -w 5 -F FORWARD", script)
         self.assertNotIn("iptables -F ts-forward", script)
-        self.assertIn("iptables -N TS_ISOLATE 2>/dev/null || true", script)
-        self.assertIn("iptables -F TS_ISOLATE", script)
-        self.assertIn("while iptables -D FORWARD -j TS_ISOLATE 2>/dev/null; do :; done", script)
-        ts_iso_insert = script.index("iptables -I FORWARD 1 -j TS_ISOLATE")
-        ts_fwd_append = script.index("iptables -A FORWARD -j ts-forward")
-        self.assertGreater(ts_iso_insert, ts_fwd_append)  # inserted at pos 1 after FORWARD rules
+        self.assertNotIn("iptables -w 5 -F ts-forward", script)
+        self.assertIn("iptables -w 5 -N TS_ISOLATE 2>/dev/null || true", script)
+        self.assertIn("iptables -w 5 -F TS_ISOLATE", script)
+        self.assertIn("iptables -w 5 -N VPN_FORWARD 2>/dev/null || true", script)
+        self.assertIn("iptables -w 5 -F VPN_FORWARD", script)
+        self.assertIn("while iptables -w 5 -D FORWARD -j TS_ISOLATE 2>/dev/null; do :; done", script)
+        self.assertIn("while iptables -w 5 -D FORWARD -j VPN_FORWARD 2>/dev/null; do :; done", script)
+        ts_fwd_append = script.index("iptables -w 5 -A FORWARD -j ts-forward")
+        vpn_fwd_insert = script.index("iptables -w 5 -I FORWARD 1 -j VPN_FORWARD")
+        ts_iso_insert = script.index("iptables -w 5 -I FORWARD 1 -j TS_ISOLATE")
+        self.assertGreater(vpn_fwd_insert, ts_fwd_append)  # inserted at pos 1 after ts-forward ensured
+        self.assertGreater(ts_iso_insert, vpn_fwd_insert)  # TS_ISOLATE sits at pos 1 above VPN_FORWARD
 
         # Leak blockers inside TS_ISOLATE run BEFORE ESTABLISHED,RELATED RETURN; private subnets AFTER RETURN
-        quic_idx = script.index("iptables -A TS_ISOLATE -i tailscale+ -p udp --dport 443 -m set ! --match-set ru_ips dst -j REJECT --reject-with icmp-port-unreachable")
-        dot_tcp_idx = script.index("iptables -A TS_ISOLATE -i tailscale+ -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
-        dot_udp_idx = script.index("iptables -A TS_ISOLATE -i tailscale+ -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable")
-        xall_udp_idx = script.index("iptables -A TS_ISOLATE -i tailscale+ -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable")
-        est_idx = script.index("iptables -A TS_ISOLATE -i tailscale+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
+        quic_idx = script.index("iptables -w 5 -A TS_ISOLATE -i tailscale+ -p udp --dport 443 -m set ! --match-set ru_ips dst -j REJECT --reject-with icmp-port-unreachable")
+        dot_tcp_idx = script.index("iptables -w 5 -A TS_ISOLATE -i tailscale+ -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
+        dot_udp_idx = script.index("iptables -w 5 -A TS_ISOLATE -i tailscale+ -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable")
+        xall_udp_idx = script.index("iptables -w 5 -A TS_ISOLATE -i tailscale+ -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable")
+        est_idx = script.index("iptables -w 5 -A TS_ISOLATE -i tailscale+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
         self.assertLess(quic_idx, est_idx)
         self.assertLess(dot_tcp_idx, est_idx)
         self.assertLess(dot_udp_idx, est_idx)
@@ -103,19 +126,51 @@ class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
 
         for net in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "169.254.0.0/16"):
             self.assertIn(net, script)
-        priv_idx = script.index('iptables -A TS_ISOLATE -i tailscale+ -d "$net" -j REJECT --reject-with icmp-admin-prohibited')
+        priv_idx = script.index('iptables -w 5 -A TS_ISOLATE -i tailscale+ -d "$net" -j REJECT --reject-with icmp-admin-prohibited')
         self.assertGreater(priv_idx, est_idx)
 
         # TS_ISOLATE6 in ip6tables filter FORWARD, strictly before ts-forward without flushing FORWARD/INPUT/OUTPUT
         self.assertNotIn("ip6tables -F FORWARD", script)
+        self.assertNotIn("ip6tables -w 5 -F FORWARD", script)
         self.assertNotIn("ip6tables -F INPUT", script)
+        self.assertNotIn("ip6tables -w 5 -F INPUT", script)
         self.assertNotIn("ip6tables -F OUTPUT", script)
+        self.assertNotIn("ip6tables -w 5 -F OUTPUT", script)
         self.assertNotIn("ip6tables -F ts-forward", script)
-        self.assertIn("ip6tables -N TS_ISOLATE6 2>/dev/null || true", script)
-        self.assertIn("ip6tables -F TS_ISOLATE6", script)
-        self.assertIn("while ip6tables -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done", script)
-        self.assertIn('ip6tables -A TS_ISOLATE6 -i tailscale+ -o "$LAN_IF" -j REJECT --reject-with icmp6-adm-prohibited', script)
-        self.assertIn("ip6tables -I FORWARD 1 -j TS_ISOLATE6", script)
+        self.assertNotIn("ip6tables -w 5 -F ts-forward", script)
+        self.assertIn("ip6tables -w 5 -N TS_ISOLATE6 2>/dev/null || true", script)
+        self.assertIn("ip6tables -w 5 -F TS_ISOLATE6", script)
+        self.assertIn("while ip6tables -w 5 -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done", script)
+        self.assertIn('ip6tables -w 5 -A TS_ISOLATE6 -i tailscale+ -o "$LAN_IF" -j REJECT --reject-with icmp6-adm-prohibited', script)
+        self.assertIn("ip6tables -w 5 -I FORWARD 1 -j TS_ISOLATE6", script)
+
+    def test_systemd_units_dropins_and_sysctl_hardening(self):
+        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "AdGuardHome.service"), encoding="utf-8") as f:
+            agh_unit = f.read()
+        self.assertIn("Environment=GOMEMLIMIT=95MiB", agh_unit)
+        self.assertIn("WorkingDirectory=/opt/AdGuardHome", agh_unit)
+        self.assertNotIn("StartLimitInterval=", agh_unit)
+        self.assertNotIn("StartLimitBurst=", agh_unit)
+
+        for svc in ("tg-bot.service", "pi-dash.service"):
+            with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", svc), encoding="utf-8") as f:
+                svc_unit = f.read()
+            self.assertIn("Environment=MALLOC_ARENA_MAX=2", svc_unit)
+
+        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "tailscaled.service.d", "vpn-route.conf"), encoding="utf-8") as f:
+            ts_dropin = f.read()
+        self.assertIn("ExecStartPost=+/etc/wireguard/vpn-route.sh", ts_dropin)
+
+        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "wg-quick@wg0.service.d", "restart.conf"), encoding="utf-8") as f:
+            wg_dropin = f.read()
+        self.assertIn("StartLimitIntervalSec=0", wg_dropin)
+        self.assertIn("Restart=on-failure", wg_dropin)
+        self.assertIn("RestartSec=15", wg_dropin)
+
+        with open(os.path.join(REPO_ROOT, "etc", "sysctl.d", "98-rpi.conf"), encoding="utf-8") as f:
+            rpi_sysctl = f.read()
+        self.assertIn("vm.min_free_kbytes = 16384", rpi_sysctl)
+        self.assertIn("kernel.printk = 3 4 1 3", rpi_sysctl)
 
     def test_agh_yaml_resilient_bootstrap_and_three_doh_upstreams(self):
         agh_path = os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.yaml")
@@ -268,7 +323,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
     def _make_post_handler(self, path, pin=None, body=b""):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.160", 55560)
+        h.client_address = ("192.168.0.100", 55560)
         h.headers = {}
         if pin is not None:
             h.headers["X-Auth-Token"] = pin
@@ -341,7 +396,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
              mock.patch.object(pi_dash.sp, "run", return_value=mock.Mock(stdout="throttled=0x0")):
             h_api = pi_dash.H.__new__(pi_dash.H)
             h_api.path = "/api"
-            h_api.client_address = ("192.168.0.160", 55561)
+            h_api.client_address = ("192.168.0.100", 55561)
             h_api.headers = {}
             h_api.wfile = io.BytesIO()
             h_api._status = None
