@@ -44,8 +44,8 @@
 
 ### Нюансы для Orange Pi / Armbian / x86
 
-- **Имя сетевого интерфейса:** на Armbian и `x86_64` проводной адаптер часто называется `end0` или `enp*` вместо `eth0`. Скрипт [`vpn-route.sh`](etc/wireguard/vpn-route.sh) определяет `LAN_IF` автоматически по default-маршруту, но в конфиге AdGuard Home (`dhcp.interface_name`), профиле NetworkManager и при необходимости в `opt/bot_ext.py` (`read_ip_neigh` использует `dev eth0`) нужно указать актуальное имя интерфейса (или закрепить `eth0` через `net.ifnames=0` / правило udev).
-- **Отсутствие `vcgencmd`:** на не-Raspberry Pi утилиты `vcgencmd` нет. Все службы работают без неё; дашборд и диагностика просто вернут `Н/Д` / `ПРОСАДКА` для флага питания вместо значения датчика RPi.
+- **Имя сетевого интерфейса:** на Armbian и `x86_64` проводной адаптер часто называется `end0` или `enp*` вместо `eth0`. Скрипт [`vpn-route.sh`](etc/wireguard/vpn-route.sh) определяет `LAN_IF` автоматически по default-маршруту, а `opt/bot_ext.py` — через `_lan_if_name()`, поэтому руками нужно указать актуальное имя интерфейса только в конфиге AdGuard Home (`dhcp.interface_name`) и профиле NetworkManager (или закрепить `eth0` через `net.ifnames=0` / правило udev).
+- **Отсутствие `vcgencmd`:** на не-Raspberry Pi утилиты `vcgencmd` нет. Все службы работают без неё; дашборд и диагностика просто вернут `Н/Д` для флага питания вместо значения датчика RPi.
 - **Охлаждение Allwinner H616/H618:** для Orange Pi Zero 2W / Zero 3 **обязателен пассивный радиатор** — при обновлении фильтров AdGuard Home и сканировании Xray температура без радиатора быстро уходит в троттлинг.
 
 ---
@@ -198,7 +198,7 @@ sudo systemctl restart systemd-journald
 2. **Xray-core** — скачайте релиз `Xray-linux-arm64-v8a.zip` (или `Xray-linux-64.zip`) из `XTLS/Xray-core` и распакуйте `xray` в `/usr/local/bin/xray` (`chmod 755`).
 3. **Tailscale** — установите по официальной инструкции (`curl -fsSL https://tailscale.com/install.sh | sh`) и включите Exit Node:
    ```bash
-   sudo tailscale up --advertise-exit-node
+   sudo tailscale up --advertise-exit-node --accept-dns=false
    ```
    Подтвердите роль Exit Node в веб-консоли Tailscale и запомните выданный Tailscale IP.
 
