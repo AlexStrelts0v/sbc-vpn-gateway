@@ -129,12 +129,51 @@ class TestPiDashPingAndNetRates(unittest.TestCase):
              mock.patch.object(pi_dash, "_ping_once", return_value=1.2):
             self.assertEqual(pi_dash.probe_pings(), (1.2, None))
 
-        # xray-all mode: ICMP fails -> falls back to lightweight TCP RTT
+        # xray-all mode: uses SOCKS5 RTT through 127.0.0.1:10808, NEVER pings eth0 directly
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
-             mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.9 if t == "192.168.0.1" else None), \
-             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=41.2):
+             mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.9 if t == "192.168.0.1" else (_ for _ in ()).throw(AssertionError("Must not ping ISP directly"))) as m_ping, \
+             mock.patch.object(pi_dash, "_socks5_tcp_rtt_ms", side_effect=[None, 41.2]) as m_s5:
             self.assertEqual(pi_dash.probe_pings(), (0.9, 41.2))
+            self.assertEqual(m_ping.call_count, 1)
+            self.assertEqual(m_s5.call_count, 2)
+
+        # xray-all mode when Xray SOCKS5 is dead -> pext is honestly None
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", return_value=0.9), \
+             mock.patch.object(pi_dash, "_socks5_tcp_rtt_ms", return_value=None):
+            self.assertEqual(pi_dash.probe_pings(), (0.9, None))
+
+    def test_socks5_tcp_rtt_ms_real_loopback_handshake(self):
+        import socket
+        import threading
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _serve():
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(3)  # greeting
+                conn.sendall(b"\x05\x00")
+                conn.recv(10)  # CONNECT IPv4
+                conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+                req = conn.recv(128)
+                if req.startswith(b"HEAD /"):
+                    conn.sendall(b"HTTP/1.1 301 Moved\r\n\r\n")
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            rtt = pi_dash._socks5_tcp_rtt_ms("1.1.1.1", 80, proxy_port=port, timeout=2.0)
+        finally:
+            srv.close()
+            t.join(timeout=2)
+        self.assertIsNotNone(rtt)
+        self.assertGreaterEqual(rtt, 0.0)
 
 
 class TestPiDashHistory(unittest.TestCase):
@@ -219,7 +258,7 @@ class TestPiDashEndpoints(unittest.TestCase):
     def _make_get_handler(self, path):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.160", 55555)
+        h.client_address = ("192.168.0.100", 55555)
         h.headers = {}
         h.wfile = io.BytesIO()
         h._status = None
@@ -229,7 +268,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         h.end_headers = lambda: None
         return h
 
-    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.160"):
+    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.100"):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = (ip, 55556)
@@ -271,9 +310,9 @@ class TestPiDashEndpoints(unittest.TestCase):
             return ""
 
         neigh_rows = [
-            {"ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "state": "REACHABLE"},
-            {"ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
-            {"ip": "192.168.0.161", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
+            {"ip": "192.168.0.1", "mac": "02:aa:bb:00:00:01", "state": "REACHABLE"},
+            {"ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
+            {"ip": "192.168.0.101", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
         ]
         vc_mock = mock.Mock(stdout="throttled=0x0\n")
         with pi_dash._cache_lock:
@@ -293,7 +332,7 @@ class TestPiDashEndpoints(unittest.TestCase):
                  mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True), \
                  mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
                  mock.patch.object(bot_ext, "ai_tg_meta", return_value={"tg1": {"remark": "NL-1", "limited": False}, "tg2": {"remark": "FI-WL", "limited": True}}), \
-                 mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}, "04:ba:d6:00:00:01": {"name": "Роутер"}}), \
+                 mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}, "02:aa:bb:00:00:01": {"name": "Роутер"}}), \
                  mock.patch.object(bot_ext, "get_bypass_macs", return_value={"aa:bb:cc:dd:ee:02"}), \
                  mock.patch.object(bot_ext, "read_ip_neigh", return_value=neigh_rows), \
                  mock.patch.object(pi_dash.sp, "run", return_value=vc_mock), \
@@ -335,8 +374,8 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(data["pgw"], 1.1)
         self.assertEqual(data["pext"], 44.5)
         self.assertEqual(len(data["devices"]), 3)
-        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
-        self.assertEqual(data["devices"][1], {"name": "Роутер", "ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "online": True, "bypass": False, "is_gw": True})
+        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
+        self.assertEqual(data["devices"][1], {"name": "Роутер", "ip": "192.168.0.1", "mac": "02:aa:bb:00:00:01", "online": True, "bypass": False, "is_gw": True})
         self.assertEqual(data["devices"][2]["mac"], "aa:bb:cc:dd:ee:02")
         self.assertTrue(data["devices"][2]["bypass"])
         self.assertFalse(data["devices"][2]["online"])
@@ -435,6 +474,34 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertIn(mac, stored)
         self.assertIn("xtables fail", err3)
 
+    def test_offline_bypass_device_reads_ip_key_and_xray_all_strict_bool_and_404(self):
+        with mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:99": {"name": "TV", "ip": "192.168.0.75"}}), \
+             mock.patch.object(bot_ext, "get_bypass_macs", return_value={"aa:bb:cc:dd:ee:99"}), \
+             mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "read_ip_neigh", return_value=[]):
+            devices, _ = pi_dash._collect_devices()
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0]["ip"], "192.168.0.75")
+        self.assertTrue(devices[0]["bypass"])
+        self.assertFalse(devices[0]["online"])
+
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        pin = os.environ["DASH_PIN"]
+
+        # Non-bool enable or bad JSON in POST /xray_all -> 400
+        for bad_body in (b'{"enable":"false"}', b'{"enable":1}', b"not-json"):
+            h400 = self._make_post_handler("/xray_all", pin=pin, body=bad_body)
+            h400.do_POST()
+            self.assertEqual(h400._status, 400, msg=bad_body)
+            self.assertEqual(h400._resp_headers.get("x-frame-options"), "DENY")
+
+        # Unknown POST path -> 404 instead of 204
+        h404 = self._make_post_handler("/unknown_endpoint", pin=pin)
+        h404.do_POST()
+        self.assertEqual(h404._status, 404)
+        self.assertEqual(h404._resp_headers.get("x-frame-options"), "DENY")
+
     def test_pi_dash_service_limits(self):
         svc_path = os.path.join(REPO_ROOT, "etc", "systemd", "system", "pi-dash.service")
         with open(svc_path, encoding="utf-8") as f:
@@ -460,7 +527,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertNotIn("https://", html)
         self.assertNotIn("http://", html.replace("http://www.w3.org/2000/svg", ""))
 
-        hp = self._make_post_handler("/restart", pin="wrong", ip="192.168.0.161")
+        hp = self._make_post_handler("/restart", pin="wrong", ip="192.168.0.101")
         hp.do_POST()
         self.assertEqual(hp._status, 401)
         self.assertEqual(hp._resp_headers.get("x-frame-options"), "DENY")

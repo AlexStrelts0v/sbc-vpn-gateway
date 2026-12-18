@@ -32,9 +32,9 @@ tg_bot = _load_tg_bot()
 class TestNewDeviceAntispamAndCard(unittest.TestCase):
     def test_random_mac_suppressed_from_push_but_visible_in_devices(self):
         # 02:11:22:33:44:55 has locally administered bit (0x02) -> random MAC
-        # d8:bb:c1:11:22:33 is a normal hardware MAC
+        # 00:11:22:33:44:55 is a normal hardware MAC
         rand_mac = "02:11:22:33:44:55"
-        real_mac = "d8:bb:c1:11:22:33"
+        real_mac = "00:11:22:33:44:55"
         leases = {
             rand_mac: {"mac": rand_mac, "ip": "192.168.0.77", "hostname": "iPhone"},
             real_mac: {"mac": real_mac, "ip": "192.168.0.88", "hostname": "192-168-0-88"},
@@ -85,7 +85,7 @@ class TestNewDeviceAntispamAndCard(unittest.TestCase):
         self.assertIn("192.168.0.77", dev_txt)
 
     def test_mute_new_devices_flag_suppresses_all_push_alerts(self):
-        real_mac = "d8:bb:c1:11:22:33"
+        real_mac = "00:11:22:33:44:55"
         leases = {real_mac: {"mac": real_mac, "ip": "192.168.0.88", "hostname": "Laptop"}}
         sent = []
 

@@ -37,7 +37,11 @@ RU_STAGE=""
 RU_READY=0
 trap 'rm -f "${RU_TMP:-}" "${RU_CLEAN:-}" "${RU_STAGE:-}"' EXIT
 
-if [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s /etc/wireguard/ru.zone ]; then
+if [ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]; then
+    if [ ! -s /etc/wireguard/ru.zone ]; then
+        echo "WARN: SKIP_RU_DOWNLOAD=1 и /etc/wireguard/ru.zone отсутствует/пуст; пропуск загрузки" >&2
+    fi
+elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s /etc/wireguard/ru.zone ]; then
     RU_TMP=$(mktemp /tmp/ru.XXXXXX)
     RU_CLEAN=$(mktemp /tmp/ru-clean.XXXXXX)
     if curl -4fsSLm10 "$U" -o "$RU_TMP" || curl -4fsSLm10 --interface wg0 "$U" -o "$RU_TMP"; then

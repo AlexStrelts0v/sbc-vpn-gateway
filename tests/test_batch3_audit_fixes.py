@@ -192,6 +192,103 @@ class TestBatch3BotExtDurabilityAndRouting(unittest.TestCase):
         self.assertTrue(ok_x)
         self.assertEqual(call_seq, [("switch_ai", "best", False)])
 
+        # Also verify rollback restores malw.link (dns) when vpn-route.sh fails after disabling dns
+        with tempfile.TemporaryDirectory() as tmpdir:
+            flag_path = os.path.join(tmpdir, "xray-all.flag")
+            cfg_path = os.path.join(tmpdir, "config.json")
+            with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
+                base_cfg = json.load(f)
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(base_cfg, f)
+            rb_seq = []
+
+            def fake_switch_rb(m):
+                rb_seq.append(m)
+                return True, "OK"
+
+            def _write_rb(p, c, **_k):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(c)
+
+            with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_path), \
+                 mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
+                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "ai_get_mode", return_value="dns"), \
+                 mock.patch.object(bot_ext, "_ai_set_mode_unlocked", side_effect=fake_switch_rb), \
+                 mock.patch.object(bot_ext, "_sync_xray_observatory_unlocked", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_write_rb), \
+                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="route fail")):
+                ok_rb, _ = bot_ext.xray_all_set_mode(True)
+
+            self.assertFalse(ok_rb)
+            self.assertEqual(rb_seq, ["best", "dns"])
+            self.assertFalse(os.path.exists(flag_path))
+
+    def test_route_cmd_rollback_preserves_existing_ipset_and_diag_missing_vcgencmd(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ag_path = os.path.join(tmpdir, "ag-ipset.txt")
+            with open(ag_path, "w", encoding="utf-8") as f:
+                f.write("existing.ru/ru_ips\n")
+            cmds = []
+
+            def fake_sp(cmd, **_kw):
+                cmds.append(cmd)
+                if cmd[:3] == ["ipset", "test", "ru_ips"] and cmd[3] == "198.51.100.10":
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if cmd[:2] == ["ipset", "test"]:
+                    return mock.Mock(returncode=1, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def _write_ag(p, c, **_k):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(c)
+
+            with mock.patch.object(bot_ext, "AG_IPSET_FILE", ag_path), \
+                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "_resolve_ipv4s", return_value=["198.51.100.10"]), \
+                 mock.patch.object(bot_ext, "_sync_agh_after_ag_ipset_change_unlocked", return_value=(False, "agh fail")), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_write_ag), \
+                 mock.patch.object(bot_ext.sp, "run", side_effect=fake_sp):
+                bot_ext.route_cmd("впн example.org", lambda *_a, **_kw: None)
+
+            self.assertIn(["ipset", "del", "vpn_ips", "198.51.100.10"], cmds)
+            self.assertIn(["ipset", "add", "ru_ips", "198.51.100.10", "-exist"], cmds)
+
+        sent = []
+        with mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=True), \
+             mock.patch.object(bot_ext, "ai_get_mode", return_value="dns"), \
+             mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+             mock.patch.object(bot_ext, "ai_probe", return_value=("198.51.100.1", "HTTP/2 200", 120)), \
+             mock.patch.object(bot_ext, "_run_out", return_value=""):
+            bot_ext.diag(lambda t, **_kw: sent.append(t))
+        self.assertIn("Питание: Н/Д", sent[-1])
+
+    def test_ai_fast_needs_refresh_retries_and_sub_tick_skips_on_sub_error(self):
+        sleeps = []
+        with mock.patch.object(bot_ext, "XRAY_CFG", __file__), \
+             mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_is_limited", return_value=False), \
+             mock.patch.object(bot_ext, "_probe_fast_outbound_alive", side_effect=[False, True]) as m_pr:
+            self.assertFalse(bot_ext.ai_fast_needs_refresh(retries=2, retry_delay=5.0, sleep_fn=sleeps.append))
+        self.assertEqual(m_pr.call_count, 2)
+        self.assertEqual(sleeps, [5.0])
+
+        bot_ext._t_ai_sub = 0.0
+        bot_ext._ai_sub_err_ts = 0.0
+        with mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_sub_update", return_value=(False, False, "sub down")), \
+             mock.patch.object(bot_ext, "ai_fast_needs_refresh") as m_need, \
+             mock.patch.object(bot_ext, "ai_scan_fast_node") as m_scan, \
+             mock.patch("time.monotonic", return_value=9000.0):
+            bot_ext.ai_sub_tick(lambda *_a, **_kw: None)
+        m_need.assert_not_called()
+        m_scan.assert_not_called()
+
     def test_refresh_sub_fingerprint_skips_write_when_unchanged(self):
         nodes = [{"host": "1.1.1.1", "port": 443, "net": "tcp", "path": "", "sni": "example.com"}]
         h_val, cnt_val = bot_ext._compute_sub_fingerprint(nodes)

@@ -1554,12 +1554,15 @@ def ai_watchdog_loop():
 
 
 def speed():
-    """Замеряет внешний IP, задержку и скорость скачивания через интерфейс wg0."""
-    mid = msg(chr(0x23f3) + " Замеряю скорость VPN (5 сек)...")
+    """Замеряет внешний IP, задержку и скорость скачивания (через wg0 или Xray в режиме Xray-All)."""
+    xall = bot_ext.xray_all_get_mode()
+    lbl = "Xray-All (слот best)" if xall else "VPN (wg0)"
+    curl_route = ["--proxy", bot_ext.AI_SOCKS] if xall else ["--interface", "wg0"]
+    mid = msg(f"{chr(0x23f3)} Замеряю скорость {lbl} (5 сек)...")
     info = {}
     try:
         res_ip = subprocess.run(
-            ["curl", "-4s", "--interface", "wg0", "-m", "5", "http://ip-api.com/json/?lang=ru"],
+            ["curl", "-4s", *curl_route, "-m", "5", "http://ip-api.com/json/?lang=ru"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=7
         )
         raw_info = res_ip.stdout.strip()
@@ -1568,11 +1571,11 @@ def speed():
         sys.stderr.write(f"[speed] Ошибка ip-api: {e}\n")
 
     t1 = time.monotonic()
-    subprocess.run(["curl", "-4", "--interface", "wg0", "-skIm3", "https://dns.google"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+    subprocess.run(["curl", "-4", *curl_route, "-sIm3", "https://dns.google"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
     pg = str(round((time.monotonic() - t1) * 1000))
 
     # Скачивание в /dev/null без расхода диска/RAM в /tmp, замер скорости через вывод curl
-    cmd = ["curl", "-4Ls", "--interface", "wg0", "-m", "5", "-o", "/dev/null", "-w", "%{speed_download}", "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"]
+    cmd = ["curl", "-4Ls", *curl_route, "-m", "5", "-o", "/dev/null", "-w", "%{speed_download}", "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"]
     try:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=8)
         bps = float(res.stdout.strip().replace(",", "."))
@@ -1580,7 +1583,7 @@ def speed():
     except Exception:
         mbps = 0.0
 
-    edit_msg(mid, f"{chr(0x1f30d)} VPN:{N}IP: {info.get('query', '—')}{N}Страна: {info.get('country', '—')} ({info.get('city', '—')}){N}Отклик: {pg} мс{N}{chr(0x1f680)} Скорость: {mbps} Мбит/с")
+    edit_msg(mid, f"{chr(0x1f30d)} {lbl}:{N}IP: {info.get('query', '—')}{N}Страна: {info.get('country', '—')} ({info.get('city', '—')}){N}Отклик: {pg} мс{N}{chr(0x1f680)} Скорость: {mbps} Мбит/с")
 
 
 AG_PAUSE_FILE = "/run/ag-pause.ts"
@@ -1615,11 +1618,15 @@ def _ensure_ag_pause_iptables():
 
 def _has_ag_pause_rules():
     for p in ("udp", "tcp"):
-        if subprocess.run(
-            ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        ).returncode == 0:
-            return True
+        try:
+            rc = subprocess.run(
+                ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+            ).returncode
+            if rc == 0:
+                return True
+        except Exception:
+            pass
     return False
 
 
@@ -1655,7 +1662,10 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
         ag_pause_until = 0
         ag_pause_gen += 1
         for p in ("udp", "tcp"):
-            while subprocess.run(["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            while subprocess.run(
+                ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+            ).returncode == 0:
                 pass
         if os.path.exists(AG_PAUSE_FILE):
             try:
@@ -1768,6 +1778,20 @@ def handle_document(doc, caption=""):
         msg("❌ В файле не найдена секция [Interface].")
 
 
+def _restart_agh_and_wait():
+    """Перезапускает AdGuardHome под agh.lock, проверяет код возврата и готовность порта 53."""
+    with bot_ext.agh_file_lock():
+        try:
+            res = subprocess.run(["systemctl", "restart", "AdGuardHome"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=20)
+        except Exception as e:
+            return False, str(e)
+        if res.returncode != 0:
+            return False, (res.stderr or "").strip() or f"код {res.returncode}"
+        if not bot_ext._wait_agh_port_53(timeout=12.0):
+            return False, "порт 53 не поднялся за 12 с"
+    return True, ""
+
+
 def handle_callback(cq):
     """Обрабатывает нажатия inline-кнопок Telegram от администратора."""
     cq_id = cq.get("id")
@@ -1875,7 +1899,7 @@ def handle_callback(cq):
             prefix = info if ok else f"❌ {info}"
             edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-        _ui(_xall_cb)
+        _heavy(_xall_cb)
     elif data == "pi:ask":
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         msg("⚠️ Точно перезагрузить Raspberry Pi? Связь пропадёт на ~30-60 сек.", inline_kb=[[{"text": "✅ Да", "callback_data": "pi:reboot"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
@@ -1912,10 +1936,10 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Сбрасываю кэш DNS..."})
 
         def _ag_fl():
-            with bot_ext.agh_file_lock():
-                subprocess.run(["systemctl", "restart", "AdGuardHome"], timeout=20)
+            ok_fl, err_fl = _restart_agh_and_wait()
             txt, kb = manage_menu_data()
-            edit_msg(cq_mid, f"{chr(0x2705)} Кэш AdGuard очищен!{N}{N}{txt}", inline_kb=kb)
+            prefix = f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {err_fl}"
+            edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
         _ui(_ag_fl)
     elif data == "nd:mute:toggle":
@@ -2410,9 +2434,8 @@ def handle_text(t, mid=None):
             _heavy(_sw_wg)
     elif t_low in ("сброс dns", "🧹 сброс dns"):
         def _flush():
-            with bot_ext.agh_file_lock():
-                subprocess.run(["systemctl", "restart", "AdGuardHome"], timeout=20)
-            msg(chr(0x2705) + " Кэш AdGuard очищен!")
+            ok_fl, err_fl = _restart_agh_and_wait()
+            msg(f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {err_fl}")
 
         _ui(_flush)
     elif t in (BTN_STATUS, "/start") or t_low == "статус":
@@ -2455,7 +2478,7 @@ def handle_text(t, mid=None):
             prefix = info if ok else f"❌ {info}"
             edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-        _ui(_xall_txt)
+        _heavy(_xall_txt)
     elif t_low in ("найти узел", "скан ии", "/aiscan"):
         if bot_ext._ai_scan_lock.locked():
             msg("⏳ Сканирование узлов уже выполняется, подожди...")

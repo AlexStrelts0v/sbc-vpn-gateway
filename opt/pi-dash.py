@@ -4,6 +4,7 @@ import json
 import os
 import re
 import socket
+import struct
 import subprocess as sp
 import sys
 import threading
@@ -231,6 +232,64 @@ def _tcp_rtt_ms(host="1.1.1.1", port=443, timeout=1.5, iface=None):
                 pass
 
 
+def _recv_exact(sock, size, deadline):
+    buf = bytearray()
+    while len(buf) < size:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("SOCKS5 timeout")
+        sock.settimeout(max(0.05, rem))
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise OSError("SOCKS5 closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _socks5_tcp_rtt_ms(target_ip, target_port=80, proxy_host="127.0.0.1", proxy_port=10808, timeout=2.0):
+    """Замеряет реальный RTT через локальный SOCKS5-прокси Xray чистыми сокетами (SOCKS5 + лёгкий HTTP HEAD)."""
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    sock = None
+    try:
+        ip_str = str(target_ip)
+        ip_bytes = socket.inet_aton(ip_str)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(max(0.05, deadline - time.monotonic()))
+        sock.connect((proxy_host, int(proxy_port)))
+        sock.sendall(b"\x05\x01\x00")
+        if _recv_exact(sock, 2, deadline) != b"\x05\x00":
+            return None
+        req = b"\x05\x01\x00\x01" + ip_bytes + struct.pack("!H", int(target_port))
+        sock.sendall(req)
+        hdr = _recv_exact(sock, 4, deadline)
+        if hdr[0] != 0x05 or hdr[1] != 0x00:
+            return None
+        atyp = hdr[3]
+        if atyp == 0x01:
+            _recv_exact(sock, 6, deadline)
+        elif atyp == 0x04:
+            _recv_exact(sock, 18, deadline)
+        elif atyp == 0x03:
+            ln = _recv_exact(sock, 1, deadline)[0]
+            _recv_exact(sock, ln + 2, deadline)
+        # Xray socks-in отвечает 0x05 0x00 локально до удалённого dial — шлём лёгкий HEAD для честного RTT
+        t_probe = time.monotonic()
+        sock.settimeout(max(0.05, deadline - time.monotonic()))
+        sock.sendall(f"HEAD / HTTP/1.1\r\nHost: {ip_str}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        reply = _recv_exact(sock, 5, deadline)
+        if not reply.startswith(b"HTTP/"):
+            return None
+        return round((time.monotonic() - t_probe) * 1000.0, 1)
+    except Exception:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
 def _wg_iface_present():
     return os.path.isdir("/sys/class/net/wg0")
 
@@ -249,9 +308,9 @@ def probe_pings():
         xall = False
 
     if xall:
-        pext = _ping_once("1.1.1.1", timeout_w=2, proc_timeout=3)
+        pext = _socks5_tcp_rtt_ms("1.1.1.1", 80, timeout=2.0)
         if pext is None:
-            pext = _tcp_rtt_ms("1.1.1.1", 443, timeout=1.5)
+            pext = _socks5_tcp_rtt_ms("8.8.8.8", 80, timeout=2.0)
     elif _wg_iface_present():
         pext = _ping_once("1.1.1.1", timeout_w=2, iface="wg0", proc_timeout=3)
         if pext is None:
@@ -576,7 +635,7 @@ def _collect_devices():
         if mac in seen_macs:
             continue
         rec = dv.get(mac) if isinstance(dv, dict) else None
-        ip = str(rec.get("last_ip") or "").strip() if isinstance(rec, dict) else ""
+        ip = str(rec.get("ip") or rec.get("last_ip") or "").strip() if isinstance(rec, dict) else ""
         name = bot_ext.get_device_display_name(dv, mac=mac, ip=ip, default="Устройство")
         devices.append({
             "name": name,
@@ -1561,6 +1620,22 @@ class H(http.server.BaseHTTPRequestHandler):
             _invalidate_cache()
             _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock)
         elif path == "/xray_all":
+            try:
+                clen_raw = s.headers.get("Content-Length")
+                has_body = bool(clen_raw and int(clen_raw) > 0)
+            except ValueError:
+                s._send_json({"ok": False, "info": "Некорректный Content-Length."}, status=400)
+                return
+            if has_body:
+                body_obj = s._read_json_body()
+                if body_obj is None:
+                    s._send_json({"ok": False, "info": "Некорректный JSON (ожидается enable: bool)."}, status=400)
+                    return
+                if "enable" in body_obj and not isinstance(body_obj["enable"], bool):
+                    s._send_json({"ok": False, "info": "Некорректное поле enable (ожидается bool)."}, status=400)
+                    return
+            else:
+                body_obj = None
             if not _xray_all_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Переключение режима уже выполняется..."}, status=409)
                 return
@@ -1570,8 +1645,7 @@ class H(http.server.BaseHTTPRequestHandler):
                         s.request.settimeout(60.0)
                     except Exception:
                         pass
-                body_obj = s._read_json_body()
-                target = bool(body_obj["enable"]) if (body_obj is not None and "enable" in body_obj) else (not bot_ext.xray_all_get_mode())
+                target = body_obj["enable"] if (body_obj is not None and "enable" in body_obj) else (not bot_ext.xray_all_get_mode())
                 ok_x, info_x = bot_ext.xray_all_set_mode(target)
                 cur_x = bool(bot_ext.xray_all_get_mode())
                 _invalidate_cache()
@@ -1580,6 +1654,11 @@ class H(http.server.BaseHTTPRequestHandler):
                     status=200 if ok_x else 500,
                 )
             finally:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(5.0)
+                    except Exception:
+                        pass
                 _xray_all_lock.release()
             return
         elif path == "/dns":
@@ -1588,6 +1667,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
             _invalidate_cache()
             _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock)
+        else:
+            s._send_json({"error": "Not Found"}, status=404)
+            return
         s.send_response(204)
         s.send_header("X-Frame-Options", "DENY")
         s.end_headers()

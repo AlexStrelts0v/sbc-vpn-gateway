@@ -325,7 +325,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
     def _make_post_handler(self, path, pin=None, body=b""):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.160", 55560)
+        h.client_address = ("192.168.0.100", 55560)
         h.headers = {}
         if pin is not None:
             h.headers["X-Auth-Token"] = pin
@@ -398,7 +398,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
              mock.patch.object(pi_dash.sp, "run", return_value=mock.Mock(stdout="throttled=0x0")):
             h_api = pi_dash.H.__new__(pi_dash.H)
             h_api.path = "/api"
-            h_api.client_address = ("192.168.0.160", 55561)
+            h_api.client_address = ("192.168.0.100", 55561)
             h_api.headers = {}
             h_api.wfile = io.BytesIO()
             h_api._status = None
@@ -425,7 +425,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
              mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "ON")) as m_set, \
              mock.patch.object(tg_bot, "api"), \
              mock.patch.object(tg_bot, "edit_msg") as m_edit, \
-             mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a, **kw: fn(*a, **kw)), \
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a, **kw: fn(*a, **kw)), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
             tg_bot.handle_callback({
                 "id": "cq1",
@@ -435,6 +435,89 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             })
         m_set.assert_called_once_with(False)
         self.assertTrue(any("ON" in call.args[1] for call in m_edit.call_args_list))
+
+    @unittest.skipIf(os.name == "nt", "vpn-route.sh PATH smoke test runs on Linux/Pi (MSYS fork/pipe overhead on Windows)")
+    def test_vpn_route_sh_skip_ru_download_smoke_with_fake_path(self):
+        import shutil
+        import subprocess
+
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            self.skipTest("bash binary not installed")
+
+        src_path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
+        with open(src_path, encoding="utf-8") as f:
+            script = f.read()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_dir = os.path.join(tmpdir, "bin")
+            wg_dir = os.path.join(tmpdir, "wg")
+            run_dir = os.path.join(tmpdir, "run")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(wg_dir, exist_ok=True)
+            os.makedirs(run_dir, exist_ok=True)
+            log_file = os.path.join(tmpdir, "calls.log")
+            curl_flag = os.path.join(tmpdir, "curl_called")
+
+            def _mk_stub(name, body):
+                p = os.path.join(bin_dir, name)
+                with open(p, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write("#!/bin/bash\n" + body + "\n")
+                os.chmod(p, 0o755)
+
+            _mk_stub("ip", (
+                f'echo "ip $*" >> "{log_file}"\n'
+                'for a in "$@"; do if [ "$a" = "del" ]; then exit 1; fi; done\n'
+                'if [ "$1" = "-4" ] && [ "$2" = "route" ]; then echo "default via 192.168.0.1 dev eth0"; exit 0; fi\n'
+                'if [ "$1" = "-4" ] && [ "$2" = "rule" ]; then exit 0; fi\n'
+                'if [ "$1" = "-4" ] && [ "$2" = "addr" ]; then echo "    inet 10.8.0.2/24 scope global wg0"; exit 0; fi\n'
+                'exit 0'
+            ))
+            _mk_stub("iptables", (
+                f'echo "iptables $*" >> "{log_file}"\n'
+                'for a in "$@"; do if [ "$a" = "-D" ]; then exit 1; fi; done\n'
+                'exit 0'
+            ))
+            _mk_stub("ip6tables", (
+                f'echo "ip6tables $*" >> "{log_file}"\n'
+                'for a in "$@"; do if [ "$a" = "-D" ]; then exit 1; fi; done\n'
+                'exit 0'
+            ))
+            _mk_stub("ipset", (
+                f'echo "ipset $*" >> "{log_file}"\n'
+                'if [ "$1" = "restore" ]; then cat >/dev/null 2>&1 || true; fi\n'
+                'exit 0'
+            ))
+            _mk_stub("sysctl", "exit 0")
+            _mk_stub("tc", "exit 0")
+            _mk_stub("flock", "exit 0")
+            _mk_stub("curl", f'touch "{curl_flag}"\nexit 1')
+
+            patched = (
+                script
+                .replace("/etc/wireguard", wg_dir)
+                .replace("/run/ag-pause.ts", os.path.join(run_dir, "ag-pause.ts"))
+                .replace("/run/vpn-route.lock", os.path.join(run_dir, "vpn-route.lock"))
+                .replace("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", f'export PATH="{bin_dir}:$PATH"')
+            )
+            test_sh = os.path.join(tmpdir, "vpn-route-smoke.sh")
+            with open(test_sh, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(patched)
+            os.chmod(test_sh, 0o755)
+
+            env = dict(os.environ)
+            env["SKIP_RU_DOWNLOAD"] = "1"
+            res = subprocess.run([bash_bin, test_sh], capture_output=True, text=True, timeout=15, env=env)
+            self.assertEqual(res.returncode, 0, msg=f"stderr={res.stderr}")
+            self.assertFalse(os.path.exists(curl_flag), "curl must NOT be called when SKIP_RU_DOWNLOAD=1")
+            self.assertIn("SKIP_RU_DOWNLOAD=1", res.stderr)
+            calls = ""
+            if os.path.exists(log_file):
+                with open(log_file, encoding="utf-8") as lf:
+                    calls = lf.read()
+            self.assertIn("ipset swap ru_ips_new ru_ips", calls)
+            self.assertIn("blackhole default metric 1000 table 100", calls)
+            self.assertIn("TS_ISOLATE6", calls)
 
 
 if __name__ == "__main__":

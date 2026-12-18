@@ -397,8 +397,8 @@ def _wg_refresh_endpoint_unlocked():
     try:
         with open(WG_CONF, encoding="utf-8") as f:
             c = f.read()
-        pk = re.search(r"^\s*PublicKey\s*=\s*(\S+)", c, re.M)
-        ep = re.search(r"^\s*Endpoint\s*=\s*(\S+)", c, re.M)
+        pk = re.search(r"^\s*PublicKey\s*=\s*([^\s#]+)", c, re.I | re.M)
+        ep = re.search(r"^\s*Endpoint\s*=\s*([^\s#]+)", c, re.I | re.M)
         if pk and ep:
             sp.run(["wg", "set", "wg0", "peer", pk.group(1), "endpoint", ep.group(1)], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     except Exception:
@@ -489,7 +489,10 @@ def diag(msg, edit=None):
             pass
     thr = _run_out(["vcgencmd", "get_throttled"], timeout=3)
     m_thr = re.search(r"0x([0-9a-fA-F]+)", thr)
-    pw = "ОК" if (m_thr and int(m_thr.group(1), 16) == 0) else "ПРОСАДКА"
+    if m_thr:
+        pw = "ОК" if int(m_thr.group(1), 16) == 0 else "ПРОСАДКА"
+    else:
+        pw = "Н/Д"
     btns = [
         [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🌍 Тест скорости", "callback_data": "st:speed"}],
         [{"text": "🤖 ИИ-узел", "callback_data": "ai:node:status"}],
@@ -876,17 +879,19 @@ def backup(tok=None, adm=None):
             fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.close(fd)
             tar_args = ["tar", "-czf", f, *targets]
-            cron_res = sp.run(["crontab", "-l"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
+            cron_res = sp.run(["crontab", "-l"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=10)
             if cron_res.returncode == 0 and cron_res.stdout.strip():
                 cron_dir = os.path.join(tmpdir, "etc")
                 os.makedirs(cron_dir, exist_ok=True)
                 _write_secret(os.path.join(cron_dir, "vpnpi-root.crontab"), cron_res.stdout.rstrip("\n") + "\n")
                 tar_args.extend(["-C", tmpdir, "etc/vpnpi-root.crontab"])
-            res = sp.run(tar_args, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+            res = sp.run(tar_args, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=60)
             os.chmod(f, 0o600)
             if res.returncode != 0:
-                sys.stderr.write(f"[backup] tar завершился с кодом {res.returncode}: {res.stderr.strip()}\n")
-                return
+                err_tar = res.stderr.strip() or f"код {res.returncode}"
+                sys.stderr.write(f"[backup] tar завершился с кодом {res.returncode}: {err_tar}\n")
+                send_tg_alert(f"⚠️ Ошибка создания бэкапа (tar): {err_tar[:200]}", tok=tok, adm=adm)
+                return False
             boundary = f"----WebKitFormBoundary{int(time.time() * 1000)}"
             with open(f, "rb") as bf:
                 file_data = bf.read()
@@ -906,23 +911,37 @@ def backup(tok=None, adm=None):
             }
             path = f"/bot{tok}/sendDocument"
             use_proxy = (tg_get_mode() != "wg0")
-            conn = None
-            try:
-                conn = _open_tg_https_conn(use_proxy=use_proxy, timeout=30.0)
-                conn.request("POST", path, body=payload, headers=headers)
-                resp = conn.getresponse()
-                resp_raw = resp.read().decode("utf-8", errors="replace")
-                if resp.status >= 400:
-                    raise RuntimeError(f"HTTP {resp.status}: {resp_raw[:200]}")
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+            last_err = None
+            for attempt in range(2):
+                conn = None
+                try:
+                    cur_proxy = use_proxy if attempt == 0 else False
+                    conn = _open_tg_https_conn(use_proxy=cur_proxy, timeout=30.0)
+                    conn.request("POST", path, body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    resp_raw = resp.read().decode("utf-8", errors="replace")
+                    if resp.status >= 400:
+                        raise RuntimeError(f"HTTP {resp.status}: {resp_raw[:200]}")
+                    return True
+                except Exception as up_err:
+                    last_err = up_err
+                    if attempt == 0:
+                        time.sleep(0.5)
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            raise last_err
     except Exception as e:
         err = str(e).replace(tok, "***") if tok else str(e)
         sys.stderr.write(f"[backup] Ошибка отправки бэкапа: {err}\n")
+        try:
+            send_tg_alert(f"⚠️ Ошибка отправки бэкапа в чат: {err[:200]}", tok=tok, adm=adm)
+        except Exception:
+            pass
+        return False
 
 
 t_ai = 0.0
@@ -970,6 +989,10 @@ def _sync_agh_after_ag_ipset_change_unlocked():
     return True, ""
 
 
+def _ipset_has(set_name, ip):
+    return sp.run(["ipset", "test", set_name, ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+
+
 def route_cmd(t, msg):
     """Добавляет или обновляет пользовательское правило маршрутизации домена (впн/мимо)."""
     p = t.split()
@@ -991,6 +1014,7 @@ def route_cmd(t, msg):
         old_exists = os.path.exists(af)
         old_raw = ""
         resolved_ips = []
+        prev_sets = {}
         with vpn_route_file_lock():
             raw_lines = []
             if old_exists:
@@ -1004,6 +1028,10 @@ def route_cmd(t, msg):
             _atomic_write(af, N.join(lines + [f"{bd}/{grp}"]) + N)
             resolved_ips = _resolve_ipv4s(d, bd)
             for ip in resolved_ips:
+                prev_sets[ip] = {
+                    s_name: _ipset_has(s_name, ip)
+                    for s_name in ("ai_ips", "vpn_ips", "ru_ips")
+                }
                 _apply_ip_route(ip, m)
         ok_sync, err_sync = _sync_agh_after_ag_ipset_change_unlocked()
         if not ok_sync:
@@ -1013,7 +1041,15 @@ def route_cmd(t, msg):
                 elif os.path.exists(af):
                     os.unlink(af)
                 for ip in resolved_ips:
-                    _apply_ip_route(ip, "del")
+                    old_m = prev_sets.get(ip) or {}
+                    target_set = "vpn_ips" if m == "впн" else "ru_ips"
+                    other_set = "ru_ips" if m == "впн" else "vpn_ips"
+                    if not old_m.get(target_set):
+                        sp.run(["ipset", "del", target_set, ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                    if old_m.get(other_set):
+                        sp.run(["ipset", "add", other_set, ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                    if old_m.get("ai_ips"):
+                        sp.run(["ipset", "add", "ai_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
             sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
             msg(f"❌ Не удалось применить правило {bd}: {err_sync} (выполнен откат)")
             return
@@ -1037,10 +1073,11 @@ def xray(t, msg, edit=None):
         return _out(f"{chr(0x1f6d1)} {d} заблокирован AdGuard!{N}Причина: фильтр рекламы.{N}{chr(0x1f527)} Фикс: нажми «Пауза AdGuard».")
     if not ip:
         return _out(f"{chr(0x274c)} {d}: DNS не найден! Проверь адрес.")
-    in_ai = sp.run(["ipset", "test", "ai_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
-    in_vpn = sp.run(["ipset", "test", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
-    in_ru = sp.run(["ipset", "test", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
-    via_wg0 = "dev wg0" in _run_out(["ip", "route", "get", ip], timeout=5)
+    in_ai = _ipset_has("ai_ips", ip)
+    in_vpn = _ipset_has("vpn_ips", ip)
+    in_ru = _ipset_has("ru_ips", ip)
+    xall = xray_all_get_mode()
+    via_wg0 = False if xall else ("dev wg0" in _run_out(["ip", "route", "get", ip, "mark", "100"], timeout=5))
     vp = in_vpn or via_wg0 or not in_ru
     if in_ai:
         cur_ai_mode = ai_get_mode()
@@ -1057,6 +1094,15 @@ def xray(t, msg, edit=None):
         fx = ""
         if not st or " 403" in st or " 451" in st:
             fx = f"{N}{N}{chr(0x26a0)} Возможна блокировка со стороны сайта или сбой узла ИИ. Попробуй другой режим в «🤖 ИИ-режим»."
+    elif xall and vp:
+        rt = f"{chr(0x1f6a8)} Xray-All (слот fast; тест через best)"
+        t0 = time.monotonic()
+        raw_st = _run_out(["curl", "-4", "-sI", "-m", "6", "--proxy", AI_SOCKS, f"https://{d}"], timeout=8)
+        st = raw_st.splitlines()[0].strip() if raw_st else ""
+        ms = round((time.monotonic() - t0) * 1000)
+        fx = ""
+        if not st or " 403" in st or " 451" in st:
+            fx = f"{N}{N}{chr(0x26a0)} Сайт не отвечает или режет Xray-узел. Проверь слоты fast/best."
     else:
         rt = (chr(0x1f30d) + " Внутри VPN (wg0)") if vp else chr(0x1f1f7) + chr(0x1f1fa) + " Напрямую (РФ)"
         lan_if = _lan_if_name()
@@ -1989,6 +2035,7 @@ def xray_all_set_mode(enable, auto=False):
                     return False, "Режим «Всё через Xray» включён вручную — авто-сторож его не сбрасывает."
 
                 ob_tags = set()
+                switched_from_dns = False
                 if enable:
                     if not os.path.exists(XRAY_CFG):
                         return False, f"Не найден {XRAY_CFG}"
@@ -2004,6 +2051,7 @@ def xray_all_set_mode(enable, auto=False):
                         ok_best, err_best = _ai_set_mode_unlocked("best")
                         if not ok_best:
                             return False, f"Не удалось отключить DNS-обход malw.link перед «Всё через Xray»: {err_best}"
+                        switched_from_dns = True
                     _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
                     if auto:
                         _atomic_write(XRAY_ALL_AUTO_FLAG, "1" + N, mode=0o644, root_own=True)
@@ -2039,6 +2087,13 @@ def xray_all_set_mode(enable, auto=False):
                             os.unlink(XRAY_ALL_AUTO_FLAG)
                         except OSError:
                             pass
+                    if switched_from_dns:
+                        try:
+                            ok_dns_rb, err_dns_rb = _ai_set_mode_unlocked("dns")
+                            if not ok_dns_rb:
+                                sys.stderr.write(f"[xray_all] Ошибка отката malw.link: {err_dns_rb}\n")
+                        except Exception as rb_exc:
+                            sys.stderr.write(f"[xray_all] Исключение отката malw.link: {rb_exc}\n")
 
                 ok_obs, err_obs = _sync_xray_observatory_unlocked(None)
                 if not ok_obs:
@@ -2047,7 +2102,12 @@ def xray_all_set_mode(enable, auto=False):
 
                 if enable and not ai_service_active():
                     sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=20)
-                    if not ai_service_active():
+                    deadline = time.monotonic() + 3.0
+                    started = ai_service_active()
+                    while not started and time.monotonic() < deadline:
+                        time.sleep(0.25)
+                        started = ai_service_active()
+                    if not started:
                         _rollback_flag()
                         _sync_xray_observatory_unlocked(None)
                         return False, "Не удалось запустить xray-ai — аварийный режим не включён."
@@ -3304,6 +3364,16 @@ def _save_sub_fingerprint(fp_hash, count):
         sys.stderr.write(f"[sub_fp] Ошибка сохранения {AI_SUB_FP_FILE}: {e}\n")
 
 
+def _save_sub_fingerprint_if_changed(fp_hash, count):
+    """Сохраняет ai-sub-fp.json только при реальном изменении hash или count."""
+    old = _load_sub_fingerprint()
+    old_hash = str(old.get("hash") or "")
+    old_count = int(old.get("count") or 0)
+    if str(fp_hash) != old_hash or int(count) != old_count:
+        _save_sub_fingerprint(fp_hash, count)
+    return old_hash, old_count
+
+
 def refresh_sub_fingerprint(env=None):
     """Загружает подписки без запуска Xray и сравнивает отпечаток состава серверов с сохранённым."""
     env = env if env is not None else load_env_file(AI_SUB_ENV)
@@ -3320,11 +3390,7 @@ def refresh_sub_fingerprint(env=None):
     if not any_ok:
         return False, False, 0, 0, "Не удалось загрузить ни одну подписку"
     new_hash, new_count = _compute_sub_fingerprint(all_valid)
-    old = _load_sub_fingerprint()
-    old_hash = str(old.get("hash") or "")
-    old_count = int(old.get("count") or 0)
-    if new_hash != old_hash or new_count != old_count:
-        _save_sub_fingerprint(new_hash, new_count)
+    old_hash, old_count = _save_sub_fingerprint_if_changed(new_hash, new_count)
     if not old_hash:
         return True, False, 0, new_count, ""
     return True, (old_hash != new_hash), old_count, new_count, ""
@@ -3565,29 +3631,35 @@ def _filter_valid_xray_batch(batch_items):
     return [it for it in batch_items if _test_list([it])]
 
 
-def _select_tg_candidates(tg_pool, limit=2):
-    """Выбирает до 2 живых TG-узлов: строго безлимитные с разными хостами, иначе фолбэк на лимитные."""
+def _select_tg_candidates(tg_pool, limit=2, avoid_hosts=None):
+    """Выбирает до limit живых TG-узлов: строго безлимитные с разными хостами, иначе фолбэк на лимитные."""
     if not tg_pool:
         return []
     unlimited = [c for c in tg_pool if not c.get("limited")]
     source = unlimited if unlimited else [c for c in tg_pool if c.get("limited")]
     ordered = sorted(source, key=lambda c: int(c.get("tg_ms") or 99999))
+    avoid = {str(h).strip().lower() for h in (avoid_hosts or ()) if str(h).strip()}
     chosen = []
     seen_hosts = set()
-    for cand in ordered:
-        host = str(cand.get("address") or "").strip().lower()
-        if not host:
-            vnext = ((cand.get("outbound") or {}).get("settings") or {}).get("vnext") or []
-            if vnext and isinstance(vnext[0], dict):
-                host = str(vnext[0].get("address") or "").strip().lower()
-        if host and host in seen_hosts:
-            continue
-        if host:
-            seen_hosts.add(host)
-        entry = dict(cand)
-        entry["tag"] = TG_NODE_TAGS[len(chosen)]
-        chosen.append(entry)
-        if len(chosen) >= limit:
+    for pass_avoid in (True, False):
+        for cand in ordered:
+            if len(chosen) >= limit:
+                break
+            host = str(cand.get("address") or "").strip().lower()
+            if not host:
+                vnext = ((cand.get("outbound") or {}).get("settings") or {}).get("vnext") or []
+                if vnext and isinstance(vnext[0], dict):
+                    host = str(vnext[0].get("address") or "").strip().lower()
+            if host and host in seen_hosts:
+                continue
+            if pass_avoid and host and host in avoid:
+                continue
+            if host:
+                seen_hosts.add(host)
+            entry = dict(cand)
+            entry["tag"] = TG_NODE_TAGS[len(chosen)]
+            chosen.append(entry)
+        if len(chosen) >= limit or not avoid:
             break
     return chosen
 
@@ -3647,7 +3719,7 @@ def _collect_scan_candidates():
         return False, {"err": err}
 
     fp_hash, fp_cnt = _compute_sub_fingerprint(all_valid_nodes)
-    _save_sub_fingerprint(fp_hash, fp_cnt)
+    _save_sub_fingerprint_if_changed(fp_hash, fp_cnt)
 
     candidates = list(dedup.values())
     if not candidates:
@@ -3744,15 +3816,21 @@ def _probe_fast_outbound_alive(timeout=4):
             _stop_temp_xray(proc, tmp_cfg)
 
 
-def ai_fast_needs_refresh():
-    """Возвращает True, если слот fast отсутствует, лимитный или не отвечает."""
+def ai_fast_needs_refresh(retries=2, retry_delay=5.0, sleep_fn=time.sleep):
+    """Возвращает True, если слот fast отсутствует, лимитный или не отвечает после retries проб."""
     if not os.path.exists(XRAY_CFG):
         return False
     if not ai_fast_exists():
         return True
     if ai_fast_is_limited():
         return True
-    return not _probe_fast_outbound_alive(timeout=4)
+    attempts = max(1, int(retries))
+    for i in range(attempts):
+        if _probe_fast_outbound_alive(timeout=4):
+            return False
+        if i + 1 < attempts and retry_delay and retry_delay > 0:
+            sleep_fn(retry_delay)
+    return True
 
 
 def xray_all_candidate_ready(timeout=5):
@@ -4129,9 +4207,14 @@ def _sort_tg_fast_candidates(cands):
     return ordered
 
 
-def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6):
-    """Быстро ищет до 2 живых TG-узлов (только HEAD api.telegram.org) и устанавливает их в tg1/tg2."""
+def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6, target_tags=None, avoid_hosts=None):
+    """Быстро ищет живые TG-узлы (только HEAD api.telegram.org) и устанавливает их в target_tags (по умолчанию tg1/tg2)."""
     t0 = time.monotonic()
+    need_tags = [t for t in (target_tags or TG_NODE_TAGS) if t in TG_NODE_TAGS]
+    if not need_tags:
+        need_tags = list(TG_NODE_TAGS)
+    avoid_set = {str(h).strip().lower() for h in (avoid_hosts or ()) if str(h).strip()}
+    is_partial = len(need_tags) < len(TG_NODE_TAGS)
     if not _ai_scan_lock.acquire(blocking=False):
         return False, "Сканирование узлов уже выполняется, подожди...", [], 0.0
     try:
@@ -4162,6 +4245,7 @@ def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6):
             pool_res = []
             fast_count = 0
             fast_hosts = set()
+            alt_fast_found = False
             phase_total = len(phase_cands)
             tested = 0
             for start in range(0, phase_total, batch_size):
@@ -4212,13 +4296,18 @@ def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6):
                                         fast_count += 1
                                         if addr:
                                             fast_hosts.add(addr)
+                                            if addr not in avoid_set:
+                                                alt_fast_found = True
                     finally:
                         _stop_temp_xray(proc, tmp_cfg)
 
                 tested += len(raw_batch)
                 if progress_cb:
                     progress_cb(tested, phase_total, len(pool_res))
-                if fast_count >= 3 and len(fast_hosts) >= 2:
+                if is_partial:
+                    if fast_count >= 2 or (avoid_set and alt_fast_found):
+                        break
+                elif fast_count >= 3 and len(fast_hosts) >= 2:
                     break
             return pool_res
 
@@ -4228,20 +4317,26 @@ def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6):
         if not tg_pool and limited_cands:
             tg_pool = _scan_phase(limited_cands)
 
-        tg_selected = _select_tg_candidates(tg_pool, limit=len(TG_NODE_TAGS))
+        tg_selected = _select_tg_candidates(tg_pool, limit=len(need_tags), avoid_hosts=avoid_set)
         if not tg_selected:
             elapsed = round(time.monotonic() - t0, 1)
             err_extra = f" (ошибки подписок: {'; '.join(fetch_errors[:2])})" if fetch_errors else ""
             return False, f"Рабочие узлы для Telegram не найдены{err_extra}.", [], elapsed
 
-        ok_inst, inst_msg = ai_install_tg_candidates(tg_selected)
+        for i, item in enumerate(tg_selected):
+            item["tag"] = need_tags[i]
+        ok_inst, inst_msg = (
+            ai_install_tg_candidates(tg_selected, target_tags=need_tags)
+            if is_partial
+            else ai_install_tg_candidates(tg_selected)
+        )
         elapsed = round(time.monotonic() - t0, 1)
         if not ok_inst:
             return False, inst_msg, [], elapsed
 
         installed_list = [
             {
-                "tag": c.get("tag", TG_NODE_TAGS[i]),
+                "tag": c.get("tag", need_tags[i]),
                 "remark": str(c.get("remark") or "").strip(),
                 "tg_ms": int(c.get("tg_ms") or 0),
                 "limited": bool(c.get("limited")),
@@ -4278,13 +4373,43 @@ def ai_load_scan_payload():
         return False, {}, f"Ошибка чтения кандидатов: {e}"
 
 
-def _apply_tg_outbounds_to_cfg(cfg, tg_candidates):
-    """Заменяет tg1/tg2 (и удаляет устаревший tg3) в списке outbounds конфига Xray."""
-    items = [c for c in (tg_candidates or [])[:len(TG_NODE_TAGS)] if isinstance(c, dict) and isinstance(c.get("outbound"), dict)]
+def _apply_tg_outbounds_to_cfg(cfg, tg_candidates, target_tags=None):
+    """Заменяет tg1/tg2 (или только указанные target_tags) и удаляет устаревший tg3 в outbounds Xray."""
+    slots = [t for t in (target_tags or TG_NODE_TAGS) if t in TG_NODE_TAGS]
+    if not slots:
+        slots = list(TG_NODE_TAGS)
+    items = [c for c in (tg_candidates or [])[:len(slots)] if isinstance(c, dict) and isinstance(c.get("outbound"), dict)]
     if not items:
         return False
-    tg_obs = [_sanitize_outbound(c["outbound"], tag=TG_NODE_TAGS[i]) for i, c in enumerate(items)]
+    is_partial = len(slots) < len(TG_NODE_TAGS)
+    by_new_tag = {slots[i]: _sanitize_outbound(c["outbound"], tag=slots[i]) for i, c in enumerate(items)}
     old_obs = list(cfg.get("outbounds") or [])
+    if is_partial:
+        new_obs = []
+        replaced_tags = set()
+        inserted_missing = False
+        for ob in old_obs:
+            tag = ob.get("tag") if isinstance(ob, dict) else None
+            if tag == "tg3":
+                continue
+            if tag in by_new_tag:
+                new_obs.append(by_new_tag[tag])
+                replaced_tags.add(tag)
+                continue
+            if not inserted_missing and tag in ("wg-direct", "block"):
+                for t in slots:
+                    if t in by_new_tag and t not in replaced_tags and not any(isinstance(o, dict) and o.get("tag") == t for o in old_obs):
+                        new_obs.append(by_new_tag[t])
+                        replaced_tags.add(t)
+                inserted_missing = True
+            new_obs.append(ob)
+        for t in slots:
+            if t in by_new_tag and t not in replaced_tags:
+                new_obs.append(by_new_tag[t])
+        cfg["outbounds"] = new_obs
+        return True
+
+    tg_obs = [by_new_tag[t] for t in slots if t in by_new_tag]
     drop_tags = set(TG_NODE_TAGS) | {"tg3"}
     new_obs = []
     inserted = False
@@ -4305,13 +4430,35 @@ def _apply_tg_outbounds_to_cfg(cfg, tg_candidates):
     return True
 
 
-def ai_install_tg_candidates(tg_candidates):
-    """Устанавливает 1–2 TG-узла в слоты tg1/tg2, сохраняет ai-tg-meta.json и перезапускает xray-ai."""
-    valid_cands = [c for c in (tg_candidates or [])[:len(TG_NODE_TAGS)] if isinstance(c, dict) and isinstance(c.get("outbound"), dict)]
+def ai_install_tg_candidates(tg_candidates, target_tags=None):
+    """Устанавливает 1–2 TG-узла в слоты tg1/tg2 (либо только target_tags), сохраняет ai-tg-meta.json и перезапускает xray-ai."""
+    slots = [t for t in (target_tags or TG_NODE_TAGS) if t in TG_NODE_TAGS]
+    if not slots:
+        slots = list(TG_NODE_TAGS)
+    is_partial = len(slots) < len(TG_NODE_TAGS)
+    valid_cands = [c for c in (tg_candidates or [])[:len(slots)] if isinstance(c, dict) and isinstance(c.get("outbound"), dict)]
     if not valid_cands:
         return False, "Не найдено рабочих TG-кандидатов для установки."
 
-    tg_meta_payload = _build_tg_meta_payload(valid_cands)
+    if is_partial:
+        existing_meta = ai_tg_meta()
+        tg_meta_payload = {"updated_at": int(time.time())}
+        for t in TG_NODE_TAGS:
+            if t in existing_meta:
+                tg_meta_payload[t] = dict(existing_meta[t])
+        for slot_tag, item in zip(slots, valid_cands):
+            rem = str(item.get("remark") or slot_tag).strip()
+            lim = item["limited"] if isinstance(item.get("limited"), bool) else is_limited_node(rem)
+            tg_meta_payload[slot_tag] = {
+                "remark": rem,
+                "sub_key": str(item.get("sub_key") or "").strip(),
+                "src_label": str(item.get("src_label") or "").strip(),
+                "transport": str(item.get("transport") or "").strip(),
+                "limited": bool(lim),
+            }
+    else:
+        tg_meta_payload = _build_tg_meta_payload(valid_cands)
+
     with ai_node_file_lock():
         if not os.path.exists(XRAY_CFG):
             return False, f"Не найден {XRAY_CFG}"
@@ -4323,7 +4470,7 @@ def ai_install_tg_candidates(tg_candidates):
             return False, f"Ошибка чтения {XRAY_CFG}: {e}"
 
         new_cfg = json.loads(json.dumps(cfg))
-        _apply_tg_outbounds_to_cfg(new_cfg, valid_cands)
+        _apply_tg_outbounds_to_cfg(new_cfg, valid_cands, target_tags=slots if is_partial else None)
         sub_mode = "dns" if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) else None
         _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=sub_mode)
         new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
@@ -4528,7 +4675,7 @@ def ai_sub_update():
 
         fp_hash, fp_cnt = _compute_sub_fingerprint(all_valid_nodes)
         with _ai_sub_file_lock():
-            _save_sub_fingerprint(fp_hash, fp_cnt)
+            _save_sub_fingerprint_if_changed(fp_hash, fp_cnt)
 
         res_tuple = None
         with ai_node_file_lock():
@@ -4720,8 +4867,10 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
 
 
 def ai_tg_health_step(timeout=6, retry_delay=15, sleep_fn=None):
-    """Проверяет tg1/tg2 через временный xray (GOMEMLIMIT=24MiB) и при подтверждённом падении лечит через ai_scan_tg_fast()."""
+    """Проверяет tg1/tg2 через временный xray (GOMEMLIMIT=24MiB) и при подтверждённом падении лечит только упавшие слоты."""
     if tg_get_mode() != "xray":
+        return "skip", ""
+    if not ai_sub_configured():
         return "skip", ""
     if not os.path.exists(XRAY_CFG):
         return "fail", f"Не найден {XRAY_CFG}"
@@ -4760,8 +4909,18 @@ def ai_tg_health_step(timeout=6, retry_delay=15, sleep_fn=None):
     if not still_failed and not missing_tags:
         return "ok", ""
 
-    bad_lbl = ", ".join(t for t in TG_NODE_TAGS if t in still_failed or t in missing_tags)
-    ok_scan, summary, installed, _elapsed = ai_scan_tg_fast()
+    bad_tags = [t for t in TG_NODE_TAGS if t in still_failed or t in missing_tags]
+    bad_lbl = ", ".join(bad_tags)
+    if len(bad_tags) < len(TG_NODE_TAGS):
+        alive_hosts = []
+        for t in TG_NODE_TAGS:
+            if t in by_tag and t not in bad_tags:
+                h = _cand_host({"outbound": by_tag[t]})
+                if h:
+                    alive_hosts.append(h)
+        ok_scan, summary, installed, _elapsed = ai_scan_tg_fast(target_tags=bad_tags, avoid_hosts=alive_hosts)
+    else:
+        ok_scan, summary, installed, _elapsed = ai_scan_tg_fast()
     if ok_scan:
         parts = [
             f"{it.get('tag', 'tg')}: {it.get('remark', 'Узел')}{' (лимит)' if it.get('limited') else ''} ~{int(it.get('tg_ms') or 0)} мс"
@@ -4801,8 +4960,8 @@ def ai_sub_tick(msg):
         if not _ai_sub_err_ts or (now - _ai_sub_err_ts >= 21600):
             _ai_sub_err_ts = now
             msg(format_ai_sub_error_alert(clean_info), k=True, inline_kb=AI_SUB_RETRY_KB)
-    # Автообновление слота fast только если отсутствует, лимитный или не отвечает
-    if os.path.exists(XRAY_CFG) and ai_fast_needs_refresh():
+    # Автообновление слота fast только если подписки обновились успешно и fast отсутствует, лимитный или не отвечает 2/2
+    if ok and os.path.exists(XRAY_CFG) and ai_fast_needs_refresh():
         ok_f, info_f = ai_scan_fast_node()
         if ok_f:
             ch = info_f.get("chosen") or {}

@@ -96,7 +96,7 @@ BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все оста
 
 ## Ключевые возможности
 
-- **Сплит-туннелирование, Kill Switch и тюнинг ядра:** `TCP BBR`, `fq_codel`, `TCPMSS` clamping, `table 100` (`blackhole` при падении `wg0`), аварийный режим `xray-all`, блокировка QUIC (`UDP 443`) и DoT/DoQ (`853`) в `VPN_FORWARD`, изоляция `tailscale+` (`TS_ISOLATE` / `TS_ISOLATE6` + `ExecStartPost` drop-in `tailscaled`), автоперезапуск `wg-quick@wg0.service.d/restart.conf`, тюнинг ядра (`98-rpi.conf`, `99-net-tune.conf`, `nf_conntrack` на 32 768 записей), лимиты памяти (`GOMEMLIMIT=95MiB` в `AdGuardHome`, `56MiB` в `xray-ai`, `MALLOC_ARENA_MAX=2` в `tg-bot`/`pi-dash`), volatile-журналы в RAM (`RuntimeMaxUse=16M`) и ZRAM — минимизируют износ SD-карты (~20 МБ записи/сутки).
+- **Сплит-туннелирование, Kill Switch и тюнинг ядра:** `TCP BBR`, `fq_codel`, `TCPMSS` clamping, `table 100` (`blackhole` при падении `wg0`), аварийный режим `xray-all`, блокировка QUIC (`UDP 443`) и DoT/DoQ (`853`) в `VPN_FORWARD`, изоляция `tailscale+` (`TS_ISOLATE` / `TS_ISOLATE6` + `ExecStartPost` drop-in `tailscaled`), автоперезапуск `wg-quick@wg0.service.d/restart.conf`, тюнинг ядра (`98-rpi.conf`, `99-net-tune.conf`, `nf_conntrack` на 32 768 записей), лимиты памяти (`AdGuardHome`: `GOMEMLIMIT=95MiB`, `MemoryHigh=120M`/`MemoryMax=180M`; `xray-ai`: `GOMEMLIMIT=56MiB`, `64M`/`96M`; `tg-bot`: `MALLOC_ARENA_MAX=2`, `80M`/`112M`; `pi-dash`: `MALLOC_ARENA_MAX=2`, `48M`/`64M`), volatile-журналы в RAM (`RuntimeMaxUse=16M`) и ZRAM — снижают износ SD-карты (ориентировочно ~80–110 МБ записи/сутки с учётом `stats.db` AdGuard Home).
 - **Xray-сканер и менеджер подписок:** загрузка VLESS-подписок (v2rayN/Happ JSON/base64, передача URL в `curl` строго через stdin `-K -`), фильтр нежелательных стран (`RU/BY/CN/HK/IR`), проверка узлов пачками во временном `xray` (`GOMEMLIMIT=24MiB`, до 3 параллельных проб, сериализация тяжёлых запусков и `xray run -test` с `24MiB`), приоритет безлимитных узлов и пометка лимитных (`⚠️ лимит`), быстрый TG-скан, двухэтапный подбор `fast` (`cp.cloudflare.com`/`youtube.com` RTT → потоковый тест скорости `curl -o /dev/null --max-time 4` с приоритетом безлимитных и no-YT-ads стран при достаточной скорости) и автообновление подписок каждые 12 ч (перескан `fast` только если он отсутствует, лимитный или недоступен).
 - **AdGuard Home + DHCP:** встроенный DHCPv4-сервер, три независимых DoH-апстрима (`https://dns.google/dns-query`, `https://cloudflare-dns.com/dns-query`, `https://dns.quad9.net/dns-query`), устойчивый `bootstrap_dns` (`77.88.8.8` первым, затем `192.168.0.1`, `8.8.8.8`, `1.1.1.1`) и `fallback_dns` (Яндекс DNS), подавление `TYPE65 (HTTPS)` для ИИ-доменов (`$dnstype=HTTPS`) и перехват порта `53` в `nat PREROUTING` (с обходом через `BYPASS_MAC_DNS` для устройств в `bypass-macs.txt`).
 - **Telegram-пульт (`opt/tg-bot.py`):** 6-кнопочное главное меню 3×2:
@@ -251,7 +251,7 @@ sudo chown -R root:root /opt/*.py /etc/wireguard /etc/xray /etc/default/tg-bot /
 sudo /opt/AdGuardHome/AdGuardHome --check-config -c /opt/AdGuardHome/AdGuardHome.yaml
 sudo /usr/local/bin/xray run -test -c /etc/xray/config.json
 sudo systemctl daemon-reload
-sudo systemctl enable --now wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
+sudo systemctl enable --now tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
 ```
 
 База подсетей РФ (`/etc/wireguard/ru.zone`) скачивается автоматически при первом запуске `wg-quick@wg0` (если файл отсутствует или пуст) или при явном запуске с `UPDATE_RU_ZONE=1`; в штатном режиме `vpn-route.sh` использует локальный кэш без обращения в сеть и обновляет `ru_ips` атомарно через `ipset swap` (проверить наполнение вручную: `sudo ipset -t list ru_ips`).
@@ -270,7 +270,7 @@ sudo systemctl enable --now wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
    ```
 2. Проверьте, что есть рукопожатие WireGuard (`sudo wg show wg0`) и резолв через локальный AdGuard (`dig +short google.com @127.0.0.1`).
 3. Откройте Telegram-бота и отправьте `/start` — должно появиться главное 6-кнопочное меню.
-4. Откройте дашборд `http://192.168.0.2:8888` и проверьте график и карточки состояния.
+4. Откройте дашборд `http://192.168.0.2:8888` и проверьте 3 графика, тумблеры «Мимо VPN» и карточки состояния.
 5. **Только после того как убедитесь, что вход по SSH-ключу работает** в новой сессии, отключите парольный вход SSH:
    ```bash
    sudo cp etc/ssh/sshd_config.d/00-no-password.conf /etc/ssh/sshd_config.d/
@@ -286,7 +286,7 @@ sudo systemctl enable --now wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash
   ```bash
   sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz
   ```
-- **Запуск unit-тестов (97 тестов в 11 файлах, без сторонних библиотек):**
+- **Запуск unit-тестов (118 тестов в 12 файлах, без сторонних библиотек):**
   ```bash
   python3 -m unittest discover -s tests -v
   ```

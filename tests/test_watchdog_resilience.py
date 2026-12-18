@@ -58,6 +58,17 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         self.assertEqual((status, info), ("skip", ""))
         m_start.assert_not_called()
 
+    def test_skip_when_sub_not_configured(self):
+        with mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
+             mock.patch.object(bot_ext, "_start_temp_xray") as m_start, \
+             mock.patch.object(bot_ext, "ai_scan_tg_fast") as m_scan:
+            status, info = bot_ext.ai_tg_health_step()
+
+        self.assertEqual((status, info), ("skip", ""))
+        m_start.assert_not_called()
+        m_scan.assert_not_called()
+
     def test_both_alive_returns_ok_without_scanning_or_probing_best(self):
         cfg = _load_example_cfg()
         fake_proc = mock.Mock()
@@ -72,6 +83,7 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         with mock.patch("os.path.exists", return_value=True), \
              mock.patch("builtins.open", mock.mock_open(read_data=json.dumps(cfg))), \
              mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
              mock.patch.object(bot_ext, "cleanup_stale_probe_files"), \
              mock.patch.object(bot_ext, "_start_temp_xray", side_effect=fake_start), \
              mock.patch.object(bot_ext, "_stop_temp_xray") as m_stop, \
@@ -110,6 +122,7 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         with mock.patch("os.path.exists", return_value=True), \
              mock.patch("builtins.open", mock.mock_open(read_data=json.dumps(cfg))), \
              mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
              mock.patch.object(bot_ext, "cleanup_stale_probe_files"), \
              mock.patch.object(bot_ext, "_start_temp_xray", side_effect=fake_start), \
              mock.patch.object(bot_ext, "_stop_temp_xray") as m_stop, \
@@ -142,6 +155,7 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         with mock.patch("os.path.exists", return_value=True), \
              mock.patch("builtins.open", mock.mock_open(read_data=json.dumps(cfg))), \
              mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
              mock.patch.object(bot_ext, "cleanup_stale_probe_files"), \
              mock.patch.object(bot_ext, "_start_temp_xray", side_effect=fake_start), \
              mock.patch.object(bot_ext, "_stop_temp_xray"), \
@@ -175,6 +189,7 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         with mock.patch("os.path.exists", return_value=True), \
              mock.patch("builtins.open", mock.mock_open(read_data=json.dumps(cfg))), \
              mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
              mock.patch.object(bot_ext, "cleanup_stale_probe_files"), \
              mock.patch.object(bot_ext, "_start_temp_xray", side_effect=fake_start), \
              mock.patch.object(bot_ext, "_stop_temp_xray"), \
@@ -185,7 +200,54 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         self.assertEqual(status, "healed")
         self.assertIn("tg2", info)
         self.assertEqual(sleeps, [15])
-        m_scan.assert_called_once_with()
+        m_scan.assert_called_once_with(target_tags=["tg2"], avoid_hosts=["YOUR_TG1_SERVER_IP_OR_HOST".lower()])
+
+    def test_install_tg_candidates_partial_preserves_alive_slot(self):
+        import tempfile
+
+        cfg = _load_example_cfg()
+        orig_tg1 = copy.deepcopy(next(ob for ob in cfg["outbounds"] if ob.get("tag") == "tg1"))
+        new_tg2_ob = copy.deepcopy(next(ob for ob in cfg["outbounds"] if ob.get("tag") == "tg2"))
+        new_tg2_ob["settings"]["vnext"][0]["address"] = "198.51.100.77"
+        new_cand = {
+            "tag": "tg2",
+            "remark": "NewTG2",
+            "sub_key": "AI_SUB_URL",
+            "src_label": "основная",
+            "transport": "tcp/reality",
+            "limited": False,
+            "outbound": new_tg2_ob,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            meta_path = os.path.join(tmpdir, "ai-tg-meta.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump({"tg1": {"remark": "AliveTG1", "limited": False}, "tg2": {"remark": "OldTG2", "limited": False}}, f)
+
+            def _wr(p, c, **_k):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(c)
+
+            with mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
+                 mock.patch.object(bot_ext, "AI_TG_META_FILE", meta_path), \
+                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "_apply_xray_cfg_unlocked", side_effect=lambda _o, n: (_wr(cfg_path, n), (True, ""))[1]), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_wr):
+                ok, _ = bot_ext.ai_install_tg_candidates([new_cand], target_tags=["tg2"])
+
+            self.assertTrue(ok)
+            with open(cfg_path, encoding="utf-8") as f:
+                saved_cfg = json.load(f)
+            saved_tg1 = next(ob for ob in saved_cfg["outbounds"] if ob.get("tag") == "tg1")
+            saved_tg2 = next(ob for ob in saved_cfg["outbounds"] if ob.get("tag") == "tg2")
+            with open(meta_path, encoding="utf-8") as f:
+                saved_meta = json.load(f)
+            self.assertEqual(saved_tg1, orig_tg1)
+            self.assertEqual(saved_tg2["settings"]["vnext"][0]["address"], "198.51.100.77")
+            self.assertEqual(saved_meta["tg1"]["remark"], "AliveTG1")
+            self.assertEqual(saved_meta["tg2"]["remark"], "NewTG2")
 
     def test_scan_zero_live_returns_fail(self):
         cfg = _load_example_cfg()
@@ -198,6 +260,7 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         with mock.patch("os.path.exists", return_value=True), \
              mock.patch("builtins.open", mock.mock_open(read_data=json.dumps(cfg))), \
              mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
              mock.patch.object(bot_ext, "cleanup_stale_probe_files"), \
              mock.patch.object(bot_ext, "_start_temp_xray", side_effect=fake_start), \
              mock.patch.object(bot_ext, "_stop_temp_xray"), \

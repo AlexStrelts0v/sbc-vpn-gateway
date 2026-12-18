@@ -35,7 +35,10 @@ if ! tar -tzf "$ARCHIVE" >/dev/null 2>&1; then
     exit 1
 fi
 
+trap 'rm -f /etc/vpnpi-root.crontab' EXIT
+
 echo "⏹ Остановка служб перед распаковкой..."
+echo "⚠️ Внимание: остановка служб включает tailscaled и wg-quick@wg0 — при подключении по Tailscale SSH сессия оборвётся."
 systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev/null || true
 
 # Распаковка файлов в корень файловой системы
@@ -61,7 +64,9 @@ fi
 [ -f /etc/wireguard/ai-dns-bypass ] && chmod 644 /etc/wireguard/ai-dns-bypass && chown root:root /etc/wireguard/ai-dns-bypass
 [ -f /etc/wireguard/tg-via-wg ] && chmod 644 /etc/wireguard/tg-via-wg && chown root:root /etc/wireguard/tg-via-wg
 [ -f /etc/wireguard/xray-all.flag ] && chmod 644 /etc/wireguard/xray-all.flag && chown root:root /etc/wireguard/xray-all.flag
+[ -f /etc/wireguard/xray-all-auto.flag ] && chmod 644 /etc/wireguard/xray-all-auto.flag && chown root:root /etc/wireguard/xray-all-auto.flag
 [ -f /etc/wireguard/ai-best-meta.json ] && chmod 644 /etc/wireguard/ai-best-meta.json && chown root:root /etc/wireguard/ai-best-meta.json
+[ -f /etc/wireguard/ai-fast-meta.json ] && chmod 644 /etc/wireguard/ai-fast-meta.json && chown root:root /etc/wireguard/ai-fast-meta.json
 [ -f /etc/wireguard/ai-tg-meta.json ] && chmod 644 /etc/wireguard/ai-tg-meta.json && chown root:root /etc/wireguard/ai-tg-meta.json
 [ -f /etc/wireguard/ai-sub-fp.json ] && chmod 644 /etc/wireguard/ai-sub-fp.json && chown root:root /etc/wireguard/ai-sub-fp.json
 [ -f /etc/wireguard/mute-new-devices ] && chmod 644 /etc/wireguard/mute-new-devices && chown root:root /etc/wireguard/mute-new-devices
