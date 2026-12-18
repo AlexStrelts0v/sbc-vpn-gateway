@@ -80,6 +80,38 @@
       }
     },
     {
+      "tag": "fast",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "YOUR_FAST_SERVER_IP_OR_HOST",
+            "port": 443,
+            "users": [
+              {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "YOUR_FAST_SNI",
+          "fingerprint": "firefox",
+          "publicKey": "YOUR_FAST_REALITY_PUBLIC_KEY",
+          "shortId": "YOUR_FAST_SHORT_ID"
+        },
+        "sockopt": {
+          "mark": 255
+        }
+      }
+    },
+    {
       "tag": "tg1",
       "protocol": "vless",
       "settings": {

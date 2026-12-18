@@ -552,15 +552,23 @@ def manage_menu_data():
         ag_line = f"{chr(0x1f6e1)} AdGuard: {chr(0x1f7e2)} Активен"
         ag_btn = {"text": "⏸ Пауза AdGuard", "callback_data": "ag:menu"}
     xall = bot_ext.xray_all_get_mode()
-    xall_line = "🌐 Режим сети: 🚨 Всё через Xray (аварийный)" if xall else "🌐 Режим сети: 🛡 Штатный (WG + Xray)"
+    xall_auto = bot_ext.xray_all_is_auto() if xall else False
+    if xall and xall_auto:
+        xall_line = "🌐 Режим сети: 🚨 Всё через Xray (АВТО-failover)"
+    elif xall:
+        xall_line = "🌐 Режим сети: 🚨 Всё через Xray (вручную)"
+    else:
+        xall_line = "🌐 Режим сети: 🛡 Штатный (WG + Xray)"
+    fast_line = f"⚡ Слот fast (Xray-All): {bot_ext.ai_fast_summary()}"
     xall_btn = {"text": "🛡 Вернуть штатный WG" if xall else "🚨 Всё через Xray", "callback_data": "vpn:xall:toggle"}
     muted = bot_ext.new_devices_muted()
     nd_line = f"🔔 Новые устройства: {'ВЫКЛ' if muted else 'ВКЛ'}"
     nd_btn = {"text": f"🔔 Новые устр.: {'ВЫКЛ' if muted else 'ВКЛ'}", "callback_data": "nd:mute:toggle"}
-    txt = f"{BTN_MANAGE} шлюзом{N}{N}{xall_line}{N}{ag_line}{N}{nd_line}"
+    txt = f"{BTN_MANAGE} шлюзом{N}{N}{xall_line}{N}{fast_line}{N}{ag_line}{N}{nd_line}"
     btns = [
         [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "🔀 Резервный VPN", "callback_data": "vpn:bak_ask"}],
         [xall_btn],
+        [{"text": "⚡ Найти быстрый (fast)", "callback_data": "ai:scan:fast"}],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
         [{"text": "💾 Бэкап в чат", "callback_data": "sys:backup"}, nd_btn],
         [{"text": "♻️ Перезагрузить Pi", "callback_data": "pi:ask"}],
@@ -655,12 +663,19 @@ def get_status_text():
         )
     else:
         wg_block = f"{chr(0x1f6e1)} WireGuard: {chr(0x1f534)} Не активен"
-    net_line = "🚨 Всё через Xray (аварийный)" if bot_ext.xray_all_get_mode() else "🛡 Штатный (WG)"
+    xall = bot_ext.xray_all_get_mode()
+    if xall:
+        kind = "АВТО" if bot_ext.xray_all_is_auto() else "ручной"
+        net_line = f"🚨 Всё через Xray ({kind})"
+    else:
+        net_line = "🛡 Штатный (WG)"
+    fast_line = f"⚡ Fast (Xray-All): {bot_ext.ai_fast_summary()}{N}" if (xall or bot_ext.ai_fast_exists()) else ""
     return (
         f"{chr(0x1f353)} Малинка: {tp} °C | RAM {mu}/{mt} МБ | {chr(0x23f1)} {up}{N}{N}"
         f"🌐 Режим сети: {net_line}{N}"
         f"{wg_block}{N}"
         f"🤖 ИИ-шлюз: {_format_ai_status_line()}{N}"
+        f"{fast_line}"
         f"✈️ Telegram: {_format_tg_status_line()}{N}"
         f"🇷🇺 База РФ: {wg['ru']} сетей"
     )
@@ -743,11 +758,18 @@ def ai_menu_data():
             tg_lbl = "✈️ Xray (bal-tg: tg1/tg2)"
     else:
         tg_lbl = "🛡 Напрямую (wg0)"
-    xall_note = f"⚠️ Активен аварийный режим: Всё через Xray{N}" if bot_ext.xray_all_get_mode() else ""
+    xall = bot_ext.xray_all_get_mode()
+    if xall:
+        kind = "АВТО-failover" if bot_ext.xray_all_is_auto() else "вручную"
+        xall_note = f"⚠️ Активен режим «Всё через Xray» ({kind}){N}"
+    else:
+        xall_note = ""
+    fast_line = f"Слот fast (Xray-All): {bot_ext.ai_fast_summary()}{N}"
     txt = (
         f"{chr(0x1f916)} ИИ-прокси (Xray): {st_str}{N}"
         f"{xall_note}"
         f"Активный режим: {mode_lbl}{N}"
+        f"{fast_line}"
         f"Канал Telegram: {tg_lbl}{N}"
         f"Подписка: {sub_line}{N}{N}"
         f"Выбери режим для нейросетей:"
@@ -770,7 +792,7 @@ def ai_menu_data():
         [_btn("dns", "🌐 DNS (malw.link)")],
         [tg_toggle_btn],
         [{"text": "🔎 Найти живой узел", "callback_data": "ai:scan"}],
-        [{"text": "✈️ Найти узлы TG", "callback_data": "ai:scan:tgfast"}],
+        [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "✈️ Найти узлы TG", "callback_data": "ai:scan:tgfast"}],
         [{"text": "🩺 Тест Gemini", "callback_data": "ai:test"}, {"text": "📡 Пинг узлов", "callback_data": "ai:ping"}],
         [{"text": "🔄 Обновить подписку", "callback_data": "ai:sub"}, {"text": "🔄 Обновить", "callback_data": "ai:node:status"}],
     ])
@@ -890,6 +912,51 @@ def _run_ai_scan_and_reply(target_mid):
         return
     txt, kb = _format_ai_scan_report(ok, info)
     edit_msg(target_mid, txt, inline_kb=kb)
+
+
+def _format_fast_scan_report(ok, info):
+    if not ok:
+        err = info.get("err", str(info)) if isinstance(info, dict) else str(info)
+        return f"❌ Поиск узла fast: {err}", [[{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}, {"text": "⬅️ Назад", "callback_data": "sys:manage"}]]
+    ch = info.get("chosen") or {}
+    lim = " ⚠️ лимит" if ch.get("limited") else ""
+    no_ads = " · без рекламы YT" if ch.get("no_yt_ads") else ""
+    fb_note = f"{N}⚠️ Безлимитных не нашлось — взят лимитный узел." if info.get("used_limited_fallback") else ""
+    lines = [
+        f"✅ Слот fast обновлён ({info.get('elapsed', 0)} с):",
+        f"• {ch.get('remark', 'fast')}{lim}{no_ads}",
+        f"• Скорость: {float(ch.get('mbps') or 0.0):.1f} Мбит/с · пинг: {int(ch.get('ms') or 0)} мс",
+        f"• Этап 1: {info.get('passed_stage1', 0)}/{info.get('tested_stage1', 0)} · тест скорости: {info.get('tested_stage2', 0)}",
+    ]
+    shortlist = (info.get("shortlist") or [])[:5]
+    if shortlist:
+        lines.append("")
+        lines.append("Топ по замеру скорости:")
+        for i, item in enumerate(shortlist, 1):
+            ads_tag = " [no-ads]" if item.get("no_yt_ads") else ""
+            lines.append(f"{i}. {item.get('remark', '?')}{ads_tag} — {float(item.get('mbps') or 0.0):.1f} Мбит/с · {int(item.get('ms') or 0)} мс")
+    btns = [
+        [{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}, {"text": "⬅️ Управление", "callback_data": "sys:manage"}],
+    ]
+    return N.join(lines) + fb_note, btns
+
+
+def _run_fast_scan_and_reply(target_mid):
+    last_edit = [0.0]
+
+    def _prog(stage, done, total, found):
+        now = time.monotonic()
+        if done < total and now - last_edit[0] < 3.0:
+            return
+        last_edit[0] = now
+        if stage == "stage1":
+            edit_msg(target_mid, f"⚡ Подбор fast — этап 1/2 (RTT+YT): {done}/{total} · живых: {found}")
+        else:
+            edit_msg(target_mid, f"⚡ Подбор fast — этап 2/2 (скорость): {done}/{total} · замерено: {found}")
+
+    ok_f, info_f = bot_ext.ai_scan_fast_node(progress_cb=_prog)
+    txt, btns = _format_fast_scan_report(ok_f, info_f)
+    edit_msg(target_mid, txt, inline_kb=btns)
 
 
 def _run_tg_fast_scan_and_reply(target_mid):
@@ -1268,12 +1335,130 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
     return new_alerts
 
 
+_WG_AUTO_RECOVER_STREAK = 3
+_WG_AUTO_MIN_SEC = 600.0
+_WG_AUTO_RETRY_TICKS = 15
+_WG_FAILOVER_COOLDOWN_SEC = 600.0
+
+
+def _guard_wg_step(state, now_m, notify_fn=None):
+    """Один шаг сторожа wg0 с авто-failover в xray-all и гистерезисом возврата (3/3 + 10 мин)."""
+    if notify_fn is None:
+        notify_fn = send_alert
+    xall = bot_ext.xray_all_get_mode()
+    xall_auto = bot_ext.xray_all_is_auto() if xall else False
+
+    if xall and not xall_auto:
+        state["fail"] = 0
+        state["wg_ok_streak"] = 0
+        state["auto_down_ticks"] = 0
+        state["auto_since"] = 0.0
+        return "manual_xray_all"
+
+    if xall and xall_auto:
+        if not state.get("auto_since"):
+            state["auto_since"] = now_m
+        if bot_ext.wg_ok():
+            state["wg_ok_streak"] = state.get("wg_ok_streak", 0) + 1
+            state["auto_down_ticks"] = 0
+            if state["wg_ok_streak"] >= _WG_AUTO_RECOVER_STREAK and (now_m - state["auto_since"] >= _WG_AUTO_MIN_SEC):
+                ok_off, info_off = bot_ext.xray_all_set_mode(False, auto=True)
+                if ok_off:
+                    state["fail"] = 0
+                    state["wg_ok_streak"] = 0
+                    state["auto_down_ticks"] = 0
+                    state["auto_since"] = 0.0
+                    notify_fn(f"{chr(0x1f6e1)} Авто-возврат: wg0 стабилен (3/3).{N}{info_off}")
+                    return "auto_recovered"
+                notify_fn(f"{chr(0x26a0)} Авто-сторож: wg0 ожил, но возврат с Xray-All не удался ({info_off})")
+                return "auto_recover_failed"
+            return "auto_recovering"
+
+        state["wg_ok_streak"] = 0
+        if bot_ext.gateway_ok():
+            state["auto_down_ticks"] = state.get("auto_down_ticks", 0) + 1
+            if state["auto_down_ticks"] >= _WG_AUTO_RETRY_TICKS:
+                state["auto_down_ticks"] = 0
+                if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - state.get("last_wg_switch", -1200.0) >= 1200.0):
+                    state["last_wg_switch"] = now_m
+                    bot_ext.switch_to_backup_wg()
+                else:
+                    with bot_ext._wg_file_lock():
+                        subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
+                return "auto_wg_retry"
+        return "auto_waiting"
+
+    state["wg_ok_streak"] = 0
+    state["auto_down_ticks"] = 0
+    state["auto_since"] = 0.0
+    if bot_ext.wg_ok():
+        state["fail"] = 0
+        return "wg_ok"
+    if not bot_ext.gateway_ok():
+        state["fail"] = 0
+        return "no_gateway"
+
+    state["fail"] = state.get("fail", 0) + 1
+    fail = state["fail"]
+    if fail == 3:
+        with bot_ext._wg_file_lock():
+            subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
+        notify_fn("Авто-сторож: VPN перезапущен!")
+        return "wg_restarted"
+    if fail == 6:
+        if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - state.get("last_wg_switch", -1200.0) >= 1200.0):
+            state["last_wg_switch"] = now_m
+            ok, info = bot_ext.switch_to_backup_wg()
+            if ok:
+                state["fail"] = 0
+                notify_fn(f"{chr(0x1f504)} Авто-сторож: активирован резервный сервер VPN!{N}{info}")
+                return "wg_switched_backup"
+            notify_fn(f"{chr(0x26a0)} Авто-сторож: сбой переключения на резервный VPN ({info})")
+            return "wg_backup_failed"
+        return "wg_wait_failover"
+    if fail >= 7:
+        if now_m - state.get("last_failover_try", -_WG_FAILOVER_COOLDOWN_SEC) >= _WG_FAILOVER_COOLDOWN_SEC:
+            if bot_ext.xray_all_candidate_ready():
+                state["last_failover_try"] = now_m
+                ok_x, info_x = bot_ext.xray_all_set_mode(True, auto=True)
+                if ok_x:
+                    state["fail"] = 0
+                    state["wg_ok_streak"] = 0
+                    state["auto_down_ticks"] = 0
+                    state["auto_since"] = now_m
+                    slot_info = (
+                        f"fast: {bot_ext.ai_fast_summary()}"
+                        if bot_ext.ai_fast_exists()
+                        else f"fallback best: {bot_ext.ai_best_label()}"
+                    )
+                    notify_fn(
+                        f"{chr(0x1f6a8)} Авто-failover: wg0 недоступен → включён режим «Всё через Xray» ({slot_info}).{N}"
+                        f"Возврат на wg0 произойдёт автоматически после 6 мин стабильной работы."
+                    )
+                    return "auto_failover_on"
+                notify_fn(f"{chr(0x26a0)} Авто-failover: не удалось включить «Всё через Xray» ({info_x})")
+                return "auto_failover_failed"
+            state["last_failover_try"] = now_m
+        if fail % 15 == 0:
+            with bot_ext._wg_file_lock():
+                subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
+            notify_fn("Авто-сторож: VPN перезапущен!")
+            return "wg_restarted"
+    return "wg_degraded"
+
+
 def guard():
     """Основной 2-минутный цикл мониторинга устройств, VPN, подписок и нагрева CPU."""
     first_tick = True
     last_alert_mem = {}
-    fail = 0
-    last_wg_switch = -1200.0
+    wg_state = {
+        "fail": 0,
+        "wg_ok_streak": 0,
+        "auto_down_ticks": 0,
+        "auto_since": 0.0,
+        "last_wg_switch": -1200.0,
+        "last_failover_try": -_WG_FAILOVER_COOLDOWN_SEC,
+    }
     last_warm_alert = -1800.0
     last_heat_alert = -1800.0
     last_prune = -21600.0
@@ -1289,30 +1474,7 @@ def guard():
                 if pruned:
                     sys.stdout.write(f"[devices] pruned {len(pruned)} stale: {', '.join(pruned)}\n")
                     sys.stdout.flush()
-            if not bot_ext.wg_ok():
-                if not bot_ext.gateway_ok():
-                    fail = 0
-                else:
-                    fail += 1
-                    if fail == 3:
-                        with bot_ext._wg_file_lock():
-                            subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
-                        send_alert("Авто-сторож: VPN перезапущен!")
-                    elif fail >= 6:
-                        if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - last_wg_switch >= 1200):
-                            last_wg_switch = now_m
-                            ok, info = bot_ext.switch_to_backup_wg()
-                            if ok:
-                                fail = 0
-                                send_alert(f"{chr(0x1f504)} Авто-сторож: активирован резервный сервер VPN!{N}{info}")
-                            else:
-                                send_alert(f"{chr(0x26a0)} Авто-сторож: сбой переключения на резервный VPN ({info})")
-                        elif fail % 15 == 0:
-                            with bot_ext._wg_file_lock():
-                                subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
-                            send_alert("Авто-сторож: VPN перезапущен!")
-            else:
-                fail = 0
+            _guard_wg_step(wg_state, now_m, notify_fn=send_alert)
             bot_ext.ai_check(send_alert)
             _heavy(_run_ai_sub_tick_bg)
             if os.path.exists("/sys/class/thermal/thermal_zone0/temp"):
@@ -1626,7 +1788,7 @@ def handle_callback(cq):
             "ai:test", "ai:ping", "ai:sub", "devmac:refresh",
         )
         or data.startswith(("dev:", "ag:pause:", "rule:", "ai:node:", "tg:mode:", "ai:pick:", "devmac:", "nd:"))
-        or (data in ("ai:scan", "ai:scan:tgfast") and not bot_ext._ai_scan_lock.locked())
+        or (data in ("ai:scan", "ai:scan:tgfast", "ai:scan:fast") and not bot_ext._ai_scan_lock.locked())
         or (data == bot_ext.AI_SUB_RETRY_CB and not _ai_sub_retry_lock.locked())
     )
     _ack_alerts_on_interaction(skip_markup_mid=cq_mid if _will_edit_cq_mid else None)
@@ -1949,6 +2111,13 @@ def handle_callback(cq):
             edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
         _ui(_ai_scan_tg)
+    elif data == "ai:scan:fast":
+        if bot_ext._ai_scan_lock.locked():
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Сканирование уже выполняется..."})
+            return
+        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Ищу быстрый узел fast..."})
+        edit_msg(cq_mid, "⚡ Загружаю подписки и ищу быстрый безлимитный узел fast...")
+        _heavy(_run_fast_scan_and_reply, cq_mid)
     elif data == "ai:scan:tgfast":
         if bot_ext._ai_scan_lock.locked():
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Сканирование уже выполняется..."})
@@ -2293,6 +2462,12 @@ def handle_text(t, mid=None):
         else:
             s_mid = msg("🔎 Загружаю подписки и начинаю сканирование узлов...")
             _heavy(_run_ai_scan_and_reply, s_mid)
+    elif t_low in ("найти fast", "найти быстрый", "скан fast", "/fastscan"):
+        if bot_ext._ai_scan_lock.locked():
+            msg("⏳ Сканирование узлов уже выполняется, подожди...")
+        else:
+            s_mid = msg("⚡ Загружаю подписки и ищу быстрый безлимитный узел fast...")
+            _heavy(_run_fast_scan_and_reply, s_mid)
     elif t_low in ("найти тг", "/tgscan"):
         if bot_ext._ai_scan_lock.locked():
             msg("⏳ Сканирование узлов уже выполняется, подожди...")

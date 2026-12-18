@@ -264,6 +264,7 @@ class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
         base_cfg = _load_example_cfg()
         with tempfile.TemporaryDirectory() as tmpdir:
             flag_path = os.path.join(tmpdir, "xray-all.flag")
+            auto_flag_path = os.path.join(tmpdir, "xray-all-auto.flag")
             cfg_path = os.path.join(tmpdir, "config.json")
             with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump(base_cfg, f)
@@ -279,6 +280,7 @@ class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
                     f.write(content)
 
             with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_path), \
+                 mock.patch.object(bot_ext, "XRAY_ALL_AUTO_FLAG", auto_flag_path), \
                  mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
                  mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_atomic), \
                  mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
@@ -293,8 +295,8 @@ class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
                 with open(cfg_path, encoding="utf-8") as f:
                     cfg_on = json.load(f)
                 yt_rule_on = next(r for r in cfg_on["routing"]["rules"] if "domain:youtube.com" in r.get("domain", []))
-                self.assertEqual(yt_rule_on["outboundTag"], "best")
-                self.assertEqual(cfg_on["routing"]["balancers"][0]["fallbackTag"], "best")
+                self.assertEqual(yt_rule_on["outboundTag"], "fast")
+                self.assertEqual(cfg_on["routing"]["balancers"][0]["fallbackTag"], "fast")
 
                 # Disable returns YouTube & fallbackTag back to wg-direct and removes flag
                 ok_off, msg_off = bot_ext.xray_all_set_mode(False)
@@ -323,7 +325,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
     def _make_post_handler(self, path, pin=None, body=b""):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.100", 55560)
+        h.client_address = ("192.168.0.160", 55560)
         h.headers = {}
         if pin is not None:
             h.headers["X-Auth-Token"] = pin
@@ -396,7 +398,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
              mock.patch.object(pi_dash.sp, "run", return_value=mock.Mock(stdout="throttled=0x0")):
             h_api = pi_dash.H.__new__(pi_dash.H)
             h_api.path = "/api"
-            h_api.client_address = ("192.168.0.100", 55561)
+            h_api.client_address = ("192.168.0.160", 55561)
             h_api.headers = {}
             h_api.wfile = io.BytesIO()
             h_api._status = None

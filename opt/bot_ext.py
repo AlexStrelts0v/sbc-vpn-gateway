@@ -39,8 +39,10 @@ XRAY_BIN = "/usr/local/bin/xray"
 AI_DNS_FLAG = "/etc/wireguard/ai-dns-bypass"
 TG_WG_FLAG = "/etc/wireguard/tg-via-wg"
 XRAY_ALL_FLAG = "/etc/wireguard/xray-all.flag"
+XRAY_ALL_AUTO_FLAG = "/etc/wireguard/xray-all-auto.flag"
 MUTE_NEW_DEVICES_FLAG = "/etc/wireguard/mute-new-devices"
 AI_BEST_META_FILE = "/etc/wireguard/ai-best-meta.json"
+AI_FAST_META_FILE = "/etc/wireguard/ai-fast-meta.json"
 AI_TG_META_FILE = "/etc/wireguard/ai-tg-meta.json"
 AI_SUB_FP_FILE = "/etc/wireguard/ai-sub-fp.json"
 AI_SUB_ENV = "/etc/default/ai-sub"
@@ -55,8 +57,15 @@ TG_ALERT_ACK_BTN = {"text": f"{chr(0x2705)} Прочитано", "callback_data"
 AI_MALW_DOH = "https://dns.malw.link/dns-query"
 AI_SOCKS = "socks5h://127.0.0.1:10808"
 TG_NODE_TAGS = ("tg1", "tg2")
+FAST_NODE_TAG = "fast"
 TG_HTTP_PORT = 10809
 TG_FAST_MS = 700
+_NO_YT_ADS_COUNTRY_CODES = ("AL", "AM", "MD", "GE", "KZ", "UZ", "KG", "AZ", "MN", "BA", "ME", "MK")
+_FAST_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=3145728"
+_FAST_SPEED_MAX_SEC = 4
+_FAST_NO_ADS_MIN_MBPS = 15.0
+_FAST_NO_ADS_RATIO = 0.6
+_FAST_NO_ADS_MAX_MS = 350
 _NAMED_SUB_URL_KEYS = ("AI_SUB_URL", "AI_SUB_URL_AI", "AI_SUB_URL_PL", "AI_SUB_URL_US")
 _NAMED_SUB_LABELS = {
     "AI_SUB_URL": "основная",
@@ -1620,6 +1629,7 @@ _XRAY_TG_IP_RULE = {
 
 def _detect_xray_cfg_mode(cfg):
     """Определяет активный режим маршрутизации внутри уже загруженного dict конфига Xray."""
+    socks_target = ""
     for rule in (cfg.get("routing") or {}).get("rules", []):
         if not isinstance(rule, dict):
             continue
@@ -1627,6 +1637,10 @@ def _detect_xray_cfg_mode(cfg):
         if "redir-in" in inb and "socks-in" in inb:
             if rule.get("outboundTag"):
                 return str(rule["outboundTag"])
+        elif inb == ["socks-in"] and rule.get("outboundTag") and not rule.get("domain") and not rule.get("ip"):
+            socks_target = str(rule["outboundTag"])
+    if socks_target:
+        return socks_target
     return "unknown"
 
 
@@ -1635,8 +1649,30 @@ def xray_all_get_mode():
     return os.path.exists(XRAY_ALL_FLAG)
 
 
+def xray_all_is_auto():
+    """Возвращает True, если режим «Всё через Xray» включён автоматически сторожем wg0."""
+    return os.path.exists(XRAY_ALL_FLAG) and os.path.exists(XRAY_ALL_AUTO_FLAG)
+
+
+def _is_managed_xray_rule(r, yt_domains):
+    if not isinstance(r, dict):
+        return False
+    inb = r.get("inboundTag") or []
+    ob = r.get("outboundTag")
+    if ob == "wg-direct" or r.get("balancerTag") == "bal-tg" or inb == ["tg-http-in"]:
+        return True
+    if inb == ["redir-in"] and set(r.get("domain") or []) == yt_domains:
+        return True
+    if not r.get("domain") and not r.get("ip") and ob in ("best", FAST_NODE_TAG):
+        if inb in (["socks-in"], ["redir-in"], ["redir-in", "socks-in"]):
+            return True
+    if inb == ["redir-in"] and ob == "best" and r.get("domain") and not r.get("ip"):
+        return True
+    return False
+
+
 def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
-    """Гарантирует наличие wg-direct, tg-http-in, bal-tg, observatory и правил YouTube/Telegram выше основного правила."""
+    """Гарантирует наличие wg-direct, tg-http-in, bal-tg, observatory и правил YouTube/AI/Telegram."""
     before = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
     is_xray_all = xray_all_get_mode() if xray_all is None else bool(xray_all)
 
@@ -1673,7 +1709,7 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
             if not replaced_wg:
                 new_outbounds.append(wg_direct)
                 replaced_wg = True
-        elif isinstance(ob, dict) and ob.get("tag") in TG_NODE_TAGS:
+        elif isinstance(ob, dict) and ob.get("tag") in (*TG_NODE_TAGS, FAST_NODE_TAG):
             new_outbounds.append(_sanitize_outbound(ob, tag=ob.get("tag")))
         else:
             new_outbounds.append(ob)
@@ -1687,7 +1723,12 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
 
     ob_tags = {ob.get("tag") for ob in new_outbounds if isinstance(ob, dict) and ob.get("tag")}
     present_tg = [tg_tag for tg_tag in TG_NODE_TAGS if tg_tag in ob_tags]
-    direct_or_best = "best" if (is_xray_all and "best" in ob_tags) else "wg-direct"
+    has_fast = FAST_NODE_TAG in ob_tags
+    has_best = "best" in ob_tags
+    if is_xray_all:
+        direct_or_general = FAST_NODE_TAG if has_fast else ("best" if has_best else "wg-direct")
+    else:
+        direct_or_general = "wg-direct"
 
     obs = cfg.get("observatory")
     if isinstance(obs, dict):
@@ -1697,32 +1738,54 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
     if present_tg:
         bal = json.loads(json.dumps(_XRAY_TG_BALANCER))
         bal["selector"] = list(present_tg)
-        bal["fallbackTag"] = direct_or_best
+        bal["fallbackTag"] = direct_or_general
         routing["balancers"] = [bal]
         tg_http_rule = json.loads(json.dumps(_XRAY_TG_HTTP_RULE))
         tg_ip_rule = json.loads(json.dumps(_XRAY_TG_IP_RULE))
     else:
         routing["balancers"] = []
-        tg_http_rule = {"type": "field", "inboundTag": ["tg-http-in"], "outboundTag": direct_or_best}
-        tg_ip_rule = {"type": "field", "inboundTag": ["redir-in"], "ip": list(TG_CIDRS), "outboundTag": direct_or_best}
+        tg_http_rule = {"type": "field", "inboundTag": ["tg-http-in"], "outboundTag": direct_or_general}
+        tg_ip_rule = {"type": "field", "inboundTag": ["redir-in"], "ip": list(TG_CIDRS), "outboundTag": direct_or_general}
 
     yt_domains = set(_XRAY_YOUTUBE_RULE["domain"])
-    rules = [
-        r for r in (routing.get("rules") or [])
-        if not (isinstance(r, dict) and (
-            r.get("outboundTag") == "wg-direct"
-            or r.get("balancerTag") == "bal-tg"
-            or r.get("inboundTag") == ["tg-http-in"]
-            or (r.get("inboundTag") == ["redir-in"] and set(r.get("domain") or []) == yt_domains)
-        ))
-    ]
+    rules = [r for r in (routing.get("rules") or []) if not _is_managed_xray_rule(r, yt_domains)]
     yt_rule = json.loads(json.dumps(_XRAY_YOUTUBE_RULE))
-    yt_rule["outboundTag"] = direct_or_best
-    protected_rules = [
-        yt_rule,
-        tg_http_rule,
-        tg_ip_rule,
-    ]
+    yt_rule["outboundTag"] = direct_or_general
+    protected_rules = [yt_rule, tg_http_rule, tg_ip_rule]
+
+    if is_xray_all and has_fast:
+        if has_best:
+            ai_doms = _get_ai_domains()
+            if ai_doms:
+                protected_rules.append({
+                    "type": "field",
+                    "inboundTag": ["redir-in"],
+                    "domain": [f"domain:{d}" for d in ai_doms],
+                    "outboundTag": "best",
+                })
+            protected_rules.append({
+                "type": "field",
+                "inboundTag": ["socks-in"],
+                "outboundTag": "best",
+            })
+            protected_rules.append({
+                "type": "field",
+                "inboundTag": ["redir-in"],
+                "outboundTag": FAST_NODE_TAG,
+            })
+        else:
+            protected_rules.append({
+                "type": "field",
+                "inboundTag": ["redir-in", "socks-in"],
+                "outboundTag": FAST_NODE_TAG,
+            })
+    else:
+        catch_tag = "best" if has_best else (FAST_NODE_TAG if has_fast else "wg-direct")
+        protected_rules.append({
+            "type": "field",
+            "inboundTag": ["redir-in", "socks-in"],
+            "outboundTag": catch_tag,
+        })
 
     block_idx = next(
         (
@@ -1731,23 +1794,7 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
         ),
         None,
     )
-    main_idx = next(
-        (
-            i for i, r in enumerate(rules)
-            if isinstance(r, dict)
-            and "redir-in" in (r.get("inboundTag") or [])
-            and "socks-in" in (r.get("inboundTag") or [])
-        ),
-        None,
-    )
-    if main_idx is not None and block_idx is not None and block_idx < main_idx:
-        insert_idx = block_idx + 1
-    elif main_idx is not None:
-        insert_idx = main_idx
-    elif block_idx is not None:
-        insert_idx = block_idx + 1
-    else:
-        insert_idx = 0
+    insert_idx = (block_idx + 1) if block_idx is not None else 0
     for offset, pr in enumerate(protected_rules):
         rules.insert(insert_idx + offset, pr)
     routing["rules"] = rules
@@ -1788,7 +1835,7 @@ def _switch_xray_node_unlocked(mode):
     updated = False
     for rule in cfg.get("routing", {}).get("rules", []):
         inb = rule.get("inboundTag", [])
-        if "redir-in" in inb and "socks-in" in inb:
+        if ("redir-in" in inb and "socks-in" in inb) or (inb == ["socks-in"] and not rule.get("domain") and not rule.get("ip")):
             rule.pop("balancerTag", None)
             rule["outboundTag"] = "best"
             updated = True
@@ -1825,14 +1872,14 @@ def ai_service_active():
         return False
 
 
-def _sync_xray_observatory_unlocked(mode):
-    """Синхронизирует observatory/wg-direct в config.json под взятым ai_node.lock (например, при переходе в dns)."""
+def _sync_xray_observatory_unlocked(mode, xray_all=None):
+    """Синхронизирует observatory/wg-direct/fast в config.json под взятым ai_node.lock."""
     if not os.path.exists(XRAY_CFG):
         return True, ""
     with open(XRAY_CFG, encoding="utf-8") as f:
         old_text = f.read()
     cfg = json.loads(old_text)
-    if not _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=mode):
+    if not _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=mode, xray_all=xray_all):
         return True, ""
     new_text = json.dumps(cfg, indent=2, ensure_ascii=False) + N
     return _apply_xray_cfg_unlocked(old_text, new_text)
@@ -1929,13 +1976,19 @@ def ai_set_mode(mode):
                 return _ai_set_mode_unlocked(mode)
 
 
-def xray_all_set_mode(enable):
-    """Переключает аварийный режим «Всё через Xray» (/etc/wireguard/xray-all.flag + iptables + xray-ai)."""
+def xray_all_set_mode(enable, auto=False):
+    """Переключает аварийный режим «Всё через Xray» (/etc/wireguard/xray-all.flag + xray-all-auto.flag + iptables + xray-ai)."""
     enable = bool(enable)
+    auto = bool(auto)
     with ai_node_file_lock():
         with agh_file_lock():
             with vpn_route_file_lock():
                 prev = os.path.exists(XRAY_ALL_FLAG)
+                prev_auto = os.path.exists(XRAY_ALL_AUTO_FLAG)
+                if not enable and auto and prev and not prev_auto:
+                    return False, "Режим «Всё через Xray» включён вручную — авто-сторож его не сбрасывает."
+
+                ob_tags = set()
                 if enable:
                     if not os.path.exists(XRAY_CFG):
                         return False, f"Не найден {XRAY_CFG}"
@@ -1945,27 +1998,47 @@ def xray_all_set_mode(enable):
                     except Exception as e:
                         return False, f"Ошибка чтения {XRAY_CFG}: {e}"
                     ob_tags = {ob.get("tag") for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag")}
-                    if "best" not in ob_tags:
-                        return False, "Слот best пуст — сначала выбери узел через «Найти живой узел»."
-                    if ai_get_mode() == "dns" or os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns():
+                    if FAST_NODE_TAG not in ob_tags and "best" not in ob_tags:
+                        return False, "Слоты fast и best пусты — сначала выбери узел."
+                    if "best" in ob_tags and (ai_get_mode() == "dns" or os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()):
                         ok_best, err_best = _ai_set_mode_unlocked("best")
                         if not ok_best:
                             return False, f"Не удалось отключить DNS-обход malw.link перед «Всё через Xray»: {err_best}"
                     _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
-                elif prev:
-                    try:
-                        os.unlink(XRAY_ALL_FLAG)
-                    except OSError as e:
-                        return False, str(e)
+                    if auto:
+                        _atomic_write(XRAY_ALL_AUTO_FLAG, "1" + N, mode=0o644, root_own=True)
+                    elif prev_auto:
+                        try:
+                            os.unlink(XRAY_ALL_AUTO_FLAG)
+                        except OSError:
+                            pass
+                else:
+                    if prev:
+                        try:
+                            os.unlink(XRAY_ALL_FLAG)
+                        except OSError as e:
+                            return False, str(e)
+                    if prev_auto:
+                        try:
+                            os.unlink(XRAY_ALL_AUTO_FLAG)
+                        except OSError:
+                            pass
 
                 def _rollback_flag():
-                    if enable and not prev:
+                    if prev:
+                        _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
+                    else:
                         try:
                             os.unlink(XRAY_ALL_FLAG)
                         except OSError:
                             pass
-                    elif not enable and prev:
-                        _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
+                    if prev_auto:
+                        _atomic_write(XRAY_ALL_AUTO_FLAG, "1" + N, mode=0o644, root_own=True)
+                    else:
+                        try:
+                            os.unlink(XRAY_ALL_AUTO_FLAG)
+                        except OSError:
+                            pass
 
                 ok_obs, err_obs = _sync_xray_observatory_unlocked(None)
                 if not ok_obs:
@@ -1989,7 +2062,9 @@ def xray_all_set_mode(enable):
                     return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
 
                 if enable:
-                    return True, f"{chr(0x1f6a8)} Аварийный режим «Всё через Xray» ВКЛЮЧЁН (зарубежный TCP идёт через Xray)."
+                    slot_note = f"fast: {ai_fast_label()}" if FAST_NODE_TAG in ob_tags else "fallback: best"
+                    kind = " (АВТО-failover)" if auto else ""
+                    return True, f"{chr(0x1f6a8)} Режим «Всё через Xray»{kind} ВКЛЮЧЁН ({slot_note})."
                 return True, f"{chr(0x1f6e1)} Штатный режим (WireGuard + Xray) восстановлен."
 
 
@@ -3346,6 +3421,103 @@ def ai_best_label():
     return rem or "Найденный"
 
 
+_COUNTRY_NAME_PATTERNS = (
+    ("AL", r"албан|alban"),
+    ("AM", r"армен|armen"),
+    ("MD", r"молдов|moldov"),
+    ("GE", r"груз|georg"),
+    ("KZ", r"казах|kazakh"),
+    ("UZ", r"узбе|uzbek"),
+    ("KG", r"киргиз|кыргыз|kyrgyz"),
+    ("AZ", r"азерб|azerb"),
+    ("MN", r"монгол|mongol"),
+    ("BA", r"босни|bosni"),
+    ("ME", r"черногор|montenegr"),
+    ("MK", r"македон|macedon"),
+)
+_FLAG_EMOJI_RE = re.compile(r"([\U0001F1E6-\U0001F1FF]{2})")
+_NO_YT_ISO_RE = re.compile(r"(?<![a-z0-9])(AL|AM|MD|GE|KZ|UZ|KG|AZ|MN|BA|ME|MK)\d*(?![a-z0-9])", re.I)
+
+
+def _detect_node_country_code(remark):
+    """Извлекает 2-буквенный ISO-код страны из флага или названия узла (без IP/секретов)."""
+    rem = str(remark or "").strip()
+    if not rem:
+        return ""
+    m_flag = _FLAG_EMOJI_RE.search(rem)
+    if m_flag:
+        pair = m_flag.group(1)
+        return "".join(chr(ord(ch) - 0x1F1E6 + ord("A")) for ch in pair)
+    for iso, pat in _COUNTRY_NAME_PATTERNS:
+        if re.search(pat, rem, re.I):
+            return iso
+    m_iso = _NO_YT_ISO_RE.search(rem)
+    if m_iso:
+        return m_iso.group(1).upper()
+    return ""
+
+
+def _is_no_yt_ads_country(remark):
+    """Возвращает True, если страна узла входит в список стран без рекламы YouTube."""
+    return _detect_node_country_code(remark) in _NO_YT_ADS_COUNTRY_CODES
+
+
+def ai_fast_meta():
+    """Читает метаданные слота fast из /etc/wireguard/ai-fast-meta.json (без секретов)."""
+    if not os.path.exists(AI_FAST_META_FILE):
+        return {}
+    try:
+        with open(AI_FAST_META_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not data:
+            return {}
+        if not isinstance(data.get("limited"), bool):
+            data["limited"] = is_limited_node(data.get("remark") or "")
+        return data
+    except Exception:
+        return {}
+
+
+def ai_fast_exists():
+    """Проверяет, есть ли outbound с тегом 'fast' в /etc/xray/config.json."""
+    if not os.path.exists(XRAY_CFG):
+        return False
+    try:
+        with open(XRAY_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return any(isinstance(ob, dict) and ob.get("tag") == FAST_NODE_TAG for ob in cfg.get("outbounds", []))
+    except Exception:
+        return False
+
+
+def ai_fast_is_limited():
+    """Возвращает True, если активный узел fast помечен как лимитный."""
+    meta = ai_fast_meta()
+    return bool(meta.get("limited")) if meta else False
+
+
+def ai_fast_label():
+    """Возвращает короткое имя выбранного узла fast для меню и алертов."""
+    rem = str(ai_fast_meta().get("remark") or "").strip()
+    return rem or "fast"
+
+
+def ai_fast_summary():
+    """Возвращает краткую сводку слота fast (название, пинг, скорость, лимит)."""
+    if not ai_fast_exists():
+        return "не выбран (fallback на best)"
+    meta = ai_fast_meta()
+    rem = str(meta.get("remark") or "fast").strip()[:28]
+    parts = []
+    if meta.get("ms"):
+        parts.append(f"{int(meta['ms'])} мс")
+    if meta.get("mbps"):
+        parts.append(f"{float(meta['mbps']):.1f} Мбит/с")
+    lim = " ⚠️ лимит" if meta.get("limited") else ""
+    extra = f" ({', '.join(parts)})" if parts else ""
+    return f"{rem}{extra}{lim}"
+
+
 def _validate_xray_cfg_text(cfg_text):
     """Проверяет JSON-конфиг Xray через xray run -test."""
     cfg_dir = os.path.dirname(XRAY_CFG)
@@ -3487,6 +3659,305 @@ def _collect_scan_candidates():
         "skipped_country": skipped_country,
         "fetch_errors": fetch_errors,
     }
+
+
+def _curl_speed_probe(url=_FAST_SPEED_URL, proxy_url=None, max_time=_FAST_SPEED_MAX_SEC):
+    """Потоковый замер скорости загрузки через curl (-o /dev/null) без буферизации в Python."""
+    cmd = [
+        "curl", "-4", "-sSL", "-o", "/dev/null",
+        "--max-time", str(max_time),
+        "-A", _PROBE_UA,
+        "-w", "%{http_code} %{speed_download} %{time_starttransfer}",
+    ]
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+    cmd.append(url)
+    try:
+        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, errors="replace", timeout=max_time + 3)
+        raw = (res.stdout or "").strip().split()
+    except Exception:
+        return 0.0, "000", 0
+    if not raw:
+        return 0.0, "000", 0
+    code = raw[0] if raw[0].isdigit() else "000"
+    bps = 0.0
+    ttfb_ms = 0
+    if len(raw) >= 2:
+        try:
+            bps = float(raw[1])
+        except ValueError:
+            bps = 0.0
+    if len(raw) >= 3:
+        try:
+            ttfb_ms = round(float(raw[2]) * 1000)
+        except ValueError:
+            ttfb_ms = 0
+    # Код 28 (max-time reached) нормален для потокового теста, если HTTP 200 и байты качались
+    if code != "200" or bps <= 0.0:
+        return 0.0, code, ttfb_ms
+    return round(bps * 8.0 / 1e6, 2), code, ttfb_ms
+
+
+def _select_best_fast_candidate(tested):
+    """Выбирает лучший узел fast: not limited -> no-YT-ads (>=15 Мбит/с или >=60% лидера, <350 мс) -> макс. скорость."""
+    valid = [c for c in (tested or []) if float(c.get("mbps") or 0.0) > 0.1]
+    if not valid:
+        return None
+    unlim = [c for c in valid if not c.get("limited")]
+    pool = unlim if unlim else valid
+    max_mbps = max(float(c.get("mbps") or 0.0) for c in pool)
+    no_ads_ok = [
+        c for c in pool
+        if c.get("no_yt_ads")
+        and 0 < int(c.get("ms") or 0) < _FAST_NO_ADS_MAX_MS
+        and (
+            float(c.get("mbps") or 0.0) >= _FAST_NO_ADS_MIN_MBPS
+            or float(c.get("mbps") or 0.0) >= _FAST_NO_ADS_RATIO * max_mbps
+        )
+    ]
+    chosen_pool = no_ads_ok if no_ads_ok else pool
+    return max(chosen_pool, key=lambda c: (float(c.get("mbps") or 0.0), -int(c.get("ms") or 99999)))
+
+
+def _probe_fast_outbound_alive(timeout=4):
+    """Проверяет живой ли текущий outbound fast через временный xray (GOMEMLIMIT=24MiB)."""
+    if not os.path.exists(XRAY_CFG):
+        return False
+    try:
+        with open(XRAY_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return False
+    fast_ob = next((ob for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag") == FAST_NODE_TAG), None)
+    if not fast_ob:
+        return False
+    cleanup_stale_probe_files(min_age_sec=300)
+    with _ai_probe_lock:
+        proc, tmp_cfg, node_ports = _start_temp_xray([_sanitize_outbound(fast_ob, tag=FAST_NODE_TAG)], gomemlimit="24MiB")
+        try:
+            if proc.poll() is not None or not node_ports:
+                return False
+            proxy_url = f"socks5h://127.0.0.1:{node_ports[0][1]}"
+            cf_code, _, _ = _curl_head_probe("https://cp.cloudflare.com/generate_204", proxy_url=proxy_url, timeout=timeout)
+            return cf_code in ("200", "204")
+        finally:
+            _stop_temp_xray(proc, tmp_cfg)
+
+
+def ai_fast_needs_refresh():
+    """Возвращает True, если слот fast отсутствует, лимитный или не отвечает."""
+    if not os.path.exists(XRAY_CFG):
+        return False
+    if not ai_fast_exists():
+        return True
+    if ai_fast_is_limited():
+        return True
+    return not _probe_fast_outbound_alive(timeout=4)
+
+
+def xray_all_candidate_ready(timeout=5):
+    """Проверяет, есть ли живой Xray-узел (fast, иначе best) для безопасного авто-failover."""
+    if not ai_service_active():
+        return False
+    if ai_fast_exists():
+        return _probe_fast_outbound_alive(timeout=timeout)
+    if ai_best_exists():
+        cf_code, _, _ = _curl_head_probe("https://cp.cloudflare.com/generate_204", proxy_url=AI_SOCKS, timeout=timeout)
+        return cf_code in ("200", "204")
+    return False
+
+
+def _install_fast_outbound(chosen):
+    """Атомарно записывает outbound fast в config.json и метаданные в ai-fast-meta.json."""
+    fast_ob = _sanitize_outbound(chosen["outbound"], tag=FAST_NODE_TAG)
+    meta = {
+        "remark": str(chosen.get("remark") or "fast").strip(),
+        "country": str(chosen.get("country") or ""),
+        "sub_key": str(chosen.get("sub_key") or "").strip(),
+        "src_label": str(chosen.get("src_label") or "").strip(),
+        "transport": str(chosen.get("transport") or "").strip(),
+        "limited": bool(chosen.get("limited")),
+        "no_yt_ads": bool(chosen.get("no_yt_ads")),
+        "ms": int(chosen.get("ms") or 0),
+        "mbps": round(float(chosen.get("mbps") or 0.0), 2),
+        "updated_at": int(time.time()),
+    }
+    with ai_node_file_lock():
+        if not os.path.exists(XRAY_CFG):
+            return False, f"Не найден {XRAY_CFG}"
+        try:
+            with open(XRAY_CFG, encoding="utf-8") as f:
+                old_text = f.read()
+            cfg = json.loads(old_text)
+        except Exception as e:
+            return False, f"Ошибка чтения {XRAY_CFG}: {e}"
+        new_cfg = json.loads(json.dumps(cfg))
+        outbounds = list(new_cfg.get("outbounds", []))
+        new_outbounds = []
+        replaced = False
+        for ob in outbounds:
+            if isinstance(ob, dict) and ob.get("tag") == FAST_NODE_TAG:
+                new_outbounds.append(fast_ob)
+                replaced = True
+            else:
+                new_outbounds.append(ob)
+        if not replaced:
+            ins_idx = next((i for i, ob in enumerate(new_outbounds) if isinstance(ob, dict) and ob.get("tag") == "wg-direct"), len(new_outbounds))
+            new_outbounds.insert(ins_idx, fast_ob)
+        new_cfg["outbounds"] = new_outbounds
+        sub_mode = "dns" if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) else None
+        _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=sub_mode)
+        new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
+        ok_app, err_app = _apply_xray_cfg_unlocked(old_text, new_text)
+        if not ok_app:
+            return False, err_app
+        _atomic_write(AI_FAST_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+    return True, meta
+
+
+def ai_scan_fast_node(progress_cb=None, stage1_timeout=4, speed_timeout=_FAST_SPEED_MAX_SEC, batch_size=6, top_n=5):
+    """Двухэтапный подбор быстрого безлимитного узла fast (RTT+YT -> потоковый тест скорости)."""
+    if not _ai_scan_lock.acquire(blocking=False):
+        return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подожди..."}
+    t0 = time.monotonic()
+    try:
+        cleanup_stale_probe_files(min_age_sec=300)
+        ok_c, col = _collect_scan_candidates()
+        if not ok_c:
+            return False, col
+
+        all_cands = col["candidates"]
+        unlimited = [it for it in all_cands if not is_limited_node((it.get("node") or {}).get("remark") or "")]
+        # Жёсткий приоритет безлимитных: лимитные берём только если безлимитных 0
+        pool_cands = unlimited if unlimited else all_cands
+        used_limited_fallback = not bool(unlimited)
+
+        total = len(pool_cands)
+        tested = 0
+        stage1_ok = []
+        batch_size = max(1, min(7, int(batch_size)))
+
+        for start in range(0, total, batch_size):
+            raw_batch = pool_cands[start:start + batch_size]
+            valid_batch = _filter_valid_xray_batch(raw_batch)
+            if not valid_batch:
+                tested += len(raw_batch)
+                if progress_cb:
+                    progress_cb("stage1", tested, total, len(stage1_ok))
+                continue
+
+            batch_obs = []
+            meta_by_tag = {}
+            for idx, item in enumerate(valid_batch):
+                tag = f"f{start + idx}"
+                batch_obs.append(_sanitize_outbound(item["node"]["outbound"], tag=tag))
+                meta_by_tag[tag] = item
+
+            with _ai_probe_lock:
+                proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit="24MiB")
+                try:
+                    if proc.poll() is None:
+                        def _stage1_one(np_item):
+                            t, p = np_item
+                            proxy_url = f"socks5h://127.0.0.1:{p}"
+                            cf_code, _, cf_ms = _curl_head_probe(
+                                "https://cp.cloudflare.com/generate_204",
+                                proxy_url=proxy_url,
+                                timeout=stage1_timeout,
+                            )
+                            if cf_code not in ("200", "204"):
+                                return t, False, 0
+                            yt_code, _, yt_ms = _curl_head_probe(
+                                "https://www.youtube.com/generate_204",
+                                proxy_url=proxy_url,
+                                timeout=stage1_timeout,
+                            )
+                            if yt_code not in ("200", "204", "301", "302"):
+                                return t, False, 0
+                            rtt = round((cf_ms + yt_ms) / 2) if (cf_ms and yt_ms) else (yt_ms or cf_ms)
+                            return t, True, rtt
+
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(node_ports))) as pool:
+                            for t, ok1, rtt in pool.map(_stage1_one, node_ports):
+                                if not ok1:
+                                    continue
+                                item = meta_by_tag[t]
+                                node = item["node"]
+                                rem = (node.get("remark") or node.get("address") or "Узел").strip()
+                                stage1_ok.append({
+                                    "remark": rem,
+                                    "country": _detect_node_country_code(rem),
+                                    "no_yt_ads": _is_no_yt_ads_country(rem),
+                                    "limited": is_limited_node(rem),
+                                    "sub_key": item["sub_key"],
+                                    "src_label": item["src_label"],
+                                    "transport": _node_transport_label(node),
+                                    "ms": int(rtt or 0),
+                                    "outbound": _sanitize_outbound(node["outbound"]),
+                                })
+                finally:
+                    _stop_temp_xray(proc, tmp_cfg)
+
+            tested += len(raw_batch)
+            if progress_cb:
+                progress_cb("stage1", tested, total, len(stage1_ok))
+
+        if not stage1_ok:
+            return False, {"err": "На этапе 1 ни один кандидат не прошёл проверку Cloudflare + YouTube."}
+
+        stage1_ok.sort(key=lambda c: (bool(c.get("limited")), int(c.get("ms") or 99999)))
+        shortlist = list(stage1_ok[:max(1, int(top_n))])
+        seen_keys = {c["remark"] + "|" + c.get("sub_key", "") for c in shortlist}
+        no_ads_extra = [
+            c for c in stage1_ok
+            if c.get("no_yt_ads") and (c["remark"] + "|" + c.get("sub_key", "")) not in seen_keys
+        ][:2]
+        shortlist.extend(no_ads_extra)
+
+        speed_obs = [_sanitize_outbound(c["outbound"], tag=f"sp{i}") for i, c in enumerate(shortlist)]
+        speed_results = []
+        with _ai_probe_lock:
+            proc, tmp_cfg, node_ports = _start_temp_xray(speed_obs, gomemlimit="24MiB")
+            try:
+                if proc.poll() is None:
+                    for idx, (_, port) in enumerate(node_ports):
+                        cand = dict(shortlist[idx])
+                        proxy_url = f"socks5h://127.0.0.1:{port}"
+                        mbps, sp_code, _ = _curl_speed_probe(
+                            _FAST_SPEED_URL,
+                            proxy_url=proxy_url,
+                            max_time=speed_timeout,
+                        )
+                        cand["mbps"] = mbps
+                        cand["speed_code"] = sp_code
+                        speed_results.append(cand)
+                        if progress_cb:
+                            progress_cb("stage2", idx + 1, len(node_ports), len([x for x in speed_results if x["mbps"] > 0]))
+            finally:
+                _stop_temp_xray(proc, tmp_cfg)
+
+        chosen = _select_best_fast_candidate(speed_results)
+        if not chosen:
+            return False, {"err": "Замер скорости не прошёл ни на одном из лучших кандидатов."}
+
+        ok_inst, meta_or_err = _install_fast_outbound(chosen)
+        if not ok_inst:
+            return False, {"err": f"Не удалось установить слот fast: {meta_or_err}"}
+
+        return True, {
+            "chosen": meta_or_err,
+            "tested_stage1": total,
+            "passed_stage1": len(stage1_ok),
+            "tested_stage2": len(speed_results),
+            "used_limited_fallback": used_limited_fallback,
+            "elapsed": round(time.monotonic() - t0, 1),
+            "shortlist": [
+                {k: v for k, v in c.items() if k != "outbound"}
+                for c in sorted(speed_results, key=lambda x: (-float(x.get("mbps") or 0.0), int(x.get("ms") or 99999)))
+            ],
+        }
+    finally:
+        _ai_scan_lock.release()
 
 
 def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
@@ -4077,6 +4548,14 @@ def ai_sub_update():
                     if best_item:
                         selected["best"] = (best_item.get("remark") or best_item.get("address") or "best", _sanitize_outbound(best_item["outbound"], tag="best"))
 
+                if FAST_NODE_TAG in cur_by_tag:
+                    fast_item = _find_node_by_meta(parsed_by_key, ai_fast_meta())
+                    if fast_item:
+                        selected[FAST_NODE_TAG] = (
+                            fast_item.get("remark") or fast_item.get("address") or FAST_NODE_TAG,
+                            _sanitize_outbound(fast_item["outbound"], tag=FAST_NODE_TAG),
+                        )
+
                 tg_meta_map = ai_tg_meta()
                 for tg_tag in TG_NODE_TAGS:
                     if tg_tag in cur_by_tag and tg_tag in tg_meta_map:
@@ -4322,6 +4801,18 @@ def ai_sub_tick(msg):
         if not _ai_sub_err_ts or (now - _ai_sub_err_ts >= 21600):
             _ai_sub_err_ts = now
             msg(format_ai_sub_error_alert(clean_info), k=True, inline_kb=AI_SUB_RETRY_KB)
+    # Автообновление слота fast только если отсутствует, лимитный или не отвечает
+    if os.path.exists(XRAY_CFG) and ai_fast_needs_refresh():
+        ok_f, info_f = ai_scan_fast_node()
+        if ok_f:
+            ch = info_f.get("chosen") or {}
+            sys.stdout.write(
+                f"[ai_sub_tick] fast обновлён: {ch.get('remark', 'fast')} ({ch.get('mbps', 0)} Мбит/с, {ch.get('ms', 0)} мс)\n"
+            )
+            sys.stdout.flush()
+        elif not (isinstance(info_f, dict) and info_f.get("busy")):
+            err_f = info_f.get("err", str(info_f)) if isinstance(info_f, dict) else str(info_f)
+            sys.stderr.write(f"[ai_sub_tick] fast скан не удался: {_redact_sub_secrets(err_f)}\n")
 
 
 def clean_wg(raw):

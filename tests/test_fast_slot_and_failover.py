@@ -1,0 +1,386 @@
+import copy
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+OPT_DIR = os.path.join(REPO_ROOT, "opt")
+if OPT_DIR not in sys.path:
+    sys.path.insert(0, OPT_DIR)
+
+os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN")
+os.environ.setdefault("TG_ADMIN_ID", "99999999")
+
+import bot_ext  # noqa: E402
+
+
+def _load_tg_bot():
+    path = os.path.join(OPT_DIR, "tg-bot.py")
+    spec = importlib.util.spec_from_file_location("tg_bot_fast_failover_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+tg_bot = _load_tg_bot()
+
+
+def _load_example_cfg():
+    with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+class TestFastSlotRoutingAndScanner(unittest.TestCase):
+    def test_xray_routing_rules_normal_vs_xray_all_with_fast_and_fallback(self):
+        base = _load_example_cfg()
+        ai_doms = ["gemini.google.com", "chatgpt.com", "claude.ai"]
+
+        # Normal mode (XRAY_ALL=0): YouTube -> wg-direct, bal-tg -> wg-direct, catch-all -> best
+        cfg_norm = copy.deepcopy(base)
+        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=ai_doms):
+            bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg_norm, xray_all=False)
+        rules_norm = cfg_norm["routing"]["rules"]
+        yt_norm = next(r for r in rules_norm if "domain:youtube.com" in r.get("domain", []))
+        self.assertEqual(yt_norm["outboundTag"], "wg-direct")
+        self.assertEqual(cfg_norm["routing"]["balancers"][0]["fallbackTag"], "wg-direct")
+        catch_norm = rules_norm[-1]
+        self.assertEqual(catch_norm["inboundTag"], ["redir-in", "socks-in"])
+        self.assertEqual(catch_norm["outboundTag"], "best")
+        self.assertEqual(bot_ext._detect_xray_cfg_mode(cfg_norm), "best")
+
+        # XRAY_ALL=1 with fast + best: YouTube/bal-tg/redir-in -> fast; AI domains & socks-in -> best
+        cfg_xall = copy.deepcopy(base)
+        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=ai_doms):
+            bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg_xall, xray_all=True)
+            changed_again = bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg_xall, xray_all=True)
+        self.assertFalse(changed_again, "Routing sync must be idempotent")
+        rules_x = cfg_xall["routing"]["rules"]
+        yt_idx = next(i for i, r in enumerate(rules_x) if "domain:youtube.com" in r.get("domain", []))
+        ai_idx = next(i for i, r in enumerate(rules_x) if r.get("outboundTag") == "best" and "domain:gemini.google.com" in r.get("domain", []))
+        socks_idx = next(i for i, r in enumerate(rules_x) if r.get("inboundTag") == ["socks-in"])
+        redir_idx = next(i for i, r in enumerate(rules_x) if r.get("inboundTag") == ["redir-in"] and not r.get("domain") and not r.get("ip"))
+
+        self.assertEqual(rules_x[yt_idx]["outboundTag"], "fast")
+        self.assertEqual(cfg_xall["routing"]["balancers"][0]["fallbackTag"], "fast")
+        self.assertEqual(rules_x[ai_idx]["domain"], [f"domain:{d}" for d in ai_doms])
+        self.assertEqual(rules_x[socks_idx]["outboundTag"], "best")
+        self.assertEqual(rules_x[redir_idx]["outboundTag"], "fast")
+        self.assertLess(yt_idx, ai_idx)
+        self.assertLess(ai_idx, socks_idx)
+        self.assertLess(socks_idx, redir_idx)
+        self.assertEqual(bot_ext._detect_xray_cfg_mode(cfg_xall), "best")
+
+        # XRAY_ALL=1 without fast outbound -> clean fallback to best
+        cfg_nofast = copy.deepcopy(base)
+        cfg_nofast["outbounds"] = [ob for ob in cfg_nofast["outbounds"] if ob.get("tag") != "fast"]
+        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=ai_doms):
+            bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg_nofast, xray_all=True)
+        yt_fb = next(r for r in cfg_nofast["routing"]["rules"] if "domain:youtube.com" in r.get("domain", []))
+        self.assertEqual(yt_fb["outboundTag"], "best")
+        self.assertEqual(cfg_nofast["routing"]["balancers"][0]["fallbackTag"], "best")
+        self.assertEqual(cfg_nofast["routing"]["rules"][-1]["outboundTag"], "best")
+
+        # Switching back to XRAY_ALL=0 removes AI-split rules and restores wg-direct + combined catch-all
+        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=ai_doms):
+            bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg_xall, xray_all=False)
+        yt_back = next(r for r in cfg_xall["routing"]["rules"] if "domain:youtube.com" in r.get("domain", []))
+        self.assertEqual(yt_back["outboundTag"], "wg-direct")
+        self.assertEqual(cfg_xall["routing"]["balancers"][0]["fallbackTag"], "wg-direct")
+        self.assertEqual(cfg_xall["routing"]["rules"][-1]["inboundTag"], ["redir-in", "socks-in"])
+        self.assertEqual(cfg_xall["routing"]["rules"][-1]["outboundTag"], "best")
+
+    def test_select_best_fast_candidate_scoring_and_country_detection(self):
+        self.assertEqual(bot_ext._detect_node_country_code("🇰🇿 Казахстан #1"), "KZ")
+        self.assertTrue(bot_ext._is_no_yt_ads_country("🇰🇿 Казахстан #1"))
+        self.assertTrue(bot_ext._is_no_yt_ads_country("Армения fast"))
+        self.assertFalse(bot_ext._is_no_yt_ads_country("🇩🇪 Германия"))
+
+        # Unlimited always beats faster limited
+        cands_lim = [
+            {"remark": "🇩🇪 WL #1", "limited": True, "no_yt_ads": False, "ms": 40, "mbps": 90.0},
+            {"remark": "🇳🇱 NL #1", "limited": False, "no_yt_ads": False, "ms": 120, "mbps": 25.0},
+        ]
+        self.assertEqual(bot_ext._select_best_fast_candidate(cands_lim)["remark"], "🇳🇱 NL #1")
+
+        # No-YT-ads country wins when >= 15 Mbps and < 350 ms even if slower than DE
+        cands_noads_ok = [
+            {"remark": "🇩🇪 DE #1", "limited": False, "no_yt_ads": False, "ms": 60, "mbps": 55.0},
+            {"remark": "🇰🇿 KZ #1", "limited": False, "no_yt_ads": True, "ms": 180, "mbps": 18.0},
+        ]
+        self.assertEqual(bot_ext._select_best_fast_candidate(cands_noads_ok)["remark"], "🇰🇿 KZ #1")
+
+        # No-YT-ads country wins via >= 60% ratio even when < 15 Mbps
+        cands_ratio = [
+            {"remark": "🇩🇪 DE #1", "limited": False, "no_yt_ads": False, "ms": 80, "mbps": 18.0},
+            {"remark": "🇲🇩 MD #1", "limited": False, "no_yt_ads": True, "ms": 150, "mbps": 11.5},
+        ]
+        self.assertEqual(bot_ext._select_best_fast_candidate(cands_ratio)["remark"], "🇲🇩 MD #1")
+
+        # Slow no-YT-ads (<15 Mbps and <60% of leader) loses to faster node
+        cands_slow_noads = [
+            {"remark": "🇩🇪 DE #1", "limited": False, "no_yt_ads": False, "ms": 60, "mbps": 50.0},
+            {"remark": "🇰🇿 KZ #1", "limited": False, "no_yt_ads": True, "ms": 180, "mbps": 6.0},
+        ]
+        self.assertEqual(bot_ext._select_best_fast_candidate(cands_slow_noads)["remark"], "🇩🇪 DE #1")
+
+        # High-ping no-YT-ads (>= 350 ms) loses to faster node
+        cands_high_ping = [
+            {"remark": "🇳🇱 NL #1", "limited": False, "no_yt_ads": False, "ms": 90, "mbps": 40.0},
+            {"remark": "🇰🇿 KZ #1", "limited": False, "no_yt_ads": True, "ms": 380, "mbps": 35.0},
+        ]
+        self.assertEqual(bot_ext._select_best_fast_candidate(cands_high_ping)["remark"], "🇳🇱 NL #1")
+
+    def test_curl_speed_probe_accepts_max_time_partial_http_200(self):
+        fake_res = mock.Mock(returncode=28, stdout="200 3145728.0 0.250", stderr="")
+        with mock.patch.object(bot_ext.sp, "run", return_value=fake_res) as m_run:
+            mbps, code, ttfb = bot_ext._curl_speed_probe(proxy_url="socks5h://127.0.0.1:21000", max_time=4)
+        self.assertEqual(code, "200")
+        self.assertAlmostEqual(mbps, 25.17, places=2)
+        self.assertEqual(ttfb, 250)
+        cmd = m_run.call_args[0][0]
+        self.assertIn("/dev/null", cmd)
+        self.assertIn("--max-time", cmd)
+
+    def test_ai_scan_fast_node_picks_no_ads_and_writes_meta(self):
+        def _mk(rem, addr):
+            return {
+                "remark": rem,
+                "address": addr,
+                "sni": "example.com",
+                "outbound": {
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": "u", "encryption": "none"}]}]},
+                    "streamSettings": {"network": "tcp", "security": "reality"},
+                },
+            }
+
+        nodes = [
+            _mk("🇩🇪 Белые списки #1", "10.0.0.1"),
+            _mk("🇳🇱 NL Fast", "10.0.0.2"),
+            _mk("🇰🇿 Казахстан", "10.0.0.3"),
+        ]
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+
+        def fake_start(obs, gomemlimit="24MiB"):
+            self.assertEqual(gomemlimit, "24MiB")
+            return fake_proc, "/run/xray-probe-fast.json", [(ob["tag"], 22000 + i) for i, ob in enumerate(obs)]
+
+        def fake_head(url, proxy_url=None, **_kw):
+            return ("204", "", 120 if proxy_url.endswith("22000") else 190)
+
+        def fake_speed(url=None, proxy_url=None, max_time=4):
+            if proxy_url.endswith("22000"):
+                return (48.0, "200", 120)
+            return (22.0, "200", 190)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            meta_path = os.path.join(tmpdir, "ai-fast-meta.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(_load_example_cfg(), f)
+
+            def fake_atomic(path, content, mode=0o600, root_own=True):
+                with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(content)
+
+            with mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
+                 mock.patch.object(bot_ext, "AI_FAST_META_FILE", meta_path), \
+                 mock.patch.object(bot_ext, "load_env_file", return_value={"AI_SUB_URL": "https://sub.example/1"}), \
+                 mock.patch.object(bot_ext, "cleanup_stale_probe_files"), \
+                 mock.patch.object(bot_ext, "_fetch_sub_nodes", return_value=(True, nodes, "")), \
+                 mock.patch.object(bot_ext, "_save_sub_fingerprint"), \
+                 mock.patch.object(bot_ext, "_filter_valid_xray_batch", side_effect=lambda b: b), \
+                 mock.patch.object(bot_ext, "_start_temp_xray", side_effect=fake_start), \
+                 mock.patch.object(bot_ext, "_stop_temp_xray"), \
+                 mock.patch.object(bot_ext, "_curl_head_probe", side_effect=fake_head), \
+                 mock.patch.object(bot_ext, "_curl_speed_probe", side_effect=fake_speed), \
+                 mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_atomic), \
+                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                ok, info = bot_ext.ai_scan_fast_node()
+
+            self.assertTrue(ok, msg=info)
+            self.assertEqual(info["tested_stage1"], 2)  # Limited node skipped up front
+            self.assertEqual(info["chosen"]["remark"], "🇰🇿 Казахстан")
+            self.assertEqual(info["chosen"]["country"], "KZ")
+            self.assertTrue(info["chosen"]["no_yt_ads"])
+            self.assertFalse(info["chosen"]["limited"])
+            self.assertEqual(info["chosen"]["mbps"], 22.0)
+            with open(meta_path, encoding="utf-8") as mf:
+                saved_meta = json.load(mf)
+            self.assertEqual(saved_meta["remark"], "🇰🇿 Казахстан")
+            self.assertEqual(saved_meta["mbps"], 22.0)
+
+
+class TestAutoFailoverAndManualProtection(unittest.TestCase):
+    def test_manual_vs_auto_flags_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            flag_path = os.path.join(tmpdir, "xray-all.flag")
+            auto_path = os.path.join(tmpdir, "xray-all-auto.flag")
+            cfg_path = os.path.join(tmpdir, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(_load_example_cfg(), f)
+
+            def fake_atomic(path, content, mode=0o600, root_own=True):
+                with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(content)
+
+            with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_path), \
+                 mock.patch.object(bot_ext, "XRAY_ALL_AUTO_FLAG", auto_path), \
+                 mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_atomic), \
+                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                # Auto ON sets both flags
+                ok_a, _ = bot_ext.xray_all_set_mode(True, auto=True)
+                self.assertTrue(ok_a)
+                self.assertTrue(bot_ext.xray_all_get_mode())
+                self.assertTrue(bot_ext.xray_all_is_auto())
+
+                # Manual ON clears auto flag
+                ok_m, _ = bot_ext.xray_all_set_mode(True, auto=False)
+                self.assertTrue(ok_m)
+                self.assertTrue(bot_ext.xray_all_get_mode())
+                self.assertFalse(bot_ext.xray_all_is_auto())
+
+                # Auto OFF refuses to disable manual mode
+                ok_ref, msg_ref = bot_ext.xray_all_set_mode(False, auto=True)
+                self.assertFalse(ok_ref)
+                self.assertIn("вручную", msg_ref)
+                self.assertTrue(bot_ext.xray_all_get_mode())
+
+                # Manual OFF removes flag
+                ok_off, _ = bot_ext.xray_all_set_mode(False, auto=False)
+                self.assertTrue(ok_off)
+                self.assertFalse(bot_ext.xray_all_get_mode())
+
+                # Rollback restores both flags when vpn-route.sh fails
+                with mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="boom")):
+                    ok_fail, _ = bot_ext.xray_all_set_mode(True, auto=True)
+                self.assertFalse(ok_fail)
+                self.assertFalse(os.path.exists(flag_path))
+                self.assertFalse(os.path.exists(auto_path))
+
+    def test_guard_wg_step_ignores_manual_xray_all(self):
+        state = {"fail": 5, "wg_ok_streak": 0, "auto_down_ticks": 0, "auto_since": 0.0, "last_wg_switch": -1200.0, "last_failover_try": -600.0}
+        alerts = []
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", return_value=False), \
+             mock.patch.object(bot_ext, "wg_ok") as m_wg, \
+             mock.patch.object(bot_ext, "xray_all_set_mode") as m_set, \
+             mock.patch.object(tg_bot.subprocess, "run") as m_run:
+            res = tg_bot._guard_wg_step(state, 1000.0, notify_fn=alerts.append)
+        self.assertEqual(res, "manual_xray_all")
+        self.assertEqual(state["fail"], 0)
+        m_wg.assert_not_called()
+        m_set.assert_not_called()
+        m_run.assert_not_called()
+        self.assertEqual(alerts, [])
+
+    def test_guard_wg_step_failover_retry_and_hysteresis_return(self):
+        env_state = {"xall": False, "auto": False, "wg_ok": False}
+        alerts = []
+        wg_state = {"fail": 0, "wg_ok_streak": 0, "auto_down_ticks": 0, "auto_since": 0.0, "last_wg_switch": -1200.0, "last_failover_try": -600.0}
+
+        def fake_set(enable, auto=False):
+            env_state["xall"] = enable
+            env_state["auto"] = enable and auto
+            return True, "OK"
+
+        with mock.patch.object(bot_ext, "xray_all_get_mode", side_effect=lambda: env_state["xall"]), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", side_effect=lambda: env_state["auto"]), \
+             mock.patch.object(bot_ext, "xray_all_set_mode", side_effect=fake_set), \
+             mock.patch.object(bot_ext, "wg_ok", side_effect=lambda: env_state["wg_ok"]), \
+             mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "switch_to_backup_wg", return_value=(False, "dead")) as m_sw, \
+             mock.patch.object(bot_ext, "xray_all_candidate_ready", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_summary", return_value="KZ (22.0 Мбит/с)"), \
+             mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
+             mock.patch("os.path.exists", return_value=True), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_run:
+            now = 1000.0
+            # Ticks 1, 2 -> degraded; Tick 3 -> restart WG
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now, alerts.append), "wg_degraded")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 120, alerts.append), "wg_degraded")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 240, alerts.append), "wg_restarted")
+            # Ticks 4, 5 -> degraded; Tick 6 -> backup WG fails
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 360, alerts.append), "wg_degraded")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 480, alerts.append), "wg_degraded")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 600, alerts.append), "wg_backup_failed")
+            # Tick 7 -> auto-failover ON
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 720, alerts.append), "auto_failover_on")
+            self.assertTrue(env_state["xall"] and env_state["auto"])
+            self.assertTrue(any("KZ" in a for a in alerts))
+
+            # Recovery hysteresis: 3/3 OKs BEFORE 10 min elapsed must NOT disable xray-all
+            env_state["wg_ok"] = True
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 840, alerts.append), "auto_recovering")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 960, alerts.append), "auto_recovering")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 1080, alerts.append), "auto_recovering")
+            self.assertTrue(env_state["xall"])
+
+            # Wait past 10 min (auto_since = now + 720 -> need >= now + 1320) -> 3/3 OK recovers!
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 1320, alerts.append), "auto_recovered")
+            self.assertFalse(env_state["xall"])
+            self.assertFalse(env_state["auto"])
+            self.assertTrue(any("Авто-возврат" in a for a in alerts))
+
+            # Also verify retry inside auto failover at 15th down tick (backup cooldown elapsed -> backup switch, inside cooldown -> wg restart)
+            env_state.update({"xall": True, "auto": True, "wg_ok": False})
+            wg_state["auto_since"] = now + 2000
+            wg_state["auto_down_ticks"] = 14
+            m_sw_before = m_sw.call_count
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 2120, alerts.append), "auto_wg_retry")
+            self.assertEqual(m_sw.call_count, m_sw_before + 1)
+
+            wg_state["auto_down_ticks"] = 14
+            m_run_before = m_run.call_count
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 2240, alerts.append), "auto_wg_retry")
+            self.assertEqual(m_run.call_count, m_run_before + 1)
+
+    def test_vpn_route_sh_adds_wg_ip_policy_rule(self):
+        path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
+        with open(path, encoding="utf-8", newline="") as f:
+            script = f.read()
+        self.assertNotIn("\r\n", script)
+        self.assertIn('ip rule add from "${WG_IP}/32" table 100', script)
+        self.assertIn("stale_from", script)
+
+    def test_ai_sub_tick_refreshes_fast_only_when_needed(self):
+        bot_ext._t_ai_sub = 0.0
+        bot_ext._ai_sub_err_ts = 0.0
+        with mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_sub_update", return_value=(True, False, "OK")), \
+             mock.patch("os.path.exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_needs_refresh", return_value=False), \
+             mock.patch.object(bot_ext, "ai_scan_fast_node") as m_scan, \
+             mock.patch("time.monotonic", return_value=5000.0):
+            bot_ext.ai_sub_tick(lambda *_a, **_kw: None)
+        m_scan.assert_not_called()
+
+        bot_ext._t_ai_sub = 0.0
+        with mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_sub_update", return_value=(True, False, "OK")), \
+             mock.patch("os.path.exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_needs_refresh", return_value=True), \
+             mock.patch.object(bot_ext, "ai_scan_fast_node", return_value=(True, {"chosen": {"remark": "KZ", "mbps": 20.0, "ms": 150}})) as m_scan2, \
+             mock.patch("time.monotonic", return_value=6000.0):
+            bot_ext.ai_sub_tick(lambda *_a, **_kw: None)
+        m_scan2.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

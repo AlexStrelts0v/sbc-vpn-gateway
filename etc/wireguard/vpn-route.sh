@@ -281,6 +281,19 @@ if [ "$oif_cnt" -ne 1 ]; then
     while ip -4 rule del oif wg0 table 100 2>/dev/null; do :; done
     ip rule add oif wg0 table 100
 fi
+WG_IP=$(ip -4 addr show dev wg0 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}' || true)
+while IFS= read -r stale_from; do
+    if [ -n "$stale_from" ] && { [ -z "$WG_IP" ] || [ "$stale_from" != "$WG_IP" ]; }; then
+        while ip -4 rule del from "$stale_from" table 100 2>/dev/null; do :; done
+    fi
+done < <(ip -4 rule show | awk '/lookup 100([[:space:]]|$)/ && /from / {for (i = 1; i <= NF; i++) if ($i == "from" && $(i + 1) != "all") print $(i + 1)}' || true)
+if [ -n "$WG_IP" ]; then
+    src_cnt=$(ip -4 rule show | awk -v ip="$WG_IP" '($0 ~ /lookup 100([[:space:]]|$)/) {for (i = 1; i <= NF; i++) if ($i == "from" && ($(i + 1) == ip || $(i + 1) == ip "/32")) c++} END {print c + 0}')
+    if [ "$src_cnt" -ne 1 ]; then
+        while ip -4 rule del from "$WG_IP" table 100 2>/dev/null; do :; done
+        ip rule add from "${WG_IP}/32" table 100
+    fi
+fi
 ip route replace blackhole default metric 1000 table 100
 ip route del default dev wg0 metric 0 table 100 2>/dev/null || true
 if ip link show dev wg0 >/dev/null 2>&1; then
