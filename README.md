@@ -1,7 +1,3 @@
-## Дисклеймер
-
-Проект делался под себя и по большей части это вайбкод. Всё выложено «как есть» — ответственности за вашу сеть, конфиги и железо я не несу. Техподдержку не оказываю и советов по настройке дать не смогу, так что ставите и разбираетесь на свой страх и риск.
-
 # sbc-vpn-gateway — домашний VPN/AI/DNS-шлюз на одноплатнике
 
 [![CI](https://github.com/AlexStrelts0v/sbc-vpn-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/AlexStrelts0v/sbc-vpn-gateway/actions/workflows/ci.yml)
