@@ -8,7 +8,7 @@ EnvironmentFile=-/etc/default/pi-dash
 ExecStart=/usr/bin/python3 /opt/pi-dash.py
 Restart=always
 RestartSec=5
-MemoryHigh=35M
-MemoryMax=48M
+MemoryHigh=48M
+MemoryMax=64M
 [Install]
 WantedBy=multi-user.target

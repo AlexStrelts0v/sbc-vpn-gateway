@@ -5131,6 +5131,30 @@ def toggle_bypass_mac(mac):
     return True, bypass_now, "Напрямую (мимо VPN)" if bypass_now else "Через VPN"
 
 
+def set_bypass_mac(mac, enable):
+    """Явно включает или отключает обход VPN/Xray для устройства по MAC без перезапуска служб."""
+    mac = norm_mac(mac)
+    if not mac:
+        return False, None, "Некорректный MAC-адрес."
+    target = bool(enable)
+    with _bypass_file_lock():
+        old_macs = _read_bypass_macs_unlocked()
+        new_macs = set(old_macs)
+        if target:
+            new_macs.add(mac)
+        else:
+            new_macs.discard(mac)
+        if new_macs != old_macs:
+            _write_bypass_macs_unlocked(new_macs)
+        ok, err = _sync_bypass_mac_iptables(mac, target)
+        if not ok:
+            if new_macs != old_macs:
+                _write_bypass_macs_unlocked(old_macs)
+            _sync_bypass_mac_iptables(mac, mac in old_macs)
+            return False, mac in old_macs, err
+    return True, target, "Напрямую (мимо VPN)" if target else "Через VPN"
+
+
 def get_dhcp_enabled(path=AGH_YAML):
     """Читает статус dhcp.enabled из AdGuardHome.yaml."""
     if not os.path.exists(path):

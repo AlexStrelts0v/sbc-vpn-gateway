@@ -3,6 +3,7 @@ import http.server
 import json
 import os
 import re
+import socket
 import subprocess as sp
 import sys
 import threading
@@ -11,7 +12,15 @@ from collections import deque
 
 import bot_ext
 
-st = dict.fromkeys(["cpu", "rx", "tx", "vrx", "vtx"], 0.0)
+st = {
+    "cpu": 0.0,
+    "rx": 0.0,
+    "tx": 0.0,
+    "vrx": 0.0,
+    "vtx": 0.0,
+    "pgw": None,
+    "pext": None,
+}
 _st_lock = threading.Lock()
 _cache_lock = threading.Lock()
 _cache_refresh_lock = threading.Lock()
@@ -20,6 +29,7 @@ _restart_wg_lock = threading.Lock()
 _routes_lock = threading.Lock()
 _xray_all_lock = threading.Lock()
 _dns_lock = threading.Lock()
+_bypass_lock = threading.Lock()
 _PIN_MAX_FAILS = 5
 _PIN_BLOCK_SEC = 300.0
 _pin_fail_lock = threading.Lock()
@@ -28,6 +38,11 @@ _pin_fails = {}
 _HIST_STEP_SEC = 30
 _HIST_WINDOW_TICKS = 15
 _HIST_MAXLEN = 120
+_PING_INTERVAL_SEC = 30.0
+_MAX_VALID_MBPS = 1000.0
+_MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+_PING_TIME_RE = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.I)
+
 _SERVICES = (
     ("wg-quick@wg0", "wg0"),
     ("AdGuardHome", "AdGuard"),
@@ -39,7 +54,7 @@ _SERVICES = (
 
 
 class HistoryCollector:
-    """Хранит 1-часовую историю CPU, RAM и температуры в RAM с агрегацией по 30-с окну."""
+    """Хранит 1-часовую историю CPU, RAM, температуры, скоростей и пингов с агрегацией по 30-с окну."""
 
     def __init__(self, window_ticks=_HIST_WINDOW_TICKS, maxlen=_HIST_MAXLEN):
         self.window_ticks = max(1, int(window_ticks))
@@ -48,36 +63,106 @@ class HistoryCollector:
         self._cpus = []
         self._temps = []
         self._rams = []
+        self._rxs = []
+        self._txs = []
+        self._vrxs = []
+        self._vtxs = []
         self._first_done = False
 
-    def push(self, cpu, temp, ram=None, ts=None):
+    @staticmethod
+    def _clean_speed(val):
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return None
+        if f < 0.0 or f > _MAX_VALID_MBPS:
+            return 0.0
+        return round(f, 2)
+
+    @staticmethod
+    def _clean_ping(val):
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return None
+        if f < 0.0:
+            return None
+        return round(f, 1)
+
+    @staticmethod
+    def _avg_opt(arr):
+        return round(sum(arr) / len(arr), 2) if arr else None
+
+    def _clear_bufs(self):
+        self._cpus.clear()
+        self._temps.clear()
+        self._rams.clear()
+        self._rxs.clear()
+        self._txs.clear()
+        self._vrxs.clear()
+        self._vtxs.clear()
+
+    def push(self, cpu, temp, ram=None, ts=None, rx=None, tx=None, vrx=None, vtx=None, pgw=None, pext=None):
         now_ts = int(time.time() if ts is None else ts)
         cpu_val = round(min(100.0, max(0.0, float(cpu))), 1)
         temp_val = round(float(temp), 1) if temp is not None else None
         ram_val = round(min(100.0, max(0.0, float(ram))), 1) if ram is not None else None
+        rx_val = self._clean_speed(rx)
+        tx_val = self._clean_speed(tx)
+        vrx_val = self._clean_speed(vrx)
+        vtx_val = self._clean_speed(vtx)
+        pgw_val = self._clean_ping(pgw)
+        pext_val = self._clean_ping(pext)
         with self._lock:
             self._cpus.append(cpu_val)
             if temp_val is not None:
                 self._temps.append(temp_val)
             if ram_val is not None:
                 self._rams.append(ram_val)
+            if rx_val is not None:
+                self._rxs.append(rx_val)
+            if tx_val is not None:
+                self._txs.append(tx_val)
+            if vrx_val is not None:
+                self._vrxs.append(vrx_val)
+            if vtx_val is not None:
+                self._vtxs.append(vtx_val)
             if not self._first_done:
                 self._first_done = True
-                pt = {"ts": now_ts, "cpu": cpu_val, "temp": temp_val, "ram": ram_val}
+                pt = {
+                    "ts": now_ts,
+                    "cpu": cpu_val,
+                    "temp": temp_val,
+                    "ram": ram_val,
+                    "rx": rx_val,
+                    "tx": tx_val,
+                    "vrx": vrx_val,
+                    "vtx": vtx_val,
+                    "pgw": pgw_val,
+                    "pext": pext_val,
+                }
                 self._points.append(pt)
-                self._cpus.clear()
-                self._temps.clear()
-                self._rams.clear()
+                self._clear_bufs()
                 return pt
             if len(self._cpus) >= self.window_ticks:
-                avg_cpu = round(sum(self._cpus) / len(self._cpus), 1)
-                max_temp = round(max(self._temps), 1) if self._temps else None
-                max_ram = round(max(self._rams), 1) if self._rams else None
-                pt = {"ts": now_ts, "cpu": avg_cpu, "temp": max_temp, "ram": max_ram}
+                pt = {
+                    "ts": now_ts,
+                    "cpu": round(sum(self._cpus) / len(self._cpus), 1),
+                    "temp": round(max(self._temps), 1) if self._temps else None,
+                    "ram": round(max(self._rams), 1) if self._rams else None,
+                    "rx": self._avg_opt(self._rxs),
+                    "tx": self._avg_opt(self._txs),
+                    "vrx": self._avg_opt(self._vrxs),
+                    "vtx": self._avg_opt(self._vtxs),
+                    "pgw": pgw_val,
+                    "pext": pext_val,
+                }
                 self._points.append(pt)
-                self._cpus.clear()
-                self._temps.clear()
-                self._rams.clear()
+                self._clear_bufs()
                 return pt
             return None
 
@@ -98,6 +183,129 @@ def get_temp(default=0.0):
         return default
 
 
+def parse_ping_ms(out):
+    """Извлекает RTT в миллисекундах из вывода ping или возвращает None."""
+    if not out:
+        return None
+    m = _PING_TIME_RE.search(out)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    return round(val, 1) if val >= 0.0 else None
+
+
+def _ping_once(target, timeout_w=1, iface=None, proc_timeout=2):
+    cmd = ["ping", "-n", "-c", "1", "-W", str(timeout_w)]
+    if iface:
+        cmd.extend(["-I", iface])
+    cmd.append(str(target))
+    try:
+        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=proc_timeout)
+        if res.returncode != 0:
+            return None
+        return parse_ping_ms(res.stdout)
+    except Exception:
+        return None
+
+
+def _tcp_rtt_ms(host="1.1.1.1", port=443, timeout=1.5, iface=None):
+    t0 = time.monotonic()
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        if iface and hasattr(socket, "SO_BINDTODEVICE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode("ascii"))
+        sock.connect((host, port))
+        return round((time.monotonic() - t0) * 1000.0, 1)
+    except Exception:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _wg_iface_present():
+    return os.path.isdir("/sys/class/net/wg0")
+
+
+def probe_pings():
+    """Лёгкий замер RTT до LAN-шлюза и внешнего хоста (для фонового 30-с цикла)."""
+    try:
+        gw = bot_ext._lan_gateway_ip()
+    except Exception:
+        gw = "192.168.0.1"
+    pgw = _ping_once(gw, timeout_w=1, proc_timeout=2) if gw else None
+
+    try:
+        xall = bool(bot_ext.xray_all_get_mode())
+    except Exception:
+        xall = False
+
+    if xall:
+        pext = _ping_once("1.1.1.1", timeout_w=2, proc_timeout=3)
+        if pext is None:
+            pext = _tcp_rtt_ms("1.1.1.1", 443, timeout=1.5)
+    elif _wg_iface_present():
+        pext = _ping_once("1.1.1.1", timeout_w=2, iface="wg0", proc_timeout=3)
+        if pext is None:
+            pext = _ping_once("8.8.8.8", timeout_w=2, iface="wg0", proc_timeout=3)
+        if pext is None:
+            pext = _tcp_rtt_ms("1.1.1.1", 443, timeout=2.0, iface="wg0")
+        if pext is None:
+            pext = _tcp_rtt_ms("8.8.8.8", 443, timeout=2.0, iface="wg0")
+    else:
+        pext = None
+    return pgw, pext
+
+
+def ping_loop():
+    """Отдельный поток замера пингов раз в 30 с — не блокирует mon() и HTTP."""
+    while True:
+        try:
+            pgw, pext = probe_pings()
+            with _st_lock:
+                st["pgw"] = pgw
+                st["pext"] = pext
+        except Exception:
+            pass
+        time.sleep(_PING_INTERVAL_SEC)
+
+
+def compute_net_rates(n1, n2, dt_sec, lan_if="eth0", max_mbps=_MAX_VALID_MBPS):
+    """Считает скорости Мбит/с по дельтам /proc/net/dev с защитой от сброса счётчиков и скачков."""
+    dt_safe = max(0.1, float(dt_sec))
+    out = {}
+    for iface, rkey, tkey in ((lan_if or "eth0", "rx", "tx"), ("wg0", "vrx", "vtx")):
+        if iface not in n1 or iface not in n2:
+            out[rkey] = 0.0
+            out[tkey] = 0.0
+            continue
+        rx1, tx1 = n1[iface]
+        rx2, tx2 = n2[iface]
+        if rx2 < rx1:
+            rx_mbps = 0.0
+        else:
+            rx_mbps = (rx2 - rx1) * 8.0 / (dt_safe * 1e6)
+            if rx_mbps > max_mbps:
+                rx_mbps = 0.0
+        if tx2 < tx1:
+            tx_mbps = 0.0
+        else:
+            tx_mbps = (tx2 - tx1) * 8.0 / (dt_safe * 1e6)
+            if tx_mbps > max_mbps:
+                tx_mbps = 0.0
+        out[rkey] = round(rx_mbps, 2)
+        out[tkey] = round(tx_mbps, 2)
+    return out
+
+
 def mon():
     """Фоновый цикл сбора мгновенной нагрузки CPU, сетевого трафика и 30-с истории."""
     def rd():
@@ -110,12 +318,23 @@ def mon():
         except Exception:
             return [], {}
 
+    try:
+        lan_if = bot_ext._lan_if_name() or "eth0"
+    except Exception:
+        lan_if = "eth0"
+    ticks = 0
     c1, n1 = rd()
     t1 = time.monotonic()
     first_tick = True
     while 1:
         time.sleep(0.5 if first_tick else 2.0)
         first_tick = False
+        ticks += 1
+        if ticks % 30 == 0:
+            try:
+                lan_if = bot_ext._lan_if_name() or lan_if
+            except Exception:
+                pass
         t2 = time.monotonic()
         c2, n2 = rd()
         dt_sec = max(0.1, t2 - t1)
@@ -123,22 +342,24 @@ def mon():
             dt = sum(c2) - sum(c1)
             di = max(0, (c2[3] + c2[4]) - (c1[3] + c1[4]))
             cpu_val = round(min(100.0, max(0.0, (1 - di / dt) * 100)), 1) if dt > 0 else 0.0
-            vals = {"cpu": cpu_val}
-            for k, r, t in [("eth0", "rx", "tx"), ("wg0", "vrx", "vtx")]:
-                if k in n1 and k in n2:
-                    drx = max(0, n2[k][0] - n1[k][0])
-                    dtx = max(0, n2[k][1] - n1[k][1])
-                    vals[r] = round(drx * 8 / (dt_sec * 1e6), 2)
-                    vals[t] = round(dtx * 8 / (dt_sec * 1e6), 2)
-                else:
-                    vals[r] = 0.0
-                    vals[t] = 0.0
+            rates = compute_net_rates(n1, n2, dt_sec, lan_if=lan_if)
+            vals = {"cpu": cpu_val, **rates}
             with _st_lock:
                 st.update(vals)
-            _history.push(cpu_val, get_temp(default=None), get_ram_pct(default=None))
+                pgw = st["pgw"]
+                pext = st["pext"]
+            _history.push(
+                cpu_val,
+                get_temp(default=None),
+                get_ram_pct(default=None),
+                rx=rates["rx"],
+                tx=rates["tx"],
+                vrx=rates["vrx"],
+                vtx=rates["vtx"],
+                pgw=pgw,
+                pext=pext,
+            )
         c1, n1, t1 = c2, n2, t2
-
-# Поток мониторинга запускается в __main__
 
 
 def get_uptime():
@@ -238,8 +459,27 @@ def parse_wg_summary(wg_out):
     return summary
 
 
+def _collect_fast_meta():
+    """Безопасно читает метаданные слота fast (без URL/IP/UUID)."""
+    try:
+        if not bot_ext.ai_fast_exists():
+            return None
+        meta = bot_ext.ai_fast_meta() or {}
+        return {
+            "exists": True,
+            "remark": str(meta.get("remark") or "fast").strip(),
+            "country": str(meta.get("country") or "").strip(),
+            "limited": bool(meta.get("limited")),
+            "no_yt_ads": bool(meta.get("no_yt_ads")),
+            "ms": int(meta["ms"]) if meta.get("ms") else None,
+            "mbps": round(float(meta["mbps"]), 2) if meta.get("mbps") else None,
+        }
+    except Exception:
+        return None
+
+
 def _collect_ai_tg_status():
-    """Читает статус ИИ и Telegram через read-only функции bot_ext."""
+    """Читает статус ИИ, слота fast, Telegram и режима xray-all через read-only функции bot_ext."""
     try:
         ai_mode = bot_ext.ai_get_mode()
     except Exception:
@@ -272,10 +512,20 @@ def _collect_ai_tg_status():
                 tg_nodes.append(str(entry["remark"]).strip())
                 if entry.get("limited"):
                     tg_limited = True
+    try:
+        xall = bool(bot_ext.xray_all_get_mode())
+    except Exception:
+        xall = False
+    try:
+        xall_auto = bool(bot_ext.xray_all_is_auto()) if xall else False
+    except Exception:
+        xall_auto = False
     return {
         "ai": {"mode": ai_mode, "node": ai_node, "limited": ai_limited},
         "tg": {"mode": tg_mode, "nodes": tg_nodes, "limited": tg_limited},
-        "xray_all": bool(bot_ext.xray_all_get_mode()),
+        "fast": _collect_fast_meta(),
+        "xray_all": xall,
+        "xray_all_auto": xall_auto,
     }
 
 
@@ -290,18 +540,66 @@ def _collect_services_status():
     return services, bool(svc_out)
 
 
+def _collect_devices():
+    """Собирает структурированный список устройств (name/ip/mac/online/bypass) и legacy dl."""
+    dv = bot_ext.load_devices()
+    try:
+        bypass_macs = set(bot_ext.get_bypass_macs() or ())
+    except Exception:
+        bypass_macs = set()
+    devices = []
+    dl = []
+    seen_macs = set()
+    for n in bot_ext.read_ip_neigh(include_gateway=True, states=("REACHABLE", "STALE", "DELAY")):
+        mac = bot_ext.norm_mac(n.get("mac") or "")
+        ip = str(n.get("ip") or "").strip()
+        name = bot_ext.get_device_display_name(dv, mac=mac, ip=ip, default="Устройство")
+        online = (n.get("state") == "REACHABLE")
+        icon = chr(0x1f7e2) if online else chr(0x26aa)
+        dl.append(f"{icon} {name} ({ip})")
+        if mac:
+            seen_macs.add(mac)
+        devices.append({
+            "name": name,
+            "ip": ip,
+            "mac": mac,
+            "online": online,
+            "bypass": bool(mac and mac in bypass_macs),
+        })
+    # Устройства из bypass-macs.txt, временно отсутствующие в neigh, оставляем видимыми для снятия обхода
+    for mac in sorted(bypass_macs):
+        if mac in seen_macs:
+            continue
+        rec = dv.get(mac) if isinstance(dv, dict) else None
+        ip = str(rec.get("last_ip") or "").strip() if isinstance(rec, dict) else ""
+        name = bot_ext.get_device_display_name(dv, mac=mac, ip=ip, default="Устройство")
+        devices.append({
+            "name": name,
+            "ip": ip,
+            "mac": mac,
+            "online": False,
+            "bypass": True,
+        })
+    dl.sort(key=lambda s: (s[0] != chr(0x1f7e2), s))
+    devices.sort(key=lambda d: (not d["online"], not d["bypass"], d["name"].lower(), d["ip"]))
+    return devices, dl
+
+
 # Кэш для относительно медленных shell-команд (обновляется раз в 12 секунд)
 _cache = {
     "ts": -999.0,
     "wg_info": {"active": False, "handshake": "нет", "rx_total": "0 B", "tx_total": "0 B"},
     "ai": {"mode": "unknown", "node": "", "limited": False},
     "tg": {"mode": "xray", "nodes": [], "limited": False},
+    "fast": None,
     "xray_all": False,
+    "xray_all_auto": False,
     "services": {u: False for u, _ in _SERVICES},
     "ru": "0",
     "pw": "ОК",
     "ag": "Активен",
     "dl": [],
+    "devices": [],
 }
 
 
@@ -311,8 +609,10 @@ def _clone_cache_snap(src):
         "wg_info": dict(src["wg_info"]),
         "ai": dict(src["ai"]),
         "tg": {**src["tg"], "nodes": list(src["tg"]["nodes"])},
+        "fast": dict(src["fast"]) if isinstance(src["fast"], dict) else None,
         "services": dict(src["services"]),
         "dl": list(src["dl"]),
+        "devices": [dict(d) for d in src.get("devices", [])],
     }
 
 
@@ -342,7 +642,9 @@ def refresh_cache():
         ai_tg = _collect_ai_tg_status()
         snap["ai"] = ai_tg["ai"]
         snap["tg"] = ai_tg["tg"]
+        snap["fast"] = ai_tg["fast"]
         snap["xray_all"] = bool(ai_tg.get("xray_all"))
+        snap["xray_all_auto"] = bool(ai_tg.get("xray_all_auto"))
 
         ipset_out = bot_ext._run_out(["ipset", "-t", "list", "ru_ips"], timeout=5)
         for line in ipset_out.splitlines():
@@ -369,13 +671,9 @@ def refresh_cache():
             snap["ag"] = "Пауза" if ("8.8.8.8:53" in nat_out or not ag_active) else "Активен"
 
         try:
-            dv = bot_ext.load_devices()
-            dl = []
-            for n in bot_ext.read_ip_neigh(include_gateway=True, states=("REACHABLE", "STALE", "DELAY")):
-                name = bot_ext.get_device_display_name(dv, mac=n["mac"], ip=n["ip"], default="Устройство")
-                icon = chr(0x1f7e2) if n["state"] == "REACHABLE" else chr(0x26aa)
-                dl.append(f"{icon} {name} ({n['ip']})")
-            snap["dl"] = sorted(dl, key=lambda s: (s[0] != chr(0x1f7e2), s))
+            devices, dl = _collect_devices()
+            snap["devices"] = devices
+            snap["dl"] = dl
         except Exception:
             pass
 
@@ -396,12 +694,15 @@ def dat():
         cur_st = dict(st)
     return {
         "t": t, "up": up, "mem": mem_str, "mu": mu, "mt": mt, "mp": mp,
-        "wg_info": c["wg_info"], "ai": c["ai"], "tg": c["tg"], "services": c["services"],
+        "wg_info": c["wg_info"], "ai": c["ai"], "tg": c["tg"], "fast": c["fast"],
+        "services": c["services"],
         "xray_all": bool(c.get("xray_all")),
+        "xray_all_auto": bool(c.get("xray_all_auto")),
         "net_mode": "Xray-All" if c.get("xray_all") else "WG",
-        "ru": c["ru"], "cn": cn, "pw": c["pw"], "ag": c["ag"], "dl": c["dl"],
+        "ru": c["ru"], "cn": cn, "pw": c["pw"], "ag": c["ag"],
+        "dl": c["dl"], "devices": c["devices"],
         "wb": os.path.exists(bot_ext.WG_BACKUP_CONF),
-        **cur_st
+        **cur_st,
     }
 
 
@@ -415,97 +716,194 @@ if not DASH_PIN:
     sys.stderr.write("[init] Критическая ошибка: не задан непустой DASH_PIN\n")
     sys.exit(1)
 
-P = """<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Pi Zero 2W Pro</title><style>
+P = """<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Pi Zero 2W Pro</title><style>
 *{box-sizing:border-box}
-body{background:#121212;color:#eee;font-family:sans-serif;max-width:680px;margin:15px auto;padding:0 12px;overflow-x:hidden}
-.card{background:#1e1e1e;border-radius:12px;padding:15px;margin-bottom:14px;box-shadow:0 4px 10px #0006}
-h2{margin:0 0 10px;font-size:17px;color:#90caf9}
-pre{background:#111;padding:10px;border-radius:8px;overflow-x:auto;color:#a5d6a7;margin:8px 0;font-size:13px}
-button{background:#1976d2;color:#fff;border:none;padding:9px 14px;border-radius:8px;font-size:14px;cursor:pointer;margin:4px 4px 0 0}
-button:disabled{cursor:not-allowed}
-.bar{background:#333;border-radius:6px;height:10px;overflow:hidden;margin:6px 0}
+html,body{margin:0;padding:0;overflow-x:hidden;background:#0e1014;color:#edf0f4;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+body{max-width:720px;margin:0 auto;padding:12px 10px 28px}
+.hdr{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;padding:0 2px}
+.hdr h1{margin:0;font-size:18px;color:#90caf9;display:flex;align-items:center;gap:6px}
+.mode-pill{font-size:11px;font-weight:700;letter-spacing:.4px;padding:4px 10px;border-radius:999px;border:1px solid #2e7d3266;background:#102514;color:#81c784;white-space:nowrap}
+.mode-pill.xall{border-color:#ff980088;background:#2f1900;color:#ffb74d}
+.card{background:#181c22;border:1px solid #252b35;border-radius:14px;padding:13px;margin-bottom:12px;box-shadow:0 4px 14px #0005}
+h2{margin:0 0 10px;font-size:15px;font-weight:600;color:#90caf9}
+pre{background:#111419;padding:10px;border-radius:10px;overflow-x:auto;color:#a5d6a7;margin:0;font-size:12px;line-height:1.45}
+.btn-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
+button.actbtn{background:#1976d2;color:#fff;border:none;min-height:44px;padding:9px 10px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;line-height:1.2;width:100%}
+button.actbtn.wide{grid-column:1/-1}
+button.actbtn:active{filter:brightness(1.12)}
+button.actbtn:disabled{cursor:not-allowed;opacity:.45}
+.bar{background:#2a303a;border-radius:6px;height:8px;overflow:hidden;margin-top:6px}
 .fill{background:#29b6f6;height:100%;transition:width .4s}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
-.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px}
-.box{background:#111;padding:10px;border-radius:8px;font-size:14px;min-width:0;overflow-wrap:anywhere}
-.sub{font-size:12px;color:#aaa;margin-top:4px;line-height:1.4}
-.badge{display:inline-block;background:#3a2800;color:#ffb74d;border:1px solid #ff980055;border-radius:6px;padding:1px 6px;font-size:11px;margin-left:4px;vertical-align:middle}
-.svcs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 6px}
-.svc{background:#111;border:1px solid #2a2a2a;border-radius:999px;padding:4px 9px;font-size:12px;display:inline-flex;align-items:center;gap:5px;color:#ddd}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.grid-gw{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.box{background:#111419;border:1px solid #222731;padding:10px;border-radius:10px;font-size:13px;min-width:0;overflow-wrap:anywhere}
+.box-lbl{font-size:11px;color:#8e98a8;margin-bottom:3px}
+.sub{font-size:12px;color:#a6b0bf;margin-top:3px;line-height:1.38}
+.badge{display:inline-block;background:#3a2800;color:#ffb74d;border:1px solid #ff980055;border-radius:6px;padding:1px 6px;font-size:10px;margin-left:4px;vertical-align:middle}
+.badge.ok{background:#102514;color:#81c784;border-color:#4caf5055}
+.svcs{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.svc{background:#111419;border:1px solid #262d38;border-radius:999px;padding:4px 9px;font-size:11px;display:inline-flex;align-items:center;gap:5px;color:#d6dce6}
 .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
 .dot.on{background:#4caf50;box-shadow:0 0 6px #4caf5088}
 .dot.off{background:#f44336;box-shadow:0 0 6px #f4433688}
-.chart-wrap{background:#111;border-radius:8px;padding:8px 8px 6px;margin-top:8px}
-.chart-leg{display:flex;flex-wrap:wrap;gap:6px 12px;justify-content:space-between;align-items:center;font-size:12px;color:#bbb;margin-top:6px}
+.dot.stale{background:#6d7685}
+.chart-wrap{background:#111419;border:1px solid #222731;border-radius:10px;padding:8px 6px 6px;margin-top:8px}
+.chart-wrap svg{width:100%;height:auto;display:block;touch-action:pan-y;cursor:crosshair}
+.chart-leg{display:flex;flex-direction:column;gap:4px;font-size:11px;color:#b0bac9;margin-top:6px;padding:0 4px}
+.leg-row{display:flex;flex-wrap:wrap;gap:4px 10px}
 .chart-tip{font-size:12px;color:#90caf9;min-height:16px}
+.live-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:4px}
+.kpi{background:#111419;border:1px solid #222731;border-radius:9px;padding:7px 8px;font-size:11px;color:#96a0b0;min-width:0}
+.kpi b{font-size:13px;color:#edf0f4;white-space:nowrap}
+.dev-list{display:flex;flex-direction:column;gap:7px}
+.dev-row{background:#111419;border:1px solid #222731;border-radius:10px;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:50px}
+.dev-main{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.dev-txt{min-width:0;flex:1}
+.dev-name{font-size:13px;font-weight:600;color:#edf0f4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev-meta{font-size:11px;color:#8993a4;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;margin-top:2px}
+.sw-wrap{display:flex;flex-direction:column;align-items:flex-end;gap:2px;flex-shrink:0}
+.sw-lbl{font-size:10px;color:#8e98a8;white-space:nowrap}
+.sw{position:relative;display:inline-flex;align-items:center;width:46px;height:28px;border-radius:999px;border:1px solid #394252;background:#262d38;cursor:pointer;padding:2px;transition:background .2s,border-color .2s}
+.sw::after{content:"";width:22px;height:22px;border-radius:50%;background:#cfd6e0;transition:transform .2s,background .2s}
+.sw[aria-checked="true"]{background:#b85a00;border-color:#ff9800}
+.sw[aria-checked="true"]::after{transform:translateX(18px);background:#fff}
+.sw:disabled{opacity:.5;cursor:not-allowed}
+.pin-reset{display:inline-flex;align-items:center;min-height:36px;cursor:pointer;color:#8e98a8;font-size:12px;margin-top:6px}
+@media (min-width:560px){
+  body{padding:16px 14px 32px}
+  .grid2{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .grid-gw{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .btn-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  button.actbtn.wide{grid-column:auto}
+  .chart-leg{flex-direction:row;justify-content:space-between;align-items:center}
+}
+@media (max-width:390px){
+  .live-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 </style></head><body>
-<h2>&#x1f353; Raspberry Pi Zero 2W — Pro</h2>
+<div class=hdr>
+<h1>&#x1f353; Pi Zero 2W Pro</h1>
+<span id=modepill class=mode-pill>WG</span>
+</div>
 
 <div class=card>
 <h2>&#x1f321; Система и Контуры</h2>
-<div class=grid>
-<div class=box>CPU: <b id=t>--</b> °C | <b id=cpu>0</b>%<div class=bar><div id=cb class=fill></div></div></div>
-<div class=box>RAM: <b id=mu>0</b>/<b id=mt>0</b> МБ (<b id=mp>0</b>%)<div class=bar><div id=mb class=fill></div></div></div>
-<div class=box>AdGuard: <b id=ag>--</b><br>Питание: <b id=pw>--</b></div>
-<div class=box>Сессий NAT: <b id=cn>0</b><br>База РФ: <b id=ru>0</b></div>
+<div class=grid2>
+<div class=box><div class=box-lbl>CPU</div><b id=t>--</b> °C · <b id=cpu>0</b>%<div class=bar><div id=cb class=fill></div></div></div>
+<div class=box><div class=box-lbl>RAM</div><b id=mu>0</b>/<b id=mt>0</b> МБ (<b id=mp>0</b>%)<div class=bar><div id=mb class=fill></div></div></div>
+<div class=box><div class=box-lbl>AdGuard / Питание</div><b id=ag>--</b><div class=sub>Питание: <b id=pw>--</b></div></div>
+<div class=box><div class=box-lbl>NAT / База РФ</div><b id=cn>0</b> сессий<div class=sub>РФ: <b id=ru>0</b></div></div>
 </div>
-<p style="margin:8px 0 0;font-size:13px;color:#aaa">&#x23f1; В работе: <span id=up>--</span></p>
+<div class=sub style="margin-top:8px">&#x23f1; В работе: <span id=up>--</span></div>
+</div>
+
+<div class=card>
+<h2>&#x1f680; Скорость (1 ч, Мбит/с)</h2>
+<div class=live-strip>
+<div class=kpi>VPN wg0<br><b id=vrx style=color:#4caf50>0</b>↓ <b id=vtx style=color:#ffb74d>0</b>↑</div>
+<div class=kpi>Кабель LAN<br><b id=rx style=color:#4caf50>0</b>↓ <b id=tx style=color:#29b6f6>0</b>↑</div>
+<div class=kpi>Пинг (live)<br><b id=pgwl>--</b> / <b id=pextl>--</b> мс</div>
+</div>
+<div class=chart-wrap>
+<svg id=schart viewBox="0 0 600 180"></svg>
+<div class=chart-leg>
+<div class=leg-row><span style="color:#4caf50">&#9679; LAN ↓</span><span style="color:#29b6f6">&#9679; LAN ↑</span><span style="color:#81c784">- - WG ↓</span><span style="color:#ffb74d">- - WG ↑</span></div>
+<div id=stip class=chart-tip>Нажмите на график</div>
+</div>
+</div>
+</div>
+
+<div class=card>
+<h2>&#x1f4e1; Пинг (1 ч, мс)</h2>
+<div id=ps class=sub style="margin-top:0">Ожидание замеров...</div>
+<div class=chart-wrap>
+<svg id=pchart viewBox="0 0 600 180"></svg>
+<div class=chart-leg>
+<div class=leg-row><span style="color:#4caf50">&#9679; Шлюз</span><span style="color:#ab47bc">&#9679; Туннель / Внешний</span></div>
+<div id=ptip class=chart-tip>Нажмите на график</div>
+</div>
+</div>
 </div>
 
 <div class=card>
 <h2>&#x1f4c8; Нагрузка, RAM и температура (1 ч)</h2>
 <div id=hs class=sub style="margin-top:0">Загрузка истории...</div>
 <div class=chart-wrap>
-<svg id=hchart viewBox="0 0 600 180" style="width:100%;height:auto;display:block;touch-action:pan-y;cursor:crosshair"></svg>
+<svg id=hchart viewBox="0 0 600 180"></svg>
 <div class=chart-leg>
-<div style="display:flex;flex-wrap:wrap;gap:6px 10px"><span style="color:#ff7043">&#9679; Temp (°C, 30–80)</span><span style="color:#29b6f6">&#9679; CPU (%, 0–100)</span><span style="color:#c084fc">&#9679; RAM (%, 0–100)</span><span style="color:#ff9800">- - 60 °C</span></div>
-<div id=htip class=chart-tip>Наведите или нажмите на график</div>
+<div class=leg-row><span style="color:#ff7043">&#9679; Temp (°C, 30–80)</span><span style="color:#29b6f6">&#9679; CPU (%, 0–100)</span><span style="color:#c084fc">&#9679; RAM (%, 0–100)</span><span style="color:#ff9800">- - 60 °C</span></div>
+<div id=htip class=chart-tip>Нажмите на график</div>
 </div>
-</div>
-</div>
-
-<div class=card>
-<h2>&#x1f680; Скорость (Live)</h2>
-<div class=grid>
-<div class=box><b>&#x1f6e1; Внутри VPN (wg0)</b><br>&#x2b07; <b id=vrx style=color:#4caf50>0</b> Мбит/с<br>&#x2b06; <b id=vtx style=color:#29b6f6>0</b> Мбит/с</div>
-<div class=box><b>&#x1f310; По кабелю (eth0)</b><br>&#x2b07; <b id=rx style=color:#4caf50>0</b> Мбит/с<br>&#x2b06; <b id=tx style=color:#29b6f6>0</b> Мбит/с</div>
 </div>
 </div>
 
 <div class=card>
 <h2>&#x1f6e1; Состояние шлюза и управление</h2>
-<div class=grid3>
-<div class=box><b>WireGuard (wg0)</b><div id=wgs class=sub>--</div><div id=wgh class=sub></div><div id=wgt class=sub></div><div id=netmode class=sub style="margin-top:4px;font-weight:bold"></div></div>
-<div class=box><b>ИИ-шлюз (Xray)</b><div id=aim class=sub>--</div><div id=ain class=sub></div></div>
+<div class=grid-gw>
+<div class=box><b>WireGuard (wg0)</b><div id=wgs class=sub>--</div><div id=wgh class=sub></div><div id=wgt class=sub></div><div id=netmode class=sub style="margin-top:4px;font-weight:700"></div></div>
+<div class=box><b>ИИ-шлюз (best)</b><div id=aim class=sub>--</div><div id=ain class=sub></div></div>
+<div class=box><b>Слот fast (Xray-All)</b><div id=fastn class=sub>--</div><div id=fasts class=sub></div></div>
 <div class=box><b>Telegram</b><div id=tgm class=sub>--</div><div id=tgn class=sub></div></div>
 </div>
 <div id=svcs class=svcs></div>
-<button onclick=act("/restart",this)>&#x1f504; Рестарт VPN</button>
-<button id=swbtn onclick=act("/switch_wg",this) style="background:#7b1fa2;opacity:.45" disabled title="Резервный конфиг wg0-backup.conf не найден">&#x1f500; Сменить сервер VPN</button>
-<button id=xallbtn onclick=act("/xray_all",this) style="background:#b71c1c" title="Аварийный режим маршрутизации всего зарубежного TCP через Xray (без wg0)">&#x1f6a8; Всё через Xray: ВЫКЛ</button>
-<button onclick=act("/dns",this) style="background:#388e3c">&#x1f9f9; Сброс DNS</button>
-<button onclick=act("/routes",this) style="background:#f57c00">&#x26a1; Маршруты</button>
+<div class=btn-grid>
+<button class=actbtn onclick=act("/restart",this)>&#x1f504; Рестарт VPN</button>
+<button id=swbtn class=actbtn onclick=act("/switch_wg",this) style="background:#7b1fa2" disabled title="Резервный конфиг wg0-backup.conf не найден">&#x1f500; Сменить VPN</button>
+<button id=xallbtn class="actbtn wide" onclick=act("/xray_all",this) style="background:#b71c1c" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">&#x1f6a8; Всё через Xray: ВЫКЛ</button>
+<button class=actbtn onclick=act("/dns",this) style="background:#388e3c">&#x1f9f9; Сброс DNS</button>
+<button class=actbtn onclick=act("/routes",this) style="background:#e65100">&#x26a1; Маршруты</button>
+</div>
 <div id=actmsg style="margin-top:8px;font-size:13px;color:#90caf9"></div>
-<div style="margin-top:10px"><span style="cursor:pointer;color:#888;font-size:12px" onclick="localStorage.removeItem('dash_pin');alert('PIN удален из браузера');">&#x1f512; Сменить PIN</span></div>
+<span class=pin-reset onclick="localStorage.removeItem('dash_pin');alert('PIN удален из браузера');">&#x1f512; Сменить PIN</span>
 </div>
 
-<div class=card><h2>&#x1f575; Устройства в сети</h2><pre id=dl>...</pre></div>
+<div class=card>
+<h2>&#x1f575; Устройства в сети</h2>
+<div id=devmsg class=sub style="margin:0 0 6px;color:#90caf9"></div>
+<div id=devlist class=dev-list><div class=sub>Загрузка...</div></div>
+</div>
+
 <div class=card><h2>&#x1f9e0; Память (RAM + ZRAM)</h2><pre id=mem>...</pre></div>
 
 <script>
-function act(u_url,b){
+function getPin(){
   let p=localStorage.getItem("dash_pin");
-  if(!p){p=prompt("Введите PIN для управления:");if(!p)return;localStorage.setItem("dash_pin",p)}
+  if(!p){p=prompt("Введите PIN для управления:");if(!p)return null;localStorage.setItem("dash_pin",p)}
+  return p;
+}
+function act(u_url,b){
+  let p=getPin();if(!p)return;
   let o=b.innerText,m=document.getElementById("actmsg");
   b.innerText="...";if(m)m.innerText="";
   fetch(u_url,{method:"POST",headers:{"X-Auth-Token":p}}).then(async r=>{
-    if(r.status===401){localStorage.removeItem("dash_pin");alert("❌ Неверный PIN!");b.innerText=o;return}
+    if(r.status===401){localStorage.removeItem("dash_pin");alert("Неверный PIN!");b.innerText=o;return}
     let d=null;try{d=await r.json()}catch(_){}
     let keep=(b.id==="xallbtn"&&r.ok);
     if(r.ok){if(!keep)b.innerText="OK!";if(m&&d&&d.info)m.innerText=d.info;u()}
     else{b.innerText="Сбой!";if(m&&d&&d.info)m.innerText=d.info}
     if(!keep)setTimeout(()=>b.innerText=o,1500);
   }).catch(()=>{b.innerText="Сбой!";setTimeout(()=>b.innerText=o,1500)});
+}
+
+function toggleBypass(mac,btn,nextVal){
+  let p=getPin();if(!p)return;
+  let dm=document.getElementById("devmsg");
+  btn.disabled=true;if(dm)dm.textContent="";
+  fetch("/bypass",{
+    method:"POST",
+    headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
+    body:JSON.stringify({mac:mac,enable:nextVal})
+  }).then(async r=>{
+    if(r.status===401){localStorage.removeItem("dash_pin");alert("Неверный PIN!");return}
+    let d=null;try{d=await r.json()}catch(_){}
+    if(r.ok&&d){
+      btn.setAttribute("aria-checked",d.bypass?"true":"false");
+      if(dm)dm.textContent=(d.bypass?"Мимо VPN: ":"Через VPN: ")+mac;
+      u();
+    }else{
+      if(dm)dm.textContent=(d&&d.info)?d.info:"Ошибка переключения";
+    }
+  }).catch(()=>{if(dm)dm.textContent="Сбой сети"}).finally(()=>{btn.disabled=false});
 }
 
 const SVC_LIST=[
@@ -517,7 +915,7 @@ const SVC_LIST=[
   ["tailscaled","tailscaled"]
 ];
 
-function setLimBadge(el,txt,limited){
+function setLimBadge(el,txt,limited,okTxt){
   el.textContent="";
   el.appendChild(document.createTextNode(txt));
   if(limited){
@@ -525,6 +923,45 @@ function setLimBadge(el,txt,limited){
     b.className="badge";
     b.textContent="⚠ лимит";
     el.appendChild(b);
+  }else if(okTxt){
+    let b=document.createElement("span");
+    b.className="badge ok";
+    b.textContent=okTxt;
+    el.appendChild(b);
+  }
+}
+
+function renderDevices(devs){
+  let box=document.getElementById("devlist");
+  if(!box)return;
+  box.textContent="";
+  if(!Array.isArray(devs)||!devs.length){
+    let empty=document.createElement("div");empty.className="sub";empty.textContent="Устройств нет";
+    box.appendChild(empty);return;
+  }
+  for(let d of devs){
+    let row=document.createElement("div");row.className="dev-row";
+    let main=document.createElement("div");main.className="dev-main";
+    let dot=document.createElement("span");dot.className="dot "+(d.online?"on":"stale");
+    let txt=document.createElement("div");txt.className="dev-txt";
+    let nm=document.createElement("div");nm.className="dev-name";nm.textContent=d.name||"Устройство";
+    let meta=document.createElement("div");meta.className="dev-meta";
+    meta.textContent=(d.ip||"—")+(d.mac?(" · "+d.mac):"");
+    txt.appendChild(nm);txt.appendChild(meta);
+    main.appendChild(dot);main.appendChild(txt);
+    row.appendChild(main);
+    if(d.mac){
+      let swWrap=document.createElement("div");swWrap.className="sw-wrap";
+      let lbl=document.createElement("span");lbl.className="sw-lbl";lbl.textContent="Мимо VPN";
+      let sw=document.createElement("button");
+      sw.type="button";sw.className="sw";sw.setAttribute("role","switch");
+      sw.setAttribute("aria-checked",d.bypass?"true":"false");
+      sw.setAttribute("aria-label","Мимо VPN для "+(d.name||d.mac));
+      sw.onclick=()=>toggleBypass(d.mac,sw,sw.getAttribute("aria-checked")!=="true");
+      swWrap.appendChild(lbl);swWrap.appendChild(sw);
+      row.appendChild(swWrap);
+    }
+    box.appendChild(row);
   }
 }
 
@@ -535,10 +972,15 @@ function renderGateway(d){
   wgs.style.color=wg.active?"#81c784":"#e57373";
   document.getElementById("wgh").textContent="Handshake: "+(wg.handshake||"нет");
   document.getElementById("wgt").textContent="↓ "+(wg.rx_total||"0 B")+" · ↑ "+(wg.tx_total||"0 B");
-  let xall=!!d.xray_all;
+  let xall=!!d.xray_all,xauto=!!d.xray_all_auto;
+  let pill=document.getElementById("modepill");
+  if(pill){
+    pill.textContent=xall?(xauto?"XRAY-ALL · АВТО":"XRAY-ALL"):"WG";
+    pill.className="mode-pill"+(xall?" xall":"");
+  }
   let nm=document.getElementById("netmode");
   if(nm){
-    nm.textContent=xall?"Режим сети: 🚨 Xray-All (аварийный)":"Режим сети: 🛡 WG (штатный)";
+    nm.textContent=xall?(xauto?"Режим: Xray-All (АВТО)":"Режим: Xray-All (вручную)"):"Режим: WG (штатный)";
     nm.style.color=xall?"#ffb74d":"#81c784";
   }
   let xb=document.getElementById("xallbtn");
@@ -557,6 +999,19 @@ function renderGateway(d){
     setLimBadge(ain,"Узел: "+(ai.node||"—"),!!ai.limited);
   }
 
+  let fast=d.fast;
+  let fastn=document.getElementById("fastn"),fasts=document.getElementById("fasts");
+  if(fast&&fast.remark){
+    setLimBadge(fastn,fast.remark,!!fast.limited,fast.no_yt_ads?"без рекл. YT":"");
+    let parts=[];
+    if(isNumVal(fast.mbps))parts.push(Number(fast.mbps).toFixed(1)+" Мбит/с");
+    if(isNumVal(fast.ms))parts.push(Math.round(Number(fast.ms))+" мс");
+    fasts.textContent=parts.length?parts.join(" · "):"—";
+  }else{
+    fastn.textContent="не выбран (fallback на best)";
+    fasts.textContent="—";
+  }
+
   let tg=d.tg||{};
   let tgModeTxt=tg.mode==="wg0"?"🛡 Напрямую (wg0)":"✈️ Xray";
   document.getElementById("tgm").textContent="Режим: "+tgModeTxt;
@@ -572,17 +1027,14 @@ function renderGateway(d){
   let sc=document.getElementById("svcs");
   sc.textContent="";
   for(let [unit,lbl] of SVC_LIST){
-    let item=document.createElement("span");
-    item.className="svc";
-    let dot=document.createElement("span");
-    dot.className="dot "+(svcs[unit]?"on":"off");
-    item.appendChild(dot);
-    item.appendChild(document.createTextNode(lbl));
+    let item=document.createElement("span");item.className="svc";
+    let dot=document.createElement("span");dot.className="dot "+(svcs[unit]?"on":"off");
+    item.appendChild(dot);item.appendChild(document.createTextNode(lbl));
     sc.appendChild(item);
   }
 }
 
-let histPts=[],histStep=30,selIdx=-1;
+let histPts=[],histStep=30,selIdx={h:-1,s:-1,p:-1};
 const NS="http://www.w3.org/2000/svg";
 function svgEl(tag,attrs,text){
   let el=document.createElementNS(NS,tag);
@@ -594,166 +1046,235 @@ function fmtTs(ts){
   let d=new Date(ts*1000);
   return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0");
 }
-
 function isNumVal(v){
   return v!==null&&v!==undefined&&v!==""&&typeof v!=="boolean"&&Number.isFinite(Number(v));
 }
-function drawSegs(svg,segs,color,w){
+function drawSegs(svg,segs,color,w,dash){
   for(let seg of segs){
     if(seg.length>=2){
-      svg.appendChild(svgEl("polyline",{points:seg.join(" "),fill:"none",stroke:color,"stroke-width":w,"stroke-linejoin":"round","stroke-linecap":"round"}));
+      let attrs={points:seg.join(" "),fill:"none",stroke:color,"stroke-width":w,"stroke-linejoin":"round","stroke-linecap":"round"};
+      if(dash)attrs["stroke-dasharray"]=dash;
+      svg.appendChild(svgEl("polyline",attrs));
     }else if(seg.length===1){
       let [cx,cy]=seg[0].split(",");
-      svg.appendChild(svgEl("circle",{cx:cx,cy:cy,r:2.5,fill:color}));
+      svg.appendChild(svgEl("circle",{cx:cx,cy:cy,r:2.4,fill:color}));
     }
   }
 }
+function addTimeLabels(svg,xs,n){
+  const idxs=[0,Math.floor((n-1)/2),n-1],anchors=["start","middle","end"];
+  for(let k=0;k<3;k++){
+    let idx=idxs[k];
+    svg.appendChild(svgEl("text",{x:xs[idx],y:172,"text-anchor":anchors[k],fill:"#888","font-size":10},fmtTs(histPts[idx].ts)));
+  }
+}
+function buildSeries(n,L,W,T,H,key,yMin,yMax){
+  let arr=[],segs=[],cur=[],span=Math.max(1e-6,yMax-yMin);
+  for(let i=0;i<n;i++){
+    let x=L+(W*i)/(n-1),v=histPts[i][key];
+    if(isNumVal(v)){
+      let clamped=Math.min(yMax,Math.max(yMin,Number(v)));
+      let y=T+H*(1-(clamped-yMin)/span);
+      arr.push(y);cur.push(x.toFixed(1)+","+y.toFixed(1));
+    }else{
+      arr.push(null);if(cur.length){segs.push(cur);cur=[]}
+    }
+  }
+  if(cur.length)segs.push(cur);
+  return {ys:arr,segs:segs};
+}
 
 function updateChartTip(idx){
-  let tip=document.getElementById("htip");
-  let cur=document.getElementById("hcur");
+  let tip=document.getElementById("htip"),cur=document.getElementById("hcur");
   if(!histPts.length){tip.textContent="Нет данных";return}
   if(idx<0||idx>=histPts.length)idx=histPts.length-1;
-  selIdx=idx;
+  selIdx.h=idx;
   let p=histPts[idx];
-  let tStr=isNumVal(p.temp)?(Number(p.temp).toFixed(1)+" °C"):"н/д";
-  let cStr=isNumVal(p.cpu)?(Number(p.cpu).toFixed(1)+"%"):"н/д";
-  let rStr=isNumVal(p.ram)?(Number(p.ram).toFixed(1)+"%"):"н/д";
-  tip.textContent=fmtTs(p.ts)+" · Temp: "+tStr+" · CPU: "+cStr+" · RAM: "+rStr;
+  tip.textContent=fmtTs(p.ts)+" · T: "+(isNumVal(p.temp)?Number(p.temp).toFixed(1)+"°C":"н/д")+" · CPU: "+(isNumVal(p.cpu)?Number(p.cpu).toFixed(1)+"%":"н/д")+" · RAM: "+(isNumVal(p.ram)?Number(p.ram).toFixed(1)+"%":"н/д");
   if(cur&&histPts.length>=2){
-    let x=cur._xs[idx];
-    cur.setAttribute("visibility","visible");
-    cur.querySelector("line").setAttribute("x1",x);
-    cur.querySelector("line").setAttribute("x2",x);
-    let cdot=cur.querySelector("#hcdot"),rdot=cur.querySelector("#hrdot"),tdot=cur.querySelector("#htdot");
-    cdot.setAttribute("cx",x);cdot.setAttribute("cy",cur._yCpu[idx]);
-    if(rdot){
-      if(cur._yRam&&cur._yRam[idx]!==null&&cur._yRam[idx]!==undefined){
-        rdot.setAttribute("visibility","visible");
-        rdot.setAttribute("cx",x);rdot.setAttribute("cy",cur._yRam[idx]);
-      }else{
-        rdot.setAttribute("visibility","hidden");
-      }
-    }
-    if(cur._yTmp[idx]!==null){
-      tdot.setAttribute("visibility","visible");
-      tdot.setAttribute("cx",x);tdot.setAttribute("cy",cur._yTmp[idx]);
-    }else{
-      tdot.setAttribute("visibility","hidden");
+    let x=cur._xs[idx];cur.setAttribute("visibility","visible");
+    cur.querySelector("line").setAttribute("x1",x);cur.querySelector("line").setAttribute("x2",x);
+    for(let [id,arr] of [["hcdot",cur._yCpu],["hrdot",cur._yRam],["htdot",cur._yTmp]]){
+      let dot=cur.querySelector("#"+id);
+      if(dot&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
+      else if(dot){dot.setAttribute("visibility","hidden")}
     }
   }
 }
 
 function renderHistory(){
-  let svg=document.getElementById("hchart");
-  let hs=document.getElementById("hs");
+  let svg=document.getElementById("hchart"),hs=document.getElementById("hs");
   svg.textContent="";
-  let n=histPts.length;
-  let mins=Math.max(1,Math.round((n*histStep)/60));
-  if(n===0){
-    hs.textContent="Собираем историю... (точек: 0)";
-  }else{
+  let n=histPts.length,mins=Math.max(1,Math.round((n*histStep)/60));
+  if(n===0){hs.textContent="Собираем историю... (точек: 0)"}
+  else{
     let cpuPk=Math.max(...histPts.map(p=>Number(p.cpu)||0));
     let rams=histPts.map(p=>p.ram).filter(isNumVal).map(Number);
-    let ramPk=rams.length?Math.max(...rams).toFixed(1)+"%":"--";
     let temps=histPts.map(p=>p.temp).filter(isNumVal).map(Number);
-    let tmpPk=temps.length?Math.max(...temps).toFixed(1)+" °C":"--";
-    let pref=n<2?"Собираем историю... · ":"";
-    hs.textContent=pref+"CPU пик: "+cpuPk.toFixed(0)+"% · RAM пик: "+ramPk+" · Temp пик: "+tmpPk+" · точек: "+n+" ("+mins+" мин)";
+    hs.textContent=(n<2?"Собираем... · ":"")+"CPU пик: "+cpuPk.toFixed(0)+"% · RAM пик: "+(rams.length?Math.max(...rams).toFixed(1)+"%":"--")+" · Temp пик: "+(temps.length?Math.max(...temps).toFixed(1)+" °C":"--")+" · "+n+" ("+mins+" мин)";
   }
-
   const L=34,R=566,T=12,B=154,W=R-L,H=B-T;
   let tempsAll=histPts.map(p=>p.temp).filter(isNumVal).map(Number);
   let tMin=tempsAll.length?Math.min(30,Math.floor(Math.min(...tempsAll)/5)*5):30;
   let tMax=tempsAll.length?Math.max(80,Math.ceil(Math.max(...tempsAll)/5)*5):80;
   if(tMax<=tMin)tMax=tMin+50;
-
   for(let i=0;i<=4;i++){
     let y=T+H*i/4;
-    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:"#262626","stroke-width":1}));
-    let cVal=Math.round(100-i*25);
-    let tVal=Math.round(tMax-(tMax-tMin)*i/4);
-    svg.appendChild(svgEl("text",{x:L-4,y:y+4,"text-anchor":"end",fill:"#ff8a65","font-size":10},tVal+"°"));
-    svg.appendChild(svgEl("text",{x:R+4,y:y+4,"text-anchor":"start",fill:"#b0bec5","font-size":10},cVal+"%"));
+    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:"#252b35","stroke-width":1}));
+    svg.appendChild(svgEl("text",{x:L-4,y:y+4,"text-anchor":"end",fill:"#ff8a65","font-size":10},Math.round(tMax-(tMax-tMin)*i/4)+"°"));
+    svg.appendChild(svgEl("text",{x:R+4,y:y+4,"text-anchor":"start",fill:"#b0bec5","font-size":10},Math.round(100-i*25)+"%"));
   }
   let y60=T+H*(1-(60-tMin)/(tMax-tMin));
   if(y60>=T&&y60<=B){
     svg.appendChild(svgEl("line",{x1:L,y1:y60,x2:R,y2:y60,stroke:"#ff9800","stroke-width":1,"stroke-dasharray":"4 3",opacity:0.65}));
     svg.appendChild(svgEl("text",{x:L+4,y:Math.max(T+10,y60-3),fill:"#ffb74d","font-size":10},"60°C"));
   }
-
-  if(n<2){
-    svg.appendChild(svgEl("text",{x:300,y:86,"text-anchor":"middle",fill:"#888","font-size":13},"Собираем историю..."));
-    if(n===1)updateChartTip(0);
-    return;
+  if(n<2){svg.appendChild(svgEl("text",{x:300,y:86,"text-anchor":"middle",fill:"#888","font-size":13},"Собираем историю..."));if(n===1)updateChartTip(0);return}
+  let xs=histPts.map((_,i)=>L+(W*i)/(n-1));
+  let sCpu=buildSeries(n,L,W,T,H,"cpu",0,100);
+  let sRam=buildSeries(n,L,W,T,H,"ram",0,100);
+  let sTmp=buildSeries(n,L,W,T,H,"temp",tMin,tMax);
+  if(sCpu.segs.length&&sCpu.segs[0].length>=2){
+    svg.appendChild(svgEl("polygon",{points:L+","+B+" "+sCpu.segs[0].join(" ")+" "+R+","+B,fill:"#29b6f6",opacity:0.12}));
   }
-
-  let xs=[],yCpu=[],yRam=[],yTmp=[];
-  let cpuPts=[],ramSegs=[],curRam=[],tmpSegs=[],curTmp=[];
-  for(let i=0;i<n;i++){
-    let x=L+(W*i)/(n-1);
-    let yc=T+H*(1-Math.min(100,Math.max(0,Number(histPts[i].cpu)||0))/100);
-    xs.push(x);yCpu.push(yc);
-    cpuPts.push(x.toFixed(1)+","+yc.toFixed(1));
-    let rv=histPts[i].ram;
-    if(isNumVal(rv)){
-      let yr=T+H*(1-Math.min(100,Math.max(0,Number(rv)))/100);
-      yRam.push(yr);
-      curRam.push(x.toFixed(1)+","+yr.toFixed(1));
-    }else{
-      yRam.push(null);
-      if(curRam.length){ramSegs.push(curRam);curRam=[]}
-    }
-    let tv=histPts[i].temp;
-    if(isNumVal(tv)){
-      let yt=T+H*(1-Math.min(tMax,Math.max(tMin,Number(tv)))/(tMax-tMin)+tMin/(tMax-tMin));
-      yTmp.push(yt);
-      curTmp.push(x.toFixed(1)+","+yt.toFixed(1));
-    }else{
-      yTmp.push(null);
-      if(curTmp.length){tmpSegs.push(curTmp);curTmp=[]}
-    }
-  }
-  if(curRam.length)ramSegs.push(curRam);
-  if(curTmp.length)tmpSegs.push(curTmp);
-
-  svg.appendChild(svgEl("polygon",{points:L+","+B+" "+cpuPts.join(" ")+" "+R+","+B,fill:"#29b6f6",opacity:0.12}));
-  svg.appendChild(svgEl("polyline",{points:cpuPts.join(" "),fill:"none",stroke:"#29b6f6","stroke-width":2,"stroke-linejoin":"round","stroke-linecap":"round"}));
-  drawSegs(svg,ramSegs,"#c084fc",2);
-  drawSegs(svg,tmpSegs,"#ff7043",2.2);
-
-  let idxs=[0,Math.floor((n-1)/2),n-1];
-  let anchors=["start","middle","end"];
-  for(let k=0;k<3;k++){
-    let idx=idxs[k];
-    svg.appendChild(svgEl("text",{x:xs[idx],y:172,"text-anchor":anchors[k],fill:"#888","font-size":10},fmtTs(histPts[idx].ts)));
-  }
-
+  drawSegs(svg,sCpu.segs,"#29b6f6",2);
+  drawSegs(svg,sRam.segs,"#c084fc",2);
+  drawSegs(svg,sTmp.segs,"#ff7043",2.2);
+  addTimeLabels(svg,xs,n);
   let g=svgEl("g",{id:"hcur",visibility:"hidden"});
   g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:"#ffffff55","stroke-width":1}));
   g.appendChild(svgEl("circle",{id:"hcdot",cx:0,cy:0,r:3.5,fill:"#29b6f6",stroke:"#111","stroke-width":1}));
   g.appendChild(svgEl("circle",{id:"hrdot",cx:0,cy:0,r:3.6,fill:"#c084fc",stroke:"#111","stroke-width":1}));
   g.appendChild(svgEl("circle",{id:"htdot",cx:0,cy:0,r:3.8,fill:"#ff7043",stroke:"#111","stroke-width":1}));
-  g._xs=xs;g._yCpu=yCpu;g._yRam=yRam;g._yTmp=yTmp;
+  g._xs=xs;g._yCpu=sCpu.ys;g._yRam=sRam.ys;g._yTmp=sTmp.ys;
   svg.appendChild(g);
-  updateChartTip(selIdx>=0&&selIdx<n?selIdx:n-1);
+  updateChartTip(selIdx.h>=0&&selIdx.h<n?selIdx.h:n-1);
 }
 
-(function(){
-  let svg=document.getElementById("hchart");
+function updateSpeedTip(idx){
+  let tip=document.getElementById("stip"),cur=document.getElementById("scur");
+  if(!histPts.length){tip.textContent="Нет данных";return}
+  if(idx<0||idx>=histPts.length)idx=histPts.length-1;
+  selIdx.s=idx;
+  let p=histPts[idx];
+  let fv=v=>isNumVal(v)?Number(v).toFixed(2):"н/д";
+  tip.textContent=fmtTs(p.ts)+" · LAN "+fv(p.rx)+"↓/"+fv(p.tx)+"↑ · WG "+fv(p.vrx)+"↓/"+fv(p.vtx)+"↑";
+  if(cur&&histPts.length>=2){
+    let x=cur._xs[idx];cur.setAttribute("visibility","visible");
+    cur.querySelector("line").setAttribute("x1",x);cur.querySelector("line").setAttribute("x2",x);
+    for(let [id,arr] of [["srd",cur._rx],["std",cur._tx],["svrd",cur._vrx],["svtd",cur._vtx]]){
+      let dot=cur.querySelector("#"+id);
+      if(dot&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
+      else if(dot){dot.setAttribute("visibility","hidden")}
+    }
+  }
+}
+
+function renderSpeedChart(){
+  let svg=document.getElementById("schart");svg.textContent="";
+  const L=40,R=586,T=12,B=154,W=R-L,H=B-T;
+  let all=[];
+  for(let p of histPts)for(let k of ["rx","tx","vrx","vtx"])if(isNumVal(p[k]))all.push(Number(p[k]));
+  let rawMax=all.length?Math.max(...all):1;
+  let yMax=Math.max(1,rawMax<=5?Math.ceil(rawMax):Math.ceil(rawMax/5)*5);
+  for(let i=0;i<=4;i++){
+    let y=T+H*i/4,val=yMax*(1-i/4);
+    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:"#252b35","stroke-width":1}));
+    svg.appendChild(svgEl("text",{x:L-4,y:y+4,"text-anchor":"end",fill:"#96a0b0","font-size":10},val>=10?Math.round(val):val.toFixed(1)));
+  }
+  let n=histPts.length;
+  if(n<2){svg.appendChild(svgEl("text",{x:300,y:86,"text-anchor":"middle",fill:"#888","font-size":13},"Собираем скорость..."));if(n===1)updateSpeedTip(0);return}
+  let xs=histPts.map((_,i)=>L+(W*i)/(n-1));
+  let sRx=buildSeries(n,L,W,T,H,"rx",0,yMax);
+  let sTx=buildSeries(n,L,W,T,H,"tx",0,yMax);
+  let sVrx=buildSeries(n,L,W,T,H,"vrx",0,yMax);
+  let sVtx=buildSeries(n,L,W,T,H,"vtx",0,yMax);
+  drawSegs(svg,sRx.segs,"#4caf50",2);
+  drawSegs(svg,sTx.segs,"#29b6f6",1.8);
+  drawSegs(svg,sVrx.segs,"#81c784",1.8,"5 3");
+  drawSegs(svg,sVtx.segs,"#ffb74d",1.8,"5 3");
+  addTimeLabels(svg,xs,n);
+  let g=svgEl("g",{id:"scur",visibility:"hidden"});
+  g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:"#ffffff55","stroke-width":1}));
+  g.appendChild(svgEl("circle",{id:"srd",cx:0,cy:0,r:3.4,fill:"#4caf50",stroke:"#111","stroke-width":1}));
+  g.appendChild(svgEl("circle",{id:"std",cx:0,cy:0,r:3.2,fill:"#29b6f6",stroke:"#111","stroke-width":1}));
+  g.appendChild(svgEl("circle",{id:"svrd",cx:0,cy:0,r:3.2,fill:"#81c784",stroke:"#111","stroke-width":1}));
+  g.appendChild(svgEl("circle",{id:"svtd",cx:0,cy:0,r:3.2,fill:"#ffb74d",stroke:"#111","stroke-width":1}));
+  g._xs=xs;g._rx=sRx.ys;g._tx=sTx.ys;g._vrx=sVrx.ys;g._vtx=sVtx.ys;
+  svg.appendChild(g);
+  updateSpeedTip(selIdx.s>=0&&selIdx.s<n?selIdx.s:n-1);
+}
+
+function updatePingTip(idx){
+  let tip=document.getElementById("ptip"),cur=document.getElementById("pcur");
+  if(!histPts.length){tip.textContent="Нет данных";return}
+  if(idx<0||idx>=histPts.length)idx=histPts.length-1;
+  selIdx.p=idx;
+  let p=histPts[idx];
+  tip.textContent=fmtTs(p.ts)+" · Шлюз: "+(isNumVal(p.pgw)?Number(p.pgw).toFixed(1)+" мс":"потеря")+" · Внешний: "+(isNumVal(p.pext)?Number(p.pext).toFixed(1)+" мс":"потеря");
+  if(cur&&histPts.length>=2){
+    let x=cur._xs[idx];cur.setAttribute("visibility","visible");
+    cur.querySelector("line").setAttribute("x1",x);cur.querySelector("line").setAttribute("x2",x);
+    for(let [id,arr] of [["pgdot",cur._gw],["pedot",cur._ext]]){
+      let dot=cur.querySelector("#"+id);
+      if(dot&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
+      else if(dot){dot.setAttribute("visibility","hidden")}
+    }
+  }
+}
+
+function renderPingChart(){
+  let svg=document.getElementById("pchart"),ps=document.getElementById("ps");
+  svg.textContent="";
+  let gws=histPts.map(p=>p.pgw).filter(isNumVal).map(Number);
+  let exts=histPts.map(p=>p.pext).filter(isNumVal).map(Number);
+  if(!histPts.length){ps.textContent="Ожидание замеров..."}
+  else{
+    let avg=a=>a.length?(a.reduce((x,y)=>x+y,0)/a.length).toFixed(1)+" мс":"--";
+    ps.textContent="Среднее: Шлюз "+avg(gws)+" · Внешний "+avg(exts)+" (макс "+((exts.length?Math.max(...exts):0).toFixed(0))+" мс)";
+  }
+  const L=40,R=586,T=12,B=154,W=R-L,H=B-T;
+  let all=gws.concat(exts);
+  let rawMax=all.length?Math.max(...all):20;
+  let yMax=Math.max(10,Math.ceil(rawMax/10)*10);
+  for(let i=0;i<=4;i++){
+    let y=T+H*i/4;
+    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:"#252b35","stroke-width":1}));
+    svg.appendChild(svgEl("text",{x:L-4,y:y+4,"text-anchor":"end",fill:"#96a0b0","font-size":10},Math.round(yMax*(1-i/4))));
+  }
+  let n=histPts.length;
+  if(n<2){svg.appendChild(svgEl("text",{x:300,y:86,"text-anchor":"middle",fill:"#888","font-size":13},"Собираем пинг..."));if(n===1)updatePingTip(0);return}
+  let xs=histPts.map((_,i)=>L+(W*i)/(n-1));
+  let sGw=buildSeries(n,L,W,T,H,"pgw",0,yMax);
+  let sExt=buildSeries(n,L,W,T,H,"pext",0,yMax);
+  drawSegs(svg,sGw.segs,"#4caf50",2);
+  drawSegs(svg,sExt.segs,"#ab47bc",2.2);
+  addTimeLabels(svg,xs,n);
+  let g=svgEl("g",{id:"pcur",visibility:"hidden"});
+  g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:"#ffffff55","stroke-width":1}));
+  g.appendChild(svgEl("circle",{id:"pgdot",cx:0,cy:0,r:3.5,fill:"#4caf50",stroke:"#111","stroke-width":1}));
+  g.appendChild(svgEl("circle",{id:"pedot",cx:0,cy:0,r:3.6,fill:"#ab47bc",stroke:"#111","stroke-width":1}));
+  g._xs=xs;g._gw=sGw.ys;g._ext=sExt.ys;
+  svg.appendChild(g);
+  updatePingTip(selIdx.p>=0&&selIdx.p<n?selIdx.p:n-1);
+}
+
+function bindChart(id,L,R,cb){
+  let svg=document.getElementById(id);if(!svg)return;
   function pick(clientX){
     if(histPts.length<2)return;
-    let rect=svg.getBoundingClientRect();
-    if(!rect.width)return;
+    let rect=svg.getBoundingClientRect();if(!rect.width)return;
     let vx=((clientX-rect.left)/rect.width)*600;
-    let frac=Math.min(1,Math.max(0,(vx-34)/(566-34)));
-    let idx=Math.round(frac*(histPts.length-1));
-    updateChartTip(idx);
+    let frac=Math.min(1,Math.max(0,(vx-L)/(R-L)));
+    cb(Math.round(frac*(histPts.length-1)));
   }
   svg.addEventListener("mousemove",e=>pick(e.clientX));
   svg.addEventListener("click",e=>pick(e.clientX));
   svg.addEventListener("touchstart",e=>{if(e.touches&&e.touches[0])pick(e.touches[0].clientX)},{passive:true});
-})();
+}
+bindChart("hchart",34,566,updateChartTip);
+bindChart("schart",40,586,updateSpeedTip);
+bindChart("pchart",40,586,updatePingTip);
 
 let tm=null,htm=null;
 async function u(){
@@ -761,14 +1282,19 @@ async function u(){
   if(document.hidden===true)return;
   try{
     let d=await(await fetch("/api")).json();
-    for(let k of["t","cpu","mu","mt","mp","ag","pw","cn","ru","up","vrx","vtx","rx","tx","mem"])document.getElementById(k).innerText=d[k];
-    document.getElementById("dl").innerText=(d.dl||[]).join(String.fromCharCode(10));
+    for(let k of["t","cpu","mu","mt","mp","ag","pw","cn","ru","up","vrx","vtx","rx","tx","mem"]){
+      let el=document.getElementById(k);if(el)el.innerText=d[k];
+    }
+    let pg=document.getElementById("pgwl"),pe=document.getElementById("pextl");
+    if(pg)pg.innerText=isNumVal(d.pgw)?Number(d.pgw).toFixed(0):"--";
+    if(pe)pe.innerText=isNumVal(d.pext)?Number(d.pext).toFixed(0):"--";
     document.getElementById("cb").style.width=d.cpu+"%";
     document.getElementById("mb").style.width=d.mp+"%";
     document.getElementById("t").style.color=d.t<60?"#4caf50":(d.t<72?"#ff9800":"#f44336");
     let sb=document.getElementById("swbtn");
-    if(sb){sb.disabled=!d.wb;sb.style.opacity=d.wb?"1":".45";sb.title=d.wb?"Переключить на резервный конфиг WireGuard":"Резервный конфиг wg0-backup.conf не найден"}
+    if(sb){sb.disabled=!d.wb;sb.title=d.wb?"Переключить на резервный конфиг WireGuard":"Резервный конфиг wg0-backup.conf не найден"}
     renderGateway(d);
+    renderDevices(d.devices||[]);
   }catch(e){}
   if(document.hidden!==true)tm=setTimeout(u,4000);
 }
@@ -782,6 +1308,8 @@ async function uh(){
       histStep=Number(r.step)||30;
       histPts=r.points;
       renderHistory();
+      renderSpeedChart();
+      renderPingChart();
     }
   }catch(e){}
   if(document.hidden!==true)htm=setTimeout(uh,30000);
@@ -894,6 +1422,19 @@ class H(http.server.BaseHTTPRequestHandler):
         s.end_headers()
         s.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
+    def _read_json_body(s, max_bytes=4096):
+        try:
+            clen = int(s.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
+        if clen <= 0 or clen > max_bytes or getattr(s, "rfile", None) is None:
+            return None
+        try:
+            obj = json.loads(s.rfile.read(clen).decode("utf-8"))
+        except Exception:
+            return None
+        return obj if isinstance(obj, dict) else None
+
     def do_POST(s):
         client_ip = s.client_address[0]
         retry_after = _pin_retry_after(client_ip)
@@ -915,6 +1456,29 @@ class H(http.server.BaseHTTPRequestHandler):
 
         _clear_pin_failures(client_ip)
         path = s.path.split("?", 1)[0]
+        if path == "/bypass":
+            body_obj = s._read_json_body()
+            if body_obj is None:
+                s._send_json({"ok": False, "info": "Некорректный JSON (ожидается mac и enable)."}, status=400)
+                return
+            raw_mac = str(body_obj.get("mac") or "").strip().lower()
+            enable = body_obj.get("enable")
+            if not _MAC_RE.match(raw_mac) or not isinstance(enable, bool):
+                s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается bool)."}, status=400)
+                return
+            if not _bypass_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Обновление списка обхода уже выполняется..."}, status=409)
+                return
+            try:
+                ok_b, cur_b, info_b = bot_ext.set_bypass_mac(raw_mac, enable)
+                _invalidate_cache()
+                s._send_json(
+                    {"ok": bool(ok_b), "mac": raw_mac, "bypass": bool(cur_b), "info": info_b},
+                    status=200 if ok_b else 500,
+                )
+            finally:
+                _bypass_lock.release()
+            return
         if path == "/switch_wg":
             if not os.path.exists(bot_ext.WG_BACKUP_CONF):
                 s._send_json({"ok": False, "info": "Резервный конфиг wg0-backup.conf не найден."}, status=400)
@@ -961,21 +1525,8 @@ class H(http.server.BaseHTTPRequestHandler):
                         s.request.settimeout(60.0)
                     except Exception:
                         pass
-                target = None
-                try:
-                    clen = int(s.headers.get("Content-Length") or 0)
-                except ValueError:
-                    clen = 0
-                if 0 < clen <= 4096 and getattr(s, "rfile", None) is not None:
-                    raw_body = s.rfile.read(clen)
-                    try:
-                        body_obj = json.loads(raw_body.decode("utf-8"))
-                        if isinstance(body_obj, dict) and "enable" in body_obj:
-                            target = bool(body_obj["enable"])
-                    except Exception:
-                        pass
-                if target is None:
-                    target = not bot_ext.xray_all_get_mode()
+                body_obj = s._read_json_body()
+                target = bool(body_obj["enable"]) if (body_obj is not None and "enable" in body_obj) else (not bot_ext.xray_all_get_mode())
                 ok_x, info_x = bot_ext.xray_all_set_mode(target)
                 cur_x = bool(bot_ext.xray_all_get_mode())
                 _invalidate_cache()
@@ -1050,5 +1601,6 @@ class ThreadedDashServer(http.server.ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=ping_loop, daemon=True).start()
     threading.Thread(target=mon, daemon=True).start()
     ThreadedDashServer(("0.0.0.0", 8888), H).serve_forever()

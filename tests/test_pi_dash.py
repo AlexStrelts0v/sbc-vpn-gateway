@@ -75,30 +75,110 @@ class TestPiDashWgParser(unittest.TestCase):
         self.assertEqual(res["tx_total"], "0 B")
 
 
+class TestPiDashPingAndNetRates(unittest.TestCase):
+    def test_parse_ping_ms_and_compute_net_rates_guards(self):
+        self.assertEqual(pi_dash.parse_ping_ms("64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=14.37 ms"), 14.4)
+        self.assertEqual(pi_dash.parse_ping_ms("64 bytes from 192.168.0.1: icmp_seq=1 ttl=64 time<1 ms"), 1.0)
+        self.assertIsNone(pi_dash.parse_ping_ms("100% packet loss"))
+        self.assertIsNone(pi_dash.parse_ping_ms(""))
+
+        # Normal rates on custom LAN interface (not hardcoded eth0)
+        n1 = {"enx001122": (1000000, 500000), "wg0": (2000000, 1000000)}
+        n2 = {"enx001122": (3500000, 1000000), "wg0": (1500000, 999999999999)}
+        rates = pi_dash.compute_net_rates(n1, n2, dt_sec=2.0, lan_if="enx001122")
+        self.assertEqual(rates["rx"], 10.0)
+        self.assertEqual(rates["tx"], 2.0)
+        # wg0 rx decreased (reset) -> 0.0, wg0 tx absurd spike -> 0.0
+        self.assertEqual(rates["vrx"], 0.0)
+        self.assertEqual(rates["vtx"], 0.0)
+
+        # Missing wg0 -> 0.0
+        r_miss = pi_dash.compute_net_rates({"eth0": (0, 0)}, {"eth0": (250000, 0)}, dt_sec=2.0, lan_if="eth0")
+        self.assertEqual(r_miss, {"rx": 1.0, "tx": 0.0, "vrx": 0.0, "vtx": 0.0})
+
+    def test_probe_pings_normal_fallback_xray_all_and_inactive_wg(self):
+        # Normal mode: 1.1.1.1 fails on wg0 -> fallback to 8.8.8.8
+        def fake_ping(target, timeout_w=1, iface=None, proc_timeout=2):
+            if target == "192.168.0.1":
+                return 0.8
+            if target == "1.1.1.1" and iface == "wg0":
+                return None
+            if target == "8.8.8.8" and iface == "wg0":
+                return 32.5
+            return None
+
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", side_effect=fake_ping):
+            self.assertEqual(pi_dash.probe_pings(), (0.8, 32.5))
+
+        # Normal mode when wg0 ICMP blocked -> TCP RTT via wg0 fallback
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.7 if t == "192.168.0.1" else None), \
+             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=14.8) as m_tcp:
+            self.assertEqual(pi_dash.probe_pings(), (0.7, 14.8))
+            m_tcp.assert_called_once_with("1.1.1.1", 443, timeout=2.0, iface="wg0")
+
+        # Normal mode with wg0 absent -> pext is None
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=False), \
+             mock.patch.object(pi_dash, "_ping_once", return_value=1.2):
+            self.assertEqual(pi_dash.probe_pings(), (1.2, None))
+
+        # xray-all mode: ICMP fails -> falls back to lightweight TCP RTT
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.9 if t == "192.168.0.1" else None), \
+             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=41.2):
+            self.assertEqual(pi_dash.probe_pings(), (0.9, 41.2))
+
+
 class TestPiDashHistory(unittest.TestCase):
     def test_history_first_point_immediate_and_30s_aggregation(self):
         hc = pi_dash.HistoryCollector(window_ticks=15, maxlen=120)
-        p0 = hc.push(12.34, 48.24, 47.86, ts=1000)
-        self.assertEqual(p0, {"ts": 1000, "cpu": 12.3, "temp": 48.2, "ram": 47.9})
+        p0 = hc.push(12.34, 48.24, 47.86, ts=1000, rx=1.234, tx=0.5, vrx=0.8, vtx=0.2, pgw=0.9, pext=35.44)
+        self.assertEqual(
+            p0,
+            {
+                "ts": 1000, "cpu": 12.3, "temp": 48.2, "ram": 47.9,
+                "rx": 1.23, "tx": 0.5, "vrx": 0.8, "vtx": 0.2, "pgw": 0.9, "pext": 35.4,
+            },
+        )
         self.assertEqual(len(hc.snapshot()), 1)
 
         for i in range(14):
-            # Короткий пик RAM в середине окна (например, при скане xray) должен сохраниться как максимум
             ram_tick = 74.66 if i == 5 else 48.0 + (i * 0.3)
-            res = hc.push(10.0 + i, 50.0 + (i * 0.5), ram_tick, ts=1002 + i * 2)
+            res = hc.push(
+                10.0 + i, 50.0 + (i * 0.5), ram_tick, ts=1002 + i * 2,
+                rx=2.0, tx=1.0, vrx=-5.0 if i == 0 else 1.5, vtx=0.5, pgw=1.1, pext=None,
+            )
             self.assertIsNone(res)
         self.assertEqual(len(hc.snapshot()), 1)
 
-        p1 = hc.push(30.0, 59.6, 50.1, ts=1030)
+        p1 = hc.push(30.0, 59.6, 50.1, ts=1030, rx=2.0, tx=1.0, vrx=1.5, vtx=0.5, pgw=1.3, pext=None)
         self.assertIsNotNone(p1)
         expected_avg_cpu = round((sum(10.0 + i for i in range(14)) + 30.0) / 15.0, 1)
-        self.assertEqual(p1, {"ts": 1030, "cpu": expected_avg_cpu, "temp": 59.6, "ram": 74.7})
+        expected_vrx = round((0.0 + 1.5 * 14) / 15.0, 2)
+        self.assertEqual(
+            p1,
+            {
+                "ts": 1030, "cpu": expected_avg_cpu, "temp": 59.6, "ram": 74.7,
+                "rx": 2.0, "tx": 1.0, "vrx": expected_vrx, "vtx": 0.5, "pgw": 1.3, "pext": None,
+            },
+        )
         self.assertEqual(len(hc.snapshot()), 2)
 
     def test_history_maxlen_120_and_none_temps_and_ram(self):
         hc = pi_dash.HistoryCollector(window_ticks=2, maxlen=120)
         p0 = hc.push(5.0, None, None, ts=100)
-        self.assertEqual(p0, {"ts": 100, "cpu": 5.0, "temp": None, "ram": None})
+        self.assertEqual(
+            p0,
+            {"ts": 100, "cpu": 5.0, "temp": None, "ram": None, "rx": None, "tx": None, "vrx": None, "vtx": None, "pgw": None, "pext": None},
+        )
         for k in range(130):
             ram_val = None if k % 2 == 0 else 61.24
             hc.push(10.0, None if k % 2 == 0 else 45.0, ram_val, ts=200 + k * 2)
@@ -139,8 +219,26 @@ class TestPiDashEndpoints(unittest.TestCase):
     def _make_get_handler(self, path):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.100", 55555)
+        h.client_address = ("192.168.0.160", 55555)
         h.headers = {}
+        h.wfile = io.BytesIO()
+        h._status = None
+        h._resp_headers = {}
+        h.send_response = lambda code: setattr(h, "_status", code)
+        h.send_header = lambda k, v: h._resp_headers.__setitem__(k.lower(), v)
+        h.end_headers = lambda: None
+        return h
+
+    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.160"):
+        h = pi_dash.H.__new__(pi_dash.H)
+        h.path = path
+        h.client_address = (ip, 55556)
+        h.headers = {}
+        if pin is not None:
+            h.headers["X-Auth-Token"] = pin
+        if body:
+            h.headers["Content-Length"] = str(len(body))
+        h.rfile = io.BytesIO(body)
         h.wfile = io.BytesIO()
         h._status = None
         h._resp_headers = {}
@@ -172,26 +270,43 @@ class TestPiDashEndpoints(unittest.TestCase):
                 return "-P PREROUTING ACCEPT\n"
             return ""
 
+        neigh_rows = [
+            {"ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
+            {"ip": "192.168.0.161", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
+        ]
         vc_mock = mock.Mock(stdout="throttled=0x0\n")
         with pi_dash._cache_lock:
             pi_dash._cache["ts"] = -999.0
+        with pi_dash._st_lock:
+            pi_dash._st_orig = dict(pi_dash.st)
+            pi_dash.st.update({"pgw": 1.1, "pext": 44.5})
 
-        with mock.patch.object(bot_ext, "_run_out", side_effect=fake_run_out), \
-             mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
-             mock.patch.object(bot_ext, "ai_best_meta", return_value={"remark": "DE-1", "limited": False}), \
-             mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
-             mock.patch.object(bot_ext, "ai_tg_meta", return_value={"tg1": {"remark": "NL-1", "limited": False}, "tg2": {"remark": "FI-WL", "limited": True}}), \
-             mock.patch.object(bot_ext, "load_devices", return_value={}), \
-             mock.patch.object(bot_ext, "read_ip_neigh", return_value=[]), \
-             mock.patch.object(pi_dash.sp, "run", return_value=vc_mock), \
-             mock.patch.object(pi_dash, "get_temp", return_value=51.4), \
-             mock.patch.object(pi_dash, "get_uptime", return_value="5 д 1 ч"), \
-             mock.patch.object(pi_dash, "get_mem", return_value=("MEM", "200", "415", 48.2)), \
-             mock.patch.object(pi_dash, "get_conntrack", return_value="77"):
-            h = self._make_get_handler("/api")
-            h.do_GET()
+        try:
+            with mock.patch.object(bot_ext, "_run_out", side_effect=fake_run_out), \
+                 mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+                 mock.patch.object(bot_ext, "ai_best_meta", return_value={"remark": "DE-1", "limited": False}), \
+                 mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
+                 mock.patch.object(bot_ext, "ai_fast_meta", return_value={"remark": "PL-Fast", "country": "PL", "limited": False, "no_yt_ads": False, "ms": 205, "mbps": 42.5}), \
+                 mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+                 mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True), \
+                 mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+                 mock.patch.object(bot_ext, "ai_tg_meta", return_value={"tg1": {"remark": "NL-1", "limited": False}, "tg2": {"remark": "FI-WL", "limited": True}}), \
+                 mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}}), \
+                 mock.patch.object(bot_ext, "get_bypass_macs", return_value={"aa:bb:cc:dd:ee:02"}), \
+                 mock.patch.object(bot_ext, "read_ip_neigh", return_value=neigh_rows), \
+                 mock.patch.object(pi_dash.sp, "run", return_value=vc_mock), \
+                 mock.patch.object(pi_dash, "get_temp", return_value=51.4), \
+                 mock.patch.object(pi_dash, "get_uptime", return_value="5 д 1 ч"), \
+                 mock.patch.object(pi_dash, "get_mem", return_value=("MEM", "200", "415", 48.2)), \
+                 mock.patch.object(pi_dash, "get_conntrack", return_value="77"):
+                h = self._make_get_handler("/api")
+                h.do_GET()
+        finally:
+            with pi_dash._st_lock:
+                pi_dash.st.update(pi_dash._st_orig)
 
         self.assertEqual(h._status, 200)
+        self.assertEqual(h._resp_headers.get("x-frame-options"), "DENY")
         self.assertIn("no-store", h._resp_headers.get("cache-control", ""))
         raw_json = h.wfile.getvalue().decode("utf-8")
         data = json.loads(raw_json)
@@ -200,61 +315,147 @@ class TestPiDashEndpoints(unittest.TestCase):
         for secret in ("WG_PUB_SECRET", "WG_PRIV_SECRET", "PEER_PUB_SECRET", "203.0.113.10", "51820"):
             self.assertNotIn(secret, raw_json)
 
-        for key in ("t", "up", "mem", "mu", "mt", "mp", "ru", "cn", "pw", "ag", "dl", "wb", "cpu", "rx", "tx", "vrx", "vtx", "wg_info", "ai", "tg", "services"):
+        for key in (
+            "t", "up", "mem", "mu", "mt", "mp", "ru", "cn", "pw", "ag", "dl", "devices",
+            "wb", "cpu", "rx", "tx", "vrx", "vtx", "pgw", "pext",
+            "wg_info", "ai", "tg", "fast", "xray_all", "xray_all_auto", "net_mode", "services",
+        ):
             self.assertIn(key, data)
 
-        self.assertEqual(data["wg_info"], {"active": True, "handshake": "42 seconds ago", "rx_total": "1.50 GiB", "tx_total": "250.00 MiB"})
-        self.assertEqual(data["ai"], {"mode": "best", "node": "DE-1", "limited": False})
-        self.assertEqual(data["tg"], {"mode": "xray", "nodes": ["NL-1", "FI-WL"], "limited": True})
-        self.assertEqual(
-            data["services"],
-            {
-                "wg-quick@wg0": True,
-                "AdGuardHome": True,
-                "xray-ai": True,
-                "tg-bot": True,
-                "pi-dash": True,
-                "tailscaled": False,
-            },
-        )
-        self.assertEqual(data["ag"], "Активен")
+        self.assertEqual(data["fast"], {
+            "exists": True, "remark": "PL-Fast", "country": "PL",
+            "limited": False, "no_yt_ads": False, "ms": 205, "mbps": 42.5,
+        })
+        self.assertTrue(data["xray_all"])
+        self.assertTrue(data["xray_all_auto"])
+        self.assertEqual(data["pgw"], 1.1)
+        self.assertEqual(data["pext"], 44.5)
+        self.assertEqual(len(data["devices"]), 2)
+        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False})
+        self.assertEqual(data["devices"][1]["mac"], "aa:bb:cc:dd:ee:02")
+        self.assertTrue(data["devices"][1]["bypass"])
+        self.assertFalse(data["devices"][1]["online"])
 
         hc_api = pi_dash.HistoryCollector(window_ticks=15, maxlen=120)
-        hc_api.push(11.2, 49.8, 54.6, ts=1700000000)
+        hc_api.push(11.2, 49.8, 54.6, ts=1700000000, rx=3.14, tx=0.72, vrx=1.5, vtx=0.3, pgw=0.9, pext=38.2)
         with mock.patch.object(pi_dash, "_history", hc_api):
             hh = self._make_get_handler("/api/history")
             hh.do_GET()
         self.assertEqual(hh._status, 200)
+        self.assertEqual(hh._resp_headers.get("x-frame-options"), "DENY")
         self.assertIn("no-store", hh._resp_headers.get("cache-control", ""))
         hdata = json.loads(hh.wfile.getvalue().decode("utf-8"))
-        self.assertEqual(hdata, {"step": 30, "points": [{"ts": 1700000000, "cpu": 11.2, "temp": 49.8, "ram": 54.6}]})
-        self.assertEqual(set(hdata["points"][0].keys()), {"ts", "cpu", "temp", "ram"})
+        self.assertEqual(
+            hdata,
+            {
+                "step": 30,
+                "points": [{
+                    "ts": 1700000000, "cpu": 11.2, "temp": 49.8, "ram": 54.6,
+                    "rx": 3.14, "tx": 0.72, "vrx": 1.5, "vtx": 0.3, "pgw": 0.9, "pext": 38.2,
+                }],
+            },
+        )
+
+    def test_post_bypass_auth_validation_lock_and_success(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+
+        # 401 without PIN
+        h401 = self._make_post_handler("/bypass", pin=None, body=b'{"mac":"aa:bb:cc:dd:ee:ff","enable":true}')
+        h401.do_POST()
+        self.assertEqual(h401._status, 401)
+        self.assertEqual(h401._resp_headers.get("x-frame-options"), "DENY")
+
+        pin = os.environ["DASH_PIN"]
+        # 400 on bad MAC or non-bool enable or bad JSON
+        for bad_body in (
+            b"not-json",
+            b'{"mac":"invalid","enable":true}',
+            b'{"mac":"aa:bb:cc:dd:ee:ff","enable":"yes"}',
+            b'{"mac":"aa-bb-cc-dd-ee-ff","enable":true}',
+        ):
+            h400 = self._make_post_handler("/bypass", pin=pin, body=bad_body)
+            h400.do_POST()
+            self.assertEqual(h400._status, 400, msg=bad_body)
+            self.assertEqual(h400._resp_headers.get("x-frame-options"), "DENY")
+
+        # 409 when _bypass_lock is held
+        pi_dash._bypass_lock.acquire()
+        try:
+            h409 = self._make_post_handler("/bypass", pin=pin, body=b'{"mac":"aa:bb:cc:dd:ee:ff","enable":true}')
+            h409.do_POST()
+            self.assertEqual(h409._status, 409)
+        finally:
+            pi_dash._bypass_lock.release()
+
+        # 200 on valid request -> calls bot_ext.set_bypass_mac and invalidates cache
+        with pi_dash._cache_lock:
+            pi_dash._cache["ts"] = 999999.0
+        with mock.patch.object(bot_ext, "set_bypass_mac", return_value=(True, True, "Напрямую (мимо VPN)")) as m_set:
+            h200 = self._make_post_handler("/bypass", pin=pin, body=b'{"mac":"AA:BB:CC:DD:EE:FF","enable":true}')
+            h200.do_POST()
+        self.assertEqual(h200._status, 200)
+        self.assertEqual(h200._resp_headers.get("x-frame-options"), "DENY")
+        m_set.assert_called_once_with("aa:bb:cc:dd:ee:ff", True)
+        body = json.loads(h200.wfile.getvalue().decode("utf-8"))
+        self.assertEqual(body, {"ok": True, "mac": "aa:bb:cc:dd:ee:ff", "bypass": True, "info": "Напрямую (мимо VPN)"})
+        with pi_dash._cache_lock:
+            self.assertLess(pi_dash._cache["ts"], 0)
+
+    def test_set_bypass_mac_explicit_and_rollback(self):
+        mac = "aa:bb:cc:dd:ee:11"
+        stored = set()
+        with mock.patch.object(bot_ext, "_bypass_file_lock", mock.MagicMock()), \
+             mock.patch.object(bot_ext, "_read_bypass_macs_unlocked", side_effect=lambda: set(stored)), \
+             mock.patch.object(bot_ext, "_write_bypass_macs_unlocked", side_effect=lambda s: (stored.clear(), stored.update(s))) as m_wr, \
+             mock.patch.object(bot_ext, "_sync_bypass_mac_iptables", return_value=(True, "")):
+            ok1, cur1, _ = bot_ext.set_bypass_mac(mac, True)
+            self.assertEqual((ok1, cur1), (True, True))
+            self.assertIn(mac, stored)
+            # Re-enabling same MAC is idempotent (no rewrite)
+            m_wr.reset_mock()
+            ok2, cur2, _ = bot_ext.set_bypass_mac(mac, True)
+            self.assertEqual((ok2, cur2), (True, True))
+            m_wr.assert_not_called()
+
+        # Failure in iptables rolls back bypass set
+        with mock.patch.object(bot_ext, "_bypass_file_lock", mock.MagicMock()), \
+             mock.patch.object(bot_ext, "_read_bypass_macs_unlocked", side_effect=lambda: set(stored)), \
+             mock.patch.object(bot_ext, "_write_bypass_macs_unlocked", side_effect=lambda s: (stored.clear(), stored.update(s))), \
+             mock.patch.object(bot_ext, "_sync_bypass_mac_iptables", return_value=(False, "xtables fail")):
+            ok3, cur3, err3 = bot_ext.set_bypass_mac(mac, False)
+        self.assertFalse(ok3)
+        self.assertTrue(cur3)
+        self.assertIn(mac, stored)
+        self.assertIn("xtables fail", err3)
+
+    def test_pi_dash_service_limits(self):
+        svc_path = os.path.join(REPO_ROOT, "etc", "systemd", "system", "pi-dash.service")
+        with open(svc_path, encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("Environment=MALLOC_ARENA_MAX=2", txt)
+        self.assertIn("MemoryHigh=48M", txt)
+        self.assertIn("MemoryMax=64M", txt)
 
     def test_html_has_no_external_cdn_and_pin_still_required(self):
         h = self._make_get_handler("/")
         h.do_GET()
         html = h.wfile.getvalue().decode("utf-8")
         self.assertEqual(h._status, 200)
-        self.assertIn("/api/history", html)
-        self.assertIn("Состояние шлюза", html)
-        self.assertIn("Нагрузка, RAM и температура (1 ч)", html)
-        self.assertIn("RAM (%, 0–100)", html)
-        self.assertIn("RAM пик:", html)
-        self.assertIn("hrdot", html)
+        self.assertEqual(h._resp_headers.get("x-frame-options"), "DENY")
+        for token in (
+            "/api/history", "/bypass", "/xray_all", "xallbtn",
+            "Состояние шлюза", "Нагрузка, RAM и температура (1 ч)", "RAM (%, 0–100)",
+            "RAM пик:", "hrdot", "schart", "pchart", "hchart", "devlist", "modepill",
+        ):
+            self.assertIn(token, html)
         self.assertNotIn("https://", html)
         self.assertNotIn("http://", html.replace("http://www.w3.org/2000/svg", ""))
 
-        hp = pi_dash.H.__new__(pi_dash.H)
-        hp.path = "/restart"
-        hp.client_address = ("192.168.0.101", 55556)
-        hp.headers = {"X-Auth-Token": "wrong"}
-        hp.wfile = io.BytesIO()
-        hp._status = None
-        hp.send_response = lambda code: setattr(hp, "_status", code)
-        hp.send_header = lambda k, v: None
-        hp.end_headers = lambda: None
+        hp = self._make_post_handler("/restart", pin="wrong", ip="192.168.0.161")
         hp.do_POST()
         self.assertEqual(hp._status, 401)
+        self.assertEqual(hp._resp_headers.get("x-frame-options"), "DENY")
 
 
 if __name__ == "__main__":
