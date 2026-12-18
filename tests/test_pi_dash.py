@@ -271,6 +271,7 @@ class TestPiDashEndpoints(unittest.TestCase):
             return ""
 
         neigh_rows = [
+            {"ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "state": "REACHABLE"},
             {"ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
             {"ip": "192.168.0.161", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
         ]
@@ -283,6 +284,7 @@ class TestPiDashEndpoints(unittest.TestCase):
 
         try:
             with mock.patch.object(bot_ext, "_run_out", side_effect=fake_run_out), \
+                 mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
                  mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
                  mock.patch.object(bot_ext, "ai_best_meta", return_value={"remark": "DE-1", "limited": False}), \
                  mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
@@ -291,13 +293,14 @@ class TestPiDashEndpoints(unittest.TestCase):
                  mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True), \
                  mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
                  mock.patch.object(bot_ext, "ai_tg_meta", return_value={"tg1": {"remark": "NL-1", "limited": False}, "tg2": {"remark": "FI-WL", "limited": True}}), \
-                 mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}}), \
+                 mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}, "04:ba:d6:00:00:01": {"name": "Роутер"}}), \
                  mock.patch.object(bot_ext, "get_bypass_macs", return_value={"aa:bb:cc:dd:ee:02"}), \
                  mock.patch.object(bot_ext, "read_ip_neigh", return_value=neigh_rows), \
                  mock.patch.object(pi_dash.sp, "run", return_value=vc_mock), \
                  mock.patch.object(pi_dash, "get_temp", return_value=51.4), \
                  mock.patch.object(pi_dash, "get_uptime", return_value="5 д 1 ч"), \
                  mock.patch.object(pi_dash, "get_mem", return_value=("MEM", "200", "415", 48.2)), \
+                 mock.patch.object(pi_dash, "_read_mem_metrics", return_value=(415, 50, 215, 130, 200, 414, 102, 312, 48.2)), \
                  mock.patch.object(pi_dash, "get_conntrack", return_value="77"):
                 h = self._make_get_handler("/api")
                 h.do_GET()
@@ -316,12 +319,13 @@ class TestPiDashEndpoints(unittest.TestCase):
             self.assertNotIn(secret, raw_json)
 
         for key in (
-            "t", "up", "mem", "mu", "mt", "mp", "ru", "cn", "pw", "ag", "dl", "devices",
+            "t", "up", "mem", "mu", "mt", "mp", "ma", "su", "st", "sp", "ru", "cn", "pw", "ag", "dl", "devices",
             "wb", "cpu", "rx", "tx", "vrx", "vtx", "pgw", "pext",
             "wg_info", "ai", "tg", "fast", "xray_all", "xray_all_auto", "net_mode", "services",
         ):
             self.assertIn(key, data)
 
+        self.assertEqual((data["ma"], data["su"], data["st"], data["sp"]), (215, 102, 414, 24.6))
         self.assertEqual(data["fast"], {
             "exists": True, "remark": "PL-Fast", "country": "PL",
             "limited": False, "no_yt_ads": False, "ms": 205, "mbps": 42.5,
@@ -330,11 +334,13 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertTrue(data["xray_all_auto"])
         self.assertEqual(data["pgw"], 1.1)
         self.assertEqual(data["pext"], 44.5)
-        self.assertEqual(len(data["devices"]), 2)
-        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False})
-        self.assertEqual(data["devices"][1]["mac"], "aa:bb:cc:dd:ee:02")
-        self.assertTrue(data["devices"][1]["bypass"])
-        self.assertFalse(data["devices"][1]["online"])
+        self.assertEqual(len(data["devices"]), 3)
+        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
+        self.assertEqual(data["devices"][1], {"name": "Роутер", "ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "online": True, "bypass": False, "is_gw": True})
+        self.assertEqual(data["devices"][2]["mac"], "aa:bb:cc:dd:ee:02")
+        self.assertTrue(data["devices"][2]["bypass"])
+        self.assertFalse(data["devices"][2]["online"])
+        self.assertFalse(data["devices"][2]["is_gw"])
 
         hc_api = pi_dash.HistoryCollector(window_ticks=15, maxlen=120)
         hc_api.push(11.2, 49.8, 54.6, ts=1700000000, rx=3.14, tx=0.72, vrx=1.5, vtx=0.3, pgw=0.9, pext=38.2)
@@ -444,11 +450,13 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(h._status, 200)
         self.assertEqual(h._resp_headers.get("x-frame-options"), "DENY")
         for token in (
-            "/api/history", "/bypass", "/xray_all", "xallbtn",
+            "/api/history", "/bypass", "/xray_all", "xallbtn", "xall-off", "xall-on",
             "Состояние шлюза", "Нагрузка, RAM и температура (1 ч)", "RAM (%, 0–100)",
             "RAM пик:", "hrdot", "schart", "pchart", "hchart", "devlist", "modepill",
+            "ZRAM / Swap", "memrb", "memsb", "Шлюз", "Xray-All АВТО",
         ):
             self.assertIn(token, html)
+        self.assertNotIn("<pre id=mem>", html)
         self.assertNotIn("https://", html)
         self.assertNotIn("http://", html.replace("http://www.w3.org/2000/svg", ""))
 

@@ -541,12 +541,16 @@ def _collect_services_status():
 
 
 def _collect_devices():
-    """Собирает структурированный список устройств (name/ip/mac/online/bypass) и legacy dl."""
+    """Собирает структурированный список устройств (name/ip/mac/online/bypass/is_gw) и legacy dl."""
     dv = bot_ext.load_devices()
     try:
         bypass_macs = set(bot_ext.get_bypass_macs() or ())
     except Exception:
         bypass_macs = set()
+    try:
+        gw_ip = str(bot_ext._lan_gateway_ip() or "").strip()
+    except Exception:
+        gw_ip = ""
     devices = []
     dl = []
     seen_macs = set()
@@ -565,6 +569,7 @@ def _collect_devices():
             "mac": mac,
             "online": online,
             "bypass": bool(mac and mac in bypass_macs),
+            "is_gw": bool(gw_ip and ip == gw_ip),
         })
     # Устройства из bypass-macs.txt, временно отсутствующие в neigh, оставляем видимыми для снятия обхода
     for mac in sorted(bypass_macs):
@@ -579,6 +584,7 @@ def _collect_devices():
             "mac": mac,
             "online": False,
             "bypass": True,
+            "is_gw": bool(gw_ip and ip == gw_ip),
         })
     dl.sort(key=lambda s: (s[0] != chr(0x1f7e2), s))
     devices.sort(key=lambda d: (not d["online"], not d["bypass"], d["name"].lower(), d["ip"]))
@@ -689,11 +695,17 @@ def dat():
     t = get_temp(default=0.0)
     up = get_uptime()
     mem_str, mu, mt, mp = get_mem()
+    try:
+        _, _, ma_i, _, _, st_i, su_i, _, _ = _read_mem_metrics()
+    except Exception:
+        ma_i, su_i, st_i = 0, 0, 0
+    sp_pct = round(su_i / st_i * 100, 1) if st_i else 0.0
     cn = get_conntrack()
     with _st_lock:
         cur_st = dict(st)
     return {
         "t": t, "up": up, "mem": mem_str, "mu": mu, "mt": mt, "mp": mp,
+        "ma": ma_i, "su": su_i, "st": st_i, "sp": sp_pct,
         "wg_info": c["wg_info"], "ai": c["ai"], "tg": c["tg"], "fast": c["fast"],
         "services": c["services"],
         "xray_all": bool(c.get("xray_all")),
@@ -726,14 +738,21 @@ body{max-width:720px;margin:0 auto;padding:12px 10px 28px}
 .mode-pill.xall{border-color:#ff980088;background:#2f1900;color:#ffb74d}
 .card{background:#181c22;border:1px solid #252b35;border-radius:14px;padding:13px;margin-bottom:12px;box-shadow:0 4px 14px #0005}
 h2{margin:0 0 10px;font-size:15px;font-weight:600;color:#90caf9}
-pre{background:#111419;padding:10px;border-radius:10px;overflow-x:auto;color:#a5d6a7;margin:0;font-size:12px;line-height:1.45}
 .btn-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
 button.actbtn{background:#1976d2;color:#fff;border:none;min-height:44px;padding:9px 10px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;line-height:1.2;width:100%}
 button.actbtn.wide{grid-column:1/-1}
+button.actbtn.xall-off{background:#232934;color:#d8dee9;border:1px solid #3c4657}
+button.actbtn.xall-on{background:#b71c1c;color:#fff;border:1px solid #ef535066}
 button.actbtn:active{filter:brightness(1.12)}
 button.actbtn:disabled{cursor:not-allowed;opacity:.45}
 .bar{background:#2a303a;border-radius:6px;height:8px;overflow:hidden;margin-top:6px}
 .fill{background:#29b6f6;height:100%;transition:width .4s}
+.fill.swap{background:#ab47bc}
+.mem-rows{display:flex;flex-direction:column;gap:8px}
+.mem-item{background:#111419;border:1px solid #222731;border-radius:10px;padding:9px 10px}
+.mem-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px;color:#edf0f4}
+.mem-top span{font-size:12px;color:#b0bac9;white-space:nowrap}
+.mem-sub{font-size:11px;color:#8e98a8;margin-top:5px}
 .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .grid-gw{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .box{background:#111419;border:1px solid #222731;padding:10px;border-radius:10px;font-size:13px;min-width:0;overflow-wrap:anywhere}
@@ -741,6 +760,7 @@ button.actbtn:disabled{cursor:not-allowed;opacity:.45}
 .sub{font-size:12px;color:#a6b0bf;margin-top:3px;line-height:1.38}
 .badge{display:inline-block;background:#3a2800;color:#ffb74d;border:1px solid #ff980055;border-radius:6px;padding:1px 6px;font-size:10px;margin-left:4px;vertical-align:middle}
 .badge.ok{background:#102514;color:#81c784;border-color:#4caf5055}
+.badge.gw{background:#1b2029;color:#98a4b5;border-color:#323b4a;margin-left:0;font-size:11px;padding:3px 9px;border-radius:999px;flex-shrink:0}
 .svcs{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .svc{background:#111419;border:1px solid #262d38;border-radius:999px;padding:4px 9px;font-size:11px;display:inline-flex;align-items:center;gap:5px;color:#d6dce6}
 .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
@@ -849,7 +869,7 @@ button.actbtn:disabled{cursor:not-allowed;opacity:.45}
 <div class=btn-grid>
 <button class=actbtn onclick=act("/restart",this)>&#x1f504; Рестарт VPN</button>
 <button id=swbtn class=actbtn onclick=act("/switch_wg",this) style="background:#7b1fa2" disabled title="Резервный конфиг wg0-backup.conf не найден">&#x1f500; Сменить VPN</button>
-<button id=xallbtn class="actbtn wide" onclick=act("/xray_all",this) style="background:#b71c1c" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">&#x1f6a8; Всё через Xray: ВЫКЛ</button>
+<button id=xallbtn class="actbtn wide xall-off" onclick=act("/xray_all",this) title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">&#x1f6a8; Всё через Xray: ВЫКЛ</button>
 <button class=actbtn onclick=act("/dns",this) style="background:#388e3c">&#x1f9f9; Сброс DNS</button>
 <button class=actbtn onclick=act("/routes",this) style="background:#e65100">&#x26a1; Маршруты</button>
 </div>
@@ -863,7 +883,21 @@ button.actbtn:disabled{cursor:not-allowed;opacity:.45}
 <div id=devlist class=dev-list><div class=sub>Загрузка...</div></div>
 </div>
 
-<div class=card><h2>&#x1f9e0; Память (RAM + ZRAM)</h2><pre id=mem>...</pre></div>
+<div class=card>
+<h2>&#x1f9e0; Память (RAM + ZRAM)</h2>
+<div class=mem-rows>
+<div class=mem-item>
+<div class=mem-top><b>RAM</b><span id=memr>-- / -- МБ</span></div>
+<div class=bar><div id=memrb class=fill></div></div>
+<div class=mem-sub id=memrs>Доступно: -- МБ</div>
+</div>
+<div class=mem-item>
+<div class=mem-top><b>ZRAM / Swap</b><span id=mems>-- / -- МБ</span></div>
+<div class=bar><div id=memsb class="fill swap"></div></div>
+<div class=mem-sub id=memss>Использовано: --%</div>
+</div>
+</div>
+</div>
 
 <script>
 function getPin(){
@@ -950,7 +984,10 @@ function renderDevices(devs){
     txt.appendChild(nm);txt.appendChild(meta);
     main.appendChild(dot);main.appendChild(txt);
     row.appendChild(main);
-    if(d.mac){
+    if(d.is_gw){
+      let gwB=document.createElement("span");gwB.className="badge gw";gwB.textContent="Шлюз";
+      row.appendChild(gwB);
+    }else if(d.mac){
       let swWrap=document.createElement("div");swWrap.className="sw-wrap";
       let lbl=document.createElement("span");lbl.className="sw-lbl";lbl.textContent="Мимо VPN";
       let sw=document.createElement("button");
@@ -985,8 +1022,8 @@ function renderGateway(d){
   }
   let xb=document.getElementById("xallbtn");
   if(xb){
-    xb.textContent=xall?"🛡 Вернуть штатный WG (Xray-All ВКЛ)":"🚨 Всё через Xray: ВЫКЛ";
-    xb.style.background=xall?"#e65100":"#b71c1c";
+    xb.className="actbtn wide "+(xall?"xall-on":"xall-off");
+    xb.textContent=xall?(xauto?"🛡 Вернуть штатный WG (Xray-All АВТО)":"🛡 Вернуть штатный WG (Xray-All ВКЛ)"):"🚨 Всё через Xray: ВЫКЛ";
   }
 
   let ai=d.ai||{};
@@ -1282,9 +1319,17 @@ async function u(){
   if(document.hidden===true)return;
   try{
     let d=await(await fetch("/api")).json();
-    for(let k of["t","cpu","mu","mt","mp","ag","pw","cn","ru","up","vrx","vtx","rx","tx","mem"]){
+    for(let k of["t","cpu","mu","mt","mp","ag","pw","cn","ru","up","vrx","vtx","rx","tx"]){
       let el=document.getElementById(k);if(el)el.innerText=d[k];
     }
+    let mr=document.getElementById("memr"),mrb=document.getElementById("memrb"),mrs=document.getElementById("memrs");
+    if(mr)mr.textContent=d.mu+" / "+d.mt+" МБ ("+Number(d.mp||0).toFixed(1)+"%)";
+    if(mrb)mrb.style.width=Math.min(100,Math.max(0,Number(d.mp)||0))+"%";
+    if(mrs)mrs.textContent="Доступно: "+(isNumVal(d.ma)?d.ma:"--")+" МБ";
+    let ms=document.getElementById("mems"),msb=document.getElementById("memsb"),mss=document.getElementById("memss");
+    if(ms)ms.textContent=(isNumVal(d.su)?d.su:"--")+" / "+(isNumVal(d.st)?d.st:"--")+" МБ";
+    if(msb)msb.style.width=Math.min(100,Math.max(0,Number(d.sp)||0))+"%";
+    if(mss)mss.textContent="Использовано: "+(isNumVal(d.sp)?Number(d.sp).toFixed(1):"--")+"%";
     let pg=document.getElementById("pgwl"),pe=document.getElementById("pextl");
     if(pg)pg.innerText=isNumVal(d.pgw)?Number(d.pgw).toFixed(0):"--";
     if(pe)pe.innerText=isNumVal(d.pext)?Number(d.pext).toFixed(0):"--";
