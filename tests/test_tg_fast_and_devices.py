@@ -479,6 +479,7 @@ class TestDeviceAutoNamingAndPruning(unittest.TestCase):
                  mock.patch.object(bot_ext, "BYPASS_MACS_FILE", byp_path), \
                  mock.patch.object(bot_ext, "_devices_file_lock", mock.MagicMock()), \
                  mock.patch.object(bot_ext, "_atomic_write", side_effect=_write_file_simple), \
+                 mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
                  mock.patch.object(bot_ext, "read_ip_neigh", return_value=neighs), \
                  mock.patch("time.time", return_value=now_ts):
                 removed = bot_ext.prune_stale_devices(7)
