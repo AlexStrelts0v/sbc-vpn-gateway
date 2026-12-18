@@ -310,7 +310,7 @@ ip route del 91.108.4.0/22 dev wg0 2>/dev/null || true
 if [ -f /etc/sysctl.d/99-net-tune.conf ]; then
     sysctl -p /etc/sysctl.d/99-net-tune.conf >/dev/null 2>&1 || true
 fi
-for i in "$LAN_IF"; do tc qdisc replace dev "$i" root fq_codel 2>/dev/null || true; done
+tc qdisc replace dev "$LAN_IF" root fq_codel 2>/dev/null || true
 echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null || true
 if [ -f /etc/wireguard/custom.sh ]; then
     . /etc/wireguard/custom.sh
