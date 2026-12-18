@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check LF line endings (no CRLF)
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          exts = (".py", ".sh", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf")
+          files = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
+          bad = []
+          for rel in files:
+              if not rel.endswith(exts):
+                  continue
+              with open(rel, "rb") as f:
+                  if b"\r\n" in f.read():
+                      bad.append(rel)
+          if bad:
+              print("CRLF detected in:", *bad, sep="\n  ", file=sys.stderr)
+              sys.exit(1)
+          print(f"LF check passed ({len([x for x in files if x.endswith(exts)])} files)")
+          PY
+
+      - name: Python syntax check
+        run: python3 -m py_compile opt/*.py tests/*.py
+
+      - name: Validate Xray JSON template
+        run: python3 -m json.tool etc/xray/config.example.json > /dev/null
+
+      - name: Bash syntax check
+        run: |
+          for f in \
+            etc/wireguard/vpn-route.sh \
+            etc/wireguard/custom.example.sh \
+            usr/local/bin/ai-node.sh \
+            restore.sh; do
+            bash -n "$f"
+          done
+
+      - name: ShellCheck (errors only)
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          fi
+          shellcheck -S error \
+            etc/wireguard/vpn-route.sh \
+            etc/wireguard/custom.example.sh \
+            usr/local/bin/ai-node.sh \
+            restore.sh
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v

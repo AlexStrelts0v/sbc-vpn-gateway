@@ -4,6 +4,9 @@
 
 # sbc-vpn-gateway — домашний VPN/AI/DNS-шлюз на одноплатнике
 
+[![CI](https://github.com/AlexStrelts0v/sbc-vpn-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/AlexStrelts0v/sbc-vpn-gateway/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Автономный сетевой шлюз на базе Linux (Raspberry Pi / Orange Pi / мини-ПК) для всей домашней сети и удалённых устройств через Tailscale. Объединяет split-tunnel WireGuard, точечное проксирование нейросетей и Telegram через Xray-core, фильтрацию рекламы и DHCP на AdGuard Home, веб-дашборд и управление через Telegram-бота — при потреблении **~250–270 МБ RAM**.
 
 ## Содержание
@@ -116,6 +119,7 @@ BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все оста
 
 ```text
 .
+├── .github/workflows/ci.yml                 # GitHub Actions CI (LF, py_compile, bash -n, shellcheck, unittest)
 ├── LICENSE                                  # Лицензия MIT
 ├── README.md                                # Документация проекта
 ├── restore.sh                               # Аварийное восстановление из tar.gz-бэкапа
