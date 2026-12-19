@@ -32,9 +32,9 @@ tg_bot = _load_tg_bot()
 class TestNewDeviceAntispamAndCard(unittest.TestCase):
     def test_random_mac_suppressed_from_push_but_visible_in_devices(self):
         # 02:11:22:33:44:55 has locally administered bit (0x02) -> random MAC
-        # 00:11:22:33:44:55 is a normal hardware MAC
+        # d8:bb:c1:11:22:33 is a normal hardware MAC
         rand_mac = "02:11:22:33:44:55"
-        real_mac = "00:11:22:33:44:55"
+        real_mac = "d8:bb:c1:11:22:33"
         leases = {
             rand_mac: {"mac": rand_mac, "ip": "192.168.0.77", "hostname": "iPhone"},
             real_mac: {"mac": real_mac, "ip": "192.168.0.88", "hostname": "192-168-0-88"},
@@ -85,7 +85,7 @@ class TestNewDeviceAntispamAndCard(unittest.TestCase):
         self.assertIn("192.168.0.77", dev_txt)
 
     def test_mute_new_devices_flag_suppresses_all_push_alerts(self):
-        real_mac = "00:11:22:33:44:55"
+        real_mac = "d8:bb:c1:11:22:33"
         leases = {real_mac: {"mac": real_mac, "ip": "192.168.0.88", "hostname": "Laptop"}}
         sent = []
 
@@ -247,6 +247,9 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         mgr_flat = [b["text"] for row in mgr_kb for b in row]
         self.assertIn("🔔 Новые устр.: ВЫКЛ", mgr_flat)
         self.assertIn("♻️ Перезагрузить Pi", mgr_flat)
+        self.assertIn("⏻ Выключить Pi", mgr_flat)
+        mgr_cb_map = {b["text"]: b.get("callback_data") for row in mgr_kb for b in row}
+        self.assertEqual(mgr_cb_map.get("⏻ Выключить Pi"), "sys:poweroff")
 
         help_txt, help_kb = tg_bot.help_menu_data()
         self.assertIn("Справка", help_txt)
@@ -286,8 +289,8 @@ class TestAghLeasesExpiration(unittest.TestCase):
             {"mac": "aa:bb:cc:00:00:02", "ip": "192.168.0.55", "hostname": "old-z", "expires": past_z},
             {"mac": "aa:bb:cc:00:00:03", "ip": "192.168.0.56", "hostname": "fresh-offset", "expires": future_offset, "static": False},
             {"mac": "aa:bb:cc:00:00:04", "ip": "192.168.0.57", "hostname": "fresh-z", "expires": future_z},
-            {"mac": "aa:bb:cc:00:00:05", "ip": "192.168.0.100", "hostname": "laptop-static-past", "expires": past_offset, "static": True},
-            {"mac": "aa:bb:cc:00:00:06", "ip": "192.168.0.101", "hostname": "nas-static-empty", "expires": "", "static": True},
+            {"mac": "aa:bb:cc:00:00:05", "ip": "192.168.0.160", "hostname": "laptop-static-past", "expires": past_offset, "static": True},
+            {"mac": "aa:bb:cc:00:00:06", "ip": "192.168.0.161", "hostname": "nas-static-empty", "expires": "", "static": True},
             {"mac": "aa:bb:cc:00:00:07", "ip": "192.168.0.58", "hostname": "no-expires"},
             {"mac": "aa:bb:cc:00:00:08", "ip": "192.168.0.59", "hostname": "bad-date", "expires": "not-a-date"},
         ]
@@ -303,10 +306,79 @@ class TestAghLeasesExpiration(unittest.TestCase):
         self.assertNotIn("aa:bb:cc:00:00:02", res)
         self.assertEqual(res["aa:bb:cc:00:00:03"]["ip"], "192.168.0.56")
         self.assertEqual(res["aa:bb:cc:00:00:04"]["ip"], "192.168.0.57")
-        self.assertEqual(res["aa:bb:cc:00:00:05"]["ip"], "192.168.0.100")
-        self.assertEqual(res["aa:bb:cc:00:00:06"]["ip"], "192.168.0.101")
+        self.assertEqual(res["aa:bb:cc:00:00:05"]["ip"], "192.168.0.160")
+        self.assertEqual(res["aa:bb:cc:00:00:06"]["ip"], "192.168.0.161")
         self.assertEqual(res["aa:bb:cc:00:00:07"]["ip"], "192.168.0.58")
         self.assertEqual(res["aa:bb:cc:00:00:08"]["ip"], "192.168.0.59")
+
+
+class TestPoweroffFlow(unittest.TestCase):
+    def _make_cq(self, data, mid=555):
+        return {
+            "id": "cq-test-1",
+            "from": {"id": tg_bot.ADM},
+            "data": data,
+            "message": {"message_id": mid},
+        }
+
+    def test_poweroff_button_and_commands_always_require_confirmation(self):
+        sent = []
+        with mock.patch.object(tg_bot, "api") as m_api, \
+             mock.patch.object(tg_bot, "msg", side_effect=lambda txt, k=False, inline_kb=None: sent.append((txt, inline_kb))), \
+             mock.patch.object(tg_bot, "edit_msg") as m_edit, \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot.subprocess, "Popen") as m_popen:
+            # Button in manage menu -> confirmation screen, NO poweroff
+            tg_bot.handle_callback(self._make_cq("sys:poweroff"))
+            # Text commands -> confirmation screen, NO poweroff
+            tg_bot.handle_text("выключить")
+            tg_bot.handle_text("/poweroff")
+            # Legacy heat alert callback -> same confirmation screen, NO poweroff
+            tg_bot.handle_callback(self._make_cq("pi:off_ask"))
+
+        m_popen.assert_not_called()
+        m_edit.assert_not_called()
+        self.assertEqual(len(sent), 4)
+        for txt, kb in sent:
+            self.assertIn("DHCP", txt)
+            self.assertIn("питани", txt.lower())
+            self.assertEqual(
+                [(b["text"], b["callback_data"]) for b in kb[0]],
+                [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "ui:cancel")],
+            )
+        self.assertEqual(m_api.call_count, 2)
+
+    def test_poweroff_confirm_executes_systemctl_poweroff_after_notice(self):
+        events = []
+
+        def fake_edit(mid, txt, **_kw):
+            events.append(("edit", mid, txt))
+
+        def fake_popen(cmd, **_kw):
+            events.append(("popen", cmd))
+            return mock.Mock()
+
+        with mock.patch.object(tg_bot, "api") as m_api, \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=fake_edit), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot.subprocess, "Popen", side_effect=fake_popen):
+            tg_bot.handle_callback(self._make_cq("sys:poweroff:confirm", mid=777))
+
+        m_api.assert_called_once()
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0][0], "edit")
+        self.assertEqual(events[0][1], 777)
+        self.assertIn("15–20 секунд", events[0][2])
+        self.assertIn("зелёный диод", events[0][2])
+        self.assertEqual(events[1], ("popen", ["sh", "-c", "sleep 2 && systemctl poweroff"]))
+
+        # Legacy pi:poweroff also works
+        with mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg"), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot.subprocess, "Popen") as m_popen2:
+            tg_bot.handle_callback(self._make_cq("pi:poweroff", mid=778))
+        m_popen2.assert_called_once_with(["sh", "-c", "sleep 2 && systemctl poweroff"])
 
 
 if __name__ == "__main__":

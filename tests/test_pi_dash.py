@@ -2,7 +2,9 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -258,7 +260,7 @@ class TestPiDashEndpoints(unittest.TestCase):
     def _make_get_handler(self, path):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.100", 55555)
+        h.client_address = ("192.168.0.160", 55555)
         h.headers = {}
         h.wfile = io.BytesIO()
         h._status = None
@@ -268,7 +270,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         h.end_headers = lambda: None
         return h
 
-    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.100"):
+    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.160"):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = (ip, 55556)
@@ -310,9 +312,9 @@ class TestPiDashEndpoints(unittest.TestCase):
             return ""
 
         neigh_rows = [
-            {"ip": "192.168.0.1", "mac": "02:aa:bb:00:00:01", "state": "REACHABLE"},
-            {"ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
-            {"ip": "192.168.0.101", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
+            {"ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "state": "REACHABLE"},
+            {"ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
+            {"ip": "192.168.0.161", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
         ]
         vc_mock = mock.Mock(stdout="throttled=0x0\n")
         with pi_dash._cache_lock:
@@ -332,7 +334,7 @@ class TestPiDashEndpoints(unittest.TestCase):
                  mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True), \
                  mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
                  mock.patch.object(bot_ext, "ai_tg_meta", return_value={"tg1": {"remark": "NL-1", "limited": False}, "tg2": {"remark": "FI-WL", "limited": True}}), \
-                 mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}, "02:aa:bb:00:00:01": {"name": "Роутер"}}), \
+                 mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}, "04:ba:d6:00:00:01": {"name": "Роутер"}}), \
                  mock.patch.object(bot_ext, "get_bypass_macs", return_value={"aa:bb:cc:dd:ee:02"}), \
                  mock.patch.object(bot_ext, "read_ip_neigh", return_value=neigh_rows), \
                  mock.patch.object(pi_dash.sp, "run", return_value=vc_mock), \
@@ -374,8 +376,8 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(data["pgw"], 1.1)
         self.assertEqual(data["pext"], 44.5)
         self.assertEqual(len(data["devices"]), 3)
-        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
-        self.assertEqual(data["devices"][1], {"name": "Роутер", "ip": "192.168.0.1", "mac": "02:aa:bb:00:00:01", "online": True, "bypass": False, "is_gw": True})
+        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
+        self.assertEqual(data["devices"][1], {"name": "Роутер", "ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "online": True, "bypass": False, "is_gw": True})
         self.assertEqual(data["devices"][2]["mac"], "aa:bb:cc:dd:ee:02")
         self.assertTrue(data["devices"][2]["bypass"])
         self.assertFalse(data["devices"][2]["online"])
@@ -510,6 +512,147 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertIn("MemoryHigh=48M", txt)
         self.assertIn("MemoryMax=64M", txt)
 
+    def test_post_change_pin_auth_validation_lock_atomic_write_and_memory_update(self):
+        orig_pin = pi_dash._get_dash_pin()
+        try:
+            with pi_dash._pin_fail_lock:
+                pi_dash._pin_fails.clear()
+            pi_dash._set_dash_pin("OldP!n1")
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                env_path = os.path.join(tmpdir, "pi-dash")
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write("# comment line\nOTHER_VAR=keep_me\nDASH_PIN=OldP!n1\nSECOND=42\n")
+
+                stderr_buf = io.StringIO()
+                with mock.patch.object(pi_dash, "DASH_ENV_FILE", env_path), \
+                     mock.patch.object(pi_dash.sys, "stderr", stderr_buf):
+                    # 401 when X-Auth-Token is wrong
+                    h_tok = self._make_post_handler(
+                        "/change_pin",
+                        pin="WrongTok",
+                        body=json.dumps({"current_pin": "OldP!n1", "new_pin": "NewP!n2"}).encode("utf-8"),
+                        ip="192.168.0.210",
+                    )
+                    h_tok.do_POST()
+                    self.assertEqual(h_tok._status, 401)
+                    self.assertEqual(h_tok._resp_headers.get("x-frame-options"), "DENY")
+
+                    # 401 when current_pin is wrong (even with valid X-Auth-Token)
+                    h_cur = self._make_post_handler(
+                        "/change_pin",
+                        pin="OldP!n1",
+                        body=json.dumps({"current_pin": "WrongCur", "new_pin": "NewP!n2"}).encode("utf-8"),
+                        ip="192.168.0.211",
+                    )
+                    h_cur.do_POST()
+                    self.assertEqual(h_cur._status, 401)
+                    self.assertEqual(h_cur._resp_headers.get("x-frame-options"), "DENY")
+
+                    # Rate-limit counts wrong current_pin attempts
+                    for _ in range(4):
+                        hr = self._make_post_handler(
+                            "/change_pin",
+                            pin="OldP!n1",
+                            body=json.dumps({"current_pin": "BadTry", "new_pin": "NewP!n2"}).encode("utf-8"),
+                            ip="192.168.0.211",
+                        )
+                        hr.do_POST()
+                        self.assertEqual(hr._status, 401)
+                    h429 = self._make_post_handler(
+                        "/change_pin",
+                        pin="OldP!n1",
+                        body=json.dumps({"current_pin": "OldP!n1", "new_pin": "NewP!n2"}).encode("utf-8"),
+                        ip="192.168.0.211",
+                    )
+                    h429.do_POST()
+                    self.assertEqual(h429._status, 429)
+
+                    # 400 on invalid JSON / non-string / short / too long / unsafe chars
+                    bad_pins = [
+                        "ab",
+                        "a" * 33,
+                        "ab cd",
+                        "ab\ncd",
+                        "ab'cd",
+                        'ab"cd',
+                        "ab$cd",
+                        "ab`cd",
+                        "ab\\cd",
+                        "пароль1",
+                    ]
+                    for bad_body in (
+                        b"not-json",
+                        b'{"current_pin":123,"new_pin":"NewP!n2"}',
+                        b'{"current_pin":"OldP!n1","new_pin":1234}',
+                        *[json.dumps({"current_pin": "OldP!n1", "new_pin": bp}).encode("utf-8") for bp in bad_pins],
+                    ):
+                        h400 = self._make_post_handler("/change_pin", pin="OldP!n1", body=bad_body, ip="192.168.0.212")
+                        h400.do_POST()
+                        self.assertEqual(h400._status, 400, msg=bad_body)
+                        self.assertEqual(h400._resp_headers.get("x-frame-options"), "DENY")
+
+                    # 409 when _pin_lock is busy
+                    pi_dash._pin_lock.acquire()
+                    try:
+                        h409 = self._make_post_handler(
+                            "/change_pin",
+                            pin="OldP!n1",
+                            body=json.dumps({"current_pin": "OldP!n1", "new_pin": "NewP!n2"}).encode("utf-8"),
+                            ip="192.168.0.212",
+                        )
+                        h409.do_POST()
+                        self.assertEqual(h409._status, 409)
+                    finally:
+                        pi_dash._pin_lock.release()
+
+                    # 200 on valid change: atomic write with mode=0o600, root_own=True, preserves neighbors
+                    with mock.patch.object(bot_ext, "_atomic_write", wraps=bot_ext._atomic_write) as m_aw:
+                        h200 = self._make_post_handler(
+                            "/change_pin",
+                            pin="OldP!n1",
+                            body=json.dumps({"current_pin": "OldP!n1", "new_pin": "NewP!n2_ok"}).encode("utf-8"),
+                            ip="192.168.0.212",
+                        )
+                        h200.do_POST()
+                    self.assertEqual(h200._status, 200)
+                    self.assertEqual(json.loads(h200.wfile.getvalue().decode("utf-8")), {"ok": True})
+                    m_aw.assert_called_once()
+                    _, aw_kwargs = m_aw.call_args
+                    self.assertEqual(aw_kwargs.get("mode"), 0o600)
+                    self.assertTrue(aw_kwargs.get("root_own"))
+
+                    with open(env_path, encoding="utf-8") as f:
+                        updated = f.read()
+                    self.assertEqual(updated, "# comment line\nOTHER_VAR=keep_me\nDASH_PIN=NewP!n2_ok\nSECOND=42\n")
+                    if os.name == "posix":
+                        self.assertEqual(stat.S_IMODE(os.stat(env_path).st_mode), 0o600)
+
+                    # Memory updated immediately: old PIN -> 401, new PIN -> passes auth (404 on unknown route)
+                    h_old = self._make_post_handler("/unknown_after_change", pin="OldP!n1", ip="192.168.0.213")
+                    h_old.do_POST()
+                    self.assertEqual(h_old._status, 401)
+                    h_new = self._make_post_handler("/unknown_after_change", pin="NewP!n2_ok", ip="192.168.0.214")
+                    h_new.do_POST()
+                    self.assertEqual(h_new._status, 404)
+
+                # Never log any PIN value to stderr
+                err_txt = stderr_buf.getvalue()
+                for secret in ("OldP!n1", "NewP!n2_ok", "WrongTok", "WrongCur", "BadTry", "NewP!n2"):
+                    self.assertNotIn(secret, err_txt)
+
+                # Append DASH_PIN when missing in env file
+                env_missing = os.path.join(tmpdir, "pi-dash-no-key")
+                with open(env_missing, "w", encoding="utf-8") as f:
+                    f.write("FOO=bar\n")
+                pi_dash._update_dash_env_pin(env_missing, "Added99!")
+                with open(env_missing, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "FOO=bar\nDASH_PIN=Added99!\n")
+        finally:
+            pi_dash._set_dash_pin(orig_pin)
+            with pi_dash._pin_fail_lock:
+                pi_dash._pin_fails.clear()
+
     def test_html_has_no_external_cdn_and_pin_still_required(self):
         h = self._make_get_handler("/")
         h.do_GET()
@@ -517,7 +660,8 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(h._status, 200)
         self.assertEqual(h._resp_headers.get("x-frame-options"), "DENY")
         for token in (
-            "/api/history", "/bypass", "/xray_all", "xallbtn", "xall-off", "xall-on",
+            "/api/history", "/bypass", "/xray_all", "/change_pin", "pinmodal", "submitPin",
+            "Сменить PIN", "Выйти", "xallbtn", "xall-off", "xall-on",
             "Состояние шлюза", "Нагрузка, RAM и температура (1 ч)", "RAM (%, 0–100)",
             "RAM пик:", "hrdot", "schart", "pchart", "hchart", "devlist", "modepill",
             "ZRAM / Swap", "memrb", "memsb", "Шлюз", "Xray-All АВТО",
@@ -527,7 +671,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertNotIn("https://", html)
         self.assertNotIn("http://", html.replace("http://www.w3.org/2000/svg", ""))
 
-        hp = self._make_post_handler("/restart", pin="wrong", ip="192.168.0.101")
+        hp = self._make_post_handler("/restart", pin="wrong", ip="192.168.0.161")
         hp.do_POST()
         self.assertEqual(hp._status, 401)
         self.assertEqual(hp._resp_headers.get("x-frame-options"), "DENY")

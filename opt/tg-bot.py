@@ -571,7 +571,7 @@ def manage_menu_data():
         [{"text": "⚡ Найти быстрый (fast)", "callback_data": "ai:scan:fast"}],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
         [{"text": "💾 Бэкап в чат", "callback_data": "sys:backup"}, nd_btn],
-        [{"text": "♻️ Перезагрузить Pi", "callback_data": "pi:ask"}],
+        [{"text": "♻️ Перезагрузить Pi", "callback_data": "pi:ask"}, {"text": "⏻ Выключить Pi", "callback_data": "sys:poweroff"}],
     ]
     return txt, btns
 
@@ -1136,6 +1136,18 @@ def get_wg():
         f"{chr(0x1f7e2)} Работает | {chr(0x23f1)} {wg['hs']}{N}"
         f"📊 Трафик: ↓ {wg['rx']} / ↑ {wg['tx']}{N}"
         f"{chr(0x1f6e1)} База РФ: {wg['ru']} сетей"
+    )
+
+
+def _ask_poweroff():
+    """Показывает экран подтверждения безопасного выключения Raspberry Pi."""
+    msg(
+        f"⏻ Точно выключить Raspberry Pi?{N}"
+        "Домашний DHCP и интернет остановятся, а включить Pi обратно можно только физически передёрнув питание.",
+        inline_kb=[[
+            {"text": "✅ Да, выключить", "callback_data": "sys:poweroff:confirm"},
+            {"text": "❌ Отмена", "callback_data": "ui:cancel"},
+        ]],
     )
 
 
@@ -1806,7 +1818,7 @@ def handle_callback(cq):
         return
     _will_edit_cq_mid = (
         data in (
-            "vpn:restart", "vpn:bak_do", "vpn:xall:toggle", "pi:reboot", "pi:poweroff", "ui:cancel",
+            "vpn:restart", "vpn:bak_do", "vpn:xall:toggle", "pi:reboot", "pi:poweroff", "sys:poweroff:confirm", "ui:cancel",
             "sys:manage", "ag:flush", "nd:mute:toggle", "st:refresh",
             "ag:resume", "ag:resume:mgr", "who:refresh", "rule:list", "ai:scan:tg",
             "ai:test", "ai:ping", "ai:sub", "devmac:refresh",
@@ -1907,12 +1919,15 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезагружаю Pi..."})
         edit_msg(cq_mid, "🔌 Перезагружаю Raspberry Pi...")
         subprocess.Popen(["sh", "-c", "sleep 2 && reboot"])
-    elif data == "pi:off_ask":
+    elif data in ("sys:poweroff", "pi:off_ask"):
         api("answerCallbackQuery", {"callback_query_id": cq_id})
-        msg("⏻ Выключить Raspberry Pi? Включить можно только переподключением питания.", inline_kb=[[{"text": "✅ Да, выключить Pi", "callback_data": "pi:poweroff"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
-    elif data == "pi:poweroff":
+        _ask_poweroff()
+    elif data in ("sys:poweroff:confirm", "pi:poweroff"):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Выключаю Pi..."})
-        edit_msg(cq_mid, "⏻ Выключаю Raspberry Pi...")
+        edit_msg(
+            cq_mid,
+            "⏻ Выключаю Raspberry Pi... Подожди ~15–20 секунд, пока перестанет мигать зелёный диод, прежде чем выдёргивать кабель питания.",
+        )
         subprocess.Popen(["sh", "-c", "sleep 2 && systemctl poweroff"])
     elif data == "ui:cancel":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Отменено"})
@@ -2420,6 +2435,8 @@ def handle_text(t, mid=None):
         _ui(_a_txt)
     elif t_low in ("рестарт vpn", "🔄 рестарт vpn"):
         msg("🔄 Перезапустить WireGuard VPN?", inline_kb=[[{"text": "✅ Да, перезапустить", "callback_data": "vpn:restart"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
+    elif t_low in ("выключить", "выключить pi", "⏻ выключить pi", "/poweroff"):
+        _ask_poweroff()
     elif t_low in ("сменить впн", "резерв впн"):
         if not os.path.exists(bot_ext.WG_BACKUP_CONF):
             msg("❌ Резервный конфиг не найден. Отправь .conf файл с подписью «резерв».")

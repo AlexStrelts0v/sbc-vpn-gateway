@@ -31,8 +31,12 @@ _routes_lock = threading.Lock()
 _xray_all_lock = threading.Lock()
 _dns_lock = threading.Lock()
 _bypass_lock = threading.Lock()
+_pin_lock = threading.Lock()
+_dash_pin_lock = threading.Lock()
 _PIN_MAX_FAILS = 5
 _PIN_BLOCK_SEC = 300.0
+_PIN_FORBIDDEN_CHARS = frozenset("'\"$`\\")
+DASH_ENV_FILE = "/etc/default/pi-dash"
 _pin_fail_lock = threading.Lock()
 _pin_fails = {}
 
@@ -780,12 +784,61 @@ def dat():
 DASH_PIN = os.environ.get("DASH_PIN", "").strip()
 if not DASH_PIN:
     try:
-        DASH_PIN = bot_ext.load_env_file("/etc/default/pi-dash").get("DASH_PIN", "").strip()
+        DASH_PIN = bot_ext.load_env_file(DASH_ENV_FILE).get("DASH_PIN", "").strip()
     except Exception as e:
-        sys.stderr.write(f"[init] Ошибка чтения /etc/default/pi-dash: {e}\n")
+        sys.stderr.write(f"[init] Ошибка чтения {DASH_ENV_FILE}: {e}\n")
 if not DASH_PIN:
     sys.stderr.write("[init] Критическая ошибка: не задан непустой DASH_PIN\n")
     sys.exit(1)
+
+
+def _get_dash_pin():
+    """Потокобезопасно возвращает актуальный серверный PIN."""
+    with _dash_pin_lock:
+        return DASH_PIN
+
+
+def _set_dash_pin(new_pin):
+    """Потокобезопасно обновляет активный серверный PIN в памяти."""
+    global DASH_PIN
+    with _dash_pin_lock:
+        DASH_PIN = new_pin
+
+
+def _validate_new_pin(pin):
+    """Проверяет безопасность и длину нового PIN для EnvironmentFile systemd."""
+    if not isinstance(pin, str):
+        return False, "Новый PIN должен быть строкой."
+    if not (4 <= len(pin) <= 32):
+        return False, "Длина нового PIN должна быть от 4 до 32 символов."
+    for ch in pin:
+        code = ord(ch)
+        if code < 0x21 or code > 0x7E or ch in _PIN_FORBIDDEN_CHARS:
+            return False, "Допустимы только печатные ASCII без пробелов, переносов, кавычек, $, ` и \\."
+    return True, ""
+
+
+def _update_dash_env_pin(env_path, new_pin):
+    """Атомарно обновляет DASH_PIN в EnvironmentFile, сохраняя остальные строки и права 0600."""
+    lines = []
+    if os.path.exists(env_path):
+        with open(env_path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    new_lines = []
+    replaced = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key == "DASH_PIN":
+                if not replaced:
+                    new_lines.append(f"DASH_PIN={new_pin}")
+                    replaced = True
+                continue
+        new_lines.append(line)
+    if not replaced:
+        new_lines.append(f"DASH_PIN={new_pin}")
+    bot_ext._atomic_write(env_path, "\n".join(new_lines) + "\n", mode=0o600, root_own=True)
 
 P = """<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Pi Zero 2W Pro</title><style>
 *{box-sizing:border-box}
@@ -847,7 +900,22 @@ button.actbtn:disabled{cursor:not-allowed;opacity:.45}
 .sw[aria-checked="true"]{background:#b85a00;border-color:#ff9800}
 .sw[aria-checked="true"]::after{transform:translateX(18px);background:#fff}
 .sw:disabled{opacity:.5;cursor:not-allowed}
-.pin-reset{display:inline-flex;align-items:center;min-height:36px;cursor:pointer;color:#8e98a8;font-size:12px;margin-top:6px}
+.pin-actions{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-top:8px}
+.pin-link{background:none;border:none;padding:6px 0;min-height:36px;cursor:pointer;color:#8e98a8;font-size:12px;font-family:inherit;display:inline-flex;align-items:center;gap:4px}
+.pin-link:hover,.pin-link:active{color:#90caf9}
+.modal-bg{position:fixed;inset:0;background:#000a;display:none;align-items:center;justify-content:center;padding:12px;z-index:50}
+.modal-bg.open{display:flex}
+.modal{background:#181c22;border:1px solid #303846;border-radius:14px;padding:16px;width:100%;max-width:380px;box-shadow:0 12px 32px #000b}
+.modal h3{margin:0 0 12px;font-size:15px;color:#90caf9}
+.mfld{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}
+.mfld label{font-size:12px;color:#b0bac9}
+.mfld input{background:#111419;color:#edf0f4;border:1px solid #303846;border-radius:9px;padding:10px 11px;font-size:14px;min-height:42px;width:100%;outline:none}
+.mfld input:focus{border-color:#29b6f6}
+.merr{font-size:12px;color:#ef5350;min-height:16px;margin:2px 0 8px}
+.mbtns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.mbtn{border:none;border-radius:10px;min-height:42px;font-size:13px;font-weight:600;cursor:pointer;color:#fff;background:#1976d2}
+.mbtn.sec{background:#232934;color:#d8dee9;border:1px solid #3c4657}
+.mbtn:disabled{opacity:.5;cursor:not-allowed}
 @media (min-width:560px){
   body{padding:16px 14px 32px}
   .grid2{grid-template-columns:repeat(4,minmax(0,1fr))}
@@ -933,7 +1001,10 @@ button.actbtn:disabled{cursor:not-allowed;opacity:.45}
 <button class=actbtn onclick=act("/routes",this) style="background:#e65100">&#x26a1; Маршруты</button>
 </div>
 <div id=actmsg style="margin-top:8px;font-size:13px;color:#90caf9"></div>
-<span class=pin-reset onclick="localStorage.removeItem('dash_pin');alert('PIN удален из браузера');">&#x1f512; Сменить PIN</span>
+<div class=pin-actions>
+<button type=button class=pin-link onclick=openPinModal()>&#x1f511; Сменить PIN</button>
+<button type=button class=pin-link onclick=logoutPin()>&#x1f6aa; Выйти</button>
+</div>
 </div>
 
 <div class=card>
@@ -958,7 +1029,75 @@ button.actbtn:disabled{cursor:not-allowed;opacity:.45}
 </div>
 </div>
 
+<div id=pinmodal class=modal-bg role=dialog aria-modal=true aria-labelledby=pintitle onclick="if(event.target===this)closePinModal()">
+<form class=modal onsubmit="submitPin(event)">
+<h3 id=pintitle>&#x1f511; Смена PIN</h3>
+<div class=mfld><label for=pincur>Текущий PIN</label><input id=pincur type=password autocomplete=current-password required></div>
+<div class=mfld><label for=pinnew>Новый PIN (4–32 символа)</label><input id=pinnew type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
+<div class=mfld><label for=pinrep>Повтори новый PIN</label><input id=pinrep type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
+<div id=pinerr class=merr></div>
+<div class=mbtns>
+<button id=pinsave type=submit class=mbtn>Сохранить</button>
+<button type=button class="mbtn sec" onclick=closePinModal()>Отмена</button>
+</div>
+</form>
+</div>
+
 <script>
+function logoutPin(){
+  localStorage.removeItem("dash_pin");
+  let m=document.getElementById("actmsg");
+  if(m){m.style.color="#90caf9";m.innerText="PIN удалён из браузера";setTimeout(()=>{if(m.innerText==="PIN удалён из браузера")m.innerText=""},3500)}
+}
+function openPinModal(){
+  let el=document.getElementById("pinmodal"),err=document.getElementById("pinerr");
+  if(!el)return;
+  if(err)err.textContent="";
+  document.getElementById("pincur").value="";
+  document.getElementById("pinnew").value="";
+  document.getElementById("pinrep").value="";
+  el.classList.add("open");
+  setTimeout(()=>{let c=document.getElementById("pincur");if(c)c.focus()},30);
+}
+function closePinModal(){
+  let el=document.getElementById("pinmodal");
+  if(el)el.classList.remove("open");
+  for(let id of ["pincur","pinnew","pinrep"]){let x=document.getElementById(id);if(x)x.value=""}
+  let err=document.getElementById("pinerr");if(err)err.textContent="";
+}
+function validatePinClient(v){
+  if(typeof v!=="string"||v.length<4||v.length>32)return "Длина нового PIN должна быть от 4 до 32 символов.";
+  if(!/^[\\x21-\\x7e]{4,32}$/.test(v)||/['"$`\\\\]/.test(v))return "Допустимы только печатные ASCII без пробелов, переносов, кавычек, $, ` и \\\\.";
+  return "";
+}
+function submitPin(ev){
+  ev.preventDefault();
+  let cur=document.getElementById("pincur").value;
+  let nw=document.getElementById("pinnew").value;
+  let rep=document.getElementById("pinrep").value;
+  let err=document.getElementById("pinerr"),btn=document.getElementById("pinsave"),m=document.getElementById("actmsg");
+  if(!cur){err.textContent="Введи текущий PIN.";return}
+  let vErr=validatePinClient(nw);
+  if(vErr){err.textContent=vErr;return}
+  if(nw!==rep){err.textContent="Новые PIN не совпадают.";return}
+  err.textContent="";btn.disabled=true;btn.textContent="Сохранение...";
+  fetch("/change_pin",{
+    method:"POST",
+    headers:{"X-Auth-Token":cur,"Content-Type":"application/json"},
+    body:JSON.stringify({current_pin:cur,new_pin:nw})
+  }).then(async r=>{
+    let d=null;try{d=await r.json()}catch(_){}
+    if(r.ok&&d&&d.ok){
+      localStorage.setItem("dash_pin",nw);
+      closePinModal();
+      if(m){m.style.color="#81c784";m.innerText="PIN обновлён";setTimeout(()=>{if(m.innerText==="PIN обновлён"){m.innerText="";m.style.color="#90caf9"}},4000)}
+    }else{
+      err.textContent=(d&&d.info)?d.info:(r.status===401?"Неверный текущий PIN.":"Ошибка смены PIN ("+r.status+")");
+    }
+  }).catch(()=>{err.textContent="Сбой сети"}).finally(()=>{btn.disabled=false;btn.textContent="Сохранить"});
+}
+document.addEventListener("keydown",e=>{if(e.key==="Escape")closePinModal()});
+
 function getPin(){
   let p=localStorage.getItem("dash_pin");
   if(!p){p=prompt("Введите PIN для управления:");if(!p)return null;localStorage.setItem("dash_pin",p)}
@@ -1552,14 +1691,55 @@ class H(http.server.BaseHTTPRequestHandler):
             return
 
         token = s.headers.get("X-Auth-Token", "").strip()
-        if not hmac.compare_digest(token.encode("utf-8"), DASH_PIN.encode("utf-8")):
+        if not hmac.compare_digest(token.encode("utf-8"), _get_dash_pin().encode("utf-8")):
             _record_pin_failure(client_ip)
             sys.stderr.write(f"[dash] 401 unauthorized PIN from {client_ip}\n")
             s._send_json({"error": "Unauthorized"}, status=401)
             return
 
-        _clear_pin_failures(client_ip)
         path = s.path.split("?", 1)[0]
+        if path != "/change_pin":
+            _clear_pin_failures(client_ip)
+        if path == "/change_pin":
+            body_obj = s._read_json_body()
+            if body_obj is None:
+                s._send_json({"ok": False, "info": "Некорректный JSON (ожидается current_pin и new_pin)."}, status=400)
+                return
+            current_pin = body_obj.get("current_pin")
+            new_pin = body_obj.get("new_pin")
+            if not isinstance(current_pin, str) or not isinstance(new_pin, str):
+                s._send_json({"ok": False, "info": "Поля current_pin и new_pin должны быть строками."}, status=400)
+                return
+            if not hmac.compare_digest(current_pin.encode("utf-8"), _get_dash_pin().encode("utf-8")):
+                _record_pin_failure(client_ip)
+                sys.stderr.write(f"[dash] 401 unauthorized current_pin on /change_pin from {client_ip}\n")
+                s._send_json({"ok": False, "error": "Unauthorized", "info": "Неверный текущий PIN."}, status=401)
+                return
+            _clear_pin_failures(client_ip)
+            ok_v, err_v = _validate_new_pin(new_pin)
+            if not ok_v:
+                s._send_json({"ok": False, "info": err_v}, status=400)
+                return
+            if not _pin_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Смена PIN уже выполняется..."}, status=409)
+                return
+            try:
+                if not hmac.compare_digest(current_pin.encode("utf-8"), _get_dash_pin().encode("utf-8")):
+                    _record_pin_failure(client_ip)
+                    sys.stderr.write(f"[dash] 401 unauthorized current_pin on /change_pin from {client_ip}\n")
+                    s._send_json({"ok": False, "error": "Unauthorized", "info": "Неверный текущий PIN."}, status=401)
+                    return
+                try:
+                    _update_dash_env_pin(DASH_ENV_FILE, new_pin)
+                except Exception as e:
+                    sys.stderr.write(f"[dash] Ошибка записи {DASH_ENV_FILE}: {e}\n")
+                    s._send_json({"ok": False, "info": "Не удалось сохранить PIN на диск."}, status=500)
+                    return
+                _set_dash_pin(new_pin)
+                s._send_json({"ok": True}, status=200)
+            finally:
+                _pin_lock.release()
+            return
         if path == "/bypass":
             body_obj = s._read_json_body()
             if body_obj is None:
