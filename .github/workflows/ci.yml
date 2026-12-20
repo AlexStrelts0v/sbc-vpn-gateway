@@ -65,10 +65,15 @@ jobs:
               print(f"YAML syntax OK (PyYAML): {yml_path}")
           else:
               for idx, line in enumerate(txt.splitlines(), 1):
-                  if line.count("'") % 2 != 0:
+                  s = line.lstrip()
+                  if s.startswith("- "):
+                      s = s[2:].lstrip()
+                  elif ":" in s and not s.startswith("#"):
+                      s = s.split(":", 1)[1].lstrip()
+                  if s.startswith("'") and s.count("'") % 2 != 0:
                       print(f"Unbalanced single quote at {yml_path}:{idx}", file=sys.stderr)
                       sys.exit(1)
-              assert "\ndns:" in ("\n" + txt), "Missing dns section"
+              assert "\ndns:" in ("\n" + txt) and "upstream_dns:" in txt, "Missing dns.upstream_dns"
               print(f"YAML basic check OK (no PyYAML): {yml_path}")
           PY
 
