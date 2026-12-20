@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 
 import bot_ext
@@ -49,12 +50,21 @@ _UI_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_pref
 _HEAVY_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="bot-hv")
 
 
+def _run_pool_task(pool_name, fn, args):
+    try:
+        return fn(*args)
+    except Exception as e:
+        tb = traceback.format_exc()
+        sys.stderr.write(f"[{pool_name}] Необработанное исключение в {getattr(fn, '__name__', fn)}: {_mask_tok(e)}\n{_mask_tok(tb)}\n")
+        return None
+
+
 def _ui(fn, *args):
-    _UI_POOL.submit(fn, *args)
+    _UI_POOL.submit(_run_pool_task, "bot-ui", fn, args)
 
 
 def _heavy(fn, *args):
-    _HEAVY_POOL.submit(fn, *args)
+    _HEAVY_POOL.submit(_run_pool_task, "bot-hv", fn, args)
 
 
 def load_devices():
@@ -98,6 +108,7 @@ class _ProxyHTTPSConnection(bot_ext.ProxyHTTPSConnection):
 _API_POOL = queue.LifoQueue(maxsize=4)
 _POLL_LOCK = threading.Lock()
 _POLL_CONN = None
+_POLL_EPOCH = 0
 
 
 def _close_conn(conn):
@@ -109,8 +120,8 @@ def _close_conn(conn):
 
 
 def reset_tg_conn_pool():
-    """Закрывает все кэшированные HTTP/TLS-соединения при смене маршрута Telegram."""
-    global _POLL_CONN
+    """Закрывает все кэшированные HTTP/TLS-соединения при смене маршрута Telegram (без ожидания getUpdates)."""
+    global _POLL_CONN, _POLL_EPOCH
     while True:
         try:
             c = _API_POOL.get_nowait()
@@ -118,9 +129,10 @@ def reset_tg_conn_pool():
             break
         _close_conn(c)
     with _POLL_LOCK:
+        _POLL_EPOCH += 1
         c = _POLL_CONN
         _POLL_CONN = None
-        _close_conn(c)
+    _close_conn(c)
 
 
 def _open_direct_tg_conn(handshake_timeout=10.0):
@@ -169,42 +181,47 @@ def api(m, d=None):
     path = f"/bot{TOK}/{m}"
     body = urllib.parse.urlencode(d).encode() if d else b""
     is_poll = (m == "getUpdates")
-    want_proxy = (bot_ext.tg_get_mode() != "wg0")
+    want_proxy = (bot_ext.tg_get_mode() != "wg0" or bot_ext.xray_all_get_mode())
 
     if is_poll:
+        global _POLL_CONN
         read_to = float((d.get("timeout", 25) + 10) if (d and "timeout" in d) else 35)
-        with _POLL_LOCK:
-            global _POLL_CONN
-            last_err = None
-            try_proxy = want_proxy
-            for attempt in range(3):
+        last_err = None
+        try_proxy = want_proxy
+        for attempt in range(3):
+            with _POLL_LOCK:
+                poll_epoch = _POLL_EPOCH
                 conn = _POLL_CONN
                 _POLL_CONN = None
-                from_pool = False
-                if conn is not None and getattr(conn, "_via_proxy", None) != try_proxy:
+            from_pool = False
+            if conn is not None and getattr(conn, "_via_proxy", None) != try_proxy:
+                _close_conn(conn)
+                conn = None
+            try:
+                if conn is None or conn.sock is None:
                     _close_conn(conn)
-                    conn = None
-                try:
-                    if conn is None or conn.sock is None:
-                        _close_conn(conn)
-                        conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=try_proxy)
-                    else:
-                        from_pool = True
-                    status, will_close, raw = _do_tg_post(conn, path, body, read_to)
-                    if not will_close and getattr(conn, "_via_proxy", None) == want_proxy:
-                        _POLL_CONN = conn
-                    else:
-                        _close_conn(conn)
-                    return _parse_api_response(m, status, raw)
-                except Exception as e:
-                    if getattr(conn, "_via_proxy", False) and not from_pool:
-                        try_proxy = False
+                    conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=try_proxy)
+                else:
+                    from_pool = True
+                status, will_close, raw = _do_tg_post(conn, path, body, read_to)
+                keep = False
+                if not will_close and getattr(conn, "_via_proxy", None) == want_proxy:
+                    with _POLL_LOCK:
+                        if _POLL_EPOCH == poll_epoch and _POLL_CONN is None:
+                            _POLL_CONN = conn
+                            keep = True
+                if not keep:
                     _close_conn(conn)
-                    last_err = e
-                    if attempt < 2:
-                        time.sleep(0.15)
-            sys.stderr.write(f"[api] Метод {m} завершился с ошибкой: {_mask_tok(last_err)}\n")
-            return {}
+                return _parse_api_response(m, status, raw)
+            except Exception as e:
+                if getattr(conn, "_via_proxy", False) and not from_pool:
+                    try_proxy = False
+                _close_conn(conn)
+                last_err = e
+                if attempt < 2:
+                    time.sleep(0.15)
+        sys.stderr.write(f"[api] Метод {m} завершился с ошибкой: {_mask_tok(last_err)}\n")
+        return {}
 
     read_to = 10.0
     last_err = None
@@ -1373,21 +1390,40 @@ def _new_wg_guard_state():
 
 
 def _restart_wg_with_alert(state, now_m, notify_fn, reason=""):
-    with bot_ext._wg_file_lock():
-        subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
     suffix = f" ({reason})" if reason else ""
-    print(f"[wg_guard] restart wg-quick@wg0{suffix}", flush=True)
+    with bot_ext._try_wg_file_lock() as got_lock:
+        if not got_lock:
+            return None
+        try:
+            res = subprocess.run(
+                ["systemctl", "restart", "wg-quick@wg0"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35,
+            )
+            ok = (res.returncode == 0)
+            err_detail = (res.stderr or "").strip()[:160] or f"код {res.returncode}"
+        except (subprocess.TimeoutExpired, OSError) as e:
+            ok = False
+            err_detail = str(e)[:160]
+    if ok:
+        print(f"[wg_guard] restart wg-quick@wg0{suffix}", flush=True)
+        if now_m - state.get("last_restart_alert", -_WG_RESTART_ALERT_COOLDOWN_SEC) >= _WG_RESTART_ALERT_COOLDOWN_SEC:
+            state["last_restart_alert"] = now_m
+            notify_fn("Авто-сторож: VPN перезапущен!")
+        return True
+    sys.stderr.write(f"[wg_guard] restart wg-quick@wg0 FAILED{suffix}: {err_detail}\n")
     if now_m - state.get("last_restart_alert", -_WG_RESTART_ALERT_COOLDOWN_SEC) >= _WG_RESTART_ALERT_COOLDOWN_SEC:
         state["last_restart_alert"] = now_m
-        notify_fn("Авто-сторож: VPN перезапущен!")
+        notify_fn(f"{chr(0x26a0)} Авто-сторож: не удалось перезапустить wg-quick@wg0 ({err_detail})")
+    return False
 
 
 def _guard_wg_step(state, now_m, notify_fn=None):
     """Один шаг быстрого сторожа wg0 (тик 20 с): рестарт на 2 и 6, auto xray-all на 10, возврат 18/18 + 10 мин."""
     if notify_fn is None:
         notify_fn = send_alert
-    if bot_ext._wg_lock.locked():
-        return "wg_busy"
+    with bot_ext._try_wg_file_lock() as got_lock:
+        if not got_lock:
+            return "wg_busy"
     xall = bot_ext.xray_all_get_mode()
     xall_auto = bot_ext.xray_all_is_auto() if xall else False
 
@@ -1405,6 +1441,12 @@ def _guard_wg_step(state, now_m, notify_fn=None):
             state["wg_ok_streak"] = state.get("wg_ok_streak", 0) + 1
             state["auto_down_ticks"] = 0
             if state["wg_ok_streak"] >= _WG_AUTO_RECOVER_STREAK and (now_m - state["auto_since"] >= _WG_AUTO_MIN_SEC):
+                if bot_ext.xray_all_get_mode() and not bot_ext.xray_all_is_auto():
+                    state["fail"] = 0
+                    state["wg_ok_streak"] = 0
+                    state["auto_down_ticks"] = 0
+                    state["auto_since"] = 0.0
+                    return "manual_xray_all"
                 ok_off, info_off = bot_ext.xray_all_set_mode(False, auto=True)
                 if ok_off:
                     state["fail"] = 0
@@ -1413,6 +1455,12 @@ def _guard_wg_step(state, now_m, notify_fn=None):
                     state["auto_since"] = 0.0
                     notify_fn(f"{chr(0x1f6e1)} Авто-возврат: wg0 стабилен ({_WG_AUTO_RECOVER_STREAK}/{_WG_AUTO_RECOVER_STREAK}).{N}{info_off}")
                     return "auto_recovered"
+                if "включён вручную" in str(info_off):
+                    state["fail"] = 0
+                    state["wg_ok_streak"] = 0
+                    state["auto_down_ticks"] = 0
+                    state["auto_since"] = 0.0
+                    return "manual_xray_all"
                 notify_fn(f"{chr(0x26a0)} Авто-сторож: wg0 ожил, но возврат с Xray-All не удался ({info_off})")
                 return "auto_recover_failed"
             return "auto_recovering"
@@ -1421,9 +1469,19 @@ def _guard_wg_step(state, now_m, notify_fn=None):
         if bot_ext.gateway_ok():
             state["auto_down_ticks"] = state.get("auto_down_ticks", 0) + 1
             if state["auto_down_ticks"] >= _WG_AUTO_RETRY_TICKS:
-                state["auto_down_ticks"] = 0
-                with bot_ext._wg_file_lock():
-                    subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
+                with bot_ext._try_wg_file_lock() as got_lock:
+                    if not got_lock:
+                        return "wg_busy"
+                    state["auto_down_ticks"] = 0
+                    try:
+                        res = subprocess.run(
+                            ["systemctl", "restart", "wg-quick@wg0"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35,
+                        )
+                        if res.returncode != 0:
+                            sys.stderr.write(f"[wg_guard] auto_wg_retry failed rc={res.returncode}: {(res.stderr or '').strip()[:160]}\n")
+                    except (subprocess.TimeoutExpired, OSError) as e:
+                        sys.stderr.write(f"[wg_guard] auto_wg_retry error: {e}\n")
                 return "auto_wg_retry"
         return "auto_waiting"
 
@@ -1449,11 +1507,14 @@ def _guard_wg_step(state, now_m, notify_fn=None):
     print(f"[wg_guard] wg_ok failed fail={fail} {hs_info}", flush=True)
 
     if fail in (_WG_RESTART_FAIL, _WG_RETRY_RESTART_FAIL):
-        _restart_wg_with_alert(state, now_m, notify_fn, reason=f"fail={fail}, {hs_info}")
-        return "wg_restarted"
+        rk = _restart_wg_with_alert(state, now_m, notify_fn, reason=f"fail={fail}, {hs_info}")
+        return "wg_busy" if rk is None else ("wg_restarted" if rk else "wg_restart_failed")
     if fail >= _WG_FAILOVER_FAIL:
         if now_m - state.get("last_failover_try", -_WG_FAILOVER_COOLDOWN_SEC) >= _WG_FAILOVER_COOLDOWN_SEC:
             if bot_ext.xray_all_candidate_ready():
+                if bot_ext.xray_all_get_mode() and not bot_ext.xray_all_is_auto():
+                    state["fail"] = 0
+                    return "manual_xray_all"
                 state["last_failover_try"] = now_m
                 ok_x, info_x = bot_ext.xray_all_set_mode(True, auto=True)
                 if ok_x:
@@ -1471,12 +1532,15 @@ def _guard_wg_step(state, now_m, notify_fn=None):
                         f"Возврат на wg0 произойдёт автоматически после 6 мин стабильной работы."
                     )
                     return "auto_failover_on"
+                if "включён вручную" in str(info_x):
+                    state["fail"] = 0
+                    return "manual_xray_all"
                 notify_fn(f"{chr(0x26a0)} Авто-failover: не удалось включить «Всё через Xray» ({info_x})")
                 return "auto_failover_failed"
             state["last_failover_try"] = now_m
         if (fail - _WG_FAILOVER_FAIL) > 0 and (fail - _WG_FAILOVER_FAIL) % _WG_RETRY_RESTART_EVERY == 0:
-            _restart_wg_with_alert(state, now_m, notify_fn, reason=f"periodic fail={fail}, {hs_info}")
-            return "wg_restarted"
+            rk = _restart_wg_with_alert(state, now_m, notify_fn, reason=f"periodic fail={fail}, {hs_info}")
+            return "wg_busy" if rk is None else ("wg_restarted" if rk else "wg_restart_failed")
     return "wg_degraded"
 
 
@@ -1610,8 +1674,11 @@ def speed():
         sys.stderr.write(f"[speed] Ошибка ip-api: {e}\n")
 
     t1 = time.monotonic()
-    subprocess.run(["curl", "-4", *curl_route, "-sIm3", "https://dns.google"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
-    pg = str(round((time.monotonic() - t1) * 1000))
+    try:
+        subprocess.run(["curl", "-4", *curl_route, "-sIm3", "https://dns.google"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+        pg = str(round((time.monotonic() - t1) * 1000))
+    except Exception:
+        pg = "—"
 
     # Скачивание в /dev/null без расхода диска/RAM в /tmp, замер скорости через вывод curl
     cmd = ["curl", "-4Ls", *curl_route, "-m", "5", "-o", "/dev/null", "-w", "%{speed_download}", "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"]
@@ -1759,7 +1826,7 @@ def _init_ag_pause():
 
 def handle_document(doc, caption=""):
     """Принимает загруженный .conf-файл WireGuard для замены wg0.conf."""
-    fsize = doc.get("file_size", 0)
+    fsize = (doc or {}).get("file_size") or 0
     if fsize > 65536:
         msg("❌ Файл слишком большой (максимум 64 КБ).")
         return
@@ -1773,7 +1840,7 @@ def handle_document(doc, caption=""):
         msg("❌ Не удалось получить файл от Telegram.")
         return
     last_err = None
-    want_proxy = (bot_ext.tg_get_mode() != "wg0")
+    want_proxy = (bot_ext.tg_get_mode() != "wg0" or bot_ext.xray_all_get_mode())
     for attempt in range(2):
         conn = None
         try:

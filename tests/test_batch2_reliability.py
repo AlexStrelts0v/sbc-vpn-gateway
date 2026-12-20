@@ -180,7 +180,7 @@ class TestBatch2PiDashLocksAndLimit(unittest.TestCase):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = ("192.168.0.100", 55555)
-        h.headers = {"X-Auth-Token": os.environ["DASH_PIN"]}
+        h.headers = {"Host": "192.168.0.2:8888", "X-Auth-Token": os.environ["DASH_PIN"]}
         h.wfile = io.BytesIO()
         h._status = None
         h.send_response = lambda code: setattr(h, "_status", code)

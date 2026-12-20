@@ -454,7 +454,7 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
             h = pi_dash.H.__new__(pi_dash.H)
             h.path = path
             h.client_address = (ip, 55570)
-            h.headers = {"X-Auth-Token": pin}
+            h.headers = {"Host": "192.168.0.2:8888", "X-Auth-Token": pin}
             h.wfile = io.BytesIO()
             h._status = None
             h._hdrs = {}
@@ -515,6 +515,7 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
              mock.patch.object(bot_ext, "load_devices", return_value={}), \
              mock.patch.object(bot_ext, "read_ip_neigh", return_value=[]), \
              mock.patch.object(pi_dash.sp, "run", side_effect=OSError("vcgencmd missing")):
+            pi_dash.refresh_cache()
             snap = pi_dash.dat()
         self.assertEqual(snap["pw"], "Н/Д")
 

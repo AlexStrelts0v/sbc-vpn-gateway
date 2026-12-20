@@ -15,12 +15,37 @@ get_mode() {
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     cfg = json.load(f)
-for rule in cfg.get("routing", {}).get("rules", []):
-    if "redir-in" in rule.get("inboundTag", []) and "socks-in" in rule.get("inboundTag", []):
-        if "outboundTag" in rule:
-            print(rule["outboundTag"])
-            sys.exit(0)
-print("unknown")
+socks_target = ""
+for rule in (cfg.get("routing") or {}).get("rules", []):
+    if not isinstance(rule, dict):
+        continue
+    inb = rule.get("inboundTag") or []
+    out_tag = rule.get("outboundTag")
+    if not out_tag:
+        continue
+    if "redir-in" in inb and "socks-in" in inb:
+        print(out_tag)
+        sys.exit(0)
+    if inb == ["socks-in"] and not rule.get("domain") and not rule.get("ip") and not socks_target:
+        socks_target = out_tag
+print(socks_target or "unknown")
+PY
+}
+
+get_redir_mode() {
+    python3 - "$CFG" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    cfg = json.load(f)
+for rule in (cfg.get("routing") or {}).get("rules", []):
+    if not isinstance(rule, dict):
+        continue
+    inb = rule.get("inboundTag") or []
+    out_tag = rule.get("outboundTag")
+    if out_tag and inb == ["redir-in"] and not rule.get("domain") and not rule.get("ip"):
+        print(out_tag)
+        sys.exit(0)
+print("")
 PY
 }
 
@@ -50,9 +75,12 @@ case "$cmd" in
             exit 0
         fi
         m=$(get_mode)
-        st=$(systemctl is-active "$SVC" 2>/dev/null || echo "inactive")
+        rm=$(get_redir_mode)
+        st=$(systemctl is-active "$SVC" 2>/dev/null) || st="inactive"
         if [ -f "$DNS_FLAG" ]; then
             echo "Режим: dns — $(mode_label dns) (конфиг Xray: $m)"
+        elif [ -n "$rm" ] && [ "$rm" != "$m" ]; then
+            echo "Режим: $m — $(mode_label "$m") (redir-in: $rm)"
         else
             echo "Режим: $m — $(mode_label "$m")"
         fi

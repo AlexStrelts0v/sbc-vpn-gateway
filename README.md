@@ -235,6 +235,7 @@ sudo systemctl restart systemd-journald
 sudo mkdir -p /opt/AdGuardHome/data /etc/wireguard /etc/xray
 sudo cp opt/*.py /opt/
 sudo cp etc/bot-guide.txt etc/bot-features.txt /etc/
+sudo cp etc/bot-links.example.txt /etc/bot-links.txt
 sudo cp etc/wireguard/bypass-macs.txt etc/wireguard/vpn-route.sh /etc/wireguard/
 sudo cp usr/local/bin/ai-node.sh /usr/local/bin/ai-node.sh
 

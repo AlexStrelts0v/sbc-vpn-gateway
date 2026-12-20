@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 # ==============================================================================
 # vpnpi: Скрипт аварийного восстановления из бэкапа
@@ -11,7 +11,7 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-ARCHIVE="$1"
+ARCHIVE="${1:-}"
 if [ -z "$ARCHIVE" ]; then
     for candidate in ./vpnpi-backup.tar.gz /tmp/vpnpi-backup.tar.gz; do
         if [ -f "$candidate" ]; then
@@ -29,9 +29,25 @@ fi
 
 echo "📦 Восстановление из архива: $ARCHIVE"
 
-echo "🔍 Проверка целостности архива..."
-if ! tar -tzf "$ARCHIVE" >/dev/null 2>&1; then
+echo "🔍 Проверка целостности и безопасности архива..."
+if ! tar_list=$(tar -tzf "$ARCHIVE" 2>/dev/null); then
     echo "❌ Ошибка: архив бэкапа повреждён или нечитаем!" >&2
+    exit 1
+fi
+if [ -z "$tar_list" ]; then
+    echo "❌ Ошибка: архив бэкапа пуст!" >&2
+    exit 1
+fi
+if printf '%s\n' "$tar_list" | grep -qE '^/|(^|/)\.\.(/|$)'; then
+    echo "❌ Ошибка: в архиве обнаружены небезопасные пути (абсолютный путь или ..)!" >&2
+    exit 1
+fi
+if ! tar_verbose=$(tar -tvzf "$ARCHIVE" 2>/dev/null); then
+    echo "❌ Ошибка: не удалось проверить типы записей в архиве!" >&2
+    exit 1
+fi
+if printf '%s\n' "$tar_verbose" | awk '!/^[-d]/ { bad=1 } END { exit bad ? 0 : 1 }'; then
+    echo "❌ Ошибка: в архиве обнаружены запрещённые типы записей (symlink/hardlink/device/fifo)!" >&2
     exit 1
 fi
 
@@ -42,7 +58,7 @@ echo "⚠️ Внимание: остановка служб включает ta
 systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev/null || true
 
 # Распаковка файлов в корень файловой системы
-tar -xzf "$ARCHIVE" -C /
+tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" -C /
 
 echo "🔒 Настройка прав доступа к файлам и секретам..."
 # Секреты и ключи
@@ -129,7 +145,7 @@ systemctl restart AdGuardHome xray-ai tg-bot pi-dash || true
 
 echo "✅ Проверка статуса служб:"
 for svc in wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled; do
-    status=$(systemctl is-active "$svc" 2>/dev/null || echo "not-found")
+    status=$(systemctl is-active "$svc" 2>/dev/null) || status="not-found"
     if [ "$status" = "active" ]; then
         echo "   [OK] $svc: $status"
     else

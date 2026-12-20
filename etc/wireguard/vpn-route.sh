@@ -21,7 +21,7 @@ filter_valid_cidrs() {
         }
         /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\/[0-9]{1,2}$/ {
             split($0, p, "/")
-            if (p[2] !~ /^[1-9][0-9]?$/ || p[2] + 0 > 32) next
+            if (p[2] !~ /^([89]|[12][0-9]|3[0-2])$/) next
             split(p[1], o, ".")
             if (valid_octet(o[1]) && valid_octet(o[2]) && valid_octet(o[3]) && valid_octet(o[4])) {
                 print $0
@@ -44,7 +44,7 @@ if [ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]; then
 elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s /etc/wireguard/ru.zone ]; then
     RU_TMP=$(mktemp /tmp/ru.XXXXXX)
     RU_CLEAN=$(mktemp /tmp/ru-clean.XXXXXX)
-    if curl -4fsSLm10 "$U" -o "$RU_TMP" || curl -4fsSLm10 --interface wg0 "$U" -o "$RU_TMP"; then
+    if curl -4fsSLm10 --proto '=https' --proto-redir '=https' --max-filesize 5M "$U" -o "$RU_TMP" || curl -4fsSLm10 --proto '=https' --proto-redir '=https' --max-filesize 5M --interface wg0 "$U" -o "$RU_TMP"; then
         filter_valid_cidrs < "$RU_TMP" > "$RU_CLEAN" || true
         cnt=$(wc -l < "$RU_CLEAN")
         if [ "${cnt:-0}" -gt 5000 ]; then
@@ -275,27 +275,31 @@ fi
 if ip -4 rule show | grep -E 'lookup 200([[:space:]]|$)' >/dev/null; then
     while ip -4 rule del lookup 200 2>/dev/null; do :; done
 fi
-fw_cnt=$(ip -4 rule show | grep -cE 'fwmark 0x64 lookup 100([[:space:]]|$)' || true)
-if [ "$fw_cnt" -ne 1 ]; then
+fw_total=$(ip -4 rule show | grep -cE 'fwmark 0x64 lookup 100([[:space:]]|$)' || true)
+fw_pref=$(ip -4 rule show | grep -cE '^5102:[[:space:]].*fwmark 0x64 lookup 100([[:space:]]|$)' || true)
+if [ "$fw_total" -ne 1 ] || [ "$fw_pref" -ne 1 ]; then
     while ip -4 rule del fwmark 100 table 100 2>/dev/null; do :; done
-    ip rule add fwmark 100 table 100
+    ip rule add fwmark 100 table 100 pref 5102
 fi
-oif_cnt=$(ip -4 rule show | grep -cE 'oif wg0 lookup 100([[:space:]]|$)' || true)
-if [ "$oif_cnt" -ne 1 ]; then
+oif_total=$(ip -4 rule show | grep -cE 'oif wg0 lookup 100([[:space:]]|$)' || true)
+oif_pref=$(ip -4 rule show | grep -cE '^5101:[[:space:]].*oif wg0 lookup 100([[:space:]]|$)' || true)
+if [ "$oif_total" -ne 1 ] || [ "$oif_pref" -ne 1 ]; then
     while ip -4 rule del oif wg0 table 100 2>/dev/null; do :; done
-    ip rule add oif wg0 table 100
+    ip rule add oif wg0 table 100 pref 5101
 fi
 WG_IP=$(ip -4 addr show dev wg0 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}' || true)
 while IFS= read -r stale_from; do
-    if [ -n "$stale_from" ] && { [ -z "$WG_IP" ] || [ "$stale_from" != "$WG_IP" ]; }; then
+    stale_ip="${stale_from%/32}"
+    if [ -n "$stale_from" ] && { [ -z "$WG_IP" ] || [ "$stale_ip" != "$WG_IP" ]; }; then
         while ip -4 rule del from "$stale_from" table 100 2>/dev/null; do :; done
     fi
 done < <(ip -4 rule show | awk '/lookup 100([[:space:]]|$)/ && /from / {for (i = 1; i <= NF; i++) if ($i == "from" && $(i + 1) != "all") print $(i + 1)}' || true)
 if [ -n "$WG_IP" ]; then
-    src_cnt=$(ip -4 rule show | awk -v ip="$WG_IP" '($0 ~ /lookup 100([[:space:]]|$)/) {for (i = 1; i <= NF; i++) if ($i == "from" && ($(i + 1) == ip || $(i + 1) == ip "/32")) c++} END {print c + 0}')
-    if [ "$src_cnt" -ne 1 ]; then
-        while ip -4 rule del from "$WG_IP" table 100 2>/dev/null; do :; done
-        ip rule add from "${WG_IP}/32" table 100
+    src_total=$(ip -4 rule show | awk -v ip="$WG_IP" '($0 ~ /lookup 100([[:space:]]|$)/) {for (i = 1; i <= NF; i++) if ($i == "from" && ($(i + 1) == ip || $(i + 1) == ip "/32")) c++} END {print c + 0}')
+    src_pref=$(ip -4 rule show | awk -v ip="$WG_IP" '($1 == "5100:") && ($0 ~ /lookup 100([[:space:]]|$)/) {for (i = 1; i <= NF; i++) if ($i == "from" && ($(i + 1) == ip || $(i + 1) == ip "/32")) c++} END {print c + 0}')
+    if [ "$src_total" -ne 1 ] || [ "$src_pref" -ne 1 ]; then
+        while ip -4 rule del from "${WG_IP}/32" table 100 2>/dev/null; do :; done
+        ip rule add from "${WG_IP}/32" table 100 pref 5100
     fi
 fi
 ip route replace blackhole default metric 1000 table 100

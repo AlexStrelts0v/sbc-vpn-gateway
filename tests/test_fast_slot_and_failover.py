@@ -310,7 +310,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
              mock.patch.object(bot_ext, "ai_fast_summary", return_value="KZ (22.0 Мбит/с)"), \
              mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
-             mock.patch.object(tg_bot.subprocess, "run") as m_run:
+             mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_run:
             now = 1000.0
             # Tick 1 (~20s) -> degraded; Tick 2 (~40s) -> restart WG
             self.assertEqual(tg_bot._guard_wg_step(wg_state, now, alerts.append), "wg_degraded")
@@ -386,7 +386,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=None), \
              mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
              mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
-             mock.patch.object(tg_bot.subprocess, "run") as m_run:
+             mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_run:
             # First restart at fail==2 sends 1 alert
             self.assertEqual(tg_bot._guard_wg_step(wg_state, 1000.0, alerts.append), "wg_degraded")
             self.assertEqual(tg_bot._guard_wg_step(wg_state, 1020.0, alerts.append), "wg_restarted")

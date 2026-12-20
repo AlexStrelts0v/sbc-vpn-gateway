@@ -261,7 +261,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = ("192.168.0.160", 55555)
-        h.headers = {}
+        h.headers = {"Host": "192.168.0.2:8888"}
         h.wfile = io.BytesIO()
         h._status = None
         h._resp_headers = {}
@@ -274,7 +274,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = (ip, 55556)
-        h.headers = {}
+        h.headers = {"Host": "192.168.0.2:8888"}
         if pin is not None:
             h.headers["X-Auth-Token"] = pin
         if body:
@@ -343,6 +343,8 @@ class TestPiDashEndpoints(unittest.TestCase):
                  mock.patch.object(pi_dash, "get_mem", return_value=("MEM", "200", "415", 48.2)), \
                  mock.patch.object(pi_dash, "_read_mem_metrics", return_value=(415, 50, 215, 130, 200, 414, 102, 312, 48.2)), \
                  mock.patch.object(pi_dash, "get_conntrack", return_value="77"):
+                pi_dash._invalidate_cache()
+                pi_dash.refresh_cache()
                 h = self._make_get_handler("/api")
                 h.do_GET()
         finally:

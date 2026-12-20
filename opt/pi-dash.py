@@ -1,5 +1,6 @@
 import hmac
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,8 @@ st = {
 _st_lock = threading.Lock()
 _cache_lock = threading.Lock()
 _cache_refresh_lock = threading.Lock()
+_cache_bg_lock = threading.Lock()
+_cache_bg_running = False
 _restart_wg_lock = threading.Lock()
 _routes_lock = threading.Lock()
 _xray_all_lock = threading.Lock()
@@ -610,13 +613,19 @@ def _collect_devices():
     except Exception:
         bypass_macs = set()
     try:
-        gw_ip = str(bot_ext._lan_gateway_ip() or "").strip()
+        lan_if, gw_ip = bot_ext._lan_default_route()
+        gw_ip = str(gw_ip or "").strip()
     except Exception:
-        gw_ip = ""
+        lan_if, gw_ip = "eth0", ""
     devices = []
     dl = []
     seen_macs = set()
-    for n in bot_ext.read_ip_neigh(include_gateway=True, states=("REACHABLE", "STALE", "DELAY")):
+    for n in bot_ext.read_ip_neigh(
+        include_gateway=True,
+        states=("REACHABLE", "STALE", "DELAY"),
+        lan_if=lan_if,
+        gw_ip=gw_ip,
+    ):
         mac = bot_ext.norm_mac(n.get("mac") or "")
         ip = str(n.get("ip") or "").strip()
         name = bot_ext.get_device_display_name(dv, mac=mac, ip=ip, default="Устройство")
@@ -751,9 +760,36 @@ def refresh_cache():
             return _clone_cache_snap(_cache)
 
 
+def _trigger_cache_refresh_bg():
+    """Запускает фоновое обновление кэша (если оно ещё не выполняется), не блокируя HTTP-потоки."""
+    global _cache_bg_running
+    with _cache_bg_lock:
+        if _cache_bg_running:
+            return False
+        _cache_bg_running = True
+
+    def _worker():
+        global _cache_bg_running
+        try:
+            refresh_cache()
+        except Exception as e:
+            sys.stderr.write(f"[dash] Ошибка фонового обновления кэша: {e}\n")
+        finally:
+            with _cache_bg_lock:
+                _cache_bg_running = False
+
+    threading.Thread(target=_worker, name="dash-cache", daemon=True).start()
+    return True
+
+
 def dat():
-    """Собирает полный JSON-снимок телеметрии дашборда для GET /api."""
-    c = refresh_cache()
+    """Мгновенно собирает JSON-снимок телеметрии дашборда из RAM и при устаревании запускает фоновое обновление кэша."""
+    now = time.monotonic()
+    with _cache_lock:
+        c = _clone_cache_snap(_cache)
+        stale = (now - _cache["ts"] >= 12.0)
+    if stale:
+        _trigger_cache_refresh_bg()
     t = get_temp(default=0.0)
     up = get_uptime()
     mem_str, mu, mt, mp = get_mem()
@@ -1643,6 +1679,78 @@ def _run_bg_action(cmd, use_agh_lock=False, use_wg_lock=False, timeout=35, relea
         raise
 
 
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+)
+
+
+def _is_allowed_host(host_header):
+    """Защита от DNS rebinding: разрешены localhost, 127.0.0.1, [::1], RFC1918 и CGNAT 100.64.0.0/10 (опц. :8888)."""
+    if not isinstance(host_header, str):
+        return False
+    raw = host_header.strip()
+    if not raw or any(ch in raw for ch in ("/", "@", "\\", " ", "\t", "\r", "\n")):
+        return False
+    port = None
+    if raw.startswith("["):
+        end_br = raw.find("]")
+        if end_br <= 1:
+            return False
+        host = raw[1:end_br]
+        rest = raw[end_br + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            port = rest[1:]
+    elif raw.count(":") == 1:
+        host, port = raw.split(":", 1)
+    elif ":" in raw:
+        return False
+    else:
+        host = raw
+    if port is not None and port != "8888":
+        return False
+    host_low = host.lower()
+    if host_low in ("localhost", "::1"):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host_low)
+    except ValueError:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return any(ip_obj in net for net in _RFC1918_NETS)
+    return False
+
+
+def _get_gateway_mac():
+    """Определяет MAC-адрес шлюза по умолчанию (для запрета обхода на бэкенде)."""
+    try:
+        lan_if, gw_ip = bot_ext._lan_default_route()
+        gw_ip = str(gw_ip or "").strip()
+    except Exception:
+        lan_if, gw_ip = "eth0", ""
+    if gw_ip:
+        try:
+            for row in bot_ext.read_ip_neigh(include_gateway=True, lan_if=lan_if, gw_ip=gw_ip):
+                if str(row.get("ip") or "").strip() == gw_ip:
+                    m = bot_ext.norm_mac(row.get("mac") or "")
+                    if m:
+                        return m
+        except Exception:
+            pass
+    with _cache_lock:
+        for dev in _cache.get("devices", []):
+            if dev.get("is_gw"):
+                m = bot_ext.norm_mac(dev.get("mac") or "")
+                if m:
+                    return m
+    return ""
+
+
 class H(http.server.BaseHTTPRequestHandler):
     def setup(s):
         super().setup()
@@ -1651,12 +1759,25 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(s, *a):
         pass
 
+    def _add_sec_headers(s, no_store=True):
+        s.send_header("X-Frame-Options", "DENY")
+        s.send_header("X-Content-Type-Options", "nosniff")
+        s.send_header("Referrer-Policy", "no-referrer")
+        if no_store:
+            s.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            s.send_header("Pragma", "no-cache")
+
+    def _check_host(s):
+        host_hdr = s.headers.get("Host", "")
+        if not _is_allowed_host(host_hdr):
+            s._send_json({"error": "Forbidden"}, status=403)
+            return False
+        return True
+
     def _send_json(s, payload, status=200, extra_headers=None):
         s.send_response(status)
         s.send_header("Content-type", "application/json; charset=utf-8")
-        s.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        s.send_header("Pragma", "no-cache")
-        s.send_header("X-Frame-Options", "DENY")
+        s._add_sec_headers(no_store=True)
         for k, v in (extra_headers or {}).items():
             s.send_header(k, v)
         s.end_headers()
@@ -1676,6 +1797,8 @@ class H(http.server.BaseHTTPRequestHandler):
         return obj if isinstance(obj, dict) else None
 
     def do_POST(s):
+        if not s._check_host():
+            return
         client_ip = s.client_address[0]
         retry_after = _pin_retry_after(client_ip)
         if retry_after > 0:
@@ -1742,10 +1865,18 @@ class H(http.server.BaseHTTPRequestHandler):
             if body_obj is None:
                 s._send_json({"ok": False, "info": "Некорректный JSON (ожидается mac и enable)."}, status=400)
                 return
-            raw_mac = str(body_obj.get("mac") or "").strip().lower()
+            raw_mac_val = body_obj.get("mac")
             enable = body_obj.get("enable")
-            if not _MAC_RE.match(raw_mac) or not isinstance(enable, bool):
+            if not isinstance(raw_mac_val, str) or not isinstance(enable, bool):
+                s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается строка и bool)."}, status=400)
+                return
+            raw_mac = raw_mac_val.strip().lower()
+            if not _MAC_RE.match(raw_mac):
                 s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается bool)."}, status=400)
+                return
+            gw_mac = _get_gateway_mac()
+            if gw_mac and raw_mac == gw_mac:
+                s._send_json({"ok": False, "info": "Нельзя включить обход для шлюза по умолчанию."}, status=400)
                 return
             if not _bypass_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Обновление списка обхода уже выполняется..."}, status=409)
@@ -1773,12 +1904,22 @@ class H(http.server.BaseHTTPRequestHandler):
             _invalidate_cache()
             _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock)
         elif path == "/xray_all":
-            try:
-                clen_raw = s.headers.get("Content-Length")
-                has_body = bool(clen_raw and int(clen_raw) > 0)
-            except ValueError:
-                s._send_json({"ok": False, "info": "Некорректный Content-Length."}, status=400)
+            if (s.headers.get("Transfer-Encoding") or "").strip():
+                s._send_json({"ok": False, "info": "Transfer-Encoding не поддерживается."}, status=400)
                 return
+            clen_raw = s.headers.get("Content-Length")
+            if clen_raw is not None:
+                try:
+                    clen_val = int(str(clen_raw).strip())
+                except ValueError:
+                    s._send_json({"ok": False, "info": "Некорректный Content-Length."}, status=400)
+                    return
+                if clen_val < 0:
+                    s._send_json({"ok": False, "info": "Некорректный Content-Length."}, status=400)
+                    return
+                has_body = (clen_val > 0)
+            else:
+                has_body = False
             if has_body:
                 body_obj = s._read_json_body()
                 if body_obj is None:
@@ -1824,10 +1965,12 @@ class H(http.server.BaseHTTPRequestHandler):
             s._send_json({"error": "Not Found"}, status=404)
             return
         s.send_response(204)
-        s.send_header("X-Frame-Options", "DENY")
+        s._add_sec_headers(no_store=True)
         s.end_headers()
 
     def do_GET(s):
+        if not s._check_host():
+            return
         path = s.path.split("?", 1)[0]
         if path == "/api":
             s._send_json(dat())
@@ -1836,13 +1979,13 @@ class H(http.server.BaseHTTPRequestHandler):
         elif path == "/":
             s.send_response(200)
             s.send_header("Content-type", "text/html; charset=utf-8")
-            s.send_header("X-Frame-Options", "DENY")
+            s._add_sec_headers(no_store=True)
             s.end_headers()
             s.wfile.write(P.encode())
         else:
             s.send_response(404)
             s.send_header("Content-type", "text/plain; charset=utf-8")
-            s.send_header("X-Frame-Options", "DENY")
+            s._add_sec_headers(no_store=True)
             s.end_headers()
             s.wfile.write(b"Not Found")
 
@@ -1860,6 +2003,9 @@ class ThreadedDashServer(http.server.ThreadingHTTPServer):
                     b"HTTP/1.1 503 Service Unavailable\r\n"
                     b"Content-Type: text/plain; charset=utf-8\r\n"
                     b"X-Frame-Options: DENY\r\n"
+                    b"X-Content-Type-Options: nosniff\r\n"
+                    b"Referrer-Policy: no-referrer\r\n"
+                    b"Cache-Control: no-store\r\n"
                     b"Connection: close\r\n\r\n"
                     b"Server busy"
                 )
@@ -1881,6 +2027,7 @@ class ThreadedDashServer(http.server.ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    _trigger_cache_refresh_bg()
     threading.Thread(target=ping_loop, daemon=True).start()
     threading.Thread(target=mon, daemon=True).start()
     ThreadedDashServer(("0.0.0.0", 8888), H).serve_forever()

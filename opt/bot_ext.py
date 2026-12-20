@@ -165,6 +165,37 @@ def _wg_file_lock():
     return _file_lock(_wg_lock, "wg-switch.lock")
 
 
+@contextlib.contextmanager
+def _try_wg_file_lock():
+    """Неблокирующая попытка захвата межпроцессного лока WireGuard (yield True/False)."""
+    if not _wg_lock.acquire(blocking=False):
+        yield False
+        return
+    fd = None
+    locked_flock = False
+    try:
+        if fcntl is not None:
+            lock_dir = "/run" if os.access("/run", os.W_OK) else tempfile.gettempdir()
+            fd = os.open(os.path.join(lock_dir, "wg-switch.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked_flock = True
+            except BlockingIOError:
+                yield False
+                return
+        yield True
+    finally:
+        try:
+            if fd is not None:
+                try:
+                    if locked_flock:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+        finally:
+            _wg_lock.release()
+
+
 def _bypass_file_lock():
     """Сериализует операции с bypass-macs.txt, маршрутами iptables/ipset и ag-pause.ts согласованно с vpn-route.sh."""
     return _file_lock(_bypass_lock, "vpn-route.lock")
@@ -520,17 +551,18 @@ def _resolve_ipv4s(d, bd):
     return sorted(ips)
 
 
-def _apply_ip_route(ip, mode):
-    sp.run(["ipset", "del", "ai_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+def _apply_ip_route(ip, mode, keep_ai=False):
+    if not keep_ai:
+        sp.run(["ipset", "del", "ai_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     if mode == "впн":
-        sp.run(["ipset", "add", "vpn_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-        sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ipset", "add", "vpn_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+        sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     elif mode == "мимо":
-        sp.run(["ipset", "add", "ru_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-        sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ipset", "add", "ru_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+        sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     else:
-        sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-        sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+        sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
 
 
 def gateway_ok():
@@ -975,46 +1007,56 @@ def backup(tok=None, adm=None):
                 send_tg_alert(f"⚠️ Ошибка создания бэкапа (tar): {err_tar[:200]}", tok=tok, adm=adm)
                 return False
             boundary = f"----WebKitFormBoundary{int(time.time() * 1000)}"
-            with open(f, "rb") as bf:
-                file_data = bf.read()
             filename = os.path.basename(f)
-            body = [
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{adm}\r\n".encode(),
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{chr(0x1f4be)} Бэкап настроек vpnpi\r\n".encode(),
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\nContent-Type: application/gzip\r\n\r\n".encode(),
-                file_data,
-                f"\r\n--{boundary}--\r\n".encode(),
-            ]
-            payload = b"".join(body)
+            head = (
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{adm}\r\n"
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{chr(0x1f4be)} Бэкап настроек vpnpi\r\n"
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\nContent-Type: application/gzip\r\n\r\n"
+            ).encode()
+            tail = f"\r\n--{boundary}--\r\n".encode()
+            mp_path = os.path.join(tmpdir, "multipart.body")
+            mp_fd = os.open(mp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(mp_fd, "wb") as mp_out:
+                mp_out.write(head)
+                with open(f, "rb") as bf:
+                    while True:
+                        chunk = bf.read(65536)
+                        if not chunk:
+                            break
+                        mp_out.write(chunk)
+                mp_out.write(tail)
+            mp_size = os.path.getsize(mp_path)
             headers = {
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "Content-Length": str(len(payload)),
+                "Content-Length": str(mp_size),
                 "Connection": "close",
             }
             path = f"/bot{tok}/sendDocument"
-            use_proxy = (tg_get_mode() != "wg0")
+            use_proxy = (tg_get_mode() != "wg0" or xray_all_get_mode())
             last_err = None
-            for attempt in range(2):
-                conn = None
-                try:
-                    cur_proxy = use_proxy if attempt == 0 else False
-                    conn = _open_tg_https_conn(use_proxy=cur_proxy, timeout=30.0)
-                    conn.request("POST", path, body=payload, headers=headers)
-                    resp = conn.getresponse()
-                    resp_raw = resp.read().decode("utf-8", errors="replace")
-                    if resp.status >= 400:
-                        raise RuntimeError(f"HTTP {resp.status}: {resp_raw[:200]}")
-                    return True
-                except Exception as up_err:
-                    last_err = up_err
-                    if attempt == 0:
-                        time.sleep(0.5)
-                finally:
-                    if conn is not None:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+            with open(mp_path, "rb") as mp_in:
+                for attempt in range(2):
+                    conn = None
+                    try:
+                        mp_in.seek(0)
+                        cur_proxy = use_proxy if attempt == 0 else False
+                        conn = _open_tg_https_conn(use_proxy=cur_proxy, timeout=30.0)
+                        conn.request("POST", path, body=mp_in, headers=headers)
+                        resp = conn.getresponse()
+                        resp_raw = resp.read().decode("utf-8", errors="replace")
+                        if resp.status >= 400:
+                            raise RuntimeError(f"HTTP {resp.status}: {resp_raw[:200]}")
+                        return True
+                    except Exception as up_err:
+                        last_err = up_err
+                        if attempt == 0:
+                            time.sleep(0.5)
+                    finally:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
             raise last_err
     except Exception as e:
         err = str(e).replace(tok, "***") if tok else str(e)
@@ -1039,10 +1081,16 @@ def ai_check(msg):
     t_ai = now
     need_alert = False
     with ai_node_file_lock():
-        sp.run(["ipset", "create", "ai_ips", "hash:net", "maxelem", "10000", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        try:
+            sp.run(["ipset", "create", "ai_ips", "hash:net", "maxelem", "10000", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+        except (sp.TimeoutExpired, OSError) as e:
+            sys.stderr.write(f"[ai_check] Ошибка ipset create ai_ips: {e}\n")
         if not ai_service_active():
             sys.stderr.write("[ai_check] xray-ai.service не запущена! Перезапуск...\n")
-            sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=15)
+            try:
+                sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=15)
+            except (sp.TimeoutExpired, OSError) as e:
+                sys.stderr.write(f"[ai_check] Ошибка перезапуска xray-ai: {e}\n")
             time.sleep(2)
             if not ai_service_active() and (now - _ai_alert_ts >= 1800):
                 _ai_alert_ts = now
@@ -1063,7 +1111,12 @@ def _sync_agh_after_ag_ipset_change_unlocked():
                 sys.stderr.write(f"[ag_ipset] Ошибка обновления malw.link: {err_agh}\n")
                 return False, err_agh
             return True, ""
-    res = sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=20)
+    try:
+        res = sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=20)
+    except (sp.TimeoutExpired, OSError) as e:
+        err_msg = f"Ошибка перезапуска AdGuardHome: {e}"
+        sys.stderr.write(f"[ag_ipset] {err_msg}\n")
+        return False, err_msg
     if res.returncode != 0 or not _wait_agh_port_53(timeout=12.0):
         err_msg = (res.stderr or "").strip() or "AdGuardHome не поднял порт 53 после перезапуска"
         sys.stderr.write(f"[ag_ipset] {err_msg}\n")
@@ -1072,7 +1125,10 @@ def _sync_agh_after_ag_ipset_change_unlocked():
 
 
 def _ipset_has(set_name, ip):
-    return sp.run(["ipset", "test", set_name, ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+    try:
+        return sp.run(["ipset", "test", set_name, ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5).returncode == 0
+    except (sp.TimeoutExpired, OSError):
+        return False
 
 
 def route_cmd(t, msg):
@@ -1126,13 +1182,19 @@ def route_cmd(t, msg):
                     old_m = prev_sets.get(ip) or {}
                     target_set = "vpn_ips" if m == "впн" else "ru_ips"
                     other_set = "ru_ips" if m == "впн" else "vpn_ips"
-                    if not old_m.get(target_set):
-                        sp.run(["ipset", "del", target_set, ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-                    if old_m.get(other_set):
-                        sp.run(["ipset", "add", other_set, ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-                    if old_m.get("ai_ips"):
-                        sp.run(["ipset", "add", "ai_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-            sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                    try:
+                        if not old_m.get(target_set):
+                            sp.run(["ipset", "del", target_set, ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        if old_m.get(other_set):
+                            sp.run(["ipset", "add", other_set, ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        if old_m.get("ai_ips"):
+                            sp.run(["ipset", "add", "ai_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                    except (sp.TimeoutExpired, OSError):
+                        pass
+            try:
+                sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+            except (sp.TimeoutExpired, OSError) as e:
+                sys.stderr.write(f"[route_cmd] Ошибка перезапуска AdGuardHome при откате: {e}\n")
             msg(f"❌ Не удалось применить правило {bd}: {err_sync} (выполнен откат)")
             return
     msg(f"{chr(0x2705)} {bd} (+поддомены) -> " + ("ВНУТРЬ VPN" if m == "впн" else "МИМО VPN"))
@@ -1259,6 +1321,7 @@ def del_rule(d):
     with agh_file_lock():
         old_raw = ""
         resolved_ips = []
+        prev_sets = {}
         removed_mode = "del"
         with vpn_route_file_lock():
             if not os.path.exists(af):
@@ -1266,6 +1329,8 @@ def del_rule(d):
             with open(af, encoding="utf-8") as f:
                 old_raw = f.read()
                 orig_lines = [l.strip() for l in old_raw.splitlines() if l.strip()]
+            if any(l in (f"{bd}/ai_ips", f"{d_clean}/ai_ips") for l in orig_lines):
+                return False
             lines = []
             for ln in orig_lines:
                 if ln == f"{bd}/vpn_ips":
@@ -1275,17 +1340,39 @@ def del_rule(d):
                     removed_mode = "мимо"
                     continue
                 lines.append(ln)
+            if removed_mode == "del":
+                return False
             _atomic_write(af, N.join(lines) + (N if lines else ""))
             resolved_ips = _resolve_ipv4s(d_clean, bd)
             for ip in resolved_ips:
-                _apply_ip_route(ip, "del")
+                prev_sets[ip] = {
+                    s_name: _ipset_has(s_name, ip)
+                    for s_name in ("ai_ips", "vpn_ips", "ru_ips")
+                }
+                _apply_ip_route(ip, "del", keep_ai=bool(prev_sets[ip]["ai_ips"]))
         ok_sync, _ = _sync_agh_after_ag_ipset_change_unlocked()
         if not ok_sync:
             with vpn_route_file_lock():
                 _atomic_write(af, old_raw)
                 for ip in resolved_ips:
-                    _apply_ip_route(ip, removed_mode)
-            sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                    old_m = prev_sets.get(ip) or {}
+                    try:
+                        if old_m.get("vpn_ips"):
+                            sp.run(["ipset", "add", "vpn_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        else:
+                            sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        if old_m.get("ru_ips"):
+                            sp.run(["ipset", "add", "ru_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        else:
+                            sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        if old_m.get("ai_ips"):
+                            sp.run(["ipset", "add", "ai_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                    except (sp.TimeoutExpired, OSError):
+                        pass
+            try:
+                sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+            except (sp.TimeoutExpired, OSError) as e:
+                sys.stderr.write(f"[del_rule] Ошибка перезапуска AdGuardHome при откате: {e}\n")
             return False
     return True
 
@@ -1446,27 +1533,52 @@ def _update_agh_ai_dns(enable):
         except OSError:
             pass
 
-    sp.run(["systemctl", "stop", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+    wrote_new = False
     try:
+        sp.run(["systemctl", "stop", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
         _atomic_write(AGH_YAML, new_text, mode=0o600, root_own=True)
+        wrote_new = True
         chk2 = sp.run([AGH_BIN, "--check-config", "-c", AGH_YAML], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15)
         if chk2.returncode != 0:
             _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
+            wrote_new = False
             sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
             return False, f"Ошибка валидации AdGuardHome.yaml: {(chk2.stderr or chk2.stdout).strip()}"
         st_res = sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
         if st_res.returncode != 0 or not _wait_agh_port_53(timeout=12.0):
             _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
+            wrote_new = False
             sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
             return False, "AdGuardHome не поднял порт 53 после обновления (выполнен откат)"
     except Exception as e:
         try:
-            _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
+            if wrote_new:
+                _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
             sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
         except Exception:
             pass
         return False, str(e)
     return True, ""
+
+
+def _lan_default_route():
+    """Возвращает (lan_if, gw_ip) из единственного вызова ip -4 route show default."""
+    out = _run_out(["ip", "-4", "route", "show", "default"], timeout=3)
+    lan_if = ""
+    gw_ip = ""
+    for line in out.splitlines():
+        parts = line.split()
+        if not lan_if and "dev" in parts:
+            idx = parts.index("dev")
+            if idx + 1 < len(parts):
+                lan_if = parts[idx + 1]
+        if not gw_ip and "via" in parts:
+            idx = parts.index("via")
+            if idx + 1 < len(parts) and is_ipv4(parts[idx + 1]):
+                gw_ip = parts[idx + 1]
+        if lan_if:
+            break
+    return (lan_if or "eth0"), (gw_ip or "192.168.0.1")
 
 
 def _lan_if_name():
@@ -1645,6 +1757,8 @@ def tg_set_mode(mode):
     if mode not in ("xray", "wg0"):
         return False, f"Неизвестный режим Telegram: {mode}"
     with vpn_route_file_lock():
+        if mode == "wg0" and xray_all_get_mode():
+            return False, "Нельзя переключить Telegram на wg0 при активном режиме «Всё через Xray» — сначала верни штатный режим."
         prev_wg = os.path.exists(TG_WG_FLAG)
         if mode == "wg0":
             _atomic_write(TG_WG_FLAG, "1" + N, mode=0o644, root_own=True)
@@ -1691,18 +1805,38 @@ def tg_set_mode(mode):
         return True, "Telegram переключён на выделенный канал Xray (bal-tg)"
 
 
+def _sanitize_stream_settings(ob):
+    """Извлекает и очищает streamSettings (регистронезависимо, как в Go encoding/json): sockopt.mark=255 и без allowInsecure."""
+    merged_ss = {}
+    if isinstance(ob, dict):
+        for k, v in ob.items():
+            if str(k).lower() == "streamsettings" and isinstance(v, dict):
+                merged_ss.update(json.loads(json.dumps(v)))
+    ss = {}
+    tls_key = None
+    tls_cfg = {}
+    for k, v in merged_ss.items():
+        kl = str(k).lower()
+        if kl == "sockopt":
+            continue
+        if kl == "tlssettings" and isinstance(v, dict):
+            tls_key = "tlsSettings"
+            tls_cfg.update({tk: tv for tk, tv in v.items() if str(tk).lower() != "allowinsecure"})
+            continue
+        ss[k] = v
+    if tls_key is not None:
+        ss[tls_key] = tls_cfg
+    ss["sockopt"] = {"mark": 255}
+    return ss
+
+
 def _sanitize_outbound(ob, tag=None):
-    """Возвращает копию outbound Xray с sockopt.mark=255 и без allowInsecure."""
-    clean = json.loads(json.dumps(ob))
+    """Возвращает копию outbound Xray с sockopt.mark=255 и без allowInsecure (регистронезависимо)."""
+    raw = json.loads(json.dumps(ob))
+    clean = {k: v for k, v in raw.items() if str(k).lower() != "streamsettings"}
     if tag:
         clean["tag"] = tag
-    ss = dict(clean.get("streamSettings") or {})
-    if isinstance(ss.get("tlsSettings"), dict):
-        t_cfg = dict(ss["tlsSettings"])
-        t_cfg.pop("allowInsecure", None)
-        ss["tlsSettings"] = t_cfg
-    ss["sockopt"] = {"mark": 255}
-    clean["streamSettings"] = ss
+    clean["streamSettings"] = _sanitize_stream_settings(raw)
     return clean
 
 
@@ -1939,13 +2073,25 @@ def _apply_xray_cfg_unlocked(old_text, new_text):
         return False, f"Ошибка валидации xray: {err_v}"
     _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
     _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
-    res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
-    time.sleep(1)
-    if res.returncode != 0 or not ai_service_active():
+    try:
+        res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
+        time.sleep(1)
+        ok_run = (res.returncode == 0 and ai_service_active())
+        err_note = "Служба xray-ai не запустилась — выполнен откат"
+    except (sp.TimeoutExpired, OSError) as e:
+        ok_run = False
+        err_note = f"Ошибка перезапуска xray-ai ({e}) — выполнен откат"
+    if not ok_run:
         _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
-        sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-        return False, "Служба xray-ai не запустилась — выполнен откат"
+        try:
+            sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+        except (sp.TimeoutExpired, OSError) as rb_e:
+            sys.stderr.write(f"[xray_cfg] Ошибка перезапуска xray-ai при откате: {rb_e}\n")
+        return False, err_note
     return True, ""
+
+
+_xray_all_tls = threading.local()
 
 
 def _switch_xray_node_unlocked(mode):
@@ -1970,7 +2116,8 @@ def _switch_xray_node_unlocked(mode):
             break
     if not updated:
         return False, "Не найдено правило маршрутизации для redir-in/socks-in"
-    _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=mode)
+    target_xall = getattr(_xray_all_tls, "target_xray_all", None)
+    _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=mode, xray_all=target_xall)
 
     new_text = json.dumps(cfg, indent=2, ensure_ascii=False) + N
     ok_app, err_app = _apply_xray_cfg_unlocked(old_text, new_text)
@@ -2104,6 +2251,42 @@ def ai_set_mode(mode):
                 return _ai_set_mode_unlocked(mode)
 
 
+def _disable_dns_bypass_without_best_unlocked():
+    """Отключает DNS-обход malw.link (когда слот best отсутствует, но есть fast) под уже взятыми локами."""
+    _flush_ai_ipset()
+    _sync_vpn_out_ips(False)
+    had_flag = os.path.exists(AI_DNS_FLAG)
+    if had_flag:
+        try:
+            os.unlink(AI_DNS_FLAG)
+        except OSError as e:
+            return False, str(e)
+    ok_mng, err_mng = _sync_ai_mangle_direct(True)
+    if not ok_mng:
+        if had_flag:
+            _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+        _sync_ai_mangle_direct(False)
+        _sync_vpn_out_ips(True)
+        return False, err_mng
+    ok_nat, err_nat = _sync_ai_nat_redirect(True)
+    if not ok_nat:
+        if had_flag:
+            _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+        _sync_ai_nat_redirect(False)
+        _sync_ai_mangle_direct(False)
+        _sync_vpn_out_ips(True)
+        return False, err_nat
+    ok_agh, err_agh = _update_agh_ai_dns(False)
+    if not ok_agh:
+        if had_flag:
+            _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+        _sync_ai_nat_redirect(False)
+        _sync_ai_mangle_direct(False)
+        _sync_vpn_out_ips(True)
+        return False, err_agh
+    return True, ""
+
+
 def xray_all_set_mode(enable, auto=False):
     """Переключает аварийный режим «Всё через Xray» (/etc/wireguard/xray-all.flag + xray-all-auto.flag + iptables + xray-ai)."""
     enable = bool(enable)
@@ -2115,9 +2298,41 @@ def xray_all_set_mode(enable, auto=False):
                 prev_auto = os.path.exists(XRAY_ALL_AUTO_FLAG)
                 if not enable and auto and prev and not prev_auto:
                     return False, "Режим «Всё через Xray» включён вручную — авто-сторож его не сбрасывает."
+                if enable and auto and prev and not prev_auto:
+                    return False, "Режим «Всё через Xray» включён вручную — авто-сторож не перезаписывает его."
+
+                rb_state = {"switched_from_dns": False}
+
+                def _rollback_flag():
+                    try:
+                        if prev:
+                            _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
+                        elif os.path.exists(XRAY_ALL_FLAG):
+                            os.unlink(XRAY_ALL_FLAG)
+                    except OSError as rb_exc:
+                        sys.stderr.write(f"[xray_all] Ошибка отката флага xray-all: {rb_exc}\n")
+                    try:
+                        if prev_auto:
+                            _atomic_write(XRAY_ALL_AUTO_FLAG, "1" + N, mode=0o644, root_own=True)
+                        elif os.path.exists(XRAY_ALL_AUTO_FLAG):
+                            os.unlink(XRAY_ALL_AUTO_FLAG)
+                    except OSError as rb_exc:
+                        sys.stderr.write(f"[xray_all] Ошибка отката флага xray-all-auto: {rb_exc}\n")
+                    if rb_state["switched_from_dns"]:
+                        try:
+                            ok_dns_rb, err_dns_rb = _ai_set_mode_unlocked("dns")
+                            if not ok_dns_rb:
+                                sys.stderr.write(f"[xray_all] Ошибка отката malw.link: {err_dns_rb}\n")
+                        except Exception as rb_exc:
+                            sys.stderr.write(f"[xray_all] Исключение отката malw.link: {rb_exc}\n")
+
+                def _safe_sync_obs():
+                    try:
+                        _sync_xray_observatory_unlocked(None)
+                    except Exception as obs_exc:
+                        sys.stderr.write(f"[xray_all] Ошибка синхронизации observatory при откате: {obs_exc}\n")
 
                 ob_tags = set()
-                switched_from_dns = False
                 if enable:
                     if not os.path.exists(XRAY_CFG):
                         return False, f"Не найден {XRAY_CFG}"
@@ -2129,61 +2344,54 @@ def xray_all_set_mode(enable, auto=False):
                     ob_tags = {ob.get("tag") for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag")}
                     if FAST_NODE_TAG not in ob_tags and "best" not in ob_tags:
                         return False, "Слоты fast и best пусты — сначала выбери узел."
-                    if "best" in ob_tags and (ai_get_mode() == "dns" or os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()):
-                        ok_best, err_best = _ai_set_mode_unlocked("best")
+                    if ai_get_mode() == "dns" or os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns():
+                        if "best" in ob_tags:
+                            prev_tls_xall = getattr(_xray_all_tls, "target_xray_all", None)
+                            _xray_all_tls.target_xray_all = True
+                            try:
+                                ok_best, err_best = _ai_set_mode_unlocked("best")
+                            finally:
+                                _xray_all_tls.target_xray_all = prev_tls_xall
+                        else:
+                            ok_best, err_best = _disable_dns_bypass_without_best_unlocked()
                         if not ok_best:
                             return False, f"Не удалось отключить DNS-обход malw.link перед «Всё через Xray»: {err_best}"
-                        switched_from_dns = True
-                    _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
-                    if auto:
-                        _atomic_write(XRAY_ALL_AUTO_FLAG, "1" + N, mode=0o644, root_own=True)
-                    elif prev_auto:
-                        try:
-                            os.unlink(XRAY_ALL_AUTO_FLAG)
-                        except OSError:
-                            pass
-                else:
-                    if prev:
-                        try:
-                            os.unlink(XRAY_ALL_FLAG)
-                        except OSError as e:
-                            return False, str(e)
-                    if prev_auto:
-                        try:
-                            os.unlink(XRAY_ALL_AUTO_FLAG)
-                        except OSError:
-                            pass
-
-                def _rollback_flag():
-                    if prev:
+                        rb_state["switched_from_dns"] = True
+                    try:
                         _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
-                    else:
-                        try:
-                            os.unlink(XRAY_ALL_FLAG)
-                        except OSError:
-                            pass
-                    if prev_auto:
-                        _atomic_write(XRAY_ALL_AUTO_FLAG, "1" + N, mode=0o644, root_own=True)
-                    else:
-                        try:
+                        if auto:
+                            _atomic_write(XRAY_ALL_AUTO_FLAG, "1" + N, mode=0o644, root_own=True)
+                        elif prev_auto:
                             os.unlink(XRAY_ALL_AUTO_FLAG)
-                        except OSError:
-                            pass
-                    if switched_from_dns:
-                        try:
-                            ok_dns_rb, err_dns_rb = _ai_set_mode_unlocked("dns")
-                            if not ok_dns_rb:
-                                sys.stderr.write(f"[xray_all] Ошибка отката malw.link: {err_dns_rb}\n")
-                        except Exception as rb_exc:
-                            sys.stderr.write(f"[xray_all] Исключение отката malw.link: {rb_exc}\n")
+                    except OSError as e:
+                        _rollback_flag()
+                        return False, str(e)
+                else:
+                    try:
+                        if prev:
+                            os.unlink(XRAY_ALL_FLAG)
+                        if prev_auto:
+                            os.unlink(XRAY_ALL_AUTO_FLAG)
+                    except OSError as e:
+                        _rollback_flag()
+                        return False, str(e)
 
-                ok_obs, err_obs = _sync_xray_observatory_unlocked(None)
+                try:
+                    ok_obs, err_obs = _sync_xray_observatory_unlocked(None)
+                except (sp.TimeoutExpired, OSError) as e:
+                    _rollback_flag()
+                    return False, f"Ошибка синхронизации xray-ai: {e}"
                 if not ok_obs:
                     _rollback_flag()
                     return False, err_obs
 
                 if enable and not ai_service_active():
-                    sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=20)
+                    try:
+                        sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=20)
+                    except (sp.TimeoutExpired, OSError) as e:
+                        _rollback_flag()
+                        _safe_sync_obs()
+                        return False, f"Таймаут/ошибка запуска xray-ai: {e}"
                     deadline = time.monotonic() + 3.0
                     started = ai_service_active()
                     while not started and time.monotonic() < deadline:
@@ -2191,16 +2399,21 @@ def xray_all_set_mode(enable, auto=False):
                         started = ai_service_active()
                     if not started:
                         _rollback_flag()
-                        _sync_xray_observatory_unlocked(None)
+                        _safe_sync_obs()
                         return False, "Не удалось запустить xray-ai — аварийный режим не включён."
 
                 env = dict(os.environ)
                 env["VPN_ROUTE_LOCK_HELD"] = "1"
                 env["SKIP_RU_DOWNLOAD"] = "1"
-                res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=45, env=env)
+                try:
+                    res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=45, env=env)
+                except (sp.TimeoutExpired, OSError) as e:
+                    _rollback_flag()
+                    _safe_sync_obs()
+                    return False, f"Таймаут/ошибка vpn-route.sh: {e}"
                 if res.returncode != 0:
                     _rollback_flag()
-                    _sync_xray_observatory_unlocked(None)
+                    _safe_sync_obs()
                     return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
 
                 if enable:
@@ -2477,7 +2690,12 @@ def _parse_chatgpt_response(raw_stdout, returncode=0):
 
 
 def _probe_chatgpt(proxy_url=None, interface=None, timeout=8):
-    cmd = ["curl", "-4", "-sS", "-D", "-", "-m", str(timeout), "-A", _PROBE_UA]
+    cmd = [
+        "curl", "-4", "-sS", "-D", "-",
+        "--proto", "=http,https", "--proto-redir", "=http,https",
+        "--max-filesize", "262144",
+        "-m", str(timeout), "-A", _PROBE_UA,
+    ]
     if proxy_url:
         cmd.extend(["--proxy", proxy_url])
     if interface:
@@ -2682,12 +2900,15 @@ def _start_temp_xray(outbounds, gomemlimit="24MiB"):
     }
     probe_dir = _probe_tmp_dir()
     fd, tmp_cfg = tempfile.mkstemp(prefix="xray-probe-", suffix=".json", dir=probe_dir)
+    fd_owned = True
     stderr_f = None
+    proc = None
     try:
         os.fchmod(fd, 0o600)
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             os.fchown(fd, 0, 0)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd_owned = False
             json.dump(probe_cfg, f, ensure_ascii=False)
         env = dict(os.environ)
         env["GOMEMLIMIT"] = gomemlimit
@@ -2695,6 +2916,11 @@ def _start_temp_xray(outbounds, gomemlimit="24MiB"):
         proc = sp.Popen([XRAY_BIN, "run", "-c", tmp_cfg], stdout=sp.DEVNULL, stderr=stderr_f, text=True, env=env)
         proc._stderr_file = stderr_f
     except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if stderr_f is not None:
             try:
                 stderr_f.close()
@@ -2705,20 +2931,24 @@ def _start_temp_xray(outbounds, gomemlimit="24MiB"):
         except OSError:
             pass
         raise
-    deadline = time.monotonic() + 3.5
-    pending = set(ports)
-    while pending and time.monotonic() < deadline:
-        if proc.poll() is not None:
-            break
-        for p in list(pending):
-            try:
-                with socket.create_connection(("127.0.0.1", p), timeout=0.2):
-                    pending.discard(p)
-            except OSError:
-                pass
-        if pending:
-            time.sleep(0.06)
-    return proc, tmp_cfg, node_ports
+    try:
+        deadline = time.monotonic() + 3.5
+        pending = set(ports)
+        while pending and time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            for p in list(pending):
+                try:
+                    with socket.create_connection(("127.0.0.1", p), timeout=0.2):
+                        pending.discard(p)
+                except OSError:
+                    pass
+            if pending:
+                time.sleep(0.06)
+        return proc, tmp_cfg, node_ports
+    except Exception:
+        _stop_temp_xray(proc, tmp_cfg)
+        raise
 
 
 def _stop_temp_xray(proc, tmp_cfg):
@@ -2729,6 +2959,10 @@ def _stop_temp_xray(proc, tmp_cfg):
         except Exception:
             try:
                 proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
             except Exception:
                 pass
         sf = getattr(proc, "_stderr_file", None)
@@ -3105,7 +3339,12 @@ def _fetch_sub_text(url, user_agent="v2rayN/6.45", extra_headers=None):
     for iface_args in ([], ["--interface", "wg0"]):
         try:
             res = sp.run(
-                ["curl", "-4fsSL", *iface_args, "-m", "12", "-A", user_agent, *hdr_args, "-K", "-"],
+                [
+                    "curl", "-4fsSL",
+                    "--proto", "=http,https", "--proto-redir", "=http,https",
+                    "--max-filesize", "2097152",
+                    *iface_args, "-m", "12", "-A", user_agent, *hdr_args, "-K", "-",
+                ],
                 input=cfg_stdin, stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15
             )
             if res.returncode == 0 and res.stdout.strip():
@@ -3190,12 +3429,7 @@ def _extract_xray_json_nodes(raw):
             addr = str(vnext[0].get("address") or "").strip()
             if not addr:
                 continue
-            ss = dict(ob.get("streamSettings") or {})
-            if isinstance(ss.get("tlsSettings"), dict):
-                t_cfg = dict(ss["tlsSettings"])
-                t_cfg.pop("allowInsecure", None)
-                ss["tlsSettings"] = t_cfg
-            ss["sockopt"] = {"mark": 255}
+            ss = _sanitize_stream_settings(ob)
             sni = str((ss.get("realitySettings") or {}).get("serverName") or (ss.get("tlsSettings") or {}).get("serverName") or addr)
             clean_ob = {
                 "protocol": "vless",
@@ -3693,7 +3927,7 @@ def _validate_xray_cfg_text(cfg_text):
 
 
 def _filter_valid_xray_batch(batch_items):
-    """Проверяет пачку outbounds через xray run -test; при ошибке отсеивает только битые записи."""
+    """Проверяет пачку outbounds через xray run -test под _ai_probe_lock; при ошибке отсеивает только битые записи."""
     if not batch_items:
         return []
 
@@ -3708,9 +3942,10 @@ def _filter_valid_xray_batch(batch_items):
         ok, _ = _validate_xray_cfg_text(json.dumps(cfg, ensure_ascii=False))
         return ok
 
-    if _test_list(batch_items):
-        return batch_items
-    return [it for it in batch_items if _test_list([it])]
+    with _ai_probe_lock:
+        if _test_list(batch_items):
+            return batch_items
+        return [it for it in batch_items if _test_list([it])]
 
 
 def _select_tg_candidates(tg_pool, limit=2, avoid_hosts=None):
@@ -3915,15 +4150,52 @@ def ai_fast_needs_refresh(retries=2, retry_delay=5.0, sleep_fn=time.sleep):
     return True
 
 
-def xray_all_candidate_ready(timeout=5):
-    """Проверяет, есть ли живой Xray-узел (fast, иначе best) для безопасного авто-failover."""
-    if not ai_service_active():
+def _probe_outbound_tag_temp(tag, timeout=5):
+    """Проверяет конкретный outbound (fast/best) через временный xray под _ai_probe_lock."""
+    if not os.path.exists(XRAY_CFG):
         return False
-    if ai_fast_exists():
-        return _probe_fast_outbound_alive(timeout=timeout)
+    try:
+        with open(XRAY_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return False
+    ob = next(
+        (
+            o for o in cfg.get("outbounds", [])
+            if isinstance(o, dict) and o.get("tag") == tag and o.get("protocol") not in ("blackhole", "freedom")
+        ),
+        None,
+    )
+    if ob is None:
+        return False
+    with _ai_probe_lock:
+        cleanup_stale_probe_files(min_age_sec=300)
+        proc = None
+        tmp_cfg = None
+        try:
+            proc, tmp_cfg, node_ports = _start_temp_xray([_sanitize_outbound(ob, tag=tag)], gomemlimit="24MiB")
+            if proc.poll() is not None or not node_ports:
+                return False
+            _, port = node_ports[0]
+            cf_code, _, _ = _curl_head_probe("https://cp.cloudflare.com/generate_204", proxy_url=f"socks5h://127.0.0.1:{port}", timeout=timeout)
+            return cf_code in ("200", "204")
+        except Exception:
+            return False
+        finally:
+            _stop_temp_xray(proc, tmp_cfg)
+
+
+def xray_all_candidate_ready(timeout=5):
+    """Проверяет, есть ли живой Xray-узел (fast, с откатом на best) для безопасного авто-failover."""
+    if ai_fast_exists() and _probe_fast_outbound_alive(timeout=timeout):
+        return True
     if ai_best_exists():
-        cf_code, _, _ = _curl_head_probe("https://cp.cloudflare.com/generate_204", proxy_url=AI_SOCKS, timeout=timeout)
-        return cf_code in ("200", "204")
+        if ai_service_active():
+            cf_code, _, _ = _curl_head_probe("https://cp.cloudflare.com/generate_204", proxy_url=AI_SOCKS, timeout=timeout)
+            if cf_code in ("200", "204"):
+                return True
+        else:
+            return _probe_outbound_tag_temp("best", timeout=timeout)
     return False
 
 
@@ -4522,26 +4794,25 @@ def ai_install_tg_candidates(tg_candidates, target_tags=None):
     if not valid_cands:
         return False, "Не найдено рабочих TG-кандидатов для установки."
 
-    if is_partial:
-        existing_meta = ai_tg_meta()
-        tg_meta_payload = {"updated_at": int(time.time())}
-        for t in TG_NODE_TAGS:
-            if t in existing_meta:
-                tg_meta_payload[t] = dict(existing_meta[t])
-        for slot_tag, item in zip(slots, valid_cands):
-            rem = str(item.get("remark") or slot_tag).strip()
-            lim = item["limited"] if isinstance(item.get("limited"), bool) else is_limited_node(rem)
-            tg_meta_payload[slot_tag] = {
-                "remark": rem,
-                "sub_key": str(item.get("sub_key") or "").strip(),
-                "src_label": str(item.get("src_label") or "").strip(),
-                "transport": str(item.get("transport") or "").strip(),
-                "limited": bool(lim),
-            }
-    else:
-        tg_meta_payload = _build_tg_meta_payload(valid_cands)
-
     with ai_node_file_lock():
+        if is_partial:
+            existing_meta = ai_tg_meta()
+            tg_meta_payload = {"updated_at": int(time.time())}
+            for t in TG_NODE_TAGS:
+                if t in existing_meta:
+                    tg_meta_payload[t] = dict(existing_meta[t])
+            for slot_tag, item in zip(slots, valid_cands):
+                rem = str(item.get("remark") or slot_tag).strip()
+                lim = item["limited"] if isinstance(item.get("limited"), bool) else is_limited_node(rem)
+                tg_meta_payload[slot_tag] = {
+                    "remark": rem,
+                    "sub_key": str(item.get("sub_key") or "").strip(),
+                    "src_label": str(item.get("src_label") or "").strip(),
+                    "transport": str(item.get("transport") or "").strip(),
+                    "limited": bool(lim),
+                }
+        else:
+            tg_meta_payload = _build_tg_meta_payload(valid_cands)
         if not os.path.exists(XRAY_CFG):
             return False, f"Не найден {XRAY_CFG}"
         try:
@@ -4846,12 +5117,21 @@ def ai_sub_update():
                             _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
                             _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
 
-                            res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
-                            time.sleep(1.5)
-                            if res.returncode != 0 or not ai_service_active():
+                            try:
+                                res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
+                                time.sleep(1.5)
+                                ok_run = (res.returncode == 0 and ai_service_active())
+                                fail_msg = "Сбой запуска xray-ai с новой подпиской — выполнен откат"
+                            except (sp.TimeoutExpired, OSError) as e:
+                                ok_run = False
+                                fail_msg = f"Таймаут/ошибка перезапуска xray-ai ({e}) — выполнен откат"
+                            if not ok_run:
                                 _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
-                                sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-                                res_tuple = (False, False, "Сбой запуска xray-ai с новой подпиской — выполнен откат")
+                                try:
+                                    sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                                except (sp.TimeoutExpired, OSError) as rb_e:
+                                    sys.stderr.write(f"[ai_sub_update] Ошибка перезапуска xray-ai при откате: {rb_e}\n")
+                                res_tuple = (False, False, fail_msg)
                             elif fetch_errors:
                                 res_tuple = (
                                     False,
@@ -4982,11 +5262,25 @@ def ai_tg_health_step(timeout=6, retry_delay=15, sleep_fn=None):
         (sleep_fn or time.sleep)(retry_delay)
     if tg_get_mode() != "xray":
         return "skip", ""
+    if not os.path.exists(XRAY_CFG):
+        return "fail", f"Не найден {XRAY_CFG}"
+    try:
+        with open(XRAY_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        return "fail", f"Ошибка чтения {XRAY_CFG}: {e}"
+    by_tag = {
+        ob.get("tag"): ob
+        for ob in cfg.get("outbounds", [])
+        if isinstance(ob, dict) and ob.get("tag") and ob.get("protocol") not in ("blackhole", "freedom")
+    }
+    missing_tags = [t for t in TG_NODE_TAGS if t not in by_tag]
+    recheck_tags = [t for t in failed_tags if t in by_tag]
 
     still_failed = []
-    if failed_tags:
-        res2 = _probe_tg_slots_temp([_sanitize_outbound(by_tag[t]) for t in failed_tags], timeout=timeout)
-        still_failed = [t for t in failed_tags if not res2.get(t, {}).get("ok")]
+    if recheck_tags:
+        res2 = _probe_tg_slots_temp([_sanitize_outbound(by_tag[t]) for t in recheck_tags], timeout=timeout)
+        still_failed = [t for t in recheck_tags if not res2.get(t, {}).get("ok")]
 
     if not still_failed and not missing_tags:
         return "ok", ""
@@ -5029,9 +5323,11 @@ def ai_sub_tick(msg):
     now = time.monotonic()
     if _t_ai_sub and (now - _t_ai_sub < 43200):
         return
-    _t_ai_sub = now
+    if _ai_sub_err_ts and (now - _ai_sub_err_ts < 21600):
+        return
     ok, changed, info = ai_sub_update()
     if ok:
+        _t_ai_sub = now
         _ai_sub_err_ts = 0.0
         state_lbl = "обновлено" if changed else "без изменений"
         sys.stdout.write(f"[ai_sub_tick] OK ({state_lbl}): {_redact_sub_secrets(info)}\n")
@@ -5039,9 +5335,8 @@ def ai_sub_tick(msg):
     else:
         clean_info = _redact_sub_secrets(info)
         sys.stderr.write(f"[ai_sub_tick] Ошибка: {clean_info}\n")
-        if not _ai_sub_err_ts or (now - _ai_sub_err_ts >= 21600):
-            _ai_sub_err_ts = now
-            msg(format_ai_sub_error_alert(clean_info), k=True, inline_kb=AI_SUB_RETRY_KB)
+        _ai_sub_err_ts = now
+        msg(format_ai_sub_error_alert(clean_info), k=True, inline_kb=AI_SUB_RETRY_KB)
     # Автообновление слота fast только если подписки обновились успешно и fast отсутствует, лимитный или не отвечает 2/2
     if ok and os.path.exists(XRAY_CFG) and ai_fast_needs_refresh():
         ok_f, info_f = ai_scan_fast_node()
@@ -5186,44 +5481,47 @@ def set_new_devices_muted(muted):
 
 
 def _sync_bypass_mac_iptables(mac, add):
-    for tbl, chain in (("mangle", "BYPASS_MAC"), ("nat", "BYPASS_MAC"), ("nat", "BYPASS_MAC_DNS"), ("filter", "BYPASS_MAC")):
-        chk_chain = sp.run(["iptables", "-w", "5", "-t", tbl, "-L", chain, "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-        if chk_chain.returncode != 0:
-            env = dict(os.environ)
-            env["VPN_ROUTE_LOCK_HELD"] = "1"
-            env["SKIP_RU_DOWNLOAD"] = "1"
-            res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30, env=env)
-            if res.returncode != 0:
-                return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
-            return True, ""
-    for tbl in ("mangle", "nat", "filter"):
-        rule = ["BYPASS_MAC", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"]
-        if add:
-            chk = sp.run(["iptables", "-w", "5", "-t", tbl, "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-            if chk.returncode != 0:
-                res = sp.run(["iptables", "-w", "5", "-t", tbl, "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+    try:
+        for tbl, chain in (("mangle", "BYPASS_MAC"), ("nat", "BYPASS_MAC"), ("nat", "BYPASS_MAC_DNS"), ("filter", "BYPASS_MAC")):
+            chk_chain = sp.run(["iptables", "-w", "5", "-t", tbl, "-L", chain, "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
+            if chk_chain.returncode != 0:
+                env = dict(os.environ)
+                env["VPN_ROUTE_LOCK_HELD"] = "1"
+                env["SKIP_RU_DOWNLOAD"] = "1"
+                res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30, env=env)
                 if res.returncode != 0:
-                    return False, res.stderr.strip() or f"Ошибка iptables ({tbl})"
-        else:
-            while sp.run(["iptables", "-w", "5", "-t", tbl, "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
-                pass
-    gw_ip = _lan_gateway_ip()
-    for proto in ("udp", "tcp"):
-        dns_rule = [
-            "BYPASS_MAC_DNS", "-p", proto, "--dport", "53",
-            "-m", "mac", "--mac-source", mac,
-            "-j", "DNAT", "--to-destination", f"{gw_ip}:53",
-        ]
-        if add:
-            chk = sp.run(["iptables", "-w", "5", "-t", "nat", "-C", *dns_rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-            if chk.returncode != 0:
-                res = sp.run(["iptables", "-w", "5", "-t", "nat", "-A", *dns_rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
-                if res.returncode != 0:
-                    return False, res.stderr.strip() or f"Ошибка iptables nat BYPASS_MAC_DNS ({proto})"
-        else:
-            while sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *dns_rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
-                pass
-    return True, ""
+                    return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
+                return True, ""
+        for tbl in ("mangle", "nat", "filter"):
+            rule = ["BYPASS_MAC", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"]
+            if add:
+                chk = sp.run(["iptables", "-w", "5", "-t", tbl, "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
+                if chk.returncode != 0:
+                    res = sp.run(["iptables", "-w", "5", "-t", tbl, "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10)
+                    if res.returncode != 0:
+                        return False, res.stderr.strip() or f"Ошибка iptables ({tbl})"
+            else:
+                while sp.run(["iptables", "-w", "5", "-t", tbl, "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
+                    pass
+        gw_ip = _lan_gateway_ip()
+        for proto in ("udp", "tcp"):
+            dns_rule = [
+                "BYPASS_MAC_DNS", "-p", proto, "--dport", "53",
+                "-m", "mac", "--mac-source", mac,
+                "-j", "DNAT", "--to-destination", f"{gw_ip}:53",
+            ]
+            if add:
+                chk = sp.run(["iptables", "-w", "5", "-t", "nat", "-C", *dns_rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
+                if chk.returncode != 0:
+                    res = sp.run(["iptables", "-w", "5", "-t", "nat", "-A", *dns_rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10)
+                    if res.returncode != 0:
+                        return False, res.stderr.strip() or f"Ошибка iptables nat BYPASS_MAC_DNS ({proto})"
+            else:
+                while sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *dns_rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
+                    pass
+        return True, ""
+    except (sp.TimeoutExpired, OSError) as e:
+        return False, str(e)
 
 
 def toggle_bypass_mac(mac):
@@ -5567,11 +5865,15 @@ def _read_agh_leases(include_gateway=False):
     return leases
 
 
-def read_ip_neigh(include_gateway=False, states=("REACHABLE", "DELAY", "STALE", "PROBE", "PERMANENT")):
+def read_ip_neigh(include_gateway=False, states=("REACHABLE", "DELAY", "STALE", "PROBE", "PERMANENT"), lan_if=None, gw_ip=None):
     """Читает ARP-таблицу LAN-интерфейса и возвращает записи с валидными IPv4 и MAC."""
     res = []
-    lan_if = _lan_if_name()
-    gw = "" if include_gateway else _lan_gateway_ip(lan_if)
+    if lan_if is None:
+        lan_if = _lan_if_name()
+    if include_gateway:
+        gw = ""
+    else:
+        gw = gw_ip if gw_ip is not None else _lan_gateway_ip(lan_if)
     neigh_out = _run_out(["ip", "neigh", "show", "dev", lan_if], timeout=5)
     for line in neigh_out.splitlines():
         parts = line.split()

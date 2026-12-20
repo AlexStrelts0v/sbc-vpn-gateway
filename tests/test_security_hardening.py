@@ -159,7 +159,7 @@ class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "tailscaled.service.d", "vpn-route.conf"), encoding="utf-8") as f:
             ts_dropin = f.read()
-        self.assertIn("ExecStartPost=+/etc/wireguard/vpn-route.sh", ts_dropin)
+        self.assertIn("ExecStartPost=+/usr/bin/env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", ts_dropin)
 
         with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "wg-quick@wg0.service.d", "restart.conf"), encoding="utf-8") as f:
             wg_dropin = f.read()
@@ -326,7 +326,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = ("192.168.0.100", 55560)
-        h.headers = {}
+        h.headers = {"Host": "192.168.0.2:8888"}
         if pin is not None:
             h.headers["X-Auth-Token"] = pin
         if body:
@@ -399,13 +399,15 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             h_api = pi_dash.H.__new__(pi_dash.H)
             h_api.path = "/api"
             h_api.client_address = ("192.168.0.100", 55561)
-            h_api.headers = {}
+            h_api.headers = {"Host": "192.168.0.2:8888"}
             h_api.wfile = io.BytesIO()
             h_api._status = None
             h_api._resp_headers = {}
             h_api.send_response = lambda code: setattr(h_api, "_status", code)
             h_api.send_header = lambda k, v: h_api._resp_headers.__setitem__(k.lower(), v)
             h_api.end_headers = lambda: None
+            pi_dash._invalidate_cache()
+            pi_dash.refresh_cache()
             h_api.do_GET()
         data = json.loads(h_api.wfile.getvalue().decode("utf-8"))
         self.assertTrue(data["xray_all"])
