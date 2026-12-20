@@ -68,6 +68,7 @@ echo "🔒 Настройка прав доступа к файлам и сек�
 [ -f /etc/wireguard/vpn-route.sh ] && chmod 700 /etc/wireguard/vpn-route.sh && chown root:root /etc/wireguard/vpn-route.sh
 [ -f /etc/wireguard/custom.sh ] && chmod 755 /etc/wireguard/custom.sh && chown root:root /etc/wireguard/custom.sh
 [ -f /usr/local/bin/ai-node.sh ] && chmod +x /usr/local/bin/ai-node.sh && chown root:root /usr/local/bin/ai-node.sh
+[ -d /etc/xray ] && chmod 700 /etc/xray && chown root:root /etc/xray
 [ -f /etc/xray/config.json ] && chmod 600 /etc/xray/config.json && chown root:root /etc/xray/config.json
 [ -f /etc/xray/config.json.bak ] && chmod 600 /etc/xray/config.json.bak && chown root:root /etc/xray/config.json.bak
 [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/ag-ipset.txt ] && touch /etc/wireguard/ag-ipset.txt

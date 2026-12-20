@@ -54,8 +54,10 @@ elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s /etc/wireguard/ru.zone ]; then
 fi
 
 MALW_IPS=""
-if [ -f /etc/wireguard/ai-dns-bypass ]; then
-    MALW_IPS=$({ dig +short +time=2 +tries=1 A dns.malw.link @127.0.0.1 2>/dev/null || true; dig +short +time=2 +tries=1 A dns.malw.link @8.8.8.8 2>/dev/null || true; } | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | awk '!seen[$0]++' || true)
+if [ -f /etc/wireguard/ai-dns-bypass ] && [ "${SKIP_RU_DOWNLOAD:-0}" != "1" ]; then
+    MALW_IPS=$({ dig +short +time=2 +tries=1 A dns.malw.link @127.0.0.1 2>/dev/null || true; dig +short +time=2 +tries=1 A dns.malw.link @8.8.8.8 2>/dev/null || true; } | awk -F. 'NF==4 && $1~/^(0|[1-9][0-9]{0,2})$/ && $2~/^(0|[1-9][0-9]{0,2})$/ && $3~/^(0|[1-9][0-9]{0,2})$/ && $4~/^(0|[1-9][0-9]{0,2})$/ && $1<=255 && $2<=255 && $3<=255 && $4<=255 && !seen[$0]++')
+elif [ -f /etc/wireguard/ai-dns-bypass ]; then
+    MALW_IPS=$(dig +short +time=2 +tries=1 A dns.malw.link @127.0.0.1 2>/dev/null | awk -F. 'NF==4 && $1~/^(0|[1-9][0-9]{0,2})$/ && $2~/^(0|[1-9][0-9]{0,2})$/ && $3~/^(0|[1-9][0-9]{0,2})$/ && $4~/^(0|[1-9][0-9]{0,2})$/ && $1<=255 && $2<=255 && $3<=255 && $4<=255 && !seen[$0]++' || true)
 fi
 
 if [ "${VPN_ROUTE_LOCK_HELD:-0}" != "1" ]; then
@@ -156,8 +158,8 @@ if [ -s /run/ag-pause.ts ]; then
     ag_until=${ag_until%%.*}
     now_ts=$(date +%s)
     if [[ "$ag_until" =~ ^[0-9]+$ ]] && [ "$ag_until" -gt "$now_ts" ]; then
-        iptables -w 5 -t nat -A PREROUTING -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53
-        iptables -w 5 -t nat -A PREROUTING -p tcp --dport 53 -j DNAT --to-destination 8.8.8.8:53
+        iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53
+        iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p tcp --dport 53 -j DNAT --to-destination 8.8.8.8:53
     fi
 fi
 for i in "$LAN_IF" tailscale+; do

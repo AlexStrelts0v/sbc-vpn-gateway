@@ -541,8 +541,8 @@ def edit_msg(mid, t, inline_kb=None):
             bot_ext.ack_tg_alerts(mids=[mid])
             dl(mid)
             return
-        # При сетевом сбое/таймауте api() возвращает {}: не плодим дубликаты в чат
-        if r:
+        # При сетевом сбое/таймауте api() возвращает {} и при 429 не плодим дубликаты в чат
+        if r and r.get("error_code") != 429:
             cancel_dl(mid)
             bot_ext.remove_tg_alerts([mid])
             msg(t, inline_kb=inline_kb)
@@ -1437,6 +1437,12 @@ def _guard_wg_step(state, now_m, notify_fn=None):
     if xall and xall_auto:
         if not state.get("auto_since"):
             state["auto_since"] = now_m
+        down_ticks = state.get("auto_down_ticks", 0)
+        # Во время auto_waiting не гоняем dig + wg set каждые 20 с (проверяем раз в 3 тика = 60 с)
+        if down_ticks > 0 and state.get("wg_ok_streak", 0) == 0 and (down_ticks + 1) < _WG_AUTO_RETRY_TICKS and (down_ticks % 3 != 0):
+            if bot_ext.gateway_ok():
+                state["auto_down_ticks"] = down_ticks + 1
+            return "auto_waiting"
         if bot_ext.wg_ok():
             state["wg_ok_streak"] = state.get("wg_ok_streak", 0) + 1
             state["auto_down_ticks"] = 0
@@ -1559,10 +1565,16 @@ def wg_watchdog_loop():
         next_tick = max(next_tick + _WG_GUARD_INTERVAL, time.monotonic() + 1.0)
 
 
+_last_alert_mem = {}
+
+
+def _is_ascii_digits(s):
+    return isinstance(s, str) and bool(s) and s.isascii() and s.isdigit()
+
+
 def guard():
     """Основной 2-минутный цикл мониторинга устройств, подписок и нагрева CPU."""
     first_tick = True
-    last_alert_mem = {}
     last_warm_alert = -1800.0
     last_heat_alert = -1800.0
     last_prune = -21600.0
@@ -1570,7 +1582,7 @@ def guard():
         time.sleep(120)
         try:
             now_m = time.monotonic()
-            _check_new_devices(first_tick, last_alert_mem, notify_fn=send_alert)
+            _check_new_devices(first_tick, _last_alert_mem, notify_fn=send_alert)
             first_tick = False
             if now_m - last_prune >= 21600:
                 last_prune = now_m
@@ -1695,53 +1707,92 @@ def speed():
 AG_PAUSE_FILE = "/run/ag-pause.ts"
 ag_pause_until = 0
 ag_pause_gen = 0
+_ag_pause_cv = threading.Condition()
+_ag_pause_timer_alive = False
 
 
 def _nat_pause_insert_pos():
-    """Возвращает 1-based позицию в nat PREROUTING строго после BYPASS_MAC_DNS."""
+    """Возвращает 1-based позицию в nat PREROUTING строго после BYPASS_MAC_DNS или None."""
     out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=4)
     rules = [l.strip() for l in out.splitlines() if l.strip().startswith("-A PREROUTING ")]
-    after_bypass = 1
     for idx, line in enumerate(rules, 1):
         if "-j BYPASS_MAC_DNS" in line:
-            after_bypass = idx + 1
-    return after_bypass
+            return idx + 1
+    return None
 
 
 def _ensure_ag_pause_iptables():
+    lan_if = bot_ext._lan_if_name()
+    inserted = []
     for p in ("udp", "tcp"):
+        rule_spec = ["-i", lan_if, "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"]
         chk = subprocess.run(
-            ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+            ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", *rule_spec],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
         )
         if chk.returncode != 0:
             pos = _nat_pause_insert_pos()
-            subprocess.run(
-                ["iptables", "-w", "5", "-t", "nat", "-I", "PREROUTING", str(pos), "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+            if pos is None:
+                for prev_spec in inserted:
+                    subprocess.run(
+                        ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *prev_spec],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                    )
+                return False, "Не найдено правило BYPASS_MAC_DNS в nat PREROUTING — пауза не применена."
+            res = subprocess.run(
+                ["iptables", "-w", "5", "-t", "nat", "-I", "PREROUTING", str(pos), *rule_spec],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=8,
             )
+            if res.returncode != 0:
+                for prev_spec in inserted:
+                    subprocess.run(
+                        ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *prev_spec],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                    )
+                return False, (res.stderr or "").strip() or f"Ошибка iptables nat ({p})"
+            inserted.append(rule_spec)
+    return True, ""
 
 
 def _has_ag_pause_rules():
-    for p in ("udp", "tcp"):
-        try:
-            rc = subprocess.run(
-                ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
-            ).returncode
-            if rc == 0:
-                return True
-        except Exception:
-            pass
+    lan_if = bot_ext._lan_if_name()
+    for iface_args in (["-i", lan_if], []):
+        for p in ("udp", "tcp"):
+            try:
+                rc = subprocess.run(
+                    ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", *iface_args, "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                ).returncode
+                if rc == 0:
+                    return True
+            except Exception:
+                pass
     return False
 
 
-def _spawn_ag_resume_timer(delay, gen):
-    def _r():
-        time.sleep(max(0.0, delay))
+def _ag_resume_timer_worker():
+    global _ag_pause_timer_alive
+    while True:
+        with _ag_pause_cv:
+            if ag_pause_until <= 0:
+                _ag_pause_timer_alive = False
+                return
+            rem = ag_pause_until - time.time()
+            gen = ag_pause_gen
+            if rem > 0:
+                _ag_pause_cv.wait(timeout=min(rem, 3600.0))
+                continue
         resume_ag(notify=True, expected_gen=gen)
 
-    threading.Thread(target=_r, daemon=True).start()
+
+def _spawn_ag_resume_timer(delay=0.0, gen=None):
+    global _ag_pause_timer_alive
+    with _ag_pause_cv:
+        if not _ag_pause_timer_alive:
+            _ag_pause_timer_alive = True
+            threading.Thread(target=_ag_resume_timer_worker, name="ag-pause-timer", daemon=True).start()
+        else:
+            _ag_pause_cv.notify_all()
 
 
 def ag_menu():
@@ -1762,17 +1813,21 @@ def ag_menu():
 def resume_ag(notify=True, mid=None, expected_gen=None):
     """Снимает временное перенаправление DNS на 8.8.8.8 и включает защиту AdGuard Home."""
     global ag_pause_until, ag_pause_gen
+    lan_if = bot_ext._lan_if_name()
     with bot_ext.vpn_route_file_lock():
         if expected_gen is not None and ag_pause_gen != expected_gen:
             return
-        ag_pause_until = 0
-        ag_pause_gen += 1
-        for p in ("udp", "tcp"):
-            while subprocess.run(
-                ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
-            ).returncode == 0:
-                pass
+        with _ag_pause_cv:
+            ag_pause_until = 0
+            ag_pause_gen += 1
+            _ag_pause_cv.notify_all()
+        for iface_args in (["-i", lan_if], []):
+            for p in ("udp", "tcp"):
+                while subprocess.run(
+                    ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *iface_args, "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                ).returncode == 0:
+                    pass
         if os.path.exists(AG_PAUSE_FILE):
             try:
                 os.unlink(AG_PAUSE_FILE)
@@ -1789,10 +1844,15 @@ def pause_ag(sec=300, mid=None):
     """Временно переводит DNS-трафик в обход AdGuard Home на sec секунд с автовозвратом."""
     global ag_pause_until, ag_pause_gen
     with bot_ext.vpn_route_file_lock():
-        _ensure_ag_pause_iptables()
-        ag_pause_until = time.time() + sec
-        ag_pause_gen += 1
-        gen = ag_pause_gen
+        ok_ipt, err_ipt = _ensure_ag_pause_iptables()
+        if not ok_ipt:
+            edit_msg(mid, f"❌ {err_ipt}")
+            return False
+        with _ag_pause_cv:
+            ag_pause_until = time.time() + sec
+            ag_pause_gen += 1
+            gen = ag_pause_gen
+            _ag_pause_cv.notify_all()
         try:
             bot_ext._atomic_write(AG_PAUSE_FILE, f"{int(ag_pause_until)}{N}", mode=0o644)
         except Exception as e:
@@ -1800,6 +1860,7 @@ def pause_ag(sec=300, mid=None):
     lbl = "1 час" if sec == 3600 else f"{sec // 60} мин"
     edit_msg(mid, f"{chr(0x23f8)} AdGuard на паузе ({lbl})!", inline_kb=[[{"text": "▶️ Включить защиту сейчас", "callback_data": "ag:resume"}]])
     _spawn_ag_resume_timer(sec, gen)
+    return True
 
 
 def _init_ag_pause():
@@ -1814,10 +1875,15 @@ def _init_ag_pause():
     rem = until - time.time()
     if rem > 1.0:
         with bot_ext.vpn_route_file_lock():
-            _ensure_ag_pause_iptables()
-            ag_pause_until = until
-            ag_pause_gen += 1
-            gen = ag_pause_gen
+            ok_ipt, err_ipt = _ensure_ag_pause_iptables()
+            if not ok_ipt:
+                sys.stderr.write(f"[init_ag_pause] {err_ipt}\n")
+                return
+            with _ag_pause_cv:
+                ag_pause_until = until
+                ag_pause_gen += 1
+                gen = ag_pause_gen
+                _ag_pause_cv.notify_all()
         _spawn_ag_resume_timer(rem, gen)
     else:
         if os.path.exists(AG_PAUSE_FILE) or _has_ag_pause_rules():
@@ -2117,7 +2183,7 @@ def handle_callback(cq):
         msg(f"Выбери имя для {lbl} или напиши:{N}имя {lbl} Имя", inline_kb=btns)
     elif data == "rule:list" or data.startswith("rule:list:"):
         raw_p = data.split(":", 2)[2] if data.count(":") >= 2 else "1"
-        page = int(raw_p) if raw_p.isdigit() else 1
+        page = int(raw_p) if _is_ascii_digits(raw_p) else 1
 
         def _rl_r():
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Обновляю правила..."})
@@ -2128,7 +2194,7 @@ def handle_callback(cq):
     elif data.startswith("rule:del:") and data.count(":") >= 2:
         parts = data.split(":")
         domain = parts[2]
-        page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 1
+        page = int(parts[3]) if len(parts) >= 4 and _is_ascii_digits(parts[3]) else 1
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Удаляю {domain}..."})
 
         def _del_r():
@@ -2140,7 +2206,7 @@ def handle_callback(cq):
     elif data.startswith("rule:") and data.count(":") >= 2:
         parts = data.split(":")
         mode, domain = parts[1], parts[2]
-        page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 1
+        page = int(parts[3]) if len(parts) >= 4 and _is_ascii_digits(parts[3]) else 1
         if mode not in ("впн", "мимо") or not bot_ext.parse_domain(domain):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректное правило"})
             return
@@ -2190,7 +2256,7 @@ def handle_callback(cq):
         _heavy(_run_ai_scan_and_reply, cq_mid)
     elif data.startswith("ai:pick:") and data.count(":") >= 2:
         raw_idx = data.split(":", 2)[2]
-        if not raw_idx.isdigit():
+        if not _is_ascii_digits(raw_idx):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректный номер"})
             return
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Устанавливаю узел #{raw_idx}..."})
@@ -2280,7 +2346,7 @@ def handle_callback(cq):
         _heavy(_ai_sub)
     elif data == "devmac:refresh" or data.startswith("devmac:page:"):
         raw_p = data.split(":", 2)[2] if data.startswith("devmac:page:") and data.count(":") >= 2 else "1"
-        page = int(raw_p) if raw_p.isdigit() else 1
+        page = int(raw_p) if _is_ascii_digits(raw_p) else 1
 
         def _dm_r():
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Обновляю список..."})
@@ -2290,7 +2356,7 @@ def handle_callback(cq):
         _ui(_dm_r)
     elif data.startswith("devmac:swp:") and data.count(":") >= 3:
         _, _, raw_p, raw_mac = data.split(":", 3)
-        page = int(raw_p) if raw_p.isdigit() else 1
+        page = int(raw_p) if _is_ascii_digits(raw_p) else 1
         mac = bot_ext.norm_mac(raw_mac)
         if not mac:
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректный MAC"})
@@ -2437,6 +2503,7 @@ def handle_text(t, mid=None):
                     msg(f"❌ {err_d}")
                     return
                 mac_d = info_d["mac"]
+                _last_alert_mem.pop(mac_d, None)
                 rec_d = info_d.get("rec") or {}
                 nm = rec_d.get("name") or rec_d.get("ip") or mac_d
                 byp_note = " (снято с обхода VPN)" if info_d.get("bypass_removed") else ""
@@ -2646,7 +2713,8 @@ def _process_text_msg(t, in_mid):
 
 def run_bot():
     """Запускает фоновые потоки и цикл long-polling Telegram getUpdates."""
-    bot_ext.cleanup_stale_probe_files(min_age_sec=0)
+    with bot_ext._ai_probe_lock:
+        bot_ext.cleanup_stale_probe_files(min_age_sec=0)
     threading.Thread(target=dl_worker, daemon=True).start()
     _init_alerts_tracker()
     threading.Thread(target=guard, daemon=True).start()
@@ -2672,6 +2740,8 @@ def run_bot():
                     continue
                 m = x.get("message", {})
                 if str(m.get("chat", {}).get("id")) != ADM:
+                    continue
+                if "from" in m and str((m.get("from") or {}).get("id")) != ADM:
                     continue
                 t = m.get("text", "").strip()
                 in_mid = m.get("message_id")

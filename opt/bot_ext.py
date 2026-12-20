@@ -106,6 +106,17 @@ _alerts_lock = threading.Lock()
 _mem_tg_alerts = {}
 _vendor_cache_lock = threading.Lock()
 _vendor_cache = {}
+_VENDOR_CACHE_MAX = 128
+_VENDOR_CACHE_TTL_SEC = 86400.0
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CTRL_BIDI_RE = re.compile(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
+
+
+def _sanitize_ctrl(text, max_len=64):
+    """Удаляет ANSI-последовательности, управляющие и BiDi-символы из пользовательских строк и DHCP hostname."""
+    s = _ANSI_ESC_RE.sub("", str(text or ""))
+    s = _CTRL_BIDI_RE.sub("", s).strip()
+    return s[:max_len] if max_len else s
 _AI_SCAN_TTL = 1800
 _PROBE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1456,19 +1467,8 @@ def _build_agh_ai_dns_yaml(raw_text, enable):
             out.append(line)
             continue
         if in_dns:
-            if stripped and not stripped.startswith("#") and ind <= up_indent:
-                if in_up:
-                    _flush_up()
-                    in_up = False
-                if stripped == "upstream_dns:":
-                    found_up = True
-                    in_up = True
-                    up_indent = ind
-                    up_items = []
-                    out.append(line)
-                    continue
-            elif in_up:
-                if stripped.startswith("- "):
+            if in_up:
+                if stripped.startswith("- ") or stripped == "-":
                     item_indent = line[:len(line) - len(line.lstrip(" "))]
                     up_items.append(line)
                     continue
@@ -1478,6 +1478,17 @@ def _build_agh_ai_dns_yaml(raw_text, enable):
                 if stripped and not stripped.startswith("#"):
                     _flush_up()
                     in_up = False
+                else:
+                    out.append(line)
+                    continue
+            if stripped and not stripped.startswith("#") and ind <= up_indent:
+                if stripped == "upstream_dns:":
+                    found_up = True
+                    in_up = True
+                    up_indent = ind
+                    up_items = []
+                    out.append(line)
+                    continue
         out.append(line)
     if in_up:
         _flush_up()
@@ -1615,13 +1626,13 @@ def _sync_ai_nat_redirect(enable):
             "-j", "REDIRECT", "--to-ports", "12345",
         ]
         if enable:
-            chk = sp.run(["iptables", "-w", "5", "-t", "nat", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            chk = sp.run(["iptables", "-w", "5", "-t", "nat", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
             if chk.returncode != 0:
-                res = sp.run(["iptables", "-w", "5", "-t", "nat", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+                res = sp.run(["iptables", "-w", "5", "-t", "nat", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10)
                 if res.returncode != 0:
                     return False, res.stderr.strip() or f"Ошибка iptables nat ({iface})"
         else:
-            while sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+            while sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
                 pass
     return True, ""
 
@@ -1646,13 +1657,13 @@ def _mangle_ai_fallback_insert_pos():
 
 def _sync_ai_mangle_direct(enable):
     """Управляет обходом wg0 для ai_ips в mangle (в DNS-режиме трафик malw.link идёт через wg0)."""
-    chk_chain = sp.run(["iptables", "-w", "5", "-t", "mangle", "-L", "AI_DIRECT", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    chk_chain = sp.run(["iptables", "-w", "5", "-t", "mangle", "-L", "AI_DIRECT", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
     if chk_chain.returncode == 0:
-        sp.run(["iptables", "-w", "5", "-t", "mangle", "-F", "AI_DIRECT"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["iptables", "-w", "5", "-t", "mangle", "-F", "AI_DIRECT"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
         if enable:
             res = sp.run(
                 ["iptables", "-w", "5", "-t", "mangle", "-A", "AI_DIRECT", "-p", "tcp", "-m", "set", "--match-set", "ai_ips", "dst", "-j", "ACCEPT"],
-                stdout=sp.DEVNULL, stderr=sp.PIPE, text=True
+                stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10
             )
             if res.returncode != 0:
                 return False, res.stderr.strip() or "Ошибка iptables mangle (AI_DIRECT)"
@@ -1661,51 +1672,56 @@ def _sync_ai_mangle_direct(enable):
     lan_if = _lan_if_name()
     for iface in (lan_if, "tailscale+"):
         rule = ["PREROUTING", "-i", iface, "-p", "tcp", "-m", "set", "--match-set", "ai_ips", "dst", "-j", "ACCEPT"]
-        while sp.run(["iptables", "-w", "5", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+        while sp.run(["iptables", "-w", "5", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
             pass
         if enable:
             pos = _mangle_ai_fallback_insert_pos()
             cmd = ["iptables", "-w", "5", "-t", "mangle"] + (["-I", "PREROUTING", str(pos)] if pos else ["-A", "PREROUTING"]) + rule[1:]
-            res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+            res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10)
             if res.returncode != 0:
                 return False, res.stderr.strip() or f"Ошибка iptables mangle ({iface})"
     return True, ""
 
 
 def _flush_ai_ipset():
-    sp.run(["ipset", "create", "ai_ips", "hash:net", "maxelem", "10000", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-    sp.run(["ipset", "flush", "ai_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    sp.run(["ipset", "create", "ai_ips", "hash:net", "maxelem", "10000", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+    sp.run(["ipset", "flush", "ai_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
 
 
 def _sync_vpn_out_ips(enable):
     """Наполняет или очищает ipset vpn_out_ips (адреса dns.malw.link для mangle OUTPUT -> wg0)."""
-    sp.run(["ipset", "create", "vpn_out_ips", "hash:ip", "maxelem", "1024", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-    sp.run(["ipset", "flush", "vpn_out_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    sp.run(["ipset", "create", "vpn_out_ips", "hash:ip", "maxelem", "1024", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     if not enable:
-        return
+        sp.run(["ipset", "flush", "vpn_out_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+        return True, ""
+    ips = q_dns_all("dns.malw.link")
+    if not ips:
+        return False, "Не удалось определить IP-адреса dns.malw.link"
+    sp.run(["ipset", "flush", "vpn_out_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     rule = ["OUTPUT", "-m", "mark", "!", "--mark", "255/0xff", "-p", "tcp", "--dport", "443", "-m", "set", "--match-set", "vpn_out_ips", "dst", "-j", "MARK", "--set-mark", "100"]
-    if sp.run(["iptables", "-w", "5", "-t", "mangle", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode != 0:
-        sp.run(["iptables", "-w", "5", "-t", "mangle", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-    for ip in q_dns_all("dns.malw.link"):
-        sp.run(["ipset", "add", "vpn_out_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    if sp.run(["iptables", "-w", "5", "-t", "mangle", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode != 0:
+        sp.run(["iptables", "-w", "5", "-t", "mangle", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
+    for ip in ips:
+        sp.run(["ipset", "add", "vpn_out_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+    return True, ""
 
 
 def _ensure_tg_ipset():
     """Создаёт и наполняет ipset tg_ips (9 официальных подсетей Telegram)."""
-    sp.run(["ipset", "create", "tg_ips", "hash:net", "maxelem", "1024", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    sp.run(["ipset", "create", "tg_ips", "hash:net", "maxelem", "1024", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     for cidr in TG_CIDRS:
-        sp.run(["ipset", "add", "tg_ips", cidr, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["ipset", "add", "tg_ips", cidr, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
 
 
 def _sync_tg_mangle_direct(enable):
     """Управляет обходом wg0 для tg_ips в mangle PREROUTING (только TCP; UDP-звонки идут в wg0)."""
-    chk_chain = sp.run(["iptables", "-w", "5", "-t", "mangle", "-L", "TG_DIRECT", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    chk_chain = sp.run(["iptables", "-w", "5", "-t", "mangle", "-L", "TG_DIRECT", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
     if chk_chain.returncode == 0:
-        sp.run(["iptables", "-w", "5", "-t", "mangle", "-F", "TG_DIRECT"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        sp.run(["iptables", "-w", "5", "-t", "mangle", "-F", "TG_DIRECT"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
         if enable:
             res = sp.run(
                 ["iptables", "-w", "5", "-t", "mangle", "-A", "TG_DIRECT", "-p", "tcp", "-m", "set", "--match-set", "tg_ips", "dst", "-j", "ACCEPT"],
-                stdout=sp.DEVNULL, stderr=sp.PIPE, text=True,
+                stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10,
             )
             if res.returncode != 0:
                 return False, res.stderr.strip() or "Ошибка iptables mangle (TG_DIRECT)"
@@ -1714,12 +1730,12 @@ def _sync_tg_mangle_direct(enable):
     lan_if = _lan_if_name()
     for iface in (lan_if, "tailscale+"):
         rule = ["PREROUTING", "-i", iface, "-p", "tcp", "-m", "set", "--match-set", "tg_ips", "dst", "-j", "ACCEPT"]
-        while sp.run(["iptables", "-w", "5", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+        while sp.run(["iptables", "-w", "5", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
             pass
         if enable:
             pos = _mangle_ai_fallback_insert_pos()
             cmd = ["iptables", "-w", "5", "-t", "mangle"] + (["-I", "PREROUTING", str(pos)] if pos else ["-A", "PREROUTING"]) + rule[1:]
-            res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+            res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10)
             if res.returncode != 0:
                 return False, res.stderr.strip() or f"Ошибка iptables mangle ({iface})"
     return True, ""
@@ -1736,13 +1752,13 @@ def _sync_tg_nat_redirect(enable):
             "-j", "REDIRECT", "--to-ports", "12345",
         ]
         if enable:
-            chk = sp.run(["iptables", "-w", "5", "-t", "nat", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            chk = sp.run(["iptables", "-w", "5", "-t", "nat", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
             if chk.returncode != 0:
-                res = sp.run(["iptables", "-w", "5", "-t", "nat", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True)
+                res = sp.run(["iptables", "-w", "5", "-t", "nat", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10)
                 if res.returncode != 0:
                     return False, res.stderr.strip() or f"Ошибка iptables nat tg_ips ({iface})"
         else:
-            while sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+            while sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
                 pass
     return True, ""
 
@@ -2071,7 +2087,8 @@ def _apply_xray_cfg_unlocked(old_text, new_text):
     ok_v, err_v = _validate_xray_cfg_text(new_text)
     if not ok_v:
         return False, f"Ошибка валидации xray: {err_v}"
-    _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
+    if not getattr(_xray_all_tls, "preserve_bak", False):
+        _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
     _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
     try:
         res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
@@ -2169,8 +2186,15 @@ def _ai_set_mode_unlocked(mode):
     try:
         prev_dns = os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()
         if mode == "dns":
-            _sync_vpn_out_ips(True)
-            _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+            ok_vo, err_vo = _sync_vpn_out_ips(True)
+            if not ok_vo:
+                return False, err_vo
+            try:
+                _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
+            except OSError as e:
+                if not prev_dns:
+                    _sync_vpn_out_ips(False)
+                return False, str(e)
             ok_nat, err_nat = _sync_ai_nat_redirect(False)
             if not ok_nat:
                 if not prev_dns:
@@ -2414,7 +2438,7 @@ def xray_all_set_mode(enable, auto=False):
                 if res.returncode != 0:
                     _rollback_flag()
                     _safe_sync_obs()
-                    return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
+                    return False, _redact_sub_secrets(res.stderr.strip()) or f"Ошибка vpn-route.sh (код {res.returncode})"
 
                 if enable:
                     slot_note = f"fast: {ai_fast_label()}" if FAST_NODE_TAG in ob_tags else "fallback: best"
@@ -3011,7 +3035,7 @@ def ai_probe_all_nodes(timeout=7):
                         err = sf.read(512)
                     except Exception:
                         pass
-                return False, [], f"Временный xray завершился: {err.strip()[:160]}"
+                return False, [], f"Временный xray завершился: {_redact_sub_secrets(err.strip())[:160]}"
 
             def _check_one(item):
                 tag, port = item
@@ -3320,10 +3344,51 @@ def format_ai_sub_error_alert(info, attempt_ts=None):
 def _build_curl_stdin_config(url):
     """Формирует конфиг curl (-K -) для безопасной передачи секретного URL через stdin вместо argv."""
     u = str(url or "").strip()
-    if not u or "\r" in u or "\n" in u or "\x00" in u or any(c.isspace() for c in u):
+    if not u or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in u):
         raise ValueError("Некорректный URL подписки")
     escaped = u.replace("\\", "\\\\").replace('"', '\\"')
     return f'url = "{escaped}"\n'
+
+
+_DISALLOWED_VLESS_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+
+
+def _is_disallowed_vless_ip(host):
+    """Возвращает True для локальных/приватных/CGNAT IP-адресов (защита сканера с mark 255)."""
+    h = str(host or "").strip().lower().strip("[]")
+    if not h:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return any(ip_obj in net for net in _DISALLOWED_VLESS_NETS if ip_obj.version == net.version)
+
+
+def _is_disallowed_vless_host(host):
+    """Возвращает True для локальных/приватных/CGNAT/заглушечных адресов (защита сканера с mark 255)."""
+    h = str(host or "").strip().lower().strip("[]")
+    if not h:
+        return True
+    if h in _SUB_DUMMY_HOSTS or h.endswith((".example.com", ".example.org", ".example.net", ".invalid", ".local")):
+        return True
+    return _is_disallowed_vless_ip(h)
 
 
 def _fetch_sub_text(url, user_agent="v2rayN/6.45", extra_headers=None):
@@ -3385,10 +3450,7 @@ def _filter_stub_nodes(parsed):
         )
         if not is_stub and has_stub_words and (not rem or any(w in rem_low for w in _SUB_STUB_CTX_WORDS)):
             is_stub = True
-        if not is_stub and (
-            addr in _SUB_DUMMY_HOSTS
-            or addr.endswith((".example.com", ".example.org", ".example.net", ".invalid", ".local"))
-        ):
+        if not is_stub and _is_disallowed_vless_host(addr):
             is_stub = True
             if rem and rem not in stub_reasons:
                 stub_reasons.append(rem)
@@ -3427,16 +3489,20 @@ def _extract_xray_json_nodes(raw):
             if not vnext or not isinstance(vnext[0], dict):
                 continue
             addr = str(vnext[0].get("address") or "").strip()
-            if not addr:
+            if not addr or _is_disallowed_vless_host(addr):
                 continue
             ss = _sanitize_stream_settings(ob)
+            sec = str(ss.get("security") or "none").strip().lower()
+            if sec not in ("tls", "reality"):
+                continue
             sni = str((ss.get("realitySettings") or {}).get("serverName") or (ss.get("tlsSettings") or {}).get("serverName") or addr)
             clean_ob = {
                 "protocol": "vless",
                 "settings": json.loads(json.dumps(ob["settings"])),
                 "streamSettings": ss,
             }
-            nodes.append({"remark": remark or ob.get("tag") or addr, "address": addr, "sni": sni, "outbound": clean_ob})
+            safe_rem = remark or str(ob.get("tag") or "").strip() or "VLESS node"
+            nodes.append({"remark": safe_rem, "address": addr, "sni": sni, "outbound": clean_ob})
             break
     return nodes
 
@@ -3515,7 +3581,11 @@ def _parse_vless_uri(uri):
         net = "tcp"
     elif net == "splithttp":
         net = "xhttp"
+    if _is_disallowed_vless_ip(u.hostname):
+        return None
     sec = q.get("security", "none").lower()
+    if sec not in ("tls", "reality"):
+        return None
 
     user_obj = {"id": urllib.parse.unquote(u.username), "encryption": q.get("encryption", "none") or "none"}
     if q.get("flow"):
@@ -3684,7 +3754,10 @@ def _save_sub_fingerprint_if_changed(fp_hash, count):
     """Сохраняет ai-sub-fp.json только при реальном изменении hash или count."""
     old = _load_sub_fingerprint()
     old_hash = str(old.get("hash") or "")
-    old_count = int(old.get("count") or 0)
+    try:
+        old_count = int(old.get("count") or 0)
+    except (TypeError, ValueError):
+        old_count = 0
     if str(fp_hash) != old_hash or int(count) != old_count:
         _save_sub_fingerprint(fp_hash, count)
     return old_hash, old_count
@@ -3706,7 +3779,8 @@ def refresh_sub_fingerprint(env=None):
     if not any_ok:
         return False, False, 0, 0, "Не удалось загрузить ни одну подписку"
     new_hash, new_count = _compute_sub_fingerprint(all_valid)
-    old_hash, old_count = _save_sub_fingerprint_if_changed(new_hash, new_count)
+    with _ai_sub_file_lock():
+        old_hash, old_count = _save_sub_fingerprint_if_changed(new_hash, new_count)
     if not old_hash:
         return True, False, 0, new_count, ""
     return True, (old_hash != new_hash), old_count, new_count, ""
@@ -3892,9 +3966,19 @@ def ai_fast_summary():
     rem = str(meta.get("remark") or "fast").strip()[:28]
     parts = []
     if meta.get("ms"):
-        parts.append(f"{int(meta['ms'])} мс")
+        try:
+            ms_v = int(meta["ms"])
+            if ms_v > 0:
+                parts.append(f"{ms_v} мс")
+        except (TypeError, ValueError):
+            pass
     if meta.get("mbps"):
-        parts.append(f"{float(meta['mbps']):.1f} Мбит/с")
+        try:
+            mb_v = float(meta["mbps"])
+            if mb_v > 0:
+                parts.append(f"{mb_v:.1f} Мбит/с")
+        except (TypeError, ValueError):
+            pass
     lim = " ⚠️ лимит" if meta.get("limited") else ""
     extra = f" ({', '.join(parts)})" if parts else ""
     return f"{rem}{extra}{lim}"
@@ -3917,7 +4001,7 @@ def _validate_xray_cfg_text(cfg_text):
         env["GOMEMLIMIT"] = "24MiB"
         chk = sp.run([XRAY_BIN, "run", "-test", "-format", "json", "-c", tmp_cfg], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, env=env)
         if chk.returncode != 0:
-            return False, (chk.stderr or chk.stdout).strip()[:180]
+            return False, _redact_sub_secrets((chk.stderr or chk.stdout).strip())[:180]
         return True, ""
     finally:
         try:
@@ -4036,7 +4120,8 @@ def _collect_scan_candidates():
         return False, {"err": err}
 
     fp_hash, fp_cnt = _compute_sub_fingerprint(all_valid_nodes)
-    _save_sub_fingerprint_if_changed(fp_hash, fp_cnt)
+    with _ai_sub_file_lock():
+        _save_sub_fingerprint_if_changed(fp_hash, fp_cnt)
 
     candidates = list(dedup.values())
     if not candidates:
@@ -4120,8 +4205,8 @@ def _probe_fast_outbound_alive(timeout=4):
     fast_ob = next((ob for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag") == FAST_NODE_TAG), None)
     if not fast_ob:
         return False
-    cleanup_stale_probe_files(min_age_sec=300)
     with _ai_probe_lock:
+        cleanup_stale_probe_files(min_age_sec=300)
         proc, tmp_cfg, node_ports = _start_temp_xray([_sanitize_outbound(fast_ob, tag=FAST_NODE_TAG)], gomemlimit="24MiB")
         try:
             if proc.poll() is not None or not node_ports:
@@ -4253,7 +4338,8 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=4, speed_timeout=_FAST_SP
         return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подожди..."}
     t0 = time.monotonic()
     try:
-        cleanup_stale_probe_files(min_age_sec=300)
+        with _ai_probe_lock:
+            cleanup_stale_probe_files(min_age_sec=300)
         ok_c, col = _collect_scan_candidates()
         if not ok_c:
             return False, col
@@ -4315,7 +4401,7 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=4, speed_timeout=_FAST_SP
                                     continue
                                 item = meta_by_tag[t]
                                 node = item["node"]
-                                rem = (node.get("remark") or node.get("address") or "Узел").strip()
+                                rem = (node.get("remark") or "VLESS node").strip()
                                 stage1_ok.append({
                                     "remark": rem,
                                     "country": _detect_node_country_code(rem),
@@ -4397,7 +4483,8 @@ def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
     if not _ai_scan_lock.acquire(blocking=False):
         return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подожди..."}
     try:
-        cleanup_stale_probe_files(min_age_sec=300)
+        with _ai_probe_lock:
+            cleanup_stale_probe_files(min_age_sec=300)
         ok_c, col = _collect_scan_candidates()
         if not ok_c:
             return False, col
@@ -4462,7 +4549,7 @@ def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
                             for t, q, tg_res in pool.map(_scan_one, node_ports):
                                 item = meta_by_tag[t]
                                 node = item["node"]
-                                rem = (node.get("remark") or node.get("address") or "Узел").strip()
+                                rem = (node.get("remark") or "VLESS node").strip()
                                 limited = is_limited_node(rem)
                                 clean_ob = _sanitize_outbound(node["outbound"])
                                 if q["google_ok"]:
@@ -4572,7 +4659,8 @@ def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6, target_tags=None,
     if not _ai_scan_lock.acquire(blocking=False):
         return False, "Сканирование узлов уже выполняется, подожди...", [], 0.0
     try:
-        cleanup_stale_probe_files(min_age_sec=300)
+        with _ai_probe_lock:
+            cleanup_stale_probe_files(min_age_sec=300)
         ok_c, col = _collect_scan_candidates()
         if not ok_c:
             return False, col.get("err", "Ошибка загрузки подписок"), [], round(time.monotonic() - t0, 1)
@@ -4586,7 +4674,7 @@ def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6, target_tags=None,
         limited_cands = []
         for item in candidates:
             node = item["node"]
-            rem = (node.get("remark") or node.get("address") or "Узел").strip()
+            rem = (node.get("remark") or "VLESS node").strip()
             if is_limited_node(rem):
                 limited_cands.append(item)
             else:
@@ -4633,7 +4721,7 @@ def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6, target_tags=None,
                                         continue
                                     item = meta_by_tag[t]
                                     node = item["node"]
-                                    rem = (node.get("remark") or node.get("address") or "Узел").strip()
+                                    rem = (node.get("remark") or "VLESS node").strip()
                                     addr = _cand_host(item)
                                     pool_res.append({
                                         "remark": rem,
@@ -4937,7 +5025,12 @@ def ai_install_best_candidate(idx):
                 if tg_meta_payload is not None:
                     _atomic_write(AI_TG_META_FILE, json.dumps(tg_meta_payload, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
 
-                ok_sw, info_sw = _ai_set_mode_unlocked("best")
+                prev_preserve_bak = getattr(_xray_all_tls, "preserve_bak", False)
+                _xray_all_tls.preserve_bak = True
+                try:
+                    ok_sw, info_sw = _ai_set_mode_unlocked("best")
+                finally:
+                    _xray_all_tls.preserve_bak = prev_preserve_bak
                 if not ok_sw:
                     _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
                     if old_meta is not None:
@@ -5046,13 +5139,13 @@ def ai_sub_update():
                 if "best" in cur_by_tag:
                     best_item = _find_node_by_meta(parsed_by_key, ai_best_meta())
                     if best_item:
-                        selected["best"] = (best_item.get("remark") or best_item.get("address") or "best", _sanitize_outbound(best_item["outbound"], tag="best"))
+                        selected["best"] = (best_item.get("remark") or "best", _sanitize_outbound(best_item["outbound"], tag="best"))
 
                 if FAST_NODE_TAG in cur_by_tag:
                     fast_item = _find_node_by_meta(parsed_by_key, ai_fast_meta())
                     if fast_item:
                         selected[FAST_NODE_TAG] = (
-                            fast_item.get("remark") or fast_item.get("address") or FAST_NODE_TAG,
+                            fast_item.get("remark") or FAST_NODE_TAG,
                             _sanitize_outbound(fast_item["outbound"], tag=FAST_NODE_TAG),
                         )
 
@@ -5062,7 +5155,7 @@ def ai_sub_update():
                         tg_item = _find_node_by_meta(parsed_by_key, tg_meta_map[tg_tag])
                         if tg_item:
                             selected[tg_tag] = (
-                                tg_item.get("remark") or tg_item.get("address") or tg_tag,
+                                tg_item.get("remark") or tg_tag,
                                 _sanitize_outbound(tg_item["outbound"], tag=tg_tag),
                             )
 
@@ -5490,7 +5583,7 @@ def _sync_bypass_mac_iptables(mac, add):
                 env["SKIP_RU_DOWNLOAD"] = "1"
                 res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30, env=env)
                 if res.returncode != 0:
-                    return False, res.stderr.strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
+                    return False, _redact_sub_secrets(res.stderr.strip()) or f"Ошибка vpn-route.sh (код {res.returncode})"
                 return True, ""
         for tbl in ("mangle", "nat", "filter"):
             rule = ["BYPASS_MAC", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"]
@@ -5717,29 +5810,37 @@ def _clean_vendor_name(raw: str) -> str:
     return " ".join(chosen[:2])[:32]
 
 
-def _fetch_macvendor_api(mac, timeout=3.0):
-    """Выполняет однократный HTTPS-запрос к api.macvendors.com по IPv4."""
+def _fetch_macvendor_api(oui, timeout=3.0):
+    """Выполняет однократный HTTPS-запрос к api.macvendors.com по IPv4, передавая только 24-битный OUI."""
+    m = norm_mac(oui)
+    prefix = m[:8].upper() if m else re.sub(r"[^0-9A-Fa-f]", "", str(oui or "")).upper()[:6]
+    if len(prefix) == 6:
+        prefix = f"{prefix[0:2]}:{prefix[2:4]}:{prefix[4:6]}"
+    if not prefix:
+        return None
     conn = None
     try:
         conn = IPv4HTTPSConnection("api.macvendors.com", 443, timeout=timeout)
-        conn.request("GET", f"/{urllib.parse.quote(mac)}", headers={"User-Agent": _PROBE_UA})
+        conn.request("GET", f"/{urllib.parse.quote(prefix)}", headers={"User-Agent": _PROBE_UA})
         resp = conn.getresponse()
         body = resp.read(512).decode("utf-8", errors="ignore").strip()
         if resp.status == 200 and body:
             return body
+        if resp.status == 404:
+            return ""
+        return None
     except Exception:
-        pass
+        return None
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
-    return ""
 
 
 def lookup_vendor_name(mac: str) -> str:
-    """Возвращает бренд производителя по локальному OUI_VENDORS или кэшируемому запросу к api.macvendors.com."""
+    """Возвращает бренд производителя по локальному OUI_VENDORS или кэшируемому OUI-запросу к api.macvendors.com."""
     m = norm_mac(mac)
     if not m or is_random_mac(m):
         return ""
@@ -5747,13 +5848,30 @@ def lookup_vendor_name(mac: str) -> str:
     local_v = OUI_VENDORS.get(prefix)
     if local_v:
         return _clean_vendor_name(local_v) or local_v
+    now = time.monotonic()
     with _vendor_cache_lock:
-        if prefix in _vendor_cache:
-            return _vendor_cache[prefix]
-    raw = _fetch_macvendor_api(m, timeout=3.0)
+        entry = _vendor_cache.get(prefix)
+        if entry is not None:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                val, exp = entry
+                if now < exp:
+                    return val
+                _vendor_cache.pop(prefix, None)
+            else:
+                return entry
+    raw = _fetch_macvendor_api(prefix.upper(), timeout=3.0)
+    if raw is None:
+        return ""
     cleaned = _clean_vendor_name(raw) if raw else ""
     with _vendor_cache_lock:
-        _vendor_cache[prefix] = cleaned
+        if len(_vendor_cache) >= _VENDOR_CACHE_MAX and prefix not in _vendor_cache:
+            expired = [k for k, v in _vendor_cache.items() if isinstance(v, tuple) and len(v) == 2 and now >= v[1]]
+            for k in expired:
+                _vendor_cache.pop(k, None)
+            if len(_vendor_cache) >= _VENDOR_CACHE_MAX:
+                oldest_k = min(_vendor_cache, key=lambda k: _vendor_cache[k][1] if isinstance(_vendor_cache[k], tuple) and len(_vendor_cache[k]) == 2 else 0.0)
+                _vendor_cache.pop(oldest_k, None)
+        _vendor_cache[prefix] = (cleaned, now + _VENDOR_CACHE_TTL_SEC)
     return cleaned
 
 
@@ -5856,7 +5974,7 @@ def _read_agh_leases(include_gateway=False):
                 continue
             mac = norm_mac(item.get("mac") or item.get("hwaddr") or "")
             ip = str(item.get("ip") or "").strip()
-            hostname = str(item.get("hostname") or item.get("name") or "").strip()
+            hostname = _sanitize_ctrl(item.get("hostname") or item.get("name") or "", max_len=64)
             if not mac or (gw and ip == gw) or (ip and not is_ipv4(ip)):
                 continue
             leases[mac] = {"mac": mac, "ip": ip, "hostname": hostname, "static": bool(item.get("static"))}
@@ -5900,9 +6018,9 @@ def _norm_device_record(raw_rec, now_ts=None):
     now_ts = int(now_ts or time.time())
     rec = raw_rec if isinstance(raw_rec, dict) else {}
     out = {
-        "name": str(rec.get("name") or "").strip()[:64],
+        "name": _sanitize_ctrl(rec.get("name") or "", max_len=64),
         "ip": str(rec.get("ip") or "").strip(),
-        "hostname": str(rec.get("hostname") or "").strip()[:64],
+        "hostname": _sanitize_ctrl(rec.get("hostname") or "", max_len=64),
         "known": bool(rec.get("known", False)),
         "ignored": bool(rec.get("ignored", False)),
         "first_seen": int(rec.get("first_seen") or now_ts),

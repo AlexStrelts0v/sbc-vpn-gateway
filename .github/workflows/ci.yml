@@ -26,7 +26,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import subprocess, sys
-          exts = (".py", ".sh", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf")
+          exts = (".py", ".sh", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf", ".example", ".nmconnection")
           files = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
           bad = []
           for rel in files:
@@ -44,8 +44,33 @@ jobs:
       - name: Python syntax check
         run: python3 -m py_compile opt/*.py tests/*.py
 
-      - name: Validate Xray JSON template
-        run: python3 -m json.tool etc/xray/config.example.json > /dev/null
+      - name: Validate Xray JSON template and AdGuard YAML
+        run: |
+          python3 -m json.tool etc/xray/config.example.json > /dev/null
+          python3 - <<'PY'
+          import sys
+          yml_path = "opt/AdGuardHome/AdGuardHome.example.yaml"
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          with open(yml_path, encoding="utf-8") as f:
+              txt = f.read()
+          if "\t" in txt:
+              print(f"Tab indentation found in {yml_path}", file=sys.stderr)
+              sys.exit(1)
+          if yaml is not None:
+              data = yaml.safe_load(txt)
+              assert isinstance(data, dict) and "dns" in data, "Missing dns section"
+              print(f"YAML syntax OK (PyYAML): {yml_path}")
+          else:
+              for idx, line in enumerate(txt.splitlines(), 1):
+                  if line.count("'") % 2 != 0:
+                      print(f"Unbalanced single quote at {yml_path}:{idx}", file=sys.stderr)
+                      sys.exit(1)
+              assert "\ndns:" in ("\n" + txt), "Missing dns section"
+              print(f"YAML basic check OK (no PyYAML): {yml_path}")
+          PY
 
       - name: Bash syntax check
         run: |

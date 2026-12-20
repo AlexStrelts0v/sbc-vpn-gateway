@@ -568,8 +568,217 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
             rsh = f.read()
-        for tok in ("set -euo pipefail", "tar -tvzf", "--no-same-owner --no-same-permissions", ') || status="not-found"'):
+        for tok in ("set -euo pipefail", "tar -tvzf", "--no-same-owner --no-same-permissions", ') || status="not-found"', "chmod 700 /etc/xray"):
             self.assertIn(tok, rsh)
+
+    def test_p2_privacy_parsers_bak_yaml_and_resilience(self):
+        # 1) OUI-only sent to api.macvendors.com; network error (None) not cached; TTL/size respected
+        seen_ouis = []
+
+        def fake_mv(oui, timeout=3.0):
+            seen_ouis.append(oui)
+            return None if len(seen_ouis) == 1 else "Acme Corp"
+
+        with mock.patch.dict(bot_ext._vendor_cache, {}, clear=True), \
+             mock.patch.object(bot_ext, "_fetch_macvendor_api", side_effect=fake_mv):
+            self.assertEqual(bot_ext.lookup_vendor_name("00:11:22:33:44:55"), "")
+            self.assertEqual(bot_ext.lookup_vendor_name("00:11:22:66:77:88"), "Acme")
+            self.assertEqual(bot_ext.lookup_vendor_name("00:11:22:99:aa:bb"), "Acme")
+        self.assertEqual(seen_ouis, ["00:11:22", "00:11:22"])
+
+        # 2) Empty remark must not leak raw server IP/domain into metadata
+        js_node = json.dumps({
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "203.0.113.55", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
+                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "vpn.example.com"}},
+            }]
+        })
+        nodes = bot_ext._extract_xray_json_nodes(js_node)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0]["remark"], "VLESS node")
+        self.assertNotIn("203.0.113.55", nodes[0]["remark"])
+
+        # 3) security=none and RFC1918/loopback/CGNAT/link-local filtered
+        bad_uris = (
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.55:443?type=tcp&security=none#NoTls",
+            "vless://11111111-2222-3333-4444-555555555555@192.168.1.10:443?type=tcp&security=tls#Lan",
+            "vless://11111111-2222-3333-4444-555555555555@100.64.0.5:443?type=tcp&security=tls#Cgnat",
+            "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:443?type=tcp&security=tls#Loopback",
+        )
+        for u in bad_uris:
+            self.assertIsNone(bot_ext._parse_vless_uri(u), f"must reject {u}")
+        self.assertIsNotNone(bot_ext._parse_vless_uri(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.55:443?type=tcp&security=tls#Ok"
+        ))
+
+        # 4) Control chars rejected in _build_curl_stdin_config and stripped in _sanitize_ctrl
+        for bad_u in ("https://sub.example.org/\x07bad", "https://sub.example.org/\x7fbad", "https://sub.example.org/a\nb"):
+            with self.assertRaises(ValueError):
+                bot_ext._build_curl_stdin_config(bad_u)
+        self.assertEqual(bot_ext._sanitize_ctrl("Phone\r\n\x1b[31m\u202eEvil\x00"), "PhoneEvil")
+
+        # 5) _build_agh_ai_dns_yaml keeps list items at the same indent as upstream_dns:
+        yaml_zero_ind = (
+            "dns:\n"
+            "  upstream_dns:\n"
+            "  - https://dns.google/dns-query\n"
+            "  - https://cloudflare-dns.com/dns-query\n"
+            "  bootstrap_dns:\n"
+            "  - 77.88.8.8\n"
+        )
+        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=["gemini.google.com"]):
+            y_on = bot_ext._build_agh_ai_dns_yaml(yaml_zero_ind, True)
+            y_off = bot_ext._build_agh_ai_dns_yaml(y_on, False)
+        self.assertIn("dns.malw.link/dns-query", y_on)
+        self.assertIn("https://dns.google/dns-query", y_on)
+        self.assertIn("https://cloudflare-dns.com/dns-query", y_on)
+        self.assertNotIn("dns.malw.link", y_off)
+        self.assertEqual(y_off, yaml_zero_ind)
+
+        # 6) Corrupt meta JSON count/ms/mbps do not crash
+        with mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_meta", return_value={"remark": "F1", "ms": "bad", "mbps": "bad"}):
+            self.assertEqual(bot_ext.ai_fast_summary(), "F1")
+        with mock.patch.object(bot_ext, "_load_sub_fingerprint", return_value={"hash": "h", "count": "bad"}), \
+             mock.patch.object(bot_ext, "_save_sub_fingerprint"):
+            self.assertEqual(bot_ext._save_sub_fingerprint_if_changed("h", 3), ("h", 0))
+
+        # 7) _ai_set_mode_unlocked("dns") fails cleanly when q_dns_all is empty & rolls back vpn_out_ips
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "_agh_has_malw_dns", return_value=False), \
+             mock.patch.object(bot_ext, "_sync_vpn_out_ips", return_value=(False, "no dns")):
+            ok_vo, err_vo = bot_ext._ai_set_mode_unlocked("dns")
+        self.assertFalse(ok_vo)
+        self.assertIn("no dns", err_vo)
+
+        # 8) ai_install_best_candidate preserves OLD config in config.json.bak
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            bak_path = cfg_path + ".bak"
+            best_meta = os.path.join(tmpdir, "best.json")
+            with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
+                old_cfg = json.load(f)
+            old_cfg["outbounds"][0]["settings"]["vnext"][0]["address"] = "198.51.100.1"
+            old_text = json.dumps(old_cfg, indent=2, ensure_ascii=False) + "\n"
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(old_text)
+            cand_file = os.path.join(tmpdir, "cands.json")
+            new_ob = json.loads(json.dumps(old_cfg["outbounds"][0]))
+            new_ob["settings"]["vnext"][0]["address"] = "203.0.113.2"
+            with open(cand_file, "w", encoding="utf-8") as f:
+                json.dump({"ts": time.time(), "candidates": [{"idx": 1, "remark": "NewNode", "outbound": new_ob}], "tg_candidates": []}, f)
+
+            def _w(p, c, **_k):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(c)
+
+            with mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
+                 mock.patch.object(bot_ext, "AI_BEST_META_FILE", best_meta), \
+                 mock.patch.object(bot_ext, "AI_SCAN_CANDIDATES_FILE", cand_file), \
+                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
+                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+                 mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+                 mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "_sync_ai_mangle_direct", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "_sync_ai_nat_redirect", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "_update_agh_ai_dns", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_w), \
+                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                ok_inst, _ = bot_ext.ai_install_best_candidate(1)
+            self.assertTrue(ok_inst)
+            with open(bak_path, encoding="utf-8") as f:
+                bak_txt = f.read()
+            self.assertIn("198.51.100.1", bak_txt)
+            self.assertNotIn("203.0.113.2", bak_txt)
+
+    def test_p2_tg_bot_edit_429_pause_ag_and_pi_dash_fixes(self):
+        # 1) edit_msg on 429 must NOT fallback to msg()
+        with mock.patch.object(tg_bot, "api", return_value={"ok": False, "error_code": 429, "description": "Too Many Requests"}), \
+             mock.patch.object(tg_bot, "msg") as m_msg:
+            tg_bot.edit_msg(42, "hello")
+        m_msg.assert_not_called()
+
+        # 2) _nat_pause_insert_pos returns None when BYPASS_MAC_DNS is missing -> pause_ag refuses (never pos 1)
+        with mock.patch.object(bot_ext, "_run_out", return_value="-A PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 53\n"):
+            self.assertIsNone(tg_bot._nat_pause_insert_pos())
+        with mock.patch.object(bot_ext, "_lan_if_name", return_value="eth0"), \
+             mock.patch.object(bot_ext, "_run_out", return_value="-A PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 53\n"), \
+             mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="")), \
+             mock.patch.object(tg_bot, "edit_msg") as m_ed:
+            self.assertFalse(tg_bot.pause_ag(300, mid=10))
+        m_ed.assert_called_once()
+        self.assertIn("BYPASS_MAC_DNS", m_ed.call_args[0][1])
+
+        # 3) _nat_pause_insert_pos inserts strictly after BYPASS_MAC_DNS with -i lan_if
+        ipt_cmds = []
+
+        def fake_ipt(cmd, **kw):
+            ipt_cmds.append(cmd)
+            if "-C" in cmd:
+                return mock.Mock(returncode=1, stderr="")
+            return mock.Mock(returncode=0, stderr="")
+
+        with mock.patch.object(bot_ext, "_lan_if_name", return_value="eth0"), \
+             mock.patch.object(bot_ext, "_run_out", return_value="-A PREROUTING -i eth0 -j BYPASS_MAC_DNS\n-A PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 53\n"), \
+             mock.patch.object(tg_bot.subprocess, "run", side_effect=fake_ipt):
+            ok_p, _ = tg_bot._ensure_ag_pause_iptables()
+        self.assertTrue(ok_p)
+        ins_cmds = [c for c in ipt_cmds if "-I" in c]
+        self.assertEqual(len(ins_cmds), 2)
+        for c in ins_cmds:
+            self.assertEqual(c[c.index("-I") + 2], "2")
+            self.assertIn("-i", c)
+            self.assertIn("eth0", c)
+
+        # 4) _is_ascii_digits rejects Unicode superscript digits
+        self.assertFalse(tg_bot._is_ascii_digits("²"))
+        self.assertTrue(tg_bot._is_ascii_digits("12"))
+
+        # 5) _guard_wg_step throttles wg_ok() during auto_waiting
+        wg_state = tg_bot._new_wg_guard_state()
+        wg_state["auto_since"] = 100.0
+        wg_state["auto_down_ticks"] = 1
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True), \
+             mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "wg_ok", side_effect=AssertionError("should be throttled")):
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 120.0, notify_fn=lambda *a, **k: None), "auto_waiting")
+        self.assertEqual(wg_state["auto_down_ticks"], 2)
+
+        # 6) pi-dash /api calls _read_mem_metrics once and not get_mem()
+        with pi_dash._cache_lock:
+            pi_dash._cache["ts"] = time.monotonic()
+        with mock.patch.object(pi_dash, "get_temp", return_value=45.0), \
+             mock.patch.object(pi_dash, "get_uptime", return_value="1 ч"), \
+             mock.patch.object(pi_dash, "get_mem", side_effect=AssertionError("double meminfo read")), \
+             mock.patch.object(pi_dash, "_read_mem_metrics", return_value=(415, 50, 200, 100, 215, 414, 10, 404, 51.8)) as m_mm, \
+             mock.patch.object(pi_dash, "get_conntrack", return_value="10"):
+            snap = pi_dash.dat()
+        self.assertEqual(snap["mu"], "215")
+        m_mm.assert_called_once()
+
+        # 7) pi-dash POST /routes passes SKIP_RU_DOWNLOAD=1 and POST /dns waits for port 53
+        hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": os.environ["DASH_PIN"]}
+        with mock.patch.object(pi_dash, "_run_bg_action") as m_bg:
+            hr = self._mk_handler("POST", "/routes", headers=hdr)
+            hr.do_POST()
+            hd = self._mk_handler("POST", "/dns", headers=hdr)
+            hd.do_POST()
+        self.assertEqual(hr._status, 204)
+        self.assertEqual(hd._status, 204)
+        self.assertEqual(m_bg.call_args_list[0].kwargs.get("extra_env"), {"SKIP_RU_DOWNLOAD": "1"})
+        self.assertTrue(m_bg.call_args_list[1].kwargs.get("wait_agh_53"))
+
+        # 8) vpn-route.sh checks MALW_IPS octets and scopes pause DNAT to $LAN_IF
+        with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
+            vr = f.read()
+        self.assertIn('$1<=255 && $2<=255 && $3<=255 && $4<=255', vr)
+        self.assertIn('[ "${SKIP_RU_DOWNLOAD:-0}" != "1" ]', vr)
+        self.assertIn('PREROUTING -i "$LAN_IF" -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53', vr)
+
 
 
 if __name__ == "__main__":

@@ -394,37 +394,40 @@ def mon():
     while 1:
         time.sleep(0.5 if first_tick else 2.0)
         first_tick = False
-        ticks += 1
-        if ticks % 30 == 0:
-            try:
-                lan_if = bot_ext._lan_if_name() or lan_if
-            except Exception:
-                pass
-        t2 = time.monotonic()
-        c2, n2 = rd()
-        dt_sec = max(0.1, t2 - t1)
-        if c1 and c2:
-            dt = sum(c2) - sum(c1)
-            di = max(0, (c2[3] + c2[4]) - (c1[3] + c1[4]))
-            cpu_val = round(min(100.0, max(0.0, (1 - di / dt) * 100)), 1) if dt > 0 else 0.0
-            rates = compute_net_rates(n1, n2, dt_sec, lan_if=lan_if)
-            vals = {"cpu": cpu_val, **rates}
-            with _st_lock:
-                st.update(vals)
-                pgw = st["pgw"]
-                pext = st["pext"]
-            _history.push(
-                cpu_val,
-                get_temp(default=None),
-                get_ram_pct(default=None),
-                rx=rates["rx"],
-                tx=rates["tx"],
-                vrx=rates["vrx"],
-                vtx=rates["vtx"],
-                pgw=pgw,
-                pext=pext,
-            )
-        c1, n1, t1 = c2, n2, t2
+        try:
+            ticks += 1
+            if ticks % 30 == 0:
+                try:
+                    lan_if = bot_ext._lan_if_name() or lan_if
+                except Exception:
+                    pass
+            t2 = time.monotonic()
+            c2, n2 = rd()
+            dt_sec = max(0.1, t2 - t1)
+            if c1 and c2:
+                dt = sum(c2) - sum(c1)
+                di = max(0, (c2[3] + c2[4]) - (c1[3] + c1[4]))
+                cpu_val = round(min(100.0, max(0.0, (1 - di / dt) * 100)), 1) if dt > 0 else 0.0
+                rates = compute_net_rates(n1, n2, dt_sec, lan_if=lan_if)
+                vals = {"cpu": cpu_val, **rates}
+                with _st_lock:
+                    st.update(vals)
+                    pgw = st["pgw"]
+                    pext = st["pext"]
+                _history.push(
+                    cpu_val,
+                    get_temp(default=None),
+                    get_ram_pct(default=None),
+                    rx=rates["rx"],
+                    tx=rates["tx"],
+                    vrx=rates["vrx"],
+                    vtx=rates["vtx"],
+                    pgw=pgw,
+                    pext=pext,
+                )
+            c1, n1, t1 = c2, n2, t2
+        except Exception as e:
+            sys.stderr.write(f"[dash] Ошибка цикла mon(): {e}\n")
 
 
 def get_uptime():
@@ -792,10 +795,16 @@ def dat():
         _trigger_cache_refresh_bg()
     t = get_temp(default=0.0)
     up = get_uptime()
-    mem_str, mu, mt, mp = get_mem()
     try:
-        _, _, ma_i, _, _, st_i, su_i, _, _ = _read_mem_metrics()
+        mt_i, mf_i, ma_i, bc_i, mu_i, st_i, su_i, sf_i, mp = _read_mem_metrics()
+        mem_str = (
+            f"              total        used        free      buff/cache   available\n"
+            f"Mem:       {mt_i:>8}    {mu_i:>8}    {mf_i:>8}    {bc_i:>10}    {ma_i:>10} MB\n"
+            f"Swap:      {st_i:>8}    {su_i:>8}    {sf_i:>8} MB"
+        )
+        mu, mt = str(mu_i), str(mt_i)
     except Exception:
+        mem_str, mu, mt, mp = "--", "0", "0", 0.0
         ma_i, su_i, st_i = 0, 0, 0
     sp_pct = round(su_i / st_i * 100, 1) if st_i else 0.0
     cn = get_conntrack()
@@ -1653,17 +1662,24 @@ def _clear_pin_failures(client_ip):
         _pin_fails.pop(client_ip, None)
 
 
-def _run_bg_action(cmd, use_agh_lock=False, use_wg_lock=False, timeout=35, release_lock=None):
+def _run_bg_action(cmd, use_agh_lock=False, use_wg_lock=False, timeout=35, release_lock=None, extra_env=None, wait_agh_53=False):
     def _worker():
         try:
+            run_env = None
+            if extra_env:
+                run_env = dict(os.environ)
+                run_env.update(extra_env)
             if use_agh_lock:
                 with bot_ext.agh_file_lock():
-                    sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout)
+                    res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout, env=run_env)
+                    if wait_agh_53 and res.returncode == 0:
+                        if not bot_ext._wait_agh_port_53(timeout=12.0):
+                            sys.stderr.write("[dash] AdGuardHome не поднял порт 53 после перезапуска\n")
             elif use_wg_lock:
                 with bot_ext._wg_file_lock():
-                    sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout)
+                    sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout, env=run_env)
             else:
-                sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout)
+                sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout, env=run_env)
         except Exception as e:
             sys.stderr.write(f"[dash] Ошибка команды {cmd[0]}: {e}\n")
         finally:
@@ -1902,7 +1918,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Обновление маршрутов уже выполняется..."}, status=409)
                 return
             _invalidate_cache()
-            _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock)
+            _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock, extra_env={"SKIP_RU_DOWNLOAD": "1"})
         elif path == "/xray_all":
             if (s.headers.get("Transfer-Encoding") or "").strip():
                 s._send_json({"ok": False, "info": "Transfer-Encoding не поддерживается."}, status=400)
@@ -1960,7 +1976,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}, status=409)
                 return
             _invalidate_cache()
-            _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock)
+            _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock, wait_agh_53=True)
         else:
             s._send_json({"error": "Not Found"}, status=404)
             return
