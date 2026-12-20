@@ -1347,16 +1347,49 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
     return new_alerts
 
 
-_WG_AUTO_RECOVER_STREAK = 3
+_WG_GUARD_INTERVAL = 20.0
+_WG_RESTART_FAIL = 2
+_WG_BACKUP_FAIL = 7
+_WG_FAILOVER_FAIL = 13
+_WG_RETRY_RESTART_EVERY = 45
+_WG_AUTO_RECOVER_STREAK = 18
 _WG_AUTO_MIN_SEC = 600.0
-_WG_AUTO_RETRY_TICKS = 15
+_WG_AUTO_RETRY_TICKS = 90
 _WG_FAILOVER_COOLDOWN_SEC = 600.0
+_WG_RESTART_ALERT_COOLDOWN_SEC = 600.0
+_WG_BACKUP_COOLDOWN_SEC = 1200.0
+_WG_HANDSHAKE_STALE_SEC = 180
+
+
+def _new_wg_guard_state():
+    return {
+        "fail": 0,
+        "wg_ok_streak": 0,
+        "auto_down_ticks": 0,
+        "auto_since": 0.0,
+        "last_wg_switch": -_WG_BACKUP_COOLDOWN_SEC,
+        "last_failover_try": -_WG_FAILOVER_COOLDOWN_SEC,
+        "last_restart_alert": -_WG_RESTART_ALERT_COOLDOWN_SEC,
+        "last_hs_warn": -_WG_RESTART_ALERT_COOLDOWN_SEC,
+    }
+
+
+def _restart_wg_with_alert(state, now_m, notify_fn, reason=""):
+    with bot_ext._wg_file_lock():
+        subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
+    suffix = f" ({reason})" if reason else ""
+    print(f"[wg_guard] restart wg-quick@wg0{suffix}", flush=True)
+    if now_m - state.get("last_restart_alert", -_WG_RESTART_ALERT_COOLDOWN_SEC) >= _WG_RESTART_ALERT_COOLDOWN_SEC:
+        state["last_restart_alert"] = now_m
+        notify_fn("Авто-сторож: VPN перезапущен!")
 
 
 def _guard_wg_step(state, now_m, notify_fn=None):
-    """Один шаг сторожа wg0 с авто-failover в xray-all и гистерезисом возврата (3/3 + 10 мин)."""
+    """Один шаг быстрого сторожа wg0 (тик 20 с): рестарт на 2, backup на 7, auto xray-all на 13, возврат 18/18 + 10 мин."""
     if notify_fn is None:
         notify_fn = send_alert
+    if bot_ext._wg_lock.locked():
+        return "wg_busy"
     xall = bot_ext.xray_all_get_mode()
     xall_auto = bot_ext.xray_all_is_auto() if xall else False
 
@@ -1380,7 +1413,7 @@ def _guard_wg_step(state, now_m, notify_fn=None):
                     state["wg_ok_streak"] = 0
                     state["auto_down_ticks"] = 0
                     state["auto_since"] = 0.0
-                    notify_fn(f"{chr(0x1f6e1)} Авто-возврат: wg0 стабилен (3/3).{N}{info_off}")
+                    notify_fn(f"{chr(0x1f6e1)} Авто-возврат: wg0 стабилен ({_WG_AUTO_RECOVER_STREAK}/{_WG_AUTO_RECOVER_STREAK}).{N}{info_off}")
                     return "auto_recovered"
                 notify_fn(f"{chr(0x26a0)} Авто-сторож: wg0 ожил, но возврат с Xray-All не удался ({info_off})")
                 return "auto_recover_failed"
@@ -1391,7 +1424,7 @@ def _guard_wg_step(state, now_m, notify_fn=None):
             state["auto_down_ticks"] = state.get("auto_down_ticks", 0) + 1
             if state["auto_down_ticks"] >= _WG_AUTO_RETRY_TICKS:
                 state["auto_down_ticks"] = 0
-                if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - state.get("last_wg_switch", -1200.0) >= 1200.0):
+                if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - state.get("last_wg_switch", -_WG_BACKUP_COOLDOWN_SEC) >= _WG_BACKUP_COOLDOWN_SEC):
                     state["last_wg_switch"] = now_m
                     bot_ext.switch_to_backup_wg()
                 else:
@@ -1405,6 +1438,11 @@ def _guard_wg_step(state, now_m, notify_fn=None):
     state["auto_since"] = 0.0
     if bot_ext.wg_ok():
         state["fail"] = 0
+        hs_age = bot_ext.wg_handshake_age_sec()
+        if hs_age is not None and hs_age > _WG_HANDSHAKE_STALE_SEC:
+            if now_m - state.get("last_hs_warn", -_WG_RESTART_ALERT_COOLDOWN_SEC) >= _WG_RESTART_ALERT_COOLDOWN_SEC:
+                state["last_hs_warn"] = now_m
+                print(f"[wg_guard] wg_ok passed, handshake age={hs_age}s (> {_WG_HANDSHAKE_STALE_SEC}s)", flush=True)
         return "wg_ok"
     if not bot_ext.gateway_ok():
         state["fail"] = 0
@@ -1412,13 +1450,15 @@ def _guard_wg_step(state, now_m, notify_fn=None):
 
     state["fail"] = state.get("fail", 0) + 1
     fail = state["fail"]
-    if fail == 3:
-        with bot_ext._wg_file_lock():
-            subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
-        notify_fn("Авто-сторож: VPN перезапущен!")
+    hs_age = bot_ext.wg_handshake_age_sec()
+    hs_info = f"hs_age={hs_age}s" if hs_age is not None else "hs_age=n/a"
+    print(f"[wg_guard] wg_ok failed fail={fail} {hs_info}", flush=True)
+
+    if fail == _WG_RESTART_FAIL:
+        _restart_wg_with_alert(state, now_m, notify_fn, reason=f"fail={fail}, {hs_info}")
         return "wg_restarted"
-    if fail == 6:
-        if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - state.get("last_wg_switch", -1200.0) >= 1200.0):
+    if fail == _WG_BACKUP_FAIL:
+        if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - state.get("last_wg_switch", -_WG_BACKUP_COOLDOWN_SEC) >= _WG_BACKUP_COOLDOWN_SEC):
             state["last_wg_switch"] = now_m
             ok, info = bot_ext.switch_to_backup_wg()
             if ok:
@@ -1427,8 +1467,9 @@ def _guard_wg_step(state, now_m, notify_fn=None):
                 return "wg_switched_backup"
             notify_fn(f"{chr(0x26a0)} Авто-сторож: сбой переключения на резервный VPN ({info})")
             return "wg_backup_failed"
-        return "wg_wait_failover"
-    if fail >= 7:
+        _restart_wg_with_alert(state, now_m, notify_fn, reason=f"backup skipped fail={fail}, {hs_info}")
+        return "wg_restarted"
+    if fail >= _WG_FAILOVER_FAIL:
         if now_m - state.get("last_failover_try", -_WG_FAILOVER_COOLDOWN_SEC) >= _WG_FAILOVER_COOLDOWN_SEC:
             if bot_ext.xray_all_candidate_ready():
                 state["last_failover_try"] = now_m
@@ -1451,26 +1492,31 @@ def _guard_wg_step(state, now_m, notify_fn=None):
                 notify_fn(f"{chr(0x26a0)} Авто-failover: не удалось включить «Всё через Xray» ({info_x})")
                 return "auto_failover_failed"
             state["last_failover_try"] = now_m
-        if fail % 15 == 0:
-            with bot_ext._wg_file_lock():
-                subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
-            notify_fn("Авто-сторож: VPN перезапущен!")
+        if (fail - _WG_FAILOVER_FAIL) > 0 and (fail - _WG_FAILOVER_FAIL) % _WG_RETRY_RESTART_EVERY == 0:
+            _restart_wg_with_alert(state, now_m, notify_fn, reason=f"periodic fail={fail}, {hs_info}")
             return "wg_restarted"
     return "wg_degraded"
 
 
+def wg_watchdog_loop():
+    """Отдельный лёгкий поток мониторинга wg0 с тиком 20 секунд."""
+    wg_state = _new_wg_guard_state()
+    next_tick = time.monotonic() + _WG_GUARD_INTERVAL
+    while True:
+        rem = next_tick - time.monotonic()
+        if rem > 0:
+            time.sleep(rem)
+        try:
+            _guard_wg_step(wg_state, time.monotonic(), notify_fn=send_alert)
+        except Exception as e:
+            sys.stderr.write(f"[wg_guard] Ошибка сторожа wg0: {e}\n")
+        next_tick = max(next_tick + _WG_GUARD_INTERVAL, time.monotonic() + 1.0)
+
+
 def guard():
-    """Основной 2-минутный цикл мониторинга устройств, VPN, подписок и нагрева CPU."""
+    """Основной 2-минутный цикл мониторинга устройств, подписок и нагрева CPU."""
     first_tick = True
     last_alert_mem = {}
-    wg_state = {
-        "fail": 0,
-        "wg_ok_streak": 0,
-        "auto_down_ticks": 0,
-        "auto_since": 0.0,
-        "last_wg_switch": -1200.0,
-        "last_failover_try": -_WG_FAILOVER_COOLDOWN_SEC,
-    }
     last_warm_alert = -1800.0
     last_heat_alert = -1800.0
     last_prune = -21600.0
@@ -1486,7 +1532,6 @@ def guard():
                 if pruned:
                     sys.stdout.write(f"[devices] pruned {len(pruned)} stale: {', '.join(pruned)}\n")
                     sys.stdout.flush()
-            _guard_wg_step(wg_state, now_m, notify_fn=send_alert)
             bot_ext.ai_check(send_alert)
             _heavy(_run_ai_sub_tick_bg)
             if os.path.exists("/sys/class/thermal/thermal_zone0/temp"):
@@ -2594,6 +2639,7 @@ def run_bot():
     threading.Thread(target=dl_worker, daemon=True).start()
     _init_alerts_tracker()
     threading.Thread(target=guard, daemon=True).start()
+    threading.Thread(target=wg_watchdog_loop, daemon=True).start()
     threading.Thread(target=ai_watchdog_loop, daemon=True).start()
     _init_ag_pause()
     _ui(msg, chr(0x2705) + " Пульт Малинки активен! Кнопки закреплены.", True)

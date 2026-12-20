@@ -393,6 +393,85 @@ def _wg_probe():
     return False
 
 
+def _split_wg_endpoint(ep):
+    """Разбирает WireGuard Endpoint (IPv4/IPv6/домен и порт) на (host, port)."""
+    s = (ep or "").strip()
+    if not s:
+        return "", ""
+    m = re.match(r"^\[([^\]]+)\]:(\d+)$", s)
+    if m:
+        return m.group(1), m.group(2)
+    if ":" in s:
+        host, port = s.rsplit(":", 1)
+        return host.strip(), port.strip()
+    return s, ""
+
+
+def _resolve_wg_endpoint_direct(host):
+    """Резолвит домен WireGuard Endpoint напрямую через локальный шлюз с откатом на 77.88.8.8."""
+    dom = parse_domain(host)
+    if not dom:
+        return ""
+    gw = _lan_gateway_ip()
+    servers = []
+    for srv in (gw, "77.88.8.8"):
+        if srv and is_ipv4(srv) and srv not in servers:
+            servers.append(srv)
+    for srv in servers:
+        try:
+            res = sp.run(
+                ["dig", "+short", "+time=2", "+tries=1", "A", dom, f"@{srv}"],
+                capture_output=True, text=True, timeout=4,
+            )
+            for line in res.stdout.splitlines():
+                ip = line.strip()
+                if is_ipv4(ip) and ip != "0.0.0.0":
+                    return ip
+        except Exception:
+            pass
+    return ""
+
+
+def _resolve_wg_endpoint_target(ep):
+    """Возвращает готовый endpoint для wg set (IP:port), резолвя домен мимо wg0."""
+    raw = (ep or "").strip()
+    host, port = _split_wg_endpoint(raw)
+    if not host or not port.isdigit():
+        return ""
+    if is_ipv4(host):
+        return f"{host}:{port}"
+    if ":" in host:
+        return f"[{host}]:{port}"
+    ip = _resolve_wg_endpoint_direct(host)
+    return f"{ip}:{port}" if ip else ""
+
+
+def wg_handshake_age_sec(iface="wg0"):
+    """Возвращает возраст последнего handshake WireGuard в секундах (или None)."""
+    try:
+        res = sp.run(
+            ["wg", "show", iface, "latest-handshakes"],
+            capture_output=True, text=True, timeout=4,
+        )
+        if res.returncode != 0:
+            return None
+        now_ts = int(time.time())
+        ages = []
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            try:
+                hs_ts = int(parts[1])
+            except ValueError:
+                continue
+            if hs_ts > 0:
+                ages.append(max(0, now_ts - hs_ts))
+        return min(ages) if ages else None
+    except Exception:
+        return None
+
+
 def _wg_refresh_endpoint_unlocked():
     try:
         with open(WG_CONF, encoding="utf-8") as f:
@@ -400,9 +479,13 @@ def _wg_refresh_endpoint_unlocked():
         pk = re.search(r"^\s*PublicKey\s*=\s*([^\s#]+)", c, re.I | re.M)
         ep = re.search(r"^\s*Endpoint\s*=\s*([^\s#]+)", c, re.I | re.M)
         if pk and ep:
-            sp.run(["wg", "set", "wg0", "peer", pk.group(1), "endpoint", ep.group(1)], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+            target = _resolve_wg_endpoint_target(ep.group(1))
+            if target:
+                sp.run(["wg", "set", "wg0", "peer", pk.group(1), "endpoint", target], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                return True
     except Exception:
         pass
+    return False
 
 
 def _wg_ok_unlocked():

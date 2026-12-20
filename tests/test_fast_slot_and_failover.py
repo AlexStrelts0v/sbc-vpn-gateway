@@ -274,7 +274,8 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
                 self.assertFalse(os.path.exists(auto_path))
 
     def test_guard_wg_step_ignores_manual_xray_all(self):
-        state = {"fail": 5, "wg_ok_streak": 0, "auto_down_ticks": 0, "auto_since": 0.0, "last_wg_switch": -1200.0, "last_failover_try": -600.0}
+        state = tg_bot._new_wg_guard_state()
+        state["fail"] = 5
         alerts = []
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
              mock.patch.object(bot_ext, "xray_all_is_auto", return_value=False), \
@@ -292,7 +293,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
     def test_guard_wg_step_failover_retry_and_hysteresis_return(self):
         env_state = {"xall": False, "auto": False, "wg_ok": False}
         alerts = []
-        wg_state = {"fail": 0, "wg_ok_streak": 0, "auto_down_ticks": 0, "auto_since": 0.0, "last_wg_switch": -1200.0, "last_failover_try": -600.0}
+        wg_state = tg_bot._new_wg_guard_state()
 
         def fake_set(enable, auto=False):
             env_state["xall"] = enable
@@ -303,6 +304,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "xray_all_is_auto", side_effect=lambda: env_state["auto"]), \
              mock.patch.object(bot_ext, "xray_all_set_mode", side_effect=fake_set), \
              mock.patch.object(bot_ext, "wg_ok", side_effect=lambda: env_state["wg_ok"]), \
+             mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=240), \
              mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
              mock.patch.object(bot_ext, "switch_to_backup_wg", return_value=(False, "dead")) as m_sw, \
              mock.patch.object(bot_ext, "xray_all_candidate_ready", return_value=True), \
@@ -312,44 +314,155 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch("os.path.exists", return_value=True), \
              mock.patch.object(tg_bot.subprocess, "run") as m_run:
             now = 1000.0
-            # Ticks 1, 2 -> degraded; Tick 3 -> restart WG
+            # Tick 1 (~20s) -> degraded; Tick 2 (~40s) -> restart WG
             self.assertEqual(tg_bot._guard_wg_step(wg_state, now, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 120, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 240, alerts.append), "wg_restarted")
-            # Ticks 4, 5 -> degraded; Tick 6 -> backup WG fails
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 360, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 480, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 600, alerts.append), "wg_backup_failed")
-            # Tick 7 -> auto-failover ON
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 720, alerts.append), "auto_failover_on")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 20, alerts.append), "wg_restarted")
+            # Ticks 3..6 (~60..120s) -> degraded; Tick 7 (~140s) -> backup WG fails
+            for t in range(3, 7):
+                self.assertEqual(tg_bot._guard_wg_step(wg_state, now + (t - 1) * 20, alerts.append), "wg_degraded")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 120, alerts.append), "wg_backup_failed")
+            # Ticks 8..12 (~160..240s) -> degraded; Tick 13 (~260s) -> auto-failover ON
+            for t in range(8, 13):
+                self.assertEqual(tg_bot._guard_wg_step(wg_state, now + (t - 1) * 20, alerts.append), "wg_degraded")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 240, alerts.append), "auto_failover_on")
             self.assertTrue(env_state["xall"] and env_state["auto"])
             self.assertTrue(any("KZ" in a for a in alerts))
 
-            # Recovery hysteresis: 3/3 OKs BEFORE 10 min elapsed must NOT disable xray-all
+            # Recovery hysteresis: 18/18 OKs BEFORE 10 min elapsed must NOT disable xray-all
             env_state["wg_ok"] = True
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 840, alerts.append), "auto_recovering")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 960, alerts.append), "auto_recovering")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 1080, alerts.append), "auto_recovering")
+            t_rec = now + 260
+            for i in range(18):
+                self.assertEqual(tg_bot._guard_wg_step(wg_state, t_rec + i * 20, alerts.append), "auto_recovering")
             self.assertTrue(env_state["xall"])
 
-            # Wait past 10 min (auto_since = now + 720 -> need >= now + 1320) -> 3/3 OK recovers!
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 1320, alerts.append), "auto_recovered")
+            # Wait past 10 min (auto_since = now + 240 -> need >= now + 840) -> recovers!
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 840, alerts.append), "auto_recovered")
             self.assertFalse(env_state["xall"])
             self.assertFalse(env_state["auto"])
             self.assertTrue(any("Авто-возврат" in a for a in alerts))
 
-            # Also verify retry inside auto failover at 15th down tick (backup cooldown elapsed -> backup switch, inside cooldown -> wg restart)
+            # Verify retry inside auto failover at 90th down tick (~30 min)
             env_state.update({"xall": True, "auto": True, "wg_ok": False})
             wg_state["auto_since"] = now + 2000
-            wg_state["auto_down_ticks"] = 14
+            wg_state["auto_down_ticks"] = tg_bot._WG_AUTO_RETRY_TICKS - 1
             m_sw_before = m_sw.call_count
             self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 2120, alerts.append), "auto_wg_retry")
             self.assertEqual(m_sw.call_count, m_sw_before + 1)
 
-            wg_state["auto_down_ticks"] = 14
+            wg_state["auto_down_ticks"] = tg_bot._WG_AUTO_RETRY_TICKS - 1
             m_run_before = m_run.call_count
             self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 2240, alerts.append), "auto_wg_retry")
             self.assertEqual(m_run.call_count, m_run_before + 1)
+
+    def test_guard_wg_step_no_restart_when_wg_ok_despite_stale_handshake(self):
+        wg_state = tg_bot._new_wg_guard_state()
+        alerts = []
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=True), \
+             mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=420), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_run:
+            res = tg_bot._guard_wg_step(wg_state, 1000.0, notify_fn=alerts.append)
+        self.assertEqual(res, "wg_ok")
+        self.assertEqual(wg_state["fail"], 0)
+        m_run.assert_not_called()
+        self.assertEqual(alerts, [])
+
+    def test_guard_wg_step_skips_when_gateway_down_or_wg_lock_held(self):
+        wg_state = tg_bot._new_wg_guard_state()
+        wg_state["fail"] = 1
+        alerts = []
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=False), \
+             mock.patch.object(bot_ext, "gateway_ok", return_value=False), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_run:
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1000.0, notify_fn=alerts.append), "no_gateway")
+        self.assertEqual(wg_state["fail"], 0)
+        m_run.assert_not_called()
+
+        with bot_ext._wg_lock:
+            with mock.patch.object(bot_ext, "wg_ok") as m_wg:
+                self.assertEqual(tg_bot._guard_wg_step(wg_state, 1020.0, notify_fn=alerts.append), "wg_busy")
+            m_wg.assert_not_called()
+
+    def test_guard_wg_step_restart_alert_cooldown_and_backup_skip_restart(self):
+        wg_state = tg_bot._new_wg_guard_state()
+        alerts = []
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=False), \
+             mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=None), \
+             mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
+             mock.patch("os.path.exists", return_value=False), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_run:
+            # First restart sends 1 alert
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1000.0, alerts.append), "wg_degraded")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1020.0, alerts.append), "wg_restarted")
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(m_run.call_count, 1)
+
+            # Backup missing at fail==7 -> restarts wg0, alert suppressed by 600s cooldown
+            for i in range(4):
+                self.assertEqual(tg_bot._guard_wg_step(wg_state, 1040.0 + i * 20, alerts.append), "wg_degraded")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1120.0, alerts.append), "wg_restarted")
+            self.assertEqual(m_run.call_count, 2)
+            self.assertEqual(len(alerts), 1)
+
+            # Rapid flap restart inside cooldown stays silent, after cooldown alerts again
+            wg_state["fail"] = 1
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1200.0, alerts.append), "wg_restarted")
+            self.assertEqual(len(alerts), 1)
+            wg_state["fail"] = 1
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1700.0, alerts.append), "wg_restarted")
+            self.assertEqual(len(alerts), 2)
+
+    def test_wg_direct_endpoint_resolution_and_refresh(self):
+        # 1. Domain resolves via gateway first
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="cname.example.\n203.0.113.10\n")) as m_run:
+            self.assertEqual(bot_ext._resolve_wg_endpoint_target("vpn.example.test:51820"), "203.0.113.10:51820")
+        self.assertIn("@192.168.0.1", m_run.call_args[0][0])
+
+        # 2. Gateway fails -> fallback to 77.88.8.8
+        def fake_dig(cmd, **_kw):
+            if "@192.168.0.1" in cmd:
+                return mock.Mock(returncode=9, stdout="")
+            if "@77.88.8.8" in cmd:
+                return mock.Mock(returncode=0, stdout="198.51.100.42\n")
+            return mock.Mock(returncode=1, stdout="")
+
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext.sp, "run", side_effect=fake_dig):
+            self.assertEqual(bot_ext._resolve_wg_endpoint_target("vpn.example.test:51820"), "198.51.100.42:51820")
+
+        # 3. Both DNS fail -> empty string (avoids blocking wg set on AdGuardHome)
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=9, stdout="")):
+            self.assertEqual(bot_ext._resolve_wg_endpoint_target("vpn.example.test:51820"), "")
+
+        # 4. IPv4 endpoint bypasses DNS completely
+        with mock.patch.object(bot_ext.sp, "run") as m_run_ip:
+            self.assertEqual(bot_ext._resolve_wg_endpoint_target("203.0.113.5:51820"), "203.0.113.5:51820")
+        m_run_ip.assert_not_called()
+
+        # 5. _wg_refresh_endpoint_unlocked uses resolved IP:port
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf_path = os.path.join(tmpdir, "wg0.conf")
+            with open(conf_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write("[Peer]\nPublicKey = TESTKEY=\nEndpoint = vpn.example.test:45000\n")
+            with mock.patch.object(bot_ext, "WG_CONF", conf_path), \
+                 mock.patch.object(bot_ext, "_resolve_wg_endpoint_target", return_value="203.0.113.77:45000"), \
+                 mock.patch.object(bot_ext.sp, "run") as m_wg_set:
+                self.assertTrue(bot_ext._wg_refresh_endpoint_unlocked())
+            m_wg_set.assert_called_once()
+            self.assertEqual(m_wg_set.call_args[0][0], ["wg", "set", "wg0", "peer", "TESTKEY=", "endpoint", "203.0.113.77:45000"])
+
+    def test_sysctl_udp_conntrack_timeouts(self):
+        path = os.path.join(REPO_ROOT, "etc", "sysctl.d", "99-net-tune.conf")
+        with open(path, encoding="utf-8", newline="") as f:
+            txt = f.read()
+        self.assertNotIn("\r\n", txt)
+        self.assertIn("net.netfilter.nf_conntrack_udp_timeout=60", txt)
+        self.assertIn("net.netfilter.nf_conntrack_udp_timeout_stream=180", txt)
 
     def test_vpn_route_sh_adds_wg_ip_policy_rule(self):
         path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
