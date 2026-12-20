@@ -49,7 +49,6 @@ echo "🔒 Настройка прав доступа к файлам и сек�
 [ -d /etc/wireguard ] && chmod 700 /etc/wireguard && chown root:root /etc/wireguard
 [ -f /etc/wireguard/wg0.conf ] && chmod 600 /etc/wireguard/wg0.conf && chown root:root /etc/wireguard/wg0.conf
 [ -f /etc/wireguard/wg0.conf.bak ] && chmod 600 /etc/wireguard/wg0.conf.bak && chown root:root /etc/wireguard/wg0.conf.bak
-[ -f /etc/wireguard/wg0-backup.conf ] && chmod 600 /etc/wireguard/wg0-backup.conf && chown root:root /etc/wireguard/wg0-backup.conf
 [ -f /etc/wireguard/vpn-route.sh ] && chmod 700 /etc/wireguard/vpn-route.sh && chown root:root /etc/wireguard/vpn-route.sh
 [ -f /etc/wireguard/custom.sh ] && chmod 755 /etc/wireguard/custom.sh && chown root:root /etc/wireguard/custom.sh
 [ -f /usr/local/bin/ai-node.sh ] && chmod +x /usr/local/bin/ai-node.sh && chown root:root /usr/local/bin/ai-node.sh

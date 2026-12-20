@@ -306,37 +306,36 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "wg_ok", side_effect=lambda: env_state["wg_ok"]), \
              mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=240), \
              mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
-             mock.patch.object(bot_ext, "switch_to_backup_wg", return_value=(False, "dead")) as m_sw, \
              mock.patch.object(bot_ext, "xray_all_candidate_ready", return_value=True), \
              mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
              mock.patch.object(bot_ext, "ai_fast_summary", return_value="KZ (22.0 Мбит/с)"), \
              mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
-             mock.patch("os.path.exists", return_value=True), \
              mock.patch.object(tg_bot.subprocess, "run") as m_run:
             now = 1000.0
             # Tick 1 (~20s) -> degraded; Tick 2 (~40s) -> restart WG
             self.assertEqual(tg_bot._guard_wg_step(wg_state, now, alerts.append), "wg_degraded")
             self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 20, alerts.append), "wg_restarted")
-            # Ticks 3..6 (~60..120s) -> degraded; Tick 7 (~140s) -> backup WG fails
-            for t in range(3, 7):
+            # Ticks 3..5 (~60..100s) -> degraded; Tick 6 (~120s) -> second restart WG
+            for t in range(3, 6):
                 self.assertEqual(tg_bot._guard_wg_step(wg_state, now + (t - 1) * 20, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 120, alerts.append), "wg_backup_failed")
-            # Ticks 8..12 (~160..240s) -> degraded; Tick 13 (~260s) -> auto-failover ON
-            for t in range(8, 13):
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 100, alerts.append), "wg_restarted")
+            self.assertEqual(m_run.call_count, 2)
+            # Ticks 7..9 (~140..180s) -> degraded; Tick 10 (~200s) -> auto-failover ON
+            for t in range(7, 10):
                 self.assertEqual(tg_bot._guard_wg_step(wg_state, now + (t - 1) * 20, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 240, alerts.append), "auto_failover_on")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 180, alerts.append), "auto_failover_on")
             self.assertTrue(env_state["xall"] and env_state["auto"])
             self.assertTrue(any("KZ" in a for a in alerts))
 
             # Recovery hysteresis: 18/18 OKs BEFORE 10 min elapsed must NOT disable xray-all
             env_state["wg_ok"] = True
-            t_rec = now + 260
+            t_rec = now + 200
             for i in range(18):
                 self.assertEqual(tg_bot._guard_wg_step(wg_state, t_rec + i * 20, alerts.append), "auto_recovering")
             self.assertTrue(env_state["xall"])
 
-            # Wait past 10 min (auto_since = now + 240 -> need >= now + 840) -> recovers!
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 840, alerts.append), "auto_recovered")
+            # Wait past 10 min (auto_since = now + 180 -> need >= now + 780) -> recovers!
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 780, alerts.append), "auto_recovered")
             self.assertFalse(env_state["xall"])
             self.assertFalse(env_state["auto"])
             self.assertTrue(any("Авто-возврат" in a for a in alerts))
@@ -345,13 +344,8 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
             env_state.update({"xall": True, "auto": True, "wg_ok": False})
             wg_state["auto_since"] = now + 2000
             wg_state["auto_down_ticks"] = tg_bot._WG_AUTO_RETRY_TICKS - 1
-            m_sw_before = m_sw.call_count
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 2120, alerts.append), "auto_wg_retry")
-            self.assertEqual(m_sw.call_count, m_sw_before + 1)
-
-            wg_state["auto_down_ticks"] = tg_bot._WG_AUTO_RETRY_TICKS - 1
             m_run_before = m_run.call_count
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 2240, alerts.append), "auto_wg_retry")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 2120, alerts.append), "auto_wg_retry")
             self.assertEqual(m_run.call_count, m_run_before + 1)
 
     def test_guard_wg_step_no_restart_when_wg_ok_despite_stale_handshake(self):
@@ -384,7 +378,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
                 self.assertEqual(tg_bot._guard_wg_step(wg_state, 1020.0, notify_fn=alerts.append), "wg_busy")
             m_wg.assert_not_called()
 
-    def test_guard_wg_step_restart_alert_cooldown_and_backup_skip_restart(self):
+    def test_guard_wg_step_restart_alert_cooldown(self):
         wg_state = tg_bot._new_wg_guard_state()
         alerts = []
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
@@ -392,18 +386,17 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=None), \
              mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
              mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
-             mock.patch("os.path.exists", return_value=False), \
              mock.patch.object(tg_bot.subprocess, "run") as m_run:
-            # First restart sends 1 alert
+            # First restart at fail==2 sends 1 alert
             self.assertEqual(tg_bot._guard_wg_step(wg_state, 1000.0, alerts.append), "wg_degraded")
             self.assertEqual(tg_bot._guard_wg_step(wg_state, 1020.0, alerts.append), "wg_restarted")
             self.assertEqual(len(alerts), 1)
             self.assertEqual(m_run.call_count, 1)
 
-            # Backup missing at fail==7 -> restarts wg0, alert suppressed by 600s cooldown
-            for i in range(4):
+            # Second restart at fail==6 -> alert suppressed by 600s cooldown
+            for i in range(3):
                 self.assertEqual(tg_bot._guard_wg_step(wg_state, 1040.0 + i * 20, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1120.0, alerts.append), "wg_restarted")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1100.0, alerts.append), "wg_restarted")
             self.assertEqual(m_run.call_count, 2)
             self.assertEqual(len(alerts), 1)
 

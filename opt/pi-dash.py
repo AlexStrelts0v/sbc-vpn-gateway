@@ -25,7 +25,6 @@ st = {
 _st_lock = threading.Lock()
 _cache_lock = threading.Lock()
 _cache_refresh_lock = threading.Lock()
-_switch_wg_lock = threading.Lock()
 _restart_wg_lock = threading.Lock()
 _routes_lock = threading.Lock()
 _xray_all_lock = threading.Lock()
@@ -776,7 +775,6 @@ def dat():
         "net_mode": "Xray-All" if c.get("xray_all") else "WG",
         "ru": c["ru"], "cn": cn, "pw": c["pw"], "ag": c["ag"],
         "dl": c["dl"], "devices": c["devices"],
-        "wb": os.path.exists(bot_ext.WG_BACKUP_CONF),
         **cur_st,
     }
 
@@ -850,8 +848,8 @@ body{max-width:720px;margin:0 auto;padding:12px 10px 28px}
 .mode-pill.xall{border-color:#ff980088;background:#2f1900;color:#ffb74d}
 .card{background:#181c22;border:1px solid #252b35;border-radius:14px;padding:13px;margin-bottom:12px;box-shadow:0 4px 14px #0005}
 h2{margin:0 0 10px;font-size:15px;font-weight:600;color:#90caf9}
-.btn-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
-button.actbtn{background:#1976d2;color:#fff;border:none;min-height:44px;padding:9px 10px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;line-height:1.2;width:100%}
+.btn-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px}
+button.actbtn{background:#1976d2;color:#fff;border:none;min-height:44px;padding:9px 8px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;line-height:1.2;width:100%}
 button.actbtn.wide{grid-column:1/-1}
 button.actbtn.xall-off{background:#232934;color:#d8dee9;border:1px solid #3c4657}
 button.actbtn.xall-on{background:#b71c1c;color:#fff;border:1px solid #ef535066}
@@ -920,9 +918,11 @@ button.actbtn:disabled{cursor:not-allowed;opacity:.45}
   body{padding:16px 14px 32px}
   .grid2{grid-template-columns:repeat(4,minmax(0,1fr))}
   .grid-gw{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .btn-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
-  button.actbtn.wide{grid-column:auto}
   .chart-leg{flex-direction:row;justify-content:space-between;align-items:center}
+}
+@media (max-width:420px){
+  .btn-grid{gap:6px}
+  button.actbtn{padding:8px 4px;font-size:12px}
 }
 @media (max-width:390px){
   .live-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -994,9 +994,8 @@ button.actbtn:disabled{cursor:not-allowed;opacity:.45}
 </div>
 <div id=svcs class=svcs></div>
 <div class=btn-grid>
-<button class=actbtn onclick=act("/restart",this)>&#x1f504; Рестарт VPN</button>
-<button id=swbtn class=actbtn onclick=act("/switch_wg",this) style="background:#7b1fa2" disabled title="Резервный конфиг wg0-backup.conf не найден">&#x1f500; Сменить VPN</button>
 <button id=xallbtn class="actbtn wide xall-off" onclick=act("/xray_all",this) title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">&#x1f6a8; Всё через Xray: ВЫКЛ</button>
+<button class=actbtn onclick=act("/restart",this)>&#x1f504; Рестарт VPN</button>
 <button class=actbtn onclick=act("/dns",this) style="background:#388e3c">&#x1f9f9; Сброс DNS</button>
 <button class=actbtn onclick=act("/routes",this) style="background:#e65100">&#x26a1; Маршруты</button>
 </div>
@@ -1534,8 +1533,6 @@ async function u(){
     document.getElementById("cb").style.width=d.cpu+"%";
     document.getElementById("mb").style.width=d.mp+"%";
     document.getElementById("t").style.color=d.t<60?"#4caf50":(d.t<72?"#ff9800":"#f44336");
-    let sb=document.getElementById("swbtn");
-    if(sb){sb.disabled=!d.wb;sb.title=d.wb?"Переключить на резервный конфиг WireGuard":"Резервный конфиг wg0-backup.conf не найден"}
     renderGateway(d);
     renderDevices(d.devices||[]);
   }catch(e){}
@@ -1762,30 +1759,6 @@ class H(http.server.BaseHTTPRequestHandler):
                 )
             finally:
                 _bypass_lock.release()
-            return
-        if path == "/switch_wg":
-            if not os.path.exists(bot_ext.WG_BACKUP_CONF):
-                s._send_json({"ok": False, "info": "Резервный конфиг wg0-backup.conf не найден."}, status=400)
-                return
-            if not _switch_wg_lock.acquire(blocking=False):
-                s._send_json({"ok": False, "info": "Переключение VPN уже выполняется..."}, status=409)
-                return
-
-            def _bg_switch_wg():
-                try:
-                    bot_ext.switch_to_backup_wg()
-                except Exception as e:
-                    sys.stderr.write(f"[dash] Ошибка switch_to_backup_wg: {e}\n")
-                finally:
-                    _invalidate_cache()
-                    _switch_wg_lock.release()
-
-            try:
-                threading.Thread(target=_bg_switch_wg, daemon=True).start()
-            except Exception:
-                _switch_wg_lock.release()
-                raise
-            s._send_json({"ok": True, "info": "Переключаю VPN на резервный сервер в фоне..."}, status=202)
             return
         if path == "/restart":
             if not _restart_wg_lock.acquire(blocking=False):

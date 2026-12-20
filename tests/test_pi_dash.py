@@ -361,10 +361,11 @@ class TestPiDashEndpoints(unittest.TestCase):
 
         for key in (
             "t", "up", "mem", "mu", "mt", "mp", "ma", "su", "st", "sp", "ru", "cn", "pw", "ag", "dl", "devices",
-            "wb", "cpu", "rx", "tx", "vrx", "vtx", "pgw", "pext",
+            "cpu", "rx", "tx", "vrx", "vtx", "pgw", "pext",
             "wg_info", "ai", "tg", "fast", "xray_all", "xray_all_auto", "net_mode", "services",
         ):
             self.assertIn(key, data)
+        self.assertNotIn("wb", data)
 
         self.assertEqual((data["ma"], data["su"], data["st"], data["sp"]), (215, 102, 414, 24.6))
         self.assertEqual(data["fast"], {
@@ -668,6 +669,8 @@ class TestPiDashEndpoints(unittest.TestCase):
         ):
             self.assertIn(token, html)
         self.assertNotIn("<pre id=mem>", html)
+        self.assertNotIn("/switch_wg", html)
+        self.assertNotIn("swbtn", html)
         self.assertNotIn("https://", html)
         self.assertNotIn("http://", html.replace("http://www.w3.org/2000/svg", ""))
 
@@ -675,6 +678,12 @@ class TestPiDashEndpoints(unittest.TestCase):
         hp.do_POST()
         self.assertEqual(hp._status, 401)
         self.assertEqual(hp._resp_headers.get("x-frame-options"), "DENY")
+
+        h_sw = self._make_post_handler("/switch_wg", pin="test-pin-1234", ip="192.168.0.161")
+        with mock.patch.object(pi_dash, "_get_dash_pin", return_value="test-pin-1234"):
+            h_sw.do_POST()
+        self.assertEqual(h_sw._status, 404)
+        self.assertEqual(h_sw._resp_headers.get("x-frame-options"), "DENY")
 
 
 if __name__ == "__main__":

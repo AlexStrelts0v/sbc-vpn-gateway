@@ -566,7 +566,7 @@ def manage_menu_data():
     nd_btn = {"text": f"🔔 Новые устр.: {'ВЫКЛ' if muted else 'ВКЛ'}", "callback_data": "nd:mute:toggle"}
     txt = f"{BTN_MANAGE} шлюзом{N}{N}{xall_line}{N}{fast_line}{N}{ag_line}{N}{nd_line}"
     btns = [
-        [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "🔀 Резервный VPN", "callback_data": "vpn:bak_ask"}],
+        [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}],
         [xall_btn],
         [{"text": "⚡ Найти быстрый (fast)", "callback_data": "ai:scan:fast"}],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
@@ -1349,15 +1349,14 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
 
 _WG_GUARD_INTERVAL = 20.0
 _WG_RESTART_FAIL = 2
-_WG_BACKUP_FAIL = 7
-_WG_FAILOVER_FAIL = 13
+_WG_RETRY_RESTART_FAIL = 6
+_WG_FAILOVER_FAIL = 10
 _WG_RETRY_RESTART_EVERY = 45
 _WG_AUTO_RECOVER_STREAK = 18
 _WG_AUTO_MIN_SEC = 600.0
 _WG_AUTO_RETRY_TICKS = 90
 _WG_FAILOVER_COOLDOWN_SEC = 600.0
 _WG_RESTART_ALERT_COOLDOWN_SEC = 600.0
-_WG_BACKUP_COOLDOWN_SEC = 1200.0
 _WG_HANDSHAKE_STALE_SEC = 180
 
 
@@ -1367,7 +1366,6 @@ def _new_wg_guard_state():
         "wg_ok_streak": 0,
         "auto_down_ticks": 0,
         "auto_since": 0.0,
-        "last_wg_switch": -_WG_BACKUP_COOLDOWN_SEC,
         "last_failover_try": -_WG_FAILOVER_COOLDOWN_SEC,
         "last_restart_alert": -_WG_RESTART_ALERT_COOLDOWN_SEC,
         "last_hs_warn": -_WG_RESTART_ALERT_COOLDOWN_SEC,
@@ -1385,7 +1383,7 @@ def _restart_wg_with_alert(state, now_m, notify_fn, reason=""):
 
 
 def _guard_wg_step(state, now_m, notify_fn=None):
-    """Один шаг быстрого сторожа wg0 (тик 20 с): рестарт на 2, backup на 7, auto xray-all на 13, возврат 18/18 + 10 мин."""
+    """Один шаг быстрого сторожа wg0 (тик 20 с): рестарт на 2 и 6, auto xray-all на 10, возврат 18/18 + 10 мин."""
     if notify_fn is None:
         notify_fn = send_alert
     if bot_ext._wg_lock.locked():
@@ -1424,12 +1422,8 @@ def _guard_wg_step(state, now_m, notify_fn=None):
             state["auto_down_ticks"] = state.get("auto_down_ticks", 0) + 1
             if state["auto_down_ticks"] >= _WG_AUTO_RETRY_TICKS:
                 state["auto_down_ticks"] = 0
-                if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - state.get("last_wg_switch", -_WG_BACKUP_COOLDOWN_SEC) >= _WG_BACKUP_COOLDOWN_SEC):
-                    state["last_wg_switch"] = now_m
-                    bot_ext.switch_to_backup_wg()
-                else:
-                    with bot_ext._wg_file_lock():
-                        subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
+                with bot_ext._wg_file_lock():
+                    subprocess.run(["systemctl", "restart", "wg-quick@wg0"], timeout=35)
                 return "auto_wg_retry"
         return "auto_waiting"
 
@@ -1454,20 +1448,8 @@ def _guard_wg_step(state, now_m, notify_fn=None):
     hs_info = f"hs_age={hs_age}s" if hs_age is not None else "hs_age=n/a"
     print(f"[wg_guard] wg_ok failed fail={fail} {hs_info}", flush=True)
 
-    if fail == _WG_RESTART_FAIL:
+    if fail in (_WG_RESTART_FAIL, _WG_RETRY_RESTART_FAIL):
         _restart_wg_with_alert(state, now_m, notify_fn, reason=f"fail={fail}, {hs_info}")
-        return "wg_restarted"
-    if fail == _WG_BACKUP_FAIL:
-        if os.path.exists(bot_ext.WG_BACKUP_CONF) and (now_m - state.get("last_wg_switch", -_WG_BACKUP_COOLDOWN_SEC) >= _WG_BACKUP_COOLDOWN_SEC):
-            state["last_wg_switch"] = now_m
-            ok, info = bot_ext.switch_to_backup_wg()
-            if ok:
-                state["fail"] = 0
-                notify_fn(f"{chr(0x1f504)} Авто-сторож: активирован резервный сервер VPN!{N}{info}")
-                return "wg_switched_backup"
-            notify_fn(f"{chr(0x26a0)} Авто-сторож: сбой переключения на резервный VPN ({info})")
-            return "wg_backup_failed"
-        _restart_wg_with_alert(state, now_m, notify_fn, reason=f"backup skipped fail={fail}, {hs_info}")
         return "wg_restarted"
     if fail >= _WG_FAILOVER_FAIL:
         if now_m - state.get("last_failover_try", -_WG_FAILOVER_COOLDOWN_SEC) >= _WG_FAILOVER_COOLDOWN_SEC:
@@ -1776,7 +1758,7 @@ def _init_ag_pause():
 
 
 def handle_document(doc, caption=""):
-    """Принимает загруженный .conf-файл WireGuard (основной или с подписью «резерв»)."""
+    """Принимает загруженный .conf-файл WireGuard для замены wg0.conf."""
     fsize = doc.get("file_size", 0)
     if fsize > 65536:
         msg("❌ Файл слишком большой (максимум 64 КБ).")
@@ -1823,11 +1805,6 @@ def handle_document(doc, caption=""):
     except UnicodeDecodeError:
         msg("❌ Файл должен быть текстовым (.conf в UTF-8).")
         return
-    cap_low = (caption or "").lower()
-    if "резерв" in cap_low or "backup" in cap_low:
-        ok, info = bot_ext.save_backup_wg(raw)
-        msg(f"{chr(0x2705) if ok else '❌'} {info}")
-        return
     if "[interface]" in raw.lower():
         sw_mid = msg(chr(0x23f3) + " Проверяю новый VPN...")
         _heavy(bot_ext.swap_wg, raw, msg, get_wg, edit_msg, sw_mid)
@@ -1863,7 +1840,7 @@ def handle_callback(cq):
         return
     _will_edit_cq_mid = (
         data in (
-            "vpn:restart", "vpn:bak_do", "vpn:xall:toggle", "pi:reboot", "pi:poweroff", "sys:poweroff:confirm", "ui:cancel",
+            "vpn:restart", "vpn:xall:toggle", "pi:reboot", "pi:poweroff", "sys:poweroff:confirm", "ui:cancel",
             "sys:manage", "ag:flush", "nd:mute:toggle", "st:refresh",
             "ag:resume", "ag:resume:mgr", "who:refresh", "rule:list", "ai:scan:tg",
             "ai:test", "ai:ping", "ai:sub", "devmac:refresh",
@@ -1924,27 +1901,6 @@ def handle_callback(cq):
             edit_msg(cq_mid, chr(0x2705) + " VPN перезапущен!" + N + N + get_wg())
 
         _heavy(_vpn_r)
-    elif data == "vpn:bak_ask":
-        if not os.path.exists(bot_ext.WG_BACKUP_CONF):
-            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Резервный конфиг не найден"})
-            msg("❌ Резервный конфиг не найден. Отправь .conf файл с подписью «резерв».")
-            return
-        api("answerCallbackQuery", {"callback_query_id": cq_id})
-        msg("🔀 Переключить VPN на резервный сервер?", inline_kb=[[{"text": "✅ Да, переключить", "callback_data": "vpn:bak_do"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
-    elif data == "vpn:bak_do":
-        if not os.path.exists(bot_ext.WG_BACKUP_CONF):
-            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Резервный конфиг не найден"})
-            edit_msg(cq_mid, "❌ Резервный конфиг не найден. Отправь .conf файл с подписью «резерв».")
-            return
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Переключаю VPN..."})
-        edit_msg(cq_mid, f"{chr(0x23f3)} Переключаю VPN на резервный сервер...")
-
-        def _sw_wg_cb():
-            ok, info = bot_ext.switch_to_backup_wg()
-            icon = chr(0x2705) if ok else chr(0x26a0)
-            edit_msg(cq_mid, f"{icon} {info}{N}{N}{get_wg()}")
-
-        _heavy(_sw_wg_cb)
     elif data == "vpn:xall:toggle":
         target = not bot_ext.xray_all_get_mode()
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Переключаю режим сети..."})
@@ -2482,18 +2438,6 @@ def handle_text(t, mid=None):
         msg("🔄 Перезапустить WireGuard VPN?", inline_kb=[[{"text": "✅ Да, перезапустить", "callback_data": "vpn:restart"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
     elif t_low in ("выключить", "выключить pi", "⏻ выключить pi", "/poweroff"):
         _ask_poweroff()
-    elif t_low in ("сменить впн", "резерв впн"):
-        if not os.path.exists(bot_ext.WG_BACKUP_CONF):
-            msg("❌ Резервный конфиг не найден. Отправь .conf файл с подписью «резерв».")
-        else:
-            sw_mid = msg(chr(0x23f3) + " Переключаю VPN на резервный сервер...")
-
-            def _sw_wg():
-                ok, info = bot_ext.switch_to_backup_wg()
-                icon = chr(0x2705) if ok else chr(0x26a0)
-                edit_msg(sw_mid, f"{icon} {info}{N}{N}{get_wg()}")
-
-            _heavy(_sw_wg)
     elif t_low in ("сброс dns", "🧹 сброс dns"):
         def _flush():
             ok_fl, err_fl = _restart_agh_and_wait()

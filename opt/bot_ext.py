@@ -27,7 +27,6 @@ except ImportError:
 
 N = chr(10)
 WG_CONF = "/etc/wireguard/wg0.conf"
-WG_BACKUP_CONF = "/etc/wireguard/wg0-backup.conf"
 BYPASS_MACS_FILE = "/etc/wireguard/bypass-macs.txt"
 AGH_YAML = "/opt/AdGuardHome/AdGuardHome.yaml"
 AGH_BIN = "/opt/AdGuardHome/AdGuardHome"
@@ -5095,130 +5094,6 @@ def _validate_wg(text):
         ("Endpoint", r"^\s*Endpoint\s*=\s*\S+"),
     )
     return [name for name, pat in checks if not re.search(pat, text, re.I | re.M)]
-
-
-def _wg_endpoint(text):
-    m = re.search(r"^\s*Endpoint\s*=\s*([^\s#]+)", text, re.I | re.M)
-    return m.group(1) if m else "—"
-
-
-def save_backup_wg(text):
-    """Прогоняет конфиг через clean_wg(), проверяет секции/ключи и атомарно сохраняет в wg0-backup.conf (0600, root:root)."""
-    cleaned = clean_wg(text)
-    missing = _validate_wg(cleaned)
-    if missing:
-        return False, f"Некорректный .conf WireGuard (нет {', '.join(missing)})."
-    with _wg_file_lock():
-        _atomic_write(WG_BACKUP_CONF, cleaned, mode=0o600, root_own=True)
-    return True, f"Резервный конфиг WireGuard сохранён (сервер: {_wg_endpoint(cleaned)})."
-
-
-def _swap_wg_pair(primary_cfg, backup_cfg):
-    dname = os.path.dirname(WG_CONF) or "/etc/wireguard"
-    fd_wg, tmp_wg = tempfile.mkstemp(prefix=".wg0-", dir=dname)
-    tmp_bak = None
-    try:
-        with os.fdopen(fd_wg, "w", encoding="utf-8") as f:
-            fd_wg = None
-            if hasattr(os, "fchmod"):
-                os.fchmod(f.fileno(), 0o600)
-            if hasattr(os, "fchown") and hasattr(os, "geteuid") and os.geteuid() == 0:
-                os.fchown(f.fileno(), 0, 0)
-            f.write(primary_cfg)
-            f.flush()
-            os.fsync(f.fileno())
-
-        if backup_cfg:
-            fd_bak, tmp_bak = tempfile.mkstemp(prefix=".wg0-bak-", dir=dname)
-            with os.fdopen(fd_bak, "w", encoding="utf-8") as f:
-                fd_bak = None
-                if hasattr(os, "fchmod"):
-                    os.fchmod(f.fileno(), 0o600)
-                if hasattr(os, "fchown") and hasattr(os, "geteuid") and os.geteuid() == 0:
-                    os.fchown(f.fileno(), 0, 0)
-                f.write(backup_cfg)
-                f.flush()
-                os.fsync(f.fileno())
-
-        os.replace(tmp_wg, WG_CONF)
-        tmp_wg = None
-        if tmp_bak:
-            os.replace(tmp_bak, WG_BACKUP_CONF)
-            tmp_bak = None
-        elif os.path.exists(WG_BACKUP_CONF):
-            os.unlink(WG_BACKUP_CONF)
-        _fsync_dir(dname)
-
-        if hasattr(os, "chmod"):
-            os.chmod(WG_CONF, 0o600)
-            if os.path.exists(WG_BACKUP_CONF):
-                os.chmod(WG_BACKUP_CONF, 0o600)
-    except Exception:
-        for dangling in (fd_wg, fd_bak):
-            if dangling is not None:
-                try:
-                    os.close(dangling)
-                except OSError:
-                    pass
-        for tp in (tmp_wg, tmp_bak):
-            if tp and os.path.exists(tp):
-                try:
-                    os.unlink(tp)
-                except OSError:
-                    pass
-        raise
-
-
-def switch_to_backup_wg():
-    """Атомарно меняет местами wg0.conf и wg0-backup.conf (0600, root:root) и перезапускает wg-quick@wg0 с автооткатом."""
-    with _wg_file_lock():
-        if not os.path.exists(WG_BACKUP_CONF):
-            return False, "Резервный конфиг wg0-backup.conf не найден."
-        try:
-            with open(WG_BACKUP_CONF, encoding="utf-8") as f:
-                bak_cfg = f.read()
-        except Exception as e:
-            return False, f"Не удалось прочитать wg0-backup.conf: {e}"
-        missing = _validate_wg(bak_cfg)
-        if missing:
-            return False, f"Некорректный резервный конфиг (нет {', '.join(missing)})."
-
-        cur_cfg = ""
-        if os.path.exists(WG_CONF):
-            try:
-                with open(WG_CONF, encoding="utf-8") as f:
-                    cur_cfg = f.read()
-            except Exception as e:
-                return False, f"Не удалось прочитать wg0.conf: {e}"
-
-        try:
-            _swap_wg_pair(bak_cfg, cur_cfg)
-        except Exception as e:
-            return False, f"Ошибка замены конфигов: {e}"
-
-        ep = _wg_endpoint(bak_cfg)
-        fail_reason = ""
-        try:
-            res = sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=30)
-            if res.returncode != 0:
-                fail_reason = res.stderr.strip() or f"код {res.returncode}"
-        except Exception as e:
-            fail_reason = str(e)
-
-        if not fail_reason:
-            time.sleep(3)
-            if _wg_ok_unlocked():
-                return True, f"Активирован резервный сервер VPN ({ep})."
-            fail_reason = "туннель wg0 не отвечает"
-
-        if cur_cfg:
-            try:
-                _swap_wg_pair(cur_cfg, bak_cfg)
-                sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
-                return False, f"Сбой резервного сервера {ep} ({fail_reason}) — выполнен откат на прежний VPN."
-            except Exception as rb_err:
-                return False, f"Сбой резервного сервера {ep} ({fail_reason}); ошибка отката: {rb_err}"
-        return False, f"Ошибка запуска резервного сервера {ep}: {fail_reason}"
 
 
 def swap_wg(raw, m, g, edit=None, mid=None):
