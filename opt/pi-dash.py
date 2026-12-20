@@ -1,5 +1,6 @@
 import hmac
 import http.server
+import io
 import ipaddress
 import json
 import os
@@ -46,6 +47,18 @@ _HIST_STEP_SEC = 30
 _HIST_WINDOW_TICKS = 15
 _HIST_MAXLEN = 120
 _PING_INTERVAL_SEC = 30.0
+_ICMP_FAIL_THRESHOLD = 2
+_ICMP_SKIP_SEC = 600.0
+_icmp_fail_streak = 0
+_icmp_skip_until = 0.0
+_icmp_state_lock = threading.Lock()
+_HDR_DEADLINE_SEC = 5.0
+_HDR_MAX_LINES = 64
+_HDR_MAX_BYTES = 8192
+_CSP_HEADER = (
+    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+)
 _MAX_VALID_MBPS = 1000.0
 _MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 _PING_TIME_RE = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.I)
@@ -302,6 +315,7 @@ def _wg_iface_present():
 
 def probe_pings():
     """Лёгкий замер RTT до LAN-шлюза и внешнего хоста (для фонового 30-с цикла)."""
+    global _icmp_fail_streak, _icmp_skip_until
     try:
         gw = bot_ext._lan_gateway_ip()
     except Exception:
@@ -318,9 +332,23 @@ def probe_pings():
         if pext is None:
             pext = _socks5_tcp_rtt_ms("8.8.8.8", 80, timeout=2.0)
     elif _wg_iface_present():
-        pext = _ping_once("1.1.1.1", timeout_w=2, iface="wg0", proc_timeout=3)
-        if pext is None:
-            pext = _ping_once("8.8.8.8", timeout_w=2, iface="wg0", proc_timeout=3)
+        now_m = time.monotonic()
+        with _icmp_state_lock:
+            skip_icmp = now_m < _icmp_skip_until
+        pext = None
+        if not skip_icmp:
+            pext = _ping_once("1.1.1.1", timeout_w=2, iface="wg0", proc_timeout=3)
+            if pext is None:
+                pext = _ping_once("8.8.8.8", timeout_w=2, iface="wg0", proc_timeout=3)
+            with _icmp_state_lock:
+                if pext is not None:
+                    _icmp_fail_streak = 0
+                    _icmp_skip_until = 0.0
+                else:
+                    _icmp_fail_streak += 1
+                    if _icmp_fail_streak >= _ICMP_FAIL_THRESHOLD:
+                        _icmp_skip_until = now_m + _ICMP_SKIP_SEC
+                        _icmp_fail_streak = 0
         if pext is None:
             pext = _tcp_rtt_ms("1.1.1.1", 443, timeout=2.0, iface="wg0")
         if pext is None:
@@ -1767,6 +1795,103 @@ def _get_gateway_mac():
     return ""
 
 
+class _PrefixReader:
+    """Буферизует остаток тела запроса, прочитанный вместе с заголовками."""
+
+    def __init__(self, prefix, base):
+        self._buf = prefix
+        self._base = base
+
+    def read(self, size=-1):
+        if not self._buf:
+            return self._base.read(size)
+        if size is None or size < 0:
+            data = self._buf + self._base.read()
+            self._buf = b""
+            return data
+        if len(self._buf) >= size:
+            data, self._buf = self._buf[:size], self._buf[size:]
+            return data
+        data = self._buf + self._base.read(size - len(self._buf))
+        self._buf = b""
+        return data
+
+    def read1(self, size=-1):
+        if self._buf:
+            if size is None or size < 0 or len(self._buf) <= size:
+                data, self._buf = self._buf, b""
+                return data
+            data, self._buf = self._buf[:size], self._buf[size:]
+            return data
+        return self._base.read1(size)
+
+    def readline(self, size=-1):
+        if not self._buf:
+            return self._base.readline(size)
+        nl = self._buf.find(b"\n")
+        if nl != -1:
+            end = nl + 1 if (size is None or size < 0) else min(nl + 1, size)
+            data, self._buf = self._buf[:end], self._buf[end:]
+            return data
+        if size is not None and size >= 0 and len(self._buf) >= size:
+            data, self._buf = self._buf[:size], self._buf[size:]
+            return data
+        need = -1 if (size is None or size < 0) else size - len(self._buf)
+        data = self._buf + self._base.readline(need)
+        self._buf = b""
+        return data
+
+
+def _read_request_head(sock, rfile, deadline, max_lines=_HDR_MAX_LINES, max_bytes=_HDR_MAX_BYTES):
+    """Читает request-line и заголовки с жёстким суммарным дедлайном и лимитами (против Slowloris)."""
+    buf = bytearray()
+    if isinstance(rfile, _PrefixReader) and rfile._buf:
+        buf.extend(rfile._buf)
+        rfile._buf = b""
+    sep_idx = -1
+    sep_len = 0
+    while True:
+        idx_rn = buf.find(b"\r\n\r\n")
+        idx_nn = buf.find(b"\n\n")
+        if idx_rn != -1 and (idx_nn == -1 or idx_rn <= idx_nn):
+            sep_idx, sep_len = idx_rn, 4
+            break
+        if idx_nn != -1:
+            sep_idx, sep_len = idx_nn, 2
+            break
+        if len(buf) >= max_bytes:
+            return None, b"", "too_large"
+        if buf.count(b"\n") > max_lines + 2:
+            return None, b"", "too_many_headers"
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None, b"", "timeout"
+        if sock is not None:
+            sock.settimeout(max(0.001, rem))
+        chunk_max = min(1024, max_bytes + 1 - len(buf))
+        try:
+            chunk = sock.recv(chunk_max) if sock is not None else rfile.read1(chunk_max)
+        except (TimeoutError, socket.timeout):
+            return None, b"", "timeout"
+        except OSError:
+            return None, b"", "closed"
+        if not chunk:
+            return None, b"", "eof" if not buf else "closed"
+        buf.extend(chunk)
+    head_raw = bytes(buf[:sep_idx])
+    leftover = bytes(buf[sep_idx + sep_len:])
+    if len(head_raw) > max_bytes:
+        return None, b"", "too_large"
+    raw_lines = head_raw.split(b"\n")
+    if not raw_lines[0].strip():
+        return None, b"", "eof"
+    if len(raw_lines) - 1 > max_lines:
+        return None, b"", "too_many_headers"
+    req_line = raw_lines[0].rstrip(b"\r") + b"\r\n"
+    hdr_bytes = (b"\n".join(raw_lines[1:]) + b"\r\n\r\n") if len(raw_lines) > 1 else b"\r\n"
+    return (req_line, hdr_bytes), leftover, ""
+
+
 class H(http.server.BaseHTTPRequestHandler):
     def setup(s):
         super().setup()
@@ -1779,11 +1904,25 @@ class H(http.server.BaseHTTPRequestHandler):
         s.send_header("X-Frame-Options", "DENY")
         s.send_header("X-Content-Type-Options", "nosniff")
         s.send_header("Referrer-Policy", "no-referrer")
+        s.send_header("Content-Security-Policy", _CSP_HEADER)
         if no_store:
             s.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             s.send_header("Pragma", "no-cache")
 
+    def _write_body(s, data):
+        try:
+            s.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            s.close_connection = True
+
     def _check_host(s):
+        get_all = getattr(s.headers, "get_all", None)
+        if callable(get_all):
+            hosts = get_all("Host") or []
+            if len(hosts) != 1 or not _is_allowed_host(hosts[0]):
+                s._send_json({"error": "Forbidden"}, status=403)
+                return False
+            return True
         host_hdr = s.headers.get("Host", "")
         if not _is_allowed_host(host_hdr):
             s._send_json({"error": "Forbidden"}, status=403)
@@ -1791,13 +1930,50 @@ class H(http.server.BaseHTTPRequestHandler):
         return True
 
     def _send_json(s, payload, status=200, extra_headers=None):
-        s.send_response(status)
-        s.send_header("Content-type", "application/json; charset=utf-8")
-        s._add_sec_headers(no_store=True)
-        for k, v in (extra_headers or {}).items():
-            s.send_header(k, v)
-        s.end_headers()
-        s.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        try:
+            s.send_response(status)
+            s.send_header("Content-type", "application/json; charset=utf-8")
+            s._add_sec_headers(no_store=True)
+            for k, v in (extra_headers or {}).items():
+                s.send_header(k, v)
+            s.end_headers()
+            s._write_body(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            s.close_connection = True
+
+    def handle_one_request(s):
+        try:
+            sock = getattr(s, "connection", None) or getattr(s, "request", None)
+            head, leftover, err = _read_request_head(sock, s.rfile, time.monotonic() + _HDR_DEADLINE_SEC)
+            if err:
+                s.close_connection = True
+                if err in ("too_large", "too_many_headers"):
+                    s._send_json({"error": "Request Header Fields Too Large"}, status=431)
+                return
+            req_line, hdr_bytes = head
+            s.raw_requestline = req_line
+            orig_rfile = s.rfile
+            s.rfile = io.BytesIO(hdr_bytes)
+            try:
+                parsed_ok = s.parse_request()
+            finally:
+                if isinstance(orig_rfile, _PrefixReader):
+                    orig_rfile._buf = leftover
+                    s.rfile = orig_rfile
+                elif leftover:
+                    s.rfile = _PrefixReader(leftover, orig_rfile)
+                else:
+                    s.rfile = orig_rfile
+            if not parsed_ok:
+                return
+            mname = "do_" + s.command
+            if not hasattr(s, mname):
+                s.send_error(501, f"Unsupported method ({s.command!r})")
+                return
+            getattr(s, mname)()
+            s.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError):
+            s.close_connection = True
 
     def _read_json_body(s, max_bytes=4096):
         try:
@@ -1887,7 +2063,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается строка и bool)."}, status=400)
                 return
             raw_mac = raw_mac_val.strip().lower()
-            if not _MAC_RE.match(raw_mac):
+            if not _MAC_RE.match(raw_mac) or not bot_ext.is_valid_unicast_mac(raw_mac):
                 s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается bool)."}, status=400)
                 return
             gw_mac = _get_gateway_mac()
@@ -1993,39 +2169,47 @@ class H(http.server.BaseHTTPRequestHandler):
         elif path == "/api/history":
             s._send_json({"step": _HIST_STEP_SEC, "points": _history.snapshot()})
         elif path == "/":
-            s.send_response(200)
-            s.send_header("Content-type", "text/html; charset=utf-8")
-            s._add_sec_headers(no_store=True)
-            s.end_headers()
-            s.wfile.write(P.encode())
+            try:
+                s.send_response(200)
+                s.send_header("Content-type", "text/html; charset=utf-8")
+                s._add_sec_headers(no_store=True)
+                s.end_headers()
+                s._write_body(P.encode())
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                s.close_connection = True
         else:
-            s.send_response(404)
-            s.send_header("Content-type", "text/plain; charset=utf-8")
-            s._add_sec_headers(no_store=True)
-            s.end_headers()
-            s.wfile.write(b"Not Found")
+            try:
+                s.send_response(404)
+                s.send_header("Content-type", "text/plain; charset=utf-8")
+                s._add_sec_headers(no_store=True)
+                s.end_headers()
+                s._write_body(b"Not Found")
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                s.close_connection = True
 
 
 class ThreadedDashServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 16
     _req_sem = threading.BoundedSemaphore(8)
 
     def process_request(self, request, client_address):
         if not self._req_sem.acquire(blocking=False):
             try:
-                request.settimeout(1.0)
+                request.settimeout(0.1)
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\n"
                     b"Content-Type: text/plain; charset=utf-8\r\n"
                     b"X-Frame-Options: DENY\r\n"
                     b"X-Content-Type-Options: nosniff\r\n"
                     b"Referrer-Policy: no-referrer\r\n"
-                    b"Cache-Control: no-store\r\n"
+                    + f"Content-Security-Policy: {_CSP_HEADER}\r\n".encode("ascii")
+                    + b"Cache-Control: no-store\r\n"
                     b"Connection: close\r\n\r\n"
                     b"Server busy"
                 )
-            except Exception:
+            except (OSError, TimeoutError):
                 pass
             self.shutdown_request(request)
             return

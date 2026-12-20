@@ -1876,6 +1876,22 @@ _XRAY_TG_BALANCER = {
     "fallbackTag": "wg-direct",
 }
 
+_XRAY_PROXY_SSRF_BLOCK_RULE = {
+    "type": "field",
+    "inboundTag": ["socks-in", "tg-http-in"],
+    "ip": [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    ],
+    "outboundTag": "block",
+}
+
 _XRAY_YOUTUBE_RULE = {
     "type": "field",
     "inboundTag": ["redir-in"],
@@ -1937,6 +1953,8 @@ def _is_managed_xray_rule(r, yt_domains):
         return False
     inb = r.get("inboundTag") or []
     ob = r.get("outboundTag")
+    if ob == "block" and set(inb) == {"socks-in", "tg-http-in"} and r.get("ip"):
+        return True
     if ob == "wg-direct" or r.get("balancerTag") == "bal-tg" or inb == ["tg-http-in"]:
         return True
     if inb == ["redir-in"] and set(r.get("domain") or []) == yt_domains:
@@ -2027,9 +2045,10 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
 
     yt_domains = set(_XRAY_YOUTUBE_RULE["domain"])
     rules = [r for r in (routing.get("rules") or []) if not _is_managed_xray_rule(r, yt_domains)]
+    ssrf_rule = json.loads(json.dumps(_XRAY_PROXY_SSRF_BLOCK_RULE))
     yt_rule = json.loads(json.dumps(_XRAY_YOUTUBE_RULE))
     yt_rule["outboundTag"] = direct_or_general
-    protected_rules = [yt_rule, tg_http_rule, tg_ip_rule]
+    protected_rules = [ssrf_rule, yt_rule, tg_http_rule, tg_ip_rule]
 
     if is_xray_all and has_fast:
         if has_best:
@@ -5520,12 +5539,23 @@ def swap_wg(raw, m, g, edit=None, mid=None):
     (edit(mid, out) if (edit and mid) else m(out))
 
 
-def norm_mac(raw):
-    """Нормализует и проверяет MAC-адрес (aa:bb:cc:dd:ee:ff в нижнем регистре)."""
+def is_valid_unicast_mac(raw):
+    """Проверяет, что MAC валиден и не является нулевым, broadcast или multicast."""
     if not raw:
-        return ""
+        return False
     s = str(raw).strip().lower().replace("-", ":")
-    return s if _MAC_RE.match(s) else ""
+    if not _MAC_RE.match(s):
+        return False
+    if s in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+        return False
+    return (int(s[:2], 16) & 0x01) == 0
+
+
+def norm_mac(raw):
+    """Нормализует и проверяет unicast MAC-адрес (aa:bb:cc:dd:ee:ff в нижнем регистре)."""
+    if not is_valid_unicast_mac(raw):
+        return ""
+    return str(raw).strip().lower().replace("-", ":")
 
 
 def _read_bypass_macs_unlocked():

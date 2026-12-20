@@ -315,11 +315,11 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
             # Tick 1 (~20s) -> degraded; Tick 2 (~40s) -> restart WG
             self.assertEqual(tg_bot._guard_wg_step(wg_state, now, alerts.append), "wg_degraded")
             self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 20, alerts.append), "wg_restarted")
-            # Ticks 3..5 (~60..100s) -> degraded; Tick 6 (~120s) -> second restart WG
+            # Ticks 3..5 (~60..100s) -> degraded; Tick 6 (~120s) -> suppressed by 120s restart cooldown (80s elapsed)
             for t in range(3, 6):
                 self.assertEqual(tg_bot._guard_wg_step(wg_state, now + (t - 1) * 20, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 100, alerts.append), "wg_restarted")
-            self.assertEqual(m_run.call_count, 2)
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, now + 100, alerts.append), "wg_restart_cooldown")
+            self.assertEqual(m_run.call_count, 1)
             # Ticks 7..9 (~140..180s) -> degraded; Tick 10 (~200s) -> auto-failover ON
             for t in range(7, 10):
                 self.assertEqual(tg_bot._guard_wg_step(wg_state, now + (t - 1) * 20, alerts.append), "wg_degraded")
@@ -393,20 +393,93 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
             self.assertEqual(len(alerts), 1)
             self.assertEqual(m_run.call_count, 1)
 
-            # Second restart at fail==6 -> alert suppressed by 600s cooldown
+            # Second restart at fail==6 (80s after first) -> suppressed by 120s restart cooldown
             for i in range(3):
                 self.assertEqual(tg_bot._guard_wg_step(wg_state, 1040.0 + i * 20, alerts.append), "wg_degraded")
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1100.0, alerts.append), "wg_restarted")
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1100.0, alerts.append), "wg_restart_cooldown")
+            self.assertEqual(m_run.call_count, 1)
+            self.assertEqual(len(alerts), 1)
+
+            # Restart at 1139s (119s elapsed) still blocked; at 1140s (120s elapsed) runs silently (alert cooldown 600s)
+            wg_state["fail"] = 1
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1139.0, alerts.append), "wg_restart_cooldown")
+            self.assertEqual(m_run.call_count, 1)
+            wg_state["fail"] = 1
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1140.0, alerts.append), "wg_restarted")
             self.assertEqual(m_run.call_count, 2)
             self.assertEqual(len(alerts), 1)
 
-            # Rapid flap restart inside cooldown stays silent, after cooldown alerts again
-            wg_state["fail"] = 1
-            self.assertEqual(tg_bot._guard_wg_step(wg_state, 1200.0, alerts.append), "wg_restarted")
-            self.assertEqual(len(alerts), 1)
+            # After 600s alert cooldown & 120s restart cooldown, alerts again
             wg_state["fail"] = 1
             self.assertEqual(tg_bot._guard_wg_step(wg_state, 1700.0, alerts.append), "wg_restarted")
+            self.assertEqual(m_run.call_count, 3)
             self.assertEqual(len(alerts), 2)
+
+    def test_guard_wg_step_hysteresis_and_toctou_lock_recheck(self):
+        # 1) Hysteresis: single wg_ok() reduces fail by 2 instead of resetting to 0
+        wg_state = tg_bot._new_wg_guard_state()
+        wg_state["fail"] = 8
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=True), \
+             mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=10):
+            self.assertEqual(tg_bot._guard_wg_step(wg_state, 100.0, lambda *_: None), "wg_ok")
+            self.assertEqual(wg_state["fail"], 6)
+            for exp in (4, 2, 0, 0):
+                self.assertEqual(tg_bot._guard_wg_step(wg_state, 120.0, lambda *_: None), "wg_ok")
+                self.assertEqual(wg_state["fail"], exp)
+
+        # 2) TOCTOU on restart: xray_all flips to True before restart lock -> must NOT restart wg-quick@wg0
+        wg_state = tg_bot._new_wg_guard_state()
+        wg_state["fail"] = 1
+        xall_seq = iter([False, True])
+        with mock.patch.object(bot_ext, "xray_all_get_mode", side_effect=lambda: next(xall_seq, True)), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", return_value=False), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=False), \
+             mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=300), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_run:
+            res = tg_bot._guard_wg_step(wg_state, 200.0, lambda *_: None)
+        self.assertEqual(res, "manual_xray_all")
+        m_run.assert_not_called()
+
+        # 3) TOCTOU on failover: manual xray_all appears before failover lock -> must NOT call xray_all_set_mode
+        wg_state = tg_bot._new_wg_guard_state()
+        wg_state["fail"] = 9
+        xall_seq2 = iter([False, True])
+        with mock.patch.object(bot_ext, "xray_all_get_mode", side_effect=lambda: next(xall_seq2, True)), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", return_value=False), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=False), \
+             mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=300), \
+             mock.patch.object(bot_ext, "xray_all_candidate_ready", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_set_mode") as m_set:
+            res2 = tg_bot._guard_wg_step(wg_state, 300.0, lambda *_: None)
+        self.assertEqual(res2, "manual_xray_all")
+        self.assertEqual(wg_state["fail"], 0)
+        m_set.assert_not_called()
+
+        # 4) TOCTOU on auto_recover: mode switches to manual before recover lock -> must NOT call xray_all_set_mode
+        wg_state = tg_bot._new_wg_guard_state()
+        wg_state["auto_since"] = 100.0
+        wg_state["wg_ok_streak"] = tg_bot._WG_AUTO_RECOVER_STREAK - 1
+        state_holder = {"pair": (True, True), "calls": 0}
+
+        def _get_xall():
+            state_holder["calls"] += 1
+            if state_holder["calls"] == 2:
+                state_holder["pair"] = (True, False)
+            return state_holder["pair"][0]
+
+        def _get_auto():
+            return state_holder["pair"][1]
+
+        with mock.patch.object(bot_ext, "xray_all_get_mode", side_effect=_get_xall), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", side_effect=_get_auto), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_set_mode") as m_set_rec:
+            res3 = tg_bot._guard_wg_step(wg_state, 1000.0, lambda *_: None)
+        self.assertEqual(res3, "manual_xray_all")
+        m_set_rec.assert_not_called()
 
     def test_wg_direct_endpoint_resolution_and_refresh(self):
         # 1. Domain resolves via gateway first

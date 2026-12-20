@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 LAN_IF=$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i = 1; i <= NF; i++) if ($i == "dev") dev = $(i + 1)} END {if (dev) print dev}' || true)
 LAN_IF=${LAN_IF:-eth0}
@@ -212,8 +212,10 @@ fi
 iptables -w 5 -t nat -A POSTROUTING -o wg0 -j MASQUERADE
 iptables -w 5 -t nat -A POSTROUTING -o "$LAN_IF" -j MASQUERADE
 
+while iptables -w 5 -D INPUT -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset 2>/dev/null; do :; done
 while iptables -w 5 -D INPUT -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; do :; done
 while iptables -w 5 -D INPUT -i wg0 -j DROP 2>/dev/null; do :; done
+iptables -w 5 -I INPUT 1 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset
 iptables -w 5 -A INPUT -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -w 5 -A INPUT -i wg0 -j DROP
 

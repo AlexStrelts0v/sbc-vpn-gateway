@@ -44,13 +44,34 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         self.assertTrue(redir_in["sniffing"]["routeOnly"])
 
         rules = cfg["routing"]["rules"]
+        ssrf_idx = next(
+            i for i, r in enumerate(rules)
+            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"socks-in", "tg-http-in"}
+        )
+        ssrf_rule = rules[ssrf_idx]
+        for cidr in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"):
+            self.assertIn(cidr, ssrf_rule["ip"])
+        self.assertNotIn("redir-in", ssrf_rule["inboundTag"])
         yt_idx = next(i for i, r in enumerate(rules) if r.get("outboundTag") == "wg-direct")
         tg_http_idx = next(i for i, r in enumerate(rules) if r.get("inboundTag") == ["tg-http-in"])
         tg_ip_idx = next(i for i, r in enumerate(rules) if r.get("balancerTag") == "bal-tg" and "redir-in" in r.get("inboundTag", []))
         main_idx = next(i for i, r in enumerate(rules) if "redir-in" in r.get("inboundTag", []) and "socks-in" in r.get("inboundTag", []))
+        self.assertLess(ssrf_idx, yt_idx)
+        self.assertLess(ssrf_idx, tg_http_idx)
         self.assertLess(yt_idx, tg_http_idx)
         self.assertLess(tg_http_idx, tg_ip_idx)
         self.assertLess(tg_ip_idx, main_idx)
+
+        # Example config template must already carry UseIPv4 on wg-direct and the SSRF block rule
+        ex_cfg = _load_example_cfg()
+        ex_wg = next(ob for ob in ex_cfg["outbounds"] if ob.get("tag") == "wg-direct")
+        self.assertEqual(ex_wg["streamSettings"]["sockopt"].get("domainStrategy"), "UseIPv4")
+        ex_ssrf = next(
+            r for r in ex_cfg["routing"]["rules"]
+            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"socks-in", "tg-http-in"}
+        )
+        for cidr in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"):
+            self.assertIn(cidr, ex_ssrf["ip"])
 
     def test_observatory_selector_only_tg_and_drops_bal_ai(self):
         base = _load_example_cfg()

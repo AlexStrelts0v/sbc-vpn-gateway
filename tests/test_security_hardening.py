@@ -54,6 +54,10 @@ class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
                 cmd_line = m.group(0)
                 self.assertRegex(cmd_line, r"^ip6?tables\s+-w\s+5\b", msg=f"Missing -w 5 in: {cmd_line}")
 
+        self.assertIn('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"', script)
+        # Idempotent block of direct non-DNAT TCP connections to :12345 at position 1 in INPUT
+        self.assertIn("while iptables -w 5 -D INPUT -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset 2>/dev/null; do :; done", script)
+        self.assertIn("iptables -w 5 -I INPUT 1 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset", script)
         # Default offline behavior (no network fetch unless UPDATE_RU_ZONE=1 or missing/empty cache), cmp -s, atomic swap
         self.assertIn('UPDATE_RU_ZONE:-0', script)
         self.assertIn("cmp -s", script)
@@ -183,6 +187,7 @@ class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
         self.assertIn("- https://dns.google/dns-query", agh)
         self.assertIn("- https://cloudflare-dns.com/dns-query", agh)
         self.assertIn("- https://dns.quad9.net/dns-query", agh)
+        self.assertIn("  ratelimit: 120", agh)
 
         with mock.patch.object(bot_ext, "_get_ai_domains", return_value=["gemini.google.com"]):
             on_malw = bot_ext._build_agh_ai_dns_yaml(agh, True)
@@ -325,7 +330,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
     def _make_post_handler(self, path, pin=None, body=b""):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.100", 55560)
+        h.client_address = ("192.168.0.160", 55560)
         h.headers = {"Host": "192.168.0.2:8888"}
         if pin is not None:
             h.headers["X-Auth-Token"] = pin
@@ -398,7 +403,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
              mock.patch.object(pi_dash.sp, "run", return_value=mock.Mock(stdout="throttled=0x0")):
             h_api = pi_dash.H.__new__(pi_dash.H)
             h_api.path = "/api"
-            h_api.client_address = ("192.168.0.100", 55561)
+            h_api.client_address = ("192.168.0.160", 55561)
             h_api.headers = {"Host": "192.168.0.2:8888"}
             h_api.wfile = io.BytesIO()
             h_api._status = None
@@ -500,7 +505,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
                 .replace("/etc/wireguard", wg_dir)
                 .replace("/run/ag-pause.ts", os.path.join(run_dir, "ag-pause.ts"))
                 .replace("/run/vpn-route.lock", os.path.join(run_dir, "vpn-route.lock"))
-                .replace("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", f'export PATH="{bin_dir}:$PATH"')
+                .replace('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"', f'export PATH="{bin_dir}:$PATH"')
             )
             test_sh = os.path.join(tmpdir, "vpn-route-smoke.sh")
             with open(test_sh, "w", encoding="utf-8", newline="\n") as fh:
@@ -520,6 +525,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             self.assertIn("ipset swap ru_ips_new ru_ips", calls)
             self.assertIn("blackhole default metric 1000 table 100", calls)
             self.assertIn("TS_ISOLATE6", calls)
+            self.assertIn("-I INPUT 1 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset", calls)
 
 
 if __name__ == "__main__":

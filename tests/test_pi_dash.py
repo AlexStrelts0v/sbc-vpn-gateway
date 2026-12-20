@@ -100,6 +100,10 @@ class TestPiDashPingAndNetRates(unittest.TestCase):
 
     def test_probe_pings_normal_fallback_xray_all_and_inactive_wg(self):
         # Normal mode: 1.1.1.1 fails on wg0 -> fallback to 8.8.8.8
+        with pi_dash._icmp_state_lock:
+            pi_dash._icmp_fail_streak = 0
+            pi_dash._icmp_skip_until = 0.0
+
         def fake_ping(target, timeout_w=1, iface=None, proc_timeout=2):
             if target == "192.168.0.1":
                 return 0.8
@@ -146,6 +150,41 @@ class TestPiDashPingAndNetRates(unittest.TestCase):
              mock.patch.object(pi_dash, "_ping_once", return_value=0.9), \
              mock.patch.object(pi_dash, "_socks5_tcp_rtt_ms", return_value=None):
             self.assertEqual(pi_dash.probe_pings(), (0.9, None))
+
+    def test_probe_pings_skips_icmp_for_600s_after_two_failures(self):
+        with pi_dash._icmp_state_lock:
+            pi_dash._icmp_fail_streak = 0
+            pi_dash._icmp_skip_until = 0.0
+
+        def fake_ping_fail(target, timeout_w=1, iface=None, proc_timeout=2):
+            return 0.8 if target == "192.168.0.1" else None
+
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
+             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=15.0):
+            # 2 consecutive ICMP failures arm skip window until t=730
+            with mock.patch.object(pi_dash, "_ping_once", side_effect=fake_ping_fail) as m_p, \
+                 mock.patch.object(pi_dash.time, "monotonic", return_value=100.0):
+                self.assertEqual(pi_dash.probe_pings(), (0.8, 15.0))
+                self.assertEqual(m_p.call_count, 3)  # gw + 1.1.1.1 + 8.8.8.8
+            with mock.patch.object(pi_dash, "_ping_once", side_effect=fake_ping_fail) as m_p, \
+                 mock.patch.object(pi_dash.time, "monotonic", return_value=130.0):
+                self.assertEqual(pi_dash.probe_pings(), (0.8, 15.0))
+                self.assertEqual(m_p.call_count, 3)
+            # Inside skip window: ONLY gateway is pinged, wg0 ICMP skipped
+            with mock.patch.object(pi_dash, "_ping_once", side_effect=fake_ping_fail) as m_p, \
+                 mock.patch.object(pi_dash.time, "monotonic", return_value=400.0):
+                self.assertEqual(pi_dash.probe_pings(), (0.8, 15.0))
+                self.assertEqual(m_p.call_count, 1)
+            # After 600s: ICMP tried again and recovery resets skip state
+            with mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_k: 0.8 if t == "192.168.0.1" else 22.2) as m_p, \
+                 mock.patch.object(pi_dash.time, "monotonic", return_value=730.0):
+                self.assertEqual(pi_dash.probe_pings(), (0.8, 22.2))
+                self.assertEqual(m_p.call_count, 2)  # gw + 1.1.1.1
+        with pi_dash._icmp_state_lock:
+            self.assertEqual(pi_dash._icmp_fail_streak, 0)
+            self.assertEqual(pi_dash._icmp_skip_until, 0.0)
 
     def test_socks5_tcp_rtt_ms_real_loopback_handshake(self):
         import socket
@@ -686,6 +725,168 @@ class TestPiDashEndpoints(unittest.TestCase):
             h_sw.do_POST()
         self.assertEqual(h_sw._status, 404)
         self.assertEqual(h_sw._resp_headers.get("x-frame-options"), "DENY")
+
+    def test_csp_dup_host_broken_pipe_queue_503_slowloris_and_pin_eviction(self):
+        import http.client
+        import socket
+        import threading
+        import time as _time
+
+        expected_csp = (
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+        )
+        # 1) CSP header present on /, /api, 404, 403
+        for p in ("/", "/nope"):
+            hg = self._make_get_handler(p)
+            hg.do_GET()
+            self.assertEqual(hg._resp_headers.get("content-security-policy"), expected_csp)
+
+        # 2) Duplicate Host and missing Host -> 403 via HTTPMessage.get_all
+        dup_hdrs = http.client.HTTPMessage()
+        dup_hdrs.add_header("Host", "192.168.0.2:8888")
+        dup_hdrs.add_header("Host", "evil.com")
+        h_dup = self._make_get_handler("/api")
+        h_dup.headers = dup_hdrs
+        h_dup.do_GET()
+        self.assertEqual(h_dup._status, 403)
+        self.assertEqual(h_dup._resp_headers.get("content-security-policy"), expected_csp)
+
+        empty_hdrs = http.client.HTTPMessage()
+        h_nohost = self._make_get_handler("/api")
+        h_nohost.headers = empty_hdrs
+        h_nohost.do_GET()
+        self.assertEqual(h_nohost._status, 403)
+
+        # 3) BrokenPipeError / ConnectionResetError suppressed cleanly
+        class _BoomWriter:
+            def __init__(self, exc):
+                self._exc = exc
+            def write(self, _data):
+                raise self._exc
+            def flush(self):
+                pass
+
+        for exc in (BrokenPipeError("gone"), ConnectionResetError("reset")):
+            hb = self._make_get_handler("/")
+            hb.wfile = _BoomWriter(exc)
+            hb.do_GET()
+            self.assertTrue(hb.close_connection)
+            hj = self._make_get_handler("/api")
+            hj.wfile = _BoomWriter(exc)
+            hj._send_json({"ok": True})
+            self.assertTrue(hj.close_connection)
+
+        # 4) request_queue_size == 16 and busy 503 uses timeout <= 0.1s and swallows TimeoutError
+        self.assertEqual(pi_dash.ThreadedDashServer.request_queue_size, 16)
+        srv_mock = pi_dash.ThreadedDashServer.__new__(pi_dash.ThreadedDashServer)
+        req_mock = mock.Mock()
+        req_mock.sendall.side_effect = TimeoutError("slow client")
+        srv_mock.shutdown_request = mock.Mock()
+        held = [pi_dash.ThreadedDashServer._req_sem.acquire(blocking=False) for _ in range(8)]
+        try:
+            self.assertTrue(all(held))
+            srv_mock.process_request(req_mock, ("192.168.0.10", 50000))
+            self.assertLessEqual(req_mock.settimeout.call_args[0][0], 0.1)
+            srv_mock.shutdown_request.assert_called_once_with(req_mock)
+        finally:
+            for ok in held:
+                if ok:
+                    pi_dash.ThreadedDashServer._req_sem.release()
+
+        # 5) Slowloris total deadline, >64 header lines (431), >8KB headers (431), and leftover POST body
+        # 5a) Header count and byte limits via _read_request_head
+        many_hdrs = b"GET / HTTP/1.1\r\n" + b"".join(f"X-H{i}: 1\r\n".encode() for i in range(65)) + b"\r\n"
+        self.assertEqual(pi_dash._read_request_head(None, io.BytesIO(many_hdrs), _time.monotonic() + 2.0)[2], "too_many_headers")
+        big_hdr = b"GET / HTTP/1.1\r\nX-Big: " + (b"a" * 8200) + b"\r\n\r\n"
+        self.assertEqual(pi_dash._read_request_head(None, io.BytesIO(big_hdr), _time.monotonic() + 2.0)[2], "too_large")
+        # 5b) Body arriving in same packet as headers is preserved in leftover
+        combo = b"POST /x HTTP/1.1\r\nHost: 127.0.0.1:8888\r\nContent-Length: 7\r\n\r\n{\"a\":1}"
+        head, leftover, err = pi_dash._read_request_head(None, io.BytesIO(combo), _time.monotonic() + 2.0)
+        self.assertEqual(err, "")
+        self.assertEqual(head[0], b"POST /x HTTP/1.1\r\n")
+        self.assertEqual(leftover, b"{\"a\":1}")
+        pr = pi_dash._PrefixReader(leftover, io.BytesIO(b""))
+        self.assertEqual(pr.read(7), b"{\"a\":1}")
+        # 5c) Real socket trickle stops at total deadline even though bytes keep arriving
+        if hasattr(socket, "socketpair"):
+            s_srv, s_cli = socket.socketpair()
+            stop_ev = threading.Event()
+
+            def _trickle():
+                try:
+                    s_cli.sendall(b"GET / HTTP/1.1\r\n")
+                    for _ in range(20):
+                        if stop_ev.is_set():
+                            break
+                        s_cli.sendall(b"X")
+                        _time.sleep(0.05)
+                except OSError:
+                    pass
+
+            tr = threading.Thread(target=_trickle, daemon=True)
+            tr.start()
+            t0 = _time.monotonic()
+            try:
+                _, _, t_err = pi_dash._read_request_head(s_srv, s_srv.makefile("rb"), t0 + 0.25)
+                elapsed = _time.monotonic() - t0
+            finally:
+                stop_ev.set()
+                s_srv.close()
+                s_cli.close()
+                tr.join(timeout=1.0)
+            self.assertEqual(t_err, "timeout")
+            self.assertLess(elapsed, 0.8)
+
+        # 6) _pin_fails eviction: pops expired first, then unblocked, keeps active 429 blocked IPs
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+            now_m = 1000.0
+            for i in range(254):
+                pi_dash._pin_fails[f"10.0.0.{i}"] = {"count": 0, "blocked_until": now_m + 300.0, "last_ts": now_m}
+            pi_dash._pin_fails["10.0.1.1"] = {"count": 1, "blocked_until": 0.0, "last_ts": now_m - 10.0}
+            pi_dash._pin_fails["10.0.1.2"] = {"count": 0, "blocked_until": now_m - 1.0, "last_ts": now_m - 50.0}
+        with mock.patch.object(pi_dash.time, "monotonic", return_value=now_m):
+            pi_dash._record_pin_failure("10.0.2.1")
+        with pi_dash._pin_fail_lock:
+            self.assertNotIn("10.0.1.2", pi_dash._pin_fails)  # expired removed first
+            self.assertIn("10.0.1.1", pi_dash._pin_fails)
+            self.assertIn("10.0.0.0", pi_dash._pin_fails)
+            self.assertEqual(len(pi_dash._pin_fails), 256)
+        with mock.patch.object(pi_dash.time, "monotonic", return_value=now_m + 1.0):
+            pi_dash._record_pin_failure("10.0.2.2")
+        with pi_dash._pin_fail_lock:
+            self.assertNotIn("10.0.1.1", pi_dash._pin_fails)  # unblocked removed next, NOT active 429s
+            self.assertIn("10.0.0.0", pi_dash._pin_fails)
+            self.assertEqual(len(pi_dash._pin_fails), 256)
+            pi_dash._pin_fails.clear()
+
+    def test_bypass_rejects_zero_broadcast_and_multicast_macs(self):
+        bad_macs = (
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            "FF:FF:FF:FF:FF:FF",
+            "01:00:5e:00:00:01",
+            "33:33:00:00:00:01",
+            "11:22:33:44:55:66",
+        )
+        for bad in bad_macs:
+            self.assertFalse(bot_ext.is_valid_unicast_mac(bad), msg=bad)
+            self.assertEqual(bot_ext.norm_mac(bad), "", msg=bad)
+            self.assertFalse(bot_ext.set_bypass_mac(bad, True)[0], msg=bad)
+            self.assertFalse(bot_ext.toggle_bypass_mac(bad)[0], msg=bad)
+
+        for good in ("02:11:22:33:44:55", "aa:bb:cc:dd:ee:ff", "04:ba:d6:00:00:01"):
+            self.assertTrue(bot_ext.is_valid_unicast_mac(good), msg=good)
+            self.assertEqual(bot_ext.norm_mac(good), good, msg=good)
+
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        pin = os.environ["DASH_PIN"]
+        for bad in bad_macs:
+            h400 = self._make_post_handler("/bypass", pin=pin, body=json.dumps({"mac": bad, "enable": True}).encode("utf-8"))
+            h400.do_POST()
+            self.assertEqual(h400._status, 400, msg=bad)
 
 
 if __name__ == "__main__":

@@ -70,7 +70,7 @@ dns:
   cache_ttl_max: 86400
   cache_ttl_min: 60
   cache_size: 4194304
-  ratelimit: 0
+  ratelimit: 120
   port: 53
   aaaa_disabled: true
   anonymize_client_ip: false

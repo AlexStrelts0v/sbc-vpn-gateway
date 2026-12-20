@@ -1373,6 +1373,7 @@ _WG_AUTO_RECOVER_STREAK = 18
 _WG_AUTO_MIN_SEC = 600.0
 _WG_AUTO_RETRY_TICKS = 90
 _WG_FAILOVER_COOLDOWN_SEC = 600.0
+_WG_RESTART_COOLDOWN_SEC = 120.0
 _WG_RESTART_ALERT_COOLDOWN_SEC = 600.0
 _WG_HANDSHAKE_STALE_SEC = 180
 
@@ -1383,17 +1384,30 @@ def _new_wg_guard_state():
         "wg_ok_streak": 0,
         "auto_down_ticks": 0,
         "auto_since": 0.0,
+        "last_restart_ts": -_WG_RESTART_COOLDOWN_SEC,
         "last_failover_try": -_WG_FAILOVER_COOLDOWN_SEC,
         "last_restart_alert": -_WG_RESTART_ALERT_COOLDOWN_SEC,
         "last_hs_warn": -_WG_RESTART_ALERT_COOLDOWN_SEC,
     }
 
 
+def _reset_wg_guard_auto_state(state):
+    state["fail"] = 0
+    state["wg_ok_streak"] = 0
+    state["auto_down_ticks"] = 0
+    state["auto_since"] = 0.0
+
+
 def _restart_wg_with_alert(state, now_m, notify_fn, reason=""):
+    if now_m - state.get("last_restart_ts", -_WG_RESTART_COOLDOWN_SEC) < _WG_RESTART_COOLDOWN_SEC:
+        return "cooldown"
     suffix = f" ({reason})" if reason else ""
     with bot_ext._try_wg_file_lock() as got_lock:
         if not got_lock:
             return None
+        if bot_ext.xray_all_get_mode():
+            return "xray_all_active"
+        state["last_restart_ts"] = now_m
         try:
             res = subprocess.run(
                 ["systemctl", "restart", "wg-quick@wg0"],
@@ -1418,7 +1432,7 @@ def _restart_wg_with_alert(state, now_m, notify_fn, reason=""):
 
 
 def _guard_wg_step(state, now_m, notify_fn=None):
-    """Один шаг быстрого сторожа wg0 (тик 20 с): рестарт на 2 и 6, auto xray-all на 10, возврат 18/18 + 10 мин."""
+    """Один шаг быстрого сторожа wg0 (тик 20 с): гистерезис fail, cooldown рестарта 120 с, TOCTOU-защита."""
     if notify_fn is None:
         notify_fn = send_alert
     with bot_ext._try_wg_file_lock() as got_lock:
@@ -1428,10 +1442,7 @@ def _guard_wg_step(state, now_m, notify_fn=None):
     xall_auto = bot_ext.xray_all_is_auto() if xall else False
 
     if xall and not xall_auto:
-        state["fail"] = 0
-        state["wg_ok_streak"] = 0
-        state["auto_down_ticks"] = 0
-        state["auto_since"] = 0.0
+        _reset_wg_guard_auto_state(state)
         return "manual_xray_all"
 
     if xall and xall_auto:
@@ -1447,25 +1458,24 @@ def _guard_wg_step(state, now_m, notify_fn=None):
             state["wg_ok_streak"] = state.get("wg_ok_streak", 0) + 1
             state["auto_down_ticks"] = 0
             if state["wg_ok_streak"] >= _WG_AUTO_RECOVER_STREAK and (now_m - state["auto_since"] >= _WG_AUTO_MIN_SEC):
-                if bot_ext.xray_all_get_mode() and not bot_ext.xray_all_is_auto():
-                    state["fail"] = 0
-                    state["wg_ok_streak"] = 0
-                    state["auto_down_ticks"] = 0
-                    state["auto_since"] = 0.0
-                    return "manual_xray_all"
-                ok_off, info_off = bot_ext.xray_all_set_mode(False, auto=True)
+                with bot_ext._try_wg_file_lock() as got_lock:
+                    if not got_lock:
+                        return "wg_busy"
+                    cur_xall = bot_ext.xray_all_get_mode()
+                    cur_auto = bot_ext.xray_all_is_auto() if cur_xall else False
+                    if not cur_xall:
+                        _reset_wg_guard_auto_state(state)
+                        return "wg_ok"
+                    if not cur_auto:
+                        _reset_wg_guard_auto_state(state)
+                        return "manual_xray_all"
+                    ok_off, info_off = bot_ext.xray_all_set_mode(False, auto=True)
                 if ok_off:
-                    state["fail"] = 0
-                    state["wg_ok_streak"] = 0
-                    state["auto_down_ticks"] = 0
-                    state["auto_since"] = 0.0
+                    _reset_wg_guard_auto_state(state)
                     notify_fn(f"{chr(0x1f6e1)} Авто-возврат: wg0 стабилен ({_WG_AUTO_RECOVER_STREAK}/{_WG_AUTO_RECOVER_STREAK}).{N}{info_off}")
                     return "auto_recovered"
                 if "включён вручную" in str(info_off):
-                    state["fail"] = 0
-                    state["wg_ok_streak"] = 0
-                    state["auto_down_ticks"] = 0
-                    state["auto_since"] = 0.0
+                    _reset_wg_guard_auto_state(state)
                     return "manual_xray_all"
                 notify_fn(f"{chr(0x26a0)} Авто-сторож: wg0 ожил, но возврат с Xray-All не удался ({info_off})")
                 return "auto_recover_failed"
@@ -1478,7 +1488,18 @@ def _guard_wg_step(state, now_m, notify_fn=None):
                 with bot_ext._try_wg_file_lock() as got_lock:
                     if not got_lock:
                         return "wg_busy"
+                    cur_xall = bot_ext.xray_all_get_mode()
+                    cur_auto = bot_ext.xray_all_is_auto() if cur_xall else False
+                    if not cur_xall:
+                        _reset_wg_guard_auto_state(state)
+                        return "wg_ok"
+                    if not cur_auto:
+                        _reset_wg_guard_auto_state(state)
+                        return "manual_xray_all"
                     state["auto_down_ticks"] = 0
+                    if now_m - state.get("last_restart_ts", -_WG_RESTART_COOLDOWN_SEC) < _WG_RESTART_COOLDOWN_SEC:
+                        return "auto_waiting"
+                    state["last_restart_ts"] = now_m
                     try:
                         res = subprocess.run(
                             ["systemctl", "restart", "wg-quick@wg0"],
@@ -1495,7 +1516,7 @@ def _guard_wg_step(state, now_m, notify_fn=None):
     state["auto_down_ticks"] = 0
     state["auto_since"] = 0.0
     if bot_ext.wg_ok():
-        state["fail"] = 0
+        state["fail"] = max(0, state.get("fail", 0) - 2)
         hs_age = bot_ext.wg_handshake_age_sec()
         if hs_age is not None and hs_age > _WG_HANDSHAKE_STALE_SEC:
             if now_m - state.get("last_hs_warn", -_WG_RESTART_ALERT_COOLDOWN_SEC) >= _WG_RESTART_ALERT_COOLDOWN_SEC:
@@ -1514,15 +1535,31 @@ def _guard_wg_step(state, now_m, notify_fn=None):
 
     if fail in (_WG_RESTART_FAIL, _WG_RETRY_RESTART_FAIL):
         rk = _restart_wg_with_alert(state, now_m, notify_fn, reason=f"fail={fail}, {hs_info}")
-        return "wg_busy" if rk is None else ("wg_restarted" if rk else "wg_restart_failed")
+        if rk is None:
+            return "wg_busy"
+        if rk == "cooldown":
+            return "wg_restart_cooldown"
+        if rk == "xray_all_active":
+            return "manual_xray_all" if not bot_ext.xray_all_is_auto() else "auto_waiting"
+        return "wg_restarted" if rk else "wg_restart_failed"
     if fail >= _WG_FAILOVER_FAIL:
         if now_m - state.get("last_failover_try", -_WG_FAILOVER_COOLDOWN_SEC) >= _WG_FAILOVER_COOLDOWN_SEC:
             if bot_ext.xray_all_candidate_ready():
-                if bot_ext.xray_all_get_mode() and not bot_ext.xray_all_is_auto():
-                    state["fail"] = 0
-                    return "manual_xray_all"
-                state["last_failover_try"] = now_m
-                ok_x, info_x = bot_ext.xray_all_set_mode(True, auto=True)
+                with bot_ext._try_wg_file_lock() as got_lock:
+                    if not got_lock:
+                        return "wg_busy"
+                    cur_xall = bot_ext.xray_all_get_mode()
+                    cur_auto = bot_ext.xray_all_is_auto() if cur_xall else False
+                    if cur_xall and not cur_auto:
+                        _reset_wg_guard_auto_state(state)
+                        return "manual_xray_all"
+                    if cur_xall and cur_auto:
+                        state["fail"] = 0
+                        if not state.get("auto_since"):
+                            state["auto_since"] = now_m
+                        return "auto_waiting"
+                    state["last_failover_try"] = now_m
+                    ok_x, info_x = bot_ext.xray_all_set_mode(True, auto=True)
                 if ok_x:
                     state["fail"] = 0
                     state["wg_ok_streak"] = 0
@@ -1539,14 +1576,20 @@ def _guard_wg_step(state, now_m, notify_fn=None):
                     )
                     return "auto_failover_on"
                 if "включён вручную" in str(info_x):
-                    state["fail"] = 0
+                    _reset_wg_guard_auto_state(state)
                     return "manual_xray_all"
                 notify_fn(f"{chr(0x26a0)} Авто-failover: не удалось включить «Всё через Xray» ({info_x})")
                 return "auto_failover_failed"
             state["last_failover_try"] = now_m
         if (fail - _WG_FAILOVER_FAIL) > 0 and (fail - _WG_FAILOVER_FAIL) % _WG_RETRY_RESTART_EVERY == 0:
             rk = _restart_wg_with_alert(state, now_m, notify_fn, reason=f"periodic fail={fail}, {hs_info}")
-            return "wg_busy" if rk is None else ("wg_restarted" if rk else "wg_restart_failed")
+            if rk is None:
+                return "wg_busy"
+            if rk == "cooldown":
+                return "wg_restart_cooldown"
+            if rk == "xray_all_active":
+                return "manual_xray_all" if not bot_ext.xray_all_is_auto() else "auto_waiting"
+            return "wg_restarted" if rk else "wg_restart_failed"
     return "wg_degraded"
 
 
