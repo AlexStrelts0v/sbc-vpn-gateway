@@ -55,6 +55,11 @@ AI_SOCKS = "socks5h://127.0.0.1:10808"
 TG_NODE_TAGS = ("tg1", "tg2")
 FAST_NODE_TAG = "fast"
 TG_HTTP_PORT = 10809
+FAST_SOCKS_PORT = 10810
+AI_FAST_SOCKS = "socks5h://127.0.0.1:10810"
+RU_ZONE_FILE = "/etc/wireguard/ru.zone"
+RU_ZONE_STATUS_FILE = "/run/ru-zone.status"
+RU_ZONE_MAX_AGE_DAYS = 14
 TG_FAST_MS = 700
 _NO_YT_ADS_COUNTRY_CODES = ("AL", "AM", "MD", "GE", "KZ", "UZ", "KG", "AZ", "MN", "BA", "ME", "MK")
 _FAST_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=3145728"
@@ -1671,6 +1676,14 @@ _XRAY_TG_HTTP_INBOUND = {
     "protocol": "http",
 }
 
+_XRAY_FAST_SOCKS_INBOUND = {
+    "tag": "socks-fast-in",
+    "listen": "127.0.0.1",
+    "port": FAST_SOCKS_PORT,
+    "protocol": "socks",
+    "settings": {"auth": "noauth", "udp": False},
+}
+
 _XRAY_TG_BALANCER = {
     "tag": "bal-tg",
     "selector": list(TG_NODE_TAGS),
@@ -1680,7 +1693,7 @@ _XRAY_TG_BALANCER = {
 
 _XRAY_PROXY_SSRF_BLOCK_RULE = {
     "type": "field",
-    "inboundTag": ["socks-in", "tg-http-in"],
+    "inboundTag": ["socks-in", "tg-http-in", "socks-fast-in"],
     "ip": [
         "127.0.0.0/8",
         "10.0.0.0/8",
@@ -1754,10 +1767,13 @@ def _is_managed_xray_rule(r, yt_domains):
     if not isinstance(r, dict):
         return False
     inb = r.get("inboundTag") or []
+    inb_set = set(inb)
     ob = r.get("outboundTag")
-    if ob == "block" and set(inb) == {"socks-in", "tg-http-in"} and r.get("ip"):
+    if ob == "block" and {"socks-in", "tg-http-in"} <= inb_set and inb_set <= {"socks-in", "tg-http-in", "socks-fast-in"} and r.get("ip"):
         return True
     if ob == "wg-direct" or r.get("balancerTag") == "bal-tg" or inb == ["tg-http-in"]:
+        return True
+    if inb == ["socks-fast-in"] and not r.get("domain") and not r.get("ip") and ob in ("best", FAST_NODE_TAG, "wg-direct"):
         return True
     if inb == ["redir-in"] and set(r.get("domain") or []) == yt_domains:
         return True
@@ -1770,13 +1786,14 @@ def _is_managed_xray_rule(r, yt_domains):
 
 
 def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
-    """Гарантирует наличие wg-direct, tg-http-in, bal-tg, observatory и правил YouTube/AI/Telegram."""
+    """Гарантирует наличие wg-direct, tg-http-in, socks-fast-in, bal-tg, observatory и правил YouTube/AI/Telegram."""
     before = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
     is_xray_all = xray_all_get_mode() if xray_all is None else bool(xray_all)
 
     inbounds = list(cfg.get("inbounds") or [])
     new_inbounds = []
     has_tg_http = False
+    has_fast_socks = False
     for inb in inbounds:
         if not isinstance(inb, dict):
             new_inbounds.append(inb)
@@ -1792,10 +1809,16 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
             if not has_tg_http:
                 new_inbounds.append(json.loads(json.dumps(_XRAY_TG_HTTP_INBOUND)))
                 has_tg_http = True
+        elif inb.get("tag") == "socks-fast-in":
+            if not has_fast_socks:
+                new_inbounds.append(json.loads(json.dumps(_XRAY_FAST_SOCKS_INBOUND)))
+                has_fast_socks = True
         else:
             new_inbounds.append(inb)
     if not has_tg_http:
         new_inbounds.append(json.loads(json.dumps(_XRAY_TG_HTTP_INBOUND)))
+    if not has_fast_socks:
+        new_inbounds.append(json.loads(json.dumps(_XRAY_FAST_SOCKS_INBOUND)))
     cfg["inbounds"] = new_inbounds
 
     outbounds = list(cfg.get("outbounds") or [])
@@ -1850,7 +1873,9 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
     ssrf_rule = json.loads(json.dumps(_XRAY_PROXY_SSRF_BLOCK_RULE))
     yt_rule = json.loads(json.dumps(_XRAY_YOUTUBE_RULE))
     yt_rule["outboundTag"] = direct_or_general
-    protected_rules = [ssrf_rule, yt_rule, tg_http_rule, tg_ip_rule]
+    fast_socks_target = FAST_NODE_TAG if has_fast else ("best" if has_best else "wg-direct")
+    fast_socks_rule = {"type": "field", "inboundTag": ["socks-fast-in"], "outboundTag": fast_socks_target}
+    protected_rules = [ssrf_rule, yt_rule, tg_http_rule, tg_ip_rule, fast_socks_rule]
 
     if is_xray_all and has_fast:
         if has_best:
@@ -5907,6 +5932,74 @@ def get_device_display_name(devices, mac="", ip="", hostname="", default=""):
                     return name
     hn = str(hostname or (rec.get("hostname") if isinstance(rec, dict) else "") or "").strip()
     return hn or default
+
+
+def ru_zone_health(now_ts=None):
+    """Читает возраст /etc/wireguard/ru.zone и статус последнего ночного обновления из /run/ru-zone.status."""
+    now = float(time.time() if now_ts is None else now_ts)
+    exists = os.path.exists(RU_ZONE_FILE)
+    age_days = None
+    if exists:
+        try:
+            st = os.stat(RU_ZONE_FILE)
+            age_days = max(0.0, (now - float(st.st_mtime)) / 86400.0)
+        except OSError:
+            exists = False
+    status = ""
+    status_ts = 0
+    count = 0
+    if os.path.exists(RU_ZONE_STATUS_FILE):
+        try:
+            with open(RU_ZONE_STATUS_FILE, encoding="utf-8") as f:
+                raw = f.read()
+            kv = {}
+            for tok in raw.replace(N, " ").split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            status = kv.get("status", "")
+            try:
+                status_ts = int(kv.get("ts") or 0)
+            except ValueError:
+                status_ts = 0
+            try:
+                count = int(kv.get("count") or 0)
+            except ValueError:
+                count = 0
+        except OSError:
+            pass
+    stale = (not exists) or (age_days is None) or (age_days > RU_ZONE_MAX_AGE_DAYS)
+    ok = exists and not stale and status != "error"
+    return {
+        "exists": exists,
+        "age_days": age_days,
+        "stale": stale,
+        "status": status,
+        "status_ts": status_ts,
+        "count": count,
+        "ok": ok,
+    }
+
+
+def format_ru_zone_age(health):
+    """Форматирует краткую строку возраста базы ru.zone и предупреждений для статуса бота."""
+    if not isinstance(health, dict) or not health.get("exists"):
+        return "⚠️ файл отсутствует"
+    age = health.get("age_days")
+    if age is None:
+        age_s = "н/д"
+    elif age < 1.0:
+        age_s = "<1 дн."
+    else:
+        age_s = f"{int(age)} дн."
+    warns = []
+    if health.get("stale"):
+        warns.append(f">{RU_ZONE_MAX_AGE_DAYS} дн.!")
+    if health.get("status") == "error":
+        warns.append("ошибка обновления")
+    if warns:
+        return f"⚠️ {age_s} ({', '.join(warns)})"
+    return age_s
 
 
 def get_lan_devices():

@@ -265,7 +265,7 @@ def _recv_exact(sock, size, deadline):
     return bytes(buf)
 
 
-def _socks5_tcp_rtt_ms(target_ip, target_port=80, proxy_host="127.0.0.1", proxy_port=10808, timeout=2.0):
+def _socks5_tcp_rtt_ms(target_ip, target_port=80, proxy_host="127.0.0.1", proxy_port=10808, timeout=2.0, raise_on_refused=False):
     """Замеряет реальный RTT через локальный SOCKS5-прокси Xray чистыми сокетами (SOCKS5 + лёгкий HTTP HEAD)."""
     deadline = time.monotonic() + max(0.2, float(timeout))
     sock = None
@@ -274,7 +274,12 @@ def _socks5_tcp_rtt_ms(target_ip, target_port=80, proxy_host="127.0.0.1", proxy_
         ip_bytes = socket.inet_aton(ip_str)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(max(0.05, deadline - time.monotonic()))
-        sock.connect((proxy_host, int(proxy_port)))
+        try:
+            sock.connect((proxy_host, int(proxy_port)))
+        except ConnectionRefusedError:
+            if raise_on_refused:
+                raise
+            return None
         sock.sendall(b"\x05\x01\x00")
         if _recv_exact(sock, 2, deadline) != b"\x05\x00":
             return None
@@ -328,9 +333,15 @@ def probe_pings():
         xall = False
 
     if xall:
-        pext = _socks5_tcp_rtt_ms("1.1.1.1", 80, timeout=2.0)
-        if pext is None:
-            pext = _socks5_tcp_rtt_ms("8.8.8.8", 80, timeout=2.0)
+        fast_port = int(getattr(bot_ext, "FAST_SOCKS_PORT", 10810))
+        try:
+            pext = _socks5_tcp_rtt_ms("1.1.1.1", 80, proxy_port=fast_port, timeout=2.0, raise_on_refused=True)
+            if pext is None:
+                pext = _socks5_tcp_rtt_ms("8.8.8.8", 80, proxy_port=fast_port, timeout=2.0, raise_on_refused=True)
+        except ConnectionRefusedError:
+            pext = _socks5_tcp_rtt_ms("1.1.1.1", 80, proxy_port=10808, timeout=2.0)
+            if pext is None:
+                pext = _socks5_tcp_rtt_ms("8.8.8.8", 80, proxy_port=10808, timeout=2.0)
     elif _wg_iface_present():
         now_m = time.monotonic()
         with _icmp_state_lock:

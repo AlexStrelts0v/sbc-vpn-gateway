@@ -46,7 +46,7 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         rules = cfg["routing"]["rules"]
         ssrf_idx = next(
             i for i, r in enumerate(rules)
-            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"socks-in", "tg-http-in"}
+            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"socks-in", "tg-http-in", "socks-fast-in"}
         )
         ssrf_rule = rules[ssrf_idx]
         for cidr in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"):
@@ -55,23 +55,53 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         yt_idx = next(i for i, r in enumerate(rules) if r.get("outboundTag") == "wg-direct")
         tg_http_idx = next(i for i, r in enumerate(rules) if r.get("inboundTag") == ["tg-http-in"])
         tg_ip_idx = next(i for i, r in enumerate(rules) if r.get("balancerTag") == "bal-tg" and "redir-in" in r.get("inboundTag", []))
+        fast_socks_idx = next(i for i, r in enumerate(rules) if r.get("inboundTag") == ["socks-fast-in"])
         main_idx = next(i for i, r in enumerate(rules) if "redir-in" in r.get("inboundTag", []) and "socks-in" in r.get("inboundTag", []))
         self.assertLess(ssrf_idx, yt_idx)
         self.assertLess(ssrf_idx, tg_http_idx)
+        self.assertLess(ssrf_idx, fast_socks_idx)
         self.assertLess(yt_idx, tg_http_idx)
         self.assertLess(tg_http_idx, tg_ip_idx)
-        self.assertLess(tg_ip_idx, main_idx)
+        self.assertLess(tg_ip_idx, fast_socks_idx)
+        self.assertLess(fast_socks_idx, main_idx)
+        self.assertEqual(rules[fast_socks_idx]["outboundTag"], "fast")
 
-        # Example config template must already carry UseIPv4 on wg-direct and the SSRF block rule
+        # Example config template must already carry UseIPv4 on wg-direct, socks-fast-in and the SSRF block rule
         ex_cfg = _load_example_cfg()
         ex_wg = next(ob for ob in ex_cfg["outbounds"] if ob.get("tag") == "wg-direct")
         self.assertEqual(ex_wg["streamSettings"]["sockopt"].get("domainStrategy"), "UseIPv4")
+        ex_fast_in = next(inb for inb in ex_cfg["inbounds"] if inb.get("tag") == "socks-fast-in")
+        self.assertEqual((ex_fast_in["listen"], ex_fast_in["port"], ex_fast_in["protocol"]), ("127.0.0.1", 10810, "socks"))
+        self.assertFalse(ex_fast_in["settings"]["udp"])
         ex_ssrf = next(
             r for r in ex_cfg["routing"]["rules"]
-            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"socks-in", "tg-http-in"}
+            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"socks-in", "tg-http-in", "socks-fast-in"}
         )
         for cidr in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"):
             self.assertIn(cidr, ex_ssrf["ip"])
+
+    def test_socks_fast_in_migrates_legacy_ssrf_and_falls_back_to_best(self):
+        cfg = _load_example_cfg()
+        cfg["inbounds"] = [inb for inb in cfg["inbounds"] if inb.get("tag") != "socks-fast-in"]
+        cfg["outbounds"] = [ob for ob in cfg["outbounds"] if ob.get("tag") != "fast"]
+        cfg["routing"]["rules"] = [
+            r for r in cfg["routing"]["rules"] if r.get("inboundTag") != ["socks-fast-in"]
+        ]
+        for r in cfg["routing"]["rules"]:
+            if r.get("outboundTag") == "block" and "socks-in" in (r.get("inboundTag") or []):
+                r["inboundTag"] = ["socks-in", "tg-http-in"]
+        with mock.patch("os.path.exists", return_value=False):
+            changed = bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg)
+            changed_again = bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg)
+        self.assertTrue(changed)
+        self.assertFalse(changed_again)
+        fast_in = next(inb for inb in cfg["inbounds"] if inb.get("tag") == "socks-fast-in")
+        self.assertEqual(fast_in["port"], 10810)
+        ssrf_rules = [r for r in cfg["routing"]["rules"] if r.get("outboundTag") == "block" and "socks-in" in (r.get("inboundTag") or [])]
+        self.assertEqual(len(ssrf_rules), 1)
+        self.assertEqual(set(ssrf_rules[0]["inboundTag"]), {"socks-in", "tg-http-in", "socks-fast-in"})
+        fast_rule = next(r for r in cfg["routing"]["rules"] if r.get("inboundTag") == ["socks-fast-in"])
+        self.assertEqual(fast_rule["outboundTag"], "best")
 
     def test_observatory_selector_only_tg_and_drops_bal_ai(self):
         base = _load_example_cfg()

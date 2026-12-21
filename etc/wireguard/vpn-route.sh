@@ -31,25 +31,61 @@ filter_valid_cidrs() {
 }
 
 U="https://www.ipdeny.com/ipblocks/data/countries/ru.zone"
+RU_ZONE_FILE="/etc/wireguard/ru.zone"
+RU_ZONE_STATUS="/run/ru-zone.status"
 RU_TMP=""
 RU_CLEAN=""
 RU_STAGE=""
+RU_STATUS_TMP=""
 RU_READY=0
-trap 'rm -f "${RU_TMP:-}" "${RU_CLEAN:-}" "${RU_STAGE:-}"' EXIT
+RU_UPDATE_ATTEMPTED=0
+RU_UPDATE_ERR=""
+RU_COUNT=0
+trap 'rm -f "${RU_TMP:-}" "${RU_CLEAN:-}" "${RU_STAGE:-}" "${RU_STATUS_TMP:-}"' EXIT
+
+write_ru_zone_status() {
+    local st="$1"
+    local cnt="${2:-0}"
+    local now_ts
+    now_ts=$(date +%s)
+    RU_STATUS_TMP=$(mktemp /run/.ru-zone.status.XXXXXX 2>/dev/null || true)
+    if [ -n "$RU_STATUS_TMP" ]; then
+        printf 'ts=%s status=%s count=%s\n' "$now_ts" "$st" "$cnt" > "$RU_STATUS_TMP"
+        chmod 644 "$RU_STATUS_TMP"
+        mv -f "$RU_STATUS_TMP" "$RU_ZONE_STATUS"
+        RU_STATUS_TMP=""
+    fi
+}
+
+log_ru_zone() {
+    local msg="$1"
+    echo "$msg" >&2
+    if command -v logger >/dev/null 2>&1; then
+        logger -t ru-zone "$msg" || true
+    fi
+}
 
 if [ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]; then
-    if [ ! -s /etc/wireguard/ru.zone ]; then
-        echo "WARN: SKIP_RU_DOWNLOAD=1 и /etc/wireguard/ru.zone отсутствует/пуст; пропуск загрузки" >&2
+    if [ ! -s "$RU_ZONE_FILE" ]; then
+        log_ru_zone "WARN: SKIP_RU_DOWNLOAD=1 и $RU_ZONE_FILE отсутствует/пуст; пропуск загрузки"
     fi
-elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s /etc/wireguard/ru.zone ]; then
+elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s "$RU_ZONE_FILE" ]; then
+    RU_UPDATE_ATTEMPTED=1
     RU_TMP=$(mktemp /tmp/ru.XXXXXX)
     RU_CLEAN=$(mktemp /tmp/ru-clean.XXXXXX)
     if curl -4fsSLm10 --proto '=https' --proto-redir '=https' --max-filesize 5M "$U" -o "$RU_TMP" || curl -4fsSLm10 --proto '=https' --proto-redir '=https' --max-filesize 5M --interface wg0 "$U" -o "$RU_TMP"; then
         filter_valid_cidrs < "$RU_TMP" > "$RU_CLEAN" || true
-        cnt=$(wc -l < "$RU_CLEAN")
+        cnt=$(wc -l < "$RU_CLEAN" | tr -d '[:space:]')
         if [ "${cnt:-0}" -gt 5000 ]; then
             RU_READY=1
+            RU_COUNT="$cnt"
+        else
+            RU_UPDATE_ERR="invalid line count (${cnt:-0} <= 5000)"
+            log_ru_zone "ERROR: ru.zone validation failed: $RU_UPDATE_ERR"
         fi
+    else
+        RU_UPDATE_ERR="download failed"
+        log_ru_zone "ERROR: failed to download ru.zone"
     fi
 fi
 
@@ -64,13 +100,24 @@ ipset create vpn_ips hash:net maxelem 10000 -exist
 ipset create tg_ips hash:net maxelem 1024 -exist
 
 if [ "$RU_READY" = "1" ] && [ -s "$RU_CLEAN" ]; then
-    if [ ! -f /etc/wireguard/ru.zone ] || ! cmp -s "$RU_CLEAN" /etc/wireguard/ru.zone; then
+    if [ ! -f "$RU_ZONE_FILE" ] || ! cmp -s "$RU_CLEAN" "$RU_ZONE_FILE"; then
         RU_STAGE=$(mktemp /etc/wireguard/.ru.zone.XXXXXX)
         cp -f "$RU_CLEAN" "$RU_STAGE"
         chmod 644 "$RU_STAGE"
-        mv -f "$RU_STAGE" /etc/wireguard/ru.zone
+        mv -f "$RU_STAGE" "$RU_ZONE_FILE"
         RU_STAGE=""
+        if [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ "$RU_UPDATE_ATTEMPTED" = "1" ]; then
+            write_ru_zone_status "updated" "$RU_COUNT"
+        fi
+    elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ "$RU_UPDATE_ATTEMPTED" = "1" ]; then
+        write_ru_zone_status "unchanged" "$RU_COUNT"
     fi
+elif [ "$RU_UPDATE_ATTEMPTED" = "1" ]; then
+    existing_cnt=0
+    if [ -s "$RU_ZONE_FILE" ]; then
+        existing_cnt=$(wc -l < "$RU_ZONE_FILE" | tr -d '[:space:]')
+    fi
+    write_ru_zone_status "error" "${existing_cnt:-0}"
 fi
 rm -f "${RU_TMP:-}" "${RU_CLEAN:-}"
 RU_TMP=""

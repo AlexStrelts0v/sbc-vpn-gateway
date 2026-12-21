@@ -560,6 +560,103 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
             bot_ext.ai_sub_tick(lambda *_a, **_kw: None)
         m_scan2.assert_called_once()
 
+    def test_speed_uses_fast_10810_and_falls_back_to_10808(self):
+        seen = []
+
+        def fake_run(cmd, **_kw):
+            seen.append(cmd)
+            if "ip-api.com" in cmd[-1]:
+                return mock.Mock(returncode=0, stdout='{"query":"203.0.113.1","country":"NL","city":"AMS"}', stderr="")
+            return mock.Mock(returncode=0, stdout="1250000", stderr="")
+
+        edits = []
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
+             mock.patch.object(tg_bot.socket, "create_connection", return_value=mock.MagicMock()), \
+             mock.patch.object(tg_bot, "msg", return_value=1), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda _m, t, **_kw: edits.append(t)), \
+             mock.patch.object(tg_bot.subprocess, "run", side_effect=fake_run):
+            tg_bot.speed()
+        self.assertIn("socks5h://127.0.0.1:10810", seen[0])
+        self.assertIn("Xray-All (fast)", edits[-1])
+
+        seen.clear()
+        edits.clear()
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(tg_bot.socket, "create_connection", side_effect=ConnectionRefusedError()), \
+             mock.patch.object(tg_bot, "msg", return_value=2), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda _m, t, **_kw: edits.append(t)), \
+             mock.patch.object(tg_bot.subprocess, "run", side_effect=fake_run):
+            tg_bot.speed()
+        self.assertIn("socks5h://127.0.0.1:10808", seen[0])
+        self.assertIn("Xray-All (fallback best)", edits[-1])
+
+
+class TestRuZoneObservabilityAndCustomSh(unittest.TestCase):
+    def setUp(self):
+        tg_bot._ru_zone_alert_ts = 0.0
+
+    def test_ru_zone_health_and_alert_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rz = os.path.join(tmpdir, "ru.zone")
+            st = os.path.join(tmpdir, "ru-zone.status")
+            with open(rz, "w", encoding="utf-8") as f:
+                f.write("198.51.100.0/24\n")
+            now = 2_000_000_000.0
+            os.utime(rz, (now - 3 * 86400, now - 3 * 86400))
+            with open(st, "w", encoding="utf-8") as f:
+                f.write(f"ts={int(now)} status=unchanged count=11500\n")
+            with mock.patch.object(bot_ext, "RU_ZONE_FILE", rz), \
+                 mock.patch.object(bot_ext, "RU_ZONE_STATUS_FILE", st):
+                h_ok = bot_ext.ru_zone_health(now_ts=now)
+                self.assertTrue(h_ok["ok"])
+                self.assertEqual(h_ok["status"], "unchanged")
+                self.assertEqual(h_ok["count"], 11500)
+                self.assertEqual(bot_ext.format_ru_zone_age(h_ok), "3 дн.")
+
+                # status=error triggers alert with 24h cooldown
+                with open(st, "w", encoding="utf-8") as f:
+                    f.write(f"ts={int(now)} status=error count=11500\n")
+                h_err = bot_ext.ru_zone_health(now_ts=now)
+                self.assertFalse(h_err["ok"])
+                self.assertIn("ошибка обновления", bot_ext.format_ru_zone_age(h_err))
+                sent = []
+                with mock.patch("time.monotonic", return_value=1000.0):
+                    self.assertEqual(tg_bot._check_ru_zone_alert(lambda t, k=False: sent.append(t)), "alerted")
+                    self.assertEqual(tg_bot._check_ru_zone_alert(lambda t, k=False: sent.append(t)), "cooldown")
+                self.assertEqual(len(sent), 1)
+                with mock.patch("time.monotonic", return_value=1000.0 + tg_bot._RU_ZONE_ALERT_COOLDOWN):
+                    self.assertEqual(tg_bot._check_ru_zone_alert(lambda t, k=False: sent.append(t)), "alerted")
+                self.assertEqual(len(sent), 2)
+
+                # stale (> 14 days) flagged even when status=updated
+                os.utime(rz, (now - 16 * 86400, now - 16 * 86400))
+                with open(st, "w", encoding="utf-8") as f:
+                    f.write(f"ts={int(now)} status=updated count=11500\n")
+                h_stale = bot_ext.ru_zone_health(now_ts=now)
+                self.assertTrue(h_stale["stale"])
+                self.assertFalse(h_stale["ok"])
+                self.assertIn(">14 дн.!", bot_ext.format_ru_zone_age(h_stale))
+
+    def test_vpn_route_status_logging_and_custom_sh_pattern(self):
+        with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
+            vr = f.read()
+        self.assertIn('RU_ZONE_STATUS="/run/ru-zone.status"', vr)
+        self.assertIn("logger -t ru-zone", vr)
+        self.assertIn('write_ru_zone_status "updated"', vr)
+        self.assertIn('write_ru_zone_status "unchanged"', vr)
+        self.assertIn('write_ru_zone_status "error"', vr)
+
+        custom_path = os.path.join(REPO_ROOT, "etc", "wireguard", "custom.sh")
+        if not os.path.exists(custom_path):
+            custom_path = os.path.join(REPO_ROOT, "etc", "wireguard", "custom.example.sh")
+        with open(custom_path, encoding="utf-8") as f:
+            cs = f.read()
+        self.assertIn("CUSTOM_MANGLE", cs)
+        self.assertIn("BYPASS_MAC", cs)
+        self.assertIn("ip -4 route show default", cs)
+        self.assertNotIn("-I PREROUTING 1 ", cs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -135,7 +135,7 @@ class TestPiDashPingAndNetRates(unittest.TestCase):
              mock.patch.object(pi_dash, "_ping_once", return_value=1.2):
             self.assertEqual(pi_dash.probe_pings(), (1.2, None))
 
-        # xray-all mode: uses SOCKS5 RTT through 127.0.0.1:10808, NEVER pings eth0 directly
+        # xray-all mode: prefers SOCKS5 RTT through 127.0.0.1:10810 (fast), NEVER pings eth0 directly
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
              mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.9 if t == "192.168.0.1" else (_ for _ in ()).throw(AssertionError("Must not ping ISP directly"))) as m_ping, \
@@ -143,6 +143,17 @@ class TestPiDashPingAndNetRates(unittest.TestCase):
             self.assertEqual(pi_dash.probe_pings(), (0.9, 41.2))
             self.assertEqual(m_ping.call_count, 1)
             self.assertEqual(m_s5.call_count, 2)
+            self.assertEqual(m_s5.call_args_list[0].kwargs.get("proxy_port"), 10810)
+            self.assertEqual(m_s5.call_args_list[1].kwargs.get("proxy_port"), 10810)
+
+        # xray-all mode when :10810 refuses connection -> falls back to :10808
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", return_value=0.9), \
+             mock.patch.object(pi_dash, "_socks5_tcp_rtt_ms", side_effect=[ConnectionRefusedError(), 52.4]) as m_fb:
+            self.assertEqual(pi_dash.probe_pings(), (0.9, 52.4))
+            self.assertEqual(m_fb.call_args_list[0].kwargs.get("proxy_port"), 10810)
+            self.assertEqual(m_fb.call_args_list[1].kwargs.get("proxy_port"), 10808)
 
         # xray-all mode when Xray SOCKS5 is dead -> pext is honestly None
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \

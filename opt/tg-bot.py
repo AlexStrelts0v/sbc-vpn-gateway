@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -694,7 +695,7 @@ def get_status_text():
         f"🤖 ИИ-шлюз: {_format_ai_status_line()}{N}"
         f"{fast_line}"
         f"✈️ Telegram: {_format_tg_status_line()}{N}"
-        f"🇷🇺 База РФ: {wg['ru']} сетей"
+        f"🇷🇺 База РФ: {wg['ru']} сетей ({bot_ext.format_ru_zone_age(wg.get('ru_health'))})"
     )
 
 
@@ -1127,8 +1128,9 @@ def _read_wg_and_ru():
                 break
     except Exception:
         pass
+    ru_health = bot_ext.ru_zone_health()
     if not w:
-        return {"active": False, "hs": "нет данных", "rx": "0 B", "tx": "0 B", "ru": ru}
+        return {"active": False, "hs": "нет данных", "rx": "0 B", "tx": "0 B", "ru": ru, "ru_health": ru_health}
     hs, rx, tx = "нет данных", "0 B", "0 B"
     for l in w.splitlines():
         l = l.strip()
@@ -1139,7 +1141,7 @@ def _read_wg_and_ru():
             if len(p) >= 2:
                 rx = p[0].split(" rec")[0].strip()
                 tx = p[1].split(" sent")[0].strip()
-    return {"active": True, "hs": hs, "rx": rx, "tx": tx, "ru": ru}
+    return {"active": True, "hs": hs, "rx": rx, "tx": tx, "ru": ru, "ru_health": ru_health}
 
 
 def get_wg():
@@ -1150,7 +1152,7 @@ def get_wg():
     return (
         f"{chr(0x1f7e2)} Работает | {chr(0x23f1)} {wg['hs']}{N}"
         f"📊 Трафик: ↓ {wg['rx']} / ↑ {wg['tx']}{N}"
-        f"{chr(0x1f6e1)} База РФ: {wg['ru']} сетей"
+        f"{chr(0x1f6e1)} База РФ: {wg['ru']} сетей ({bot_ext.format_ru_zone_age(wg.get('ru_health'))})"
     )
 
 
@@ -1650,7 +1652,32 @@ def guard():
 _AI_WATCHDOG_INTERVAL = 43200.0
 _TG_HEALTH_INTERVAL = 21600.0
 _TG_FAIL_ALERT_COOLDOWN = 21600.0
+_RU_ZONE_CHECK_INTERVAL = 43200.0
+_RU_ZONE_ALERT_COOLDOWN = 86400.0
 _tg_fail_alert_ts = 0.0
+_ru_zone_alert_ts = 0.0
+
+
+def _check_ru_zone_alert(notify_fn=None):
+    """Проверяет свежесть и статус обновления ru.zone и шлёт алерт с cooldown 24 ч при сбое или протухании > 14 дн."""
+    global _ru_zone_alert_ts
+    health = bot_ext.ru_zone_health()
+    if health.get("ok"):
+        _ru_zone_alert_ts = 0.0
+        return "ok"
+    now_m = time.monotonic()
+    if _ru_zone_alert_ts and (now_m - _ru_zone_alert_ts < _RU_ZONE_ALERT_COOLDOWN):
+        return "cooldown"
+    _ru_zone_alert_ts = now_m
+    age_txt = bot_ext.format_ru_zone_age(health)
+    status = health.get("status") or "неизвестен"
+    fn = notify_fn or send_alert
+    fn(
+        f"{chr(0x26a0)} Проблема с базой подсетей РФ (ru.zone): {age_txt}.{N}"
+        f"Статус последнего крона: {status}. Проверь journalctl -t ru-zone и сеть.",
+        k=True,
+    )
+    return "alerted"
 
 
 def _run_tg_health_check():
@@ -1687,6 +1714,7 @@ def ai_watchdog_loop():
     now_m = time.monotonic()
     next_ai = now_m + _AI_WATCHDOG_INTERVAL
     next_tg = now_m + _TG_HEALTH_INTERVAL
+    next_ru = now_m + _RU_ZONE_CHECK_INTERVAL
     while True:
         ran = False
         if time.monotonic() >= next_tg:
@@ -1704,17 +1732,40 @@ def ai_watchdog_loop():
                     reset_tg_conn_pool()
             except Exception as e:
                 sys.stderr.write(f"[ai_watchdog] Ошибка сторожа ИИ: {e}\n")
+        if time.monotonic() >= next_ru:
+            next_ru = time.monotonic() + _RU_ZONE_CHECK_INTERVAL
+            ran = True
+            try:
+                _check_ru_zone_alert(send_alert)
+            except Exception as e:
+                sys.stderr.write(f"[ru_zone] Ошибка проверки ru.zone: {e}\n")
         if not ran:
-            rem = min(next_ai, next_tg) - time.monotonic()
+            rem = min(next_ai, next_tg, next_ru) - time.monotonic()
             if rem > 0:
                 time.sleep(min(60.0, rem))
 
 
+def _pick_xray_all_socks_proxy():
+    """Возвращает (proxy_url, slot_label) для замера скорости в xray-all (:10810 fast или fallback :10808 best)."""
+    fast_port = int(getattr(bot_ext, "FAST_SOCKS_PORT", 10810))
+    try:
+        with socket.create_connection(("127.0.0.1", fast_port), timeout=0.5):
+            slot = "fast" if bot_ext.ai_fast_exists() else "fallback best"
+            return getattr(bot_ext, "AI_FAST_SOCKS", f"socks5h://127.0.0.1:{fast_port}"), slot
+    except OSError:
+        return bot_ext.AI_SOCKS, "fallback best"
+
+
 def speed():
-    """Замеряет внешний IP, задержку и скорость скачивания (через wg0 или Xray в режиме Xray-All)."""
+    """Замеряет внешний IP, задержку и скорость скачивания (через wg0 или fast/fallback best в режиме Xray-All)."""
     xall = bot_ext.xray_all_get_mode()
-    lbl = "Xray-All (слот best)" if xall else "VPN (wg0)"
-    curl_route = ["--proxy", bot_ext.AI_SOCKS] if xall else ["--interface", "wg0"]
+    if xall:
+        proxy_url, slot_lbl = _pick_xray_all_socks_proxy()
+        lbl = f"Xray-All ({slot_lbl})"
+        curl_route = ["--proxy", proxy_url]
+    else:
+        lbl = "VPN (wg0)"
+        curl_route = ["--interface", "wg0"]
     mid = msg(f"{chr(0x23f3)} Замеряю скорость {lbl} (5 сек)...")
     info = {}
     try:

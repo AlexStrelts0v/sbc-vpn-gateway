@@ -44,6 +44,16 @@
       "listen": "127.0.0.1",
       "port": 10809,
       "protocol": "http"
+    },
+    {
+      "tag": "socks-fast-in",
+      "listen": "127.0.0.1",
+      "port": 10810,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": false
+      }
     }
   ],
   "outbounds": [
@@ -213,7 +223,7 @@
       },
       {
         "type": "field",
-        "inboundTag": ["socks-in", "tg-http-in"],
+        "inboundTag": ["socks-in", "tg-http-in", "socks-fast-in"],
         "ip": [
           "127.0.0.0/8",
           "10.0.0.0/8",
@@ -260,6 +270,11 @@
           "185.76.151.0/24"
         ],
         "balancerTag": "bal-tg"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["socks-fast-in"],
+        "outboundTag": "fast"
       },
       {
         "type": "field",

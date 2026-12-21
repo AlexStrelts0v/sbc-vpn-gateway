@@ -2,10 +2,29 @@
 # Дополнительные правила маршрутизации (подключается из /etc/wireguard/vpn-route.sh)
 # Скопируйте в /etc/wireguard/custom.sh и раскомментируйте нужные секции.
 
-LAN_IF="${LAN_IF:-$(ip route | awk '/^default /{print $5; exit}')}"
+LAN_IF="${LAN_IF:-$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)}"
 LAN_IF="${LAN_IF:-eth0}"
-CLIENT_IP="192.168.0.100"
+CLIENT_MAC="aa:bb:cc:dd:ee:ff"
 
-# Пример: прямой обход wg0 для игровых UDP-портов выбранного ПК (ACCEPT до MARK 100)
-# iptables -w 5 -t mangle -C PREROUTING -i "$LAN_IF" -s "$CLIENT_IP" -p udp -m multiport --dports 3478,4379:4380,27000:27100 -j ACCEPT 2>/dev/null || \
-#     iptables -w 5 -t mangle -I PREROUTING 1 -i "$LAN_IF" -s "$CLIENT_IP" -p udp -m multiport --dports 3478,4379:4380,27000:27100 -j ACCEPT
+# Пример: прямой обход wg0 для игровых UDP-портов выбранного ПК по MAC
+# через отдельную идемпотентную цепочку CUSTOM_MANGLE строго ПОСЛЕ BYPASS_MAC и ДО MARK 100.
+# iptables -w 5 -t mangle -N CUSTOM_MANGLE 2>/dev/null || true
+# iptables -w 5 -t mangle -F CUSTOM_MANGLE
+# iptables -w 5 -t mangle -A CUSTOM_MANGLE -m mac --mac-source "$CLIENT_MAC" -p udp -m multiport --dports 3478,4379:4380,27000:27100 -j ACCEPT
+# while iptables -w 5 -t mangle -D PREROUTING -i "$LAN_IF" -j CUSTOM_MANGLE 2>/dev/null; do :; done
+# cm_pos=$(iptables -w 5 -t mangle -S PREROUTING | awk '
+#     /^-A PREROUTING / {
+#         idx++
+#         if ($0 ~ /-j BYPASS_MAC([[:space:]]|$)/) after = idx + 1
+#         if (!first_mark && $0 ~ /-j MARK([[:space:]]|$)/) first_mark = idx
+#     }
+#     END {
+#         if (after) print after
+#         else if (first_mark) print first_mark
+#     }
+# ' || true)
+# if [ -n "${cm_pos:-}" ]; then
+#     iptables -w 5 -t mangle -I PREROUTING "$cm_pos" -i "$LAN_IF" -j CUSTOM_MANGLE
+# else
+#     iptables -w 5 -t mangle -A PREROUTING -i "$LAN_IF" -j CUSTOM_MANGLE
+# fi
