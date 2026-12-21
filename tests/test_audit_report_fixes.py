@@ -57,17 +57,39 @@ class TestVpnRouteAndXrayTemplateFixes(unittest.TestCase):
         self.assertIn("^[0-9]{1,12}$", vr)
 
     def test_xray_example_ssrf_cidrs_complete(self):
+        import ipaddress
         with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
             cfg = json.load(f)
         required = {
             "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
             "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4",
-            "::/128", "::1/128", "::ffff:0:0/96", "fc00::/7", "fe80::/10", "ff00::/8",
+            "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
         }
         rules = cfg["routing"]["rules"]
-        self.assertTrue(required.issubset(set(rules[0]["ip"])))
-        self.assertTrue(required.issubset(set(rules[1]["ip"])))
-        self.assertTrue(required.issubset(set(bot_ext._XRAY_PROXY_SSRF_BLOCK_RULE["ip"])))
+        for cidr_list in (rules[0]["ip"], rules[1]["ip"], bot_ext._XRAY_PROXY_SSRF_BLOCK_RULE["ip"]):
+            self.assertTrue(required.issubset(set(cidr_list)))
+            self.assertNotIn("::ffff:0:0/96", cidr_list)
+            for c in cidr_list:
+                net = ipaddress.ip_network(c, strict=True)
+                if isinstance(net, ipaddress.IPv6Network):
+                    self.assertIsNone(net.network_address.ipv4_mapped, f"Xray 26.11.9 rejects IPv4-mapped CIDR {c}")
+
+    def test_validate_xray_cfg_text_strips_banner_and_keeps_error_tail(self):
+        noisy_stdout = (
+            "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 linux/arm64)\n"
+            "A unified platform for anti-censorship.\n"
+            "2026/12/21 19:50:06.215385 [Info] infra/conf/serial: Reading config: &{Name:/run/xray-probe-chk-1.json Format:json}\n"
+            "Failed to start: main: failed to load config files: [/run/xray-probe-chk-1.json] > "
+            "infra/conf: failed to build routing configuration > common/geodata: illegal ip rule: ::ffff:0:0/96 > "
+            "common/geodata: CIDR prefix length 96 exceeds max 32\n"
+        )
+        with mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=23, stdout=noisy_stdout, stderr="")):
+            ok, err = bot_ext._validate_xray_cfg_text("{}")
+        self.assertFalse(ok)
+        self.assertNotIn("Xray 26.11.9", err)
+        self.assertNotIn("Reading config:", err)
+        self.assertIn("CIDR prefix length 96 exceeds max 32", err)
+        self.assertIn("illegal ip rule", err)
 
 
 class TestBotExtAuditReportFixes(unittest.TestCase):

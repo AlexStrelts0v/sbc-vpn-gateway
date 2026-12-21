@@ -1816,7 +1816,6 @@ _XRAY_PROXY_SSRF_BLOCK_RULE = {
         "224.0.0.0/4",
         "::/128",
         "::1/128",
-        "::ffff:0:0/96",
         "fc00::/7",
         "fe80::/10",
         "ff00::/8",
@@ -3882,6 +3881,28 @@ def ai_fast_summary():
 _probe_lock_tls = threading.local()
 
 
+def _format_xray_test_err(stderr_text, stdout_text="", max_len=400):
+    """Убирает баннер Xray и строку Reading config, возвращая информативный хвост ошибки."""
+    combined = N.join(part for part in (str(stderr_text or "").strip(), str(stdout_text or "").strip()) if part)
+    lines = []
+    for raw_ln in combined.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        if low.startswith("xray ") or low.startswith("a unified platform for anti-censorship"):
+            continue
+        if "infra/conf/serial: reading config:" in low:
+            continue
+        lines.append(ln)
+    err_lines = [ln for ln in lines if any(k in ln.lower() for k in ("failed", "error", "illegal", "invalid"))]
+    chosen = err_lines if err_lines else lines
+    text = _redact_sub_secrets(" | ".join(chosen) if chosen else combined)
+    if len(text) > max_len:
+        return "…" + text[-(max_len - 1):]
+    return text
+
+
 def _validate_xray_cfg_text(cfg_text):
     """Проверяет JSON-конфиг Xray через xray run -test во временном файле в /run под _ai_probe_lock."""
     def _do_validate():
@@ -3899,7 +3920,7 @@ def _validate_xray_cfg_text(cfg_text):
             env["GOMEMLIMIT"] = "24MiB"
             chk = sp.run([XRAY_BIN, "run", "-test", "-format", "json", "-c", tmp_cfg], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, env=env)
             if chk.returncode != 0:
-                return False, _redact_sub_secrets((chk.stderr or chk.stdout).strip())[:180]
+                return False, _format_xray_test_err(chk.stderr, chk.stdout)
             return True, ""
         finally:
             try:

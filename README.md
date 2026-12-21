@@ -289,7 +289,7 @@ sudo systemctl enable --now tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot p
   sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz
   ```
   > **Внимание:** `restore.sh` останавливает `tailscaled` и `wg-quick@wg0` — запускайте его только по локальному LAN SSH или напрямую с консоли, иначе активная сессия через Tailscale/VPN оборвётся.
-- **Запуск unit-тестов (187 тестов в 15 файлах, без сторонних библиотек):**
+- **Запуск unit-тестов (188 тестов в 15 файлах, без сторонних библиотек):**
   ```bash
   python3 -m unittest discover -s tests -v
   ```
