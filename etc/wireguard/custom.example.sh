@@ -8,8 +8,10 @@ CLIENT_MAC="aa:bb:cc:dd:ee:ff"
 
 # Пример: прямой обход wg0 для игровых UDP-портов выбранного ПК по MAC
 # через отдельную идемпотентную цепочку CUSTOM_MANGLE строго ПОСЛЕ BYPASS_MAC и ДО MARK 100.
+# Метка 0x66/0xff сохраняет проход через VPN_FORWARD в режиме XRAY_ALL=1 (не конфликтует с 0x64 wg0 и 0xff Xray).
 # iptables -w 5 -t mangle -N CUSTOM_MANGLE 2>/dev/null || true
 # iptables -w 5 -t mangle -F CUSTOM_MANGLE
+# iptables -w 5 -t mangle -A CUSTOM_MANGLE -m mac --mac-source "$CLIENT_MAC" -p udp -m multiport --dports 3478,4379:4380,27000:27100 -j MARK --set-xmark 0x66/0xff
 # iptables -w 5 -t mangle -A CUSTOM_MANGLE -m mac --mac-source "$CLIENT_MAC" -p udp -m multiport --dports 3478,4379:4380,27000:27100 -j ACCEPT
 # while iptables -w 5 -t mangle -D PREROUTING -i "$LAN_IF" -j CUSTOM_MANGLE 2>/dev/null; do :; done
 # cm_pos=$(iptables -w 5 -t mangle -S PREROUTING | awk '

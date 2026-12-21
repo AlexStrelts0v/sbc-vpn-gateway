@@ -356,7 +356,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             tg_bot._ctl_stop_event.clear()
 
         self.assertGreaterEqual(len(events), 3)
-        self.assertEqual(events[0], ("settimeout", 5.0))
+        self.assertEqual(events[0], ("settimeout", 0.1))
         self.assertEqual(events[1][0], "sendall")
         self.assertEqual(json.loads(events[1][1].decode("utf-8"))["status"], 503)
         self.assertEqual(events[-1], ("close", None))

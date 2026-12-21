@@ -565,7 +565,14 @@ def _resolve_ipv4s(d, bd):
     return sorted(ips)
 
 
+def _is_routable_public_ipv4(ip):
+    """Возвращает True, если строка — публичный маршрутизируемый IPv4 (не loopback/RFC1918/CGNAT/link-local/multicast)."""
+    return is_ipv4(ip) and not _is_disallowed_vless_ip(ip)
+
+
 def _apply_ip_route(ip, mode, keep_ai=False):
+    if not _is_routable_public_ipv4(ip):
+        return False
     if not keep_ai:
         sp.run(["ipset", "del", "ai_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     if mode == "впн":
@@ -577,6 +584,7 @@ def _apply_ip_route(ip, mode, keep_ai=False):
     else:
         sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
         sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+    return True
 
 
 def gateway_ok():
@@ -933,7 +941,7 @@ def send_tg_alert(text, k=True, inline_kb=None, silent=False, tok=None, adm=None
     if not tok or not adm:
         return None
     chunks = _split_tg_chunks(text)
-    use_proxy = (tg_get_mode() != "wg0")
+    use_proxy = (tg_get_mode() != "wg0" or xray_all_get_mode())
     last_mid = None
     sent_ts = int(time.time())
     try:
@@ -1002,7 +1010,13 @@ def backup(tok=None, adm=None):
             f = os.path.join(tmpdir, "vpnpi-backup.tar.gz")
             fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.close(fd)
-            tar_args = ["tar", "-czf", f, *targets]
+            tar_args = [
+                "tar", "-czf", f,
+                "--exclude=*.tmp-*",
+                "--exclude=.xray-chk-*.json",
+                "--exclude=xray-probe-*.json",
+                *targets,
+            ]
             cron_res = sp.run(["crontab", "-l"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=10)
             if cron_res.returncode == 0 and cron_res.stdout.strip():
                 cron_dir = os.path.join(tmpdir, "etc")
@@ -1049,7 +1063,7 @@ def backup(tok=None, adm=None):
                     conn = None
                     try:
                         mp_in.seek(0)
-                        cur_proxy = use_proxy if attempt == 0 else False
+                        cur_proxy = use_proxy if (attempt == 0 or xray_all_get_mode()) else False
                         conn = _open_tg_https_conn(use_proxy=cur_proxy, timeout=30.0)
                         conn.request("POST", path, body=mp_in, headers=headers)
                         resp = conn.getresponse()
@@ -1131,6 +1145,26 @@ def _ipset_has(set_name, ip):
         return False
 
 
+def _is_ai_protected_domain(raw_lines, d, bd):
+    """Проверяет, закреплён ли домен (или его родительский домен) в /ai_ips (без учёта регистра, # и мультидоменов)."""
+    targets = {x.strip().lower().rstrip(".") for x in (d, bd) if x}
+    for raw in raw_lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line or "/" not in line:
+            continue
+        left, right = line.rsplit("/", 1)
+        if right.strip().lower() != "ai_ips":
+            continue
+        for dom in left.split(","):
+            ai_d = dom.strip().lower().lstrip("*.").rstrip(".")
+            if not ai_d:
+                continue
+            for tgt in targets:
+                if tgt == ai_d or tgt.endswith("." + ai_d):
+                    return True
+    return False
+
+
 def route_cmd(t, msg):
     """Добавляет или обновляет пользовательское правило маршрутизации домена (впн/мимо)."""
     p = t.split()
@@ -1159,18 +1193,18 @@ def route_cmd(t, msg):
                 with open(af, encoding="utf-8") as f:
                     old_raw = f.read()
                     raw_lines = [l.strip() for l in old_raw.splitlines() if l.strip()]
-            if any(l in (f"{bd}/ai_ips", f"{d}/ai_ips") for l in raw_lines):
+            if _is_ai_protected_domain(raw_lines, d, bd):
                 msg(f"{chr(0x26a0)} {bd} закреплён за ИИ-маршрутизацией (ai_ips). Правило не изменено.")
                 return
             lines = [l for l in raw_lines if not l.startswith(bd + "/")]
             _atomic_write(af, N.join(lines + [f"{bd}/{grp}"]) + N)
-            resolved_ips = _resolve_ipv4s(d, bd)
+            resolved_ips = [ip for ip in _resolve_ipv4s(d, bd) if _is_routable_public_ipv4(ip)]
             for ip in resolved_ips:
                 prev_sets[ip] = {
                     s_name: _ipset_has(s_name, ip)
                     for s_name in ("ai_ips", "vpn_ips", "ru_ips")
                 }
-                _apply_ip_route(ip, m)
+                _apply_ip_route(ip, m, keep_ai=bool(prev_sets[ip]["ai_ips"]))
         ok_sync, err_sync = _sync_agh_after_ag_ipset_change_unlocked()
         if not ok_sync:
             with vpn_route_file_lock():
@@ -1630,6 +1664,78 @@ def tg_set_mode(mode):
         return True, "Telegram переключён на выделенный канал Xray (bal-tg)"
 
 
+def _strip_dangerous_stream_keys(obj):
+    """Рекурсивно удаляет allowInsecure и sockopt из вложенных dict/list настроек транспорта."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in ("allowinsecure", "sockopt"):
+                continue
+            out[k] = _strip_dangerous_stream_keys(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_dangerous_stream_keys(x) for x in obj]
+    return obj
+
+
+def _sanitize_download_settings(ds):
+    """Санитизирует xhttpSettings.extra.downloadSettings или возвращает None при небезопасных параметрах."""
+    if not isinstance(ds, dict):
+        return None
+    addr = None
+    port = None
+    sec = ""
+    for k, v in ds.items():
+        kl = str(k).lower()
+        if kl == "address":
+            addr = str(v or "").strip()
+        elif kl == "port":
+            port = v
+        elif kl == "security":
+            sec = str(v or "").strip().lower()
+    if addr is None or _is_disallowed_vless_host(addr):
+        return None
+    if port is not None:
+        if isinstance(port, bool):
+            return None
+        try:
+            p_int = int(port)
+        except (TypeError, ValueError):
+            return None
+        if not (1 <= p_int <= 65535):
+            return None
+    if sec not in ("", "none", "tls", "reality"):
+        return None
+    clean = _strip_dangerous_stream_keys(ds)
+    clean["sockopt"] = {"mark": 255}
+    return clean
+
+
+def _sanitize_xhttp_settings(xhttp):
+    """Копирует xhttpSettings с рекурсивной санитизацией extra.downloadSettings (sockopt.mark=255, без allowInsecure)."""
+    if not isinstance(xhttp, dict):
+        return xhttp
+    out = {}
+    for k, v in xhttp.items():
+        kl = str(k).lower()
+        if kl == "extra" and isinstance(v, dict):
+            extra_clean = {}
+            for ek, ev in v.items():
+                if str(ek).lower() == "downloadsettings":
+                    san_ds = _sanitize_download_settings(ev)
+                    if san_ds is not None:
+                        extra_clean["downloadSettings"] = san_ds
+                    continue
+                extra_clean[ek] = _strip_dangerous_stream_keys(ev)
+            out[k] = extra_clean
+        elif kl in ("allowinsecure", "sockopt"):
+            continue
+        else:
+            out[k] = _strip_dangerous_stream_keys(v)
+    return out
+
+
 def _sanitize_stream_settings(ob):
     """Извлекает и очищает streamSettings (регистронезависимо, как в Go encoding/json): sockopt.mark=255 и без allowInsecure."""
     merged_ss = {}
@@ -1647,6 +1753,9 @@ def _sanitize_stream_settings(ob):
         if kl == "tlssettings" and isinstance(v, dict):
             tls_key = "tlsSettings"
             tls_cfg.update({tk: tv for tk, tv in v.items() if str(tk).lower() != "allowinsecure"})
+            continue
+        if kl in ("xhttpsettings", "splithttpsettings") and isinstance(v, dict):
+            ss[k] = _sanitize_xhttp_settings(v)
             continue
         ss[k] = v
     if tls_key is not None:
@@ -1697,14 +1806,20 @@ _XRAY_PROXY_SSRF_BLOCK_RULE = {
     "type": "field",
     "inboundTag": ["socks-in", "tg-http-in", "socks-fast-in"],
     "ip": [
-        "127.0.0.0/8",
+        "0.0.0.0/8",
         "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
         "172.16.0.0/12",
         "192.168.0.0/16",
-        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "::/128",
         "::1/128",
+        "::ffff:0:0/96",
         "fc00::/7",
         "fe80::/10",
+        "ff00::/8",
     ],
     "outboundTag": "block",
 }
@@ -2081,12 +2196,19 @@ def xray_all_set_mode(enable, auto=False):
                             os.unlink(XRAY_ALL_AUTO_FLAG)
                     except OSError as rb_exc:
                         sys.stderr.write(f"[xray_all] Ошибка отката флага xray-all-auto: {rb_exc}\n")
+                    _fsync_dir(os.path.dirname(XRAY_ALL_FLAG))
 
                 def _safe_sync_obs():
                     try:
                         _sync_xray_observatory_unlocked(None)
                     except Exception as obs_exc:
                         sys.stderr.write(f"[xray_all] Ошибка синхронизации observatory при откате: {obs_exc}\n")
+
+                def _safe_rerun_vpn_route(env_dict):
+                    try:
+                        sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=45, env=env_dict)
+                    except (sp.TimeoutExpired, OSError) as rb_vr_exc:
+                        sys.stderr.write(f"[xray_all] Ошибка отката vpn-route.sh: {rb_vr_exc}\n")
 
                 ob_tags = set()
                 if enable:
@@ -2101,27 +2223,39 @@ def xray_all_set_mode(enable, auto=False):
                     if FAST_NODE_TAG not in ob_tags and "best" not in ob_tags:
                         return False, "Слоты fast и best пусты — сначала выбери узел."
                     try:
-                        _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
+                        # При auto=True сначала пишем auto-флаг, затем основной (чтобы читатели без лока не увидели ложный manual).
                         if auto:
                             _atomic_write(XRAY_ALL_AUTO_FLAG, "1" + N, mode=0o644, root_own=True)
-                        elif prev_auto:
-                            os.unlink(XRAY_ALL_AUTO_FLAG)
+                            _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
+                        else:
+                            _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
+                            if prev_auto:
+                                os.unlink(XRAY_ALL_AUTO_FLAG)
+                                _fsync_dir(os.path.dirname(XRAY_ALL_AUTO_FLAG))
                     except OSError as e:
                         _rollback_flag()
                         return False, str(e)
                 else:
+                    if os.path.exists(XRAY_CFG):
+                        try:
+                            with open(XRAY_CFG, encoding="utf-8") as f:
+                                json.load(f)
+                        except Exception as e:
+                            return False, f"Ошибка чтения {XRAY_CFG}: {e}"
                     try:
+                        # Сначала снимаем основной флаг, затем auto-флаг.
                         if prev:
                             os.unlink(XRAY_ALL_FLAG)
                         if prev_auto:
                             os.unlink(XRAY_ALL_AUTO_FLAG)
+                        _fsync_dir(os.path.dirname(XRAY_ALL_FLAG))
                     except OSError as e:
                         _rollback_flag()
                         return False, str(e)
 
                 try:
                     ok_obs, err_obs = _sync_xray_observatory_unlocked(None)
-                except (sp.TimeoutExpired, OSError) as e:
+                except Exception as e:
                     _rollback_flag()
                     return False, f"Ошибка синхронизации xray-ai: {e}"
                 if not ok_obs:
@@ -2153,10 +2287,12 @@ def xray_all_set_mode(enable, auto=False):
                 except (sp.TimeoutExpired, OSError) as e:
                     _rollback_flag()
                     _safe_sync_obs()
+                    _safe_rerun_vpn_route(env)
                     return False, f"Таймаут/ошибка vpn-route.sh: {e}"
                 if res.returncode != 0:
                     _rollback_flag()
                     _safe_sync_obs()
+                    _safe_rerun_vpn_route(env)
                     return False, _redact_sub_secrets(res.stderr.strip()) or f"Ошибка vpn-route.sh (код {res.returncode})"
 
                 if enable:
@@ -2973,11 +3109,26 @@ def format_ai_sub_error_alert(info, attempt_ts=None):
     return N.join(lines)
 
 
+def _is_disallowed_local_or_private_host(host):
+    """Возвращает True для пустых, локальных (.local/.invalid/localhost) и приватных/CGNAT/нестандартных IP-адресов."""
+    h = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not h:
+        return True
+    if h == "localhost" or h.endswith((".localhost", ".local", ".invalid")):
+        return True
+    return _is_disallowed_vless_ip(h)
+
+
 def _build_curl_stdin_config(url):
     """Формирует конфиг curl (-K -) для безопасной передачи секретного URL через stdin вместо argv."""
     u = str(url or "").strip()
     if not u or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in u):
         raise ValueError("Некорректный URL подписки")
+    parsed = urllib.parse.urlparse(u)
+    if (parsed.scheme or "").lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Некорректный URL подписки (допустимы только http/https)")
+    if _is_disallowed_local_or_private_host(parsed.hostname):
+        raise ValueError("Запрещённый локальный/приватный адрес подписки")
     escaped = u.replace("\\", "\\\\").replace('"', '\\"')
     return f'url = "{escaped}"\n'
 
@@ -3000,14 +3151,21 @@ _DISALLOWED_VLESS_NETS = (
 
 
 def _is_disallowed_vless_ip(host):
-    """Возвращает True для локальных/приватных/CGNAT IP-адресов (защита сканера с mark 255)."""
-    h = str(host or "").strip().lower().strip("[]")
+    """Возвращает True для локальных/приватных/CGNAT IP-адресов (включая нестандартные IPv4 формы 127.1/0x7f.../octal/int)."""
+    h = str(host or "").strip().lower().strip("[]").rstrip(".")
     if not h:
         return True
+    ip_obj = None
     try:
         ip_obj = ipaddress.ip_address(h)
     except ValueError:
-        return False
+        if ":" not in h:
+            try:
+                ip_obj = ipaddress.IPv4Address(socket.inet_aton(h))
+            except OSError:
+                return False
+        else:
+            return False
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
     return any(ip_obj in net for net in _DISALLOWED_VLESS_NETS if ip_obj.version == net.version)
@@ -3015,7 +3173,7 @@ def _is_disallowed_vless_ip(host):
 
 def _is_disallowed_vless_host(host):
     """Возвращает True для локальных/приватных/CGNAT/заглушечных адресов (защита сканера с mark 255)."""
-    h = str(host or "").strip().lower().strip("[]")
+    h = str(host or "").strip().lower().strip("[]").rstrip(".")
     if not h:
         return True
     if h in _SUB_DUMMY_HOSTS or h.endswith((".example.com", ".example.org", ".example.net", ".invalid", ".local")):
@@ -3023,32 +3181,105 @@ def _is_disallowed_vless_host(host):
     return _is_disallowed_vless_ip(h)
 
 
+def _check_sub_dns_not_private(url):
+    """Проверяет, что DNS-резолв хоста подписки не указывает на loopback/RFC1918/CGNAT/link-local."""
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").strip().rstrip(".")
+        port = parsed.port or (443 if (parsed.scheme or "").lower() == "https" else 80)
+    except ValueError:
+        return False, "Некорректный URL подписки"
+    if not host or _is_disallowed_local_or_private_host(host):
+        return False, "Запрещённый локальный/приватный адрес подписки"
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        # Не блокируем случай, когда DNS доступен только через интерфейс wg0.
+        return True, ""
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and _is_disallowed_vless_ip(sockaddr[0]):
+            return False, "Запрещённый локальный/приватный IP подписки"
+    return True, ""
+
+
+def _split_http_headers_and_body(raw_stdout):
+    """Отделяет HTTP-заголовки (curl -D -) от тела; возвращает (status_code, location, body)."""
+    txt = str(raw_stdout or "")
+    if not txt.startswith("HTTP/"):
+        return 200, "", txt.strip()
+    sep_rn = txt.find("\r\n\r\n")
+    sep_nn = txt.find("\n\n")
+    if sep_rn != -1 and (sep_nn == -1 or sep_rn <= sep_nn):
+        hdr_block, body = txt[:sep_rn], txt[sep_rn + 4:]
+    elif sep_nn != -1:
+        hdr_block, body = txt[:sep_nn], txt[sep_nn + 2:]
+    else:
+        return 200, "", txt.strip()
+    lines = hdr_block.splitlines()
+    code = 200
+    if lines:
+        parts = lines[0].split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            code = int(parts[1])
+    loc = ""
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            if k.strip().lower() == "location":
+                loc = v.strip()
+                break
+    return code, loc, body.strip()
+
+
 def _fetch_sub_text(url, user_agent="v2rayN/6.45", extra_headers=None):
     last_err = ""
     try:
-        cfg_stdin = _build_curl_stdin_config(url)
+        _build_curl_stdin_config(url)
     except ValueError as e:
         return False, str(e)
+    ok_dns, err_dns = _check_sub_dns_not_private(url)
+    if not ok_dns:
+        return False, err_dns
     hdr_args = []
     if extra_headers:
         for k, v in extra_headers.items():
             hdr_args.extend(["-H", f"{k}: {v}"])
     for iface_args in ([], ["--interface", "wg0"]):
-        try:
-            res = sp.run(
-                [
-                    "curl", "-4fsSL",
-                    "--proto", "=http,https", "--proto-redir", "=http,https",
-                    "--max-filesize", "2097152",
-                    *iface_args, "-m", "12", "-A", user_agent, *hdr_args, "-K", "-",
-                ],
-                input=cfg_stdin, stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return True, res.stdout.strip()
-            last_err = _sanitize_sub_err(res.stderr, url) or f"curl код {res.returncode}"
-        except Exception as e:
-            last_err = _sanitize_sub_err(e, url)
+        cur_url = url
+        for _hop in range(4):
+            try:
+                cfg_stdin = _build_curl_stdin_config(cur_url)
+            except ValueError as e:
+                return False, str(e)
+            ok_h, err_h = _check_sub_dns_not_private(cur_url)
+            if not ok_h:
+                return False, err_h
+            try:
+                res = sp.run(
+                    [
+                        "curl", "-4fsS", "-D", "-",
+                        "--proto", "=http,https", "--proto-redir", "=http,https",
+                        "--max-filesize", "2097152",
+                        *iface_args, "-m", "12", "-A", user_agent, *hdr_args, "-K", "-",
+                    ],
+                    input=cfg_stdin, stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15
+                )
+                if res.returncode != 0:
+                    last_err = _sanitize_sub_err(res.stderr, cur_url) or f"curl код {res.returncode}"
+                    break
+                code, loc, body = _split_http_headers_and_body(res.stdout)
+                if code in (301, 302, 303, 307, 308) and loc:
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    last_err = "слишком много редиректов подписки"
+                    continue
+                if body:
+                    return True, body
+                last_err = f"пустой ответ подписки (HTTP {code})"
+                break
+            except Exception as e:
+                last_err = _sanitize_sub_err(e, cur_url)
+                break
     return False, last_err or "Не удалось загрузить подписку"
 
 
@@ -3113,27 +3344,54 @@ def _extract_xray_json_nodes(raw):
     for entry in items:
         if not isinstance(entry, dict):
             continue
-        remark = str(entry.get("remarks") or entry.get("remark") or entry.get("name") or "").strip()
-        for ob in entry.get("outbounds", []):
+        remark = _sanitize_ctrl(entry.get("remarks") or entry.get("remark") or entry.get("name") or "", max_len=64)
+        outbounds = entry.get("outbounds")
+        if not isinstance(outbounds, list):
+            continue
+        for ob in outbounds:
             if not isinstance(ob, dict) or ob.get("protocol") != "vless":
                 continue
-            vnext = (ob.get("settings") or {}).get("vnext") or []
-            if not vnext or not isinstance(vnext[0], dict):
+            settings = ob.get("settings")
+            if not isinstance(settings, dict):
                 continue
-            addr = str(vnext[0].get("address") or "").strip()
+            vnext = settings.get("vnext")
+            if not isinstance(vnext, list) or not vnext or not isinstance(vnext[0], dict):
+                continue
+            vn0 = vnext[0]
+            addr = str(vn0.get("address") or "").strip().rstrip(".")
             if not addr or _is_disallowed_vless_host(addr):
                 continue
+            raw_port = vn0.get("port")
+            if isinstance(raw_port, bool):
+                continue
+            try:
+                port = int(raw_port)
+            except (TypeError, ValueError):
+                continue
+            if not (1 <= port <= 65535):
+                continue
+            users = vn0.get("users")
+            if not isinstance(users, list) or not users or not isinstance(users[0], dict):
+                continue
+            uid = str(users[0].get("id") or "").strip()
+            if not _is_valid_vless_uuid(uid):
+                continue
+            clean_user = {"id": uid, "encryption": str(users[0].get("encryption") or "none")}
+            if users[0].get("flow") is not None and isinstance(users[0].get("flow"), str):
+                clean_user["flow"] = users[0]["flow"]
             ss = _sanitize_stream_settings(ob)
             sec = str(ss.get("security") or "none").strip().lower()
             if sec not in ("tls", "reality"):
                 continue
-            sni = str((ss.get("realitySettings") or {}).get("serverName") or (ss.get("tlsSettings") or {}).get("serverName") or addr)
+            rs = ss.get("realitySettings") if isinstance(ss.get("realitySettings"), dict) else {}
+            ts = ss.get("tlsSettings") if isinstance(ss.get("tlsSettings"), dict) else {}
+            sni = str(rs.get("serverName") or ts.get("serverName") or addr)
             clean_ob = {
                 "protocol": "vless",
-                "settings": json.loads(json.dumps(ob["settings"])),
+                "settings": {"vnext": [{"address": addr, "port": port, "users": [clean_user]}]},
                 "streamSettings": ss,
             }
-            safe_rem = remark or str(ob.get("tag") or "").strip() or "VLESS node"
+            safe_rem = remark or _sanitize_ctrl(ob.get("tag") or "", max_len=64) or "VLESS node"
             nodes.append({"remark": safe_rem, "address": addr, "sni": sni, "outbound": clean_ob})
             break
     return nodes
@@ -3200,12 +3458,15 @@ def _parse_vless_uri(uri):
         u = urllib.parse.urlparse(uri)
         if u.scheme.lower() != "vless" or not u.username or not u.hostname:
             return None
-        port = u.port or 443
+        if u.port == 0:
+            return None
+        port = 443 if u.port is None else u.port
     except ValueError:
         return None
     if not (1 <= int(port) <= 65535):
         return None
-    remark = urllib.parse.unquote(u.fragment or "").strip()
+    host_norm = u.hostname.strip().rstrip(".")
+    remark = _sanitize_ctrl(urllib.parse.unquote(u.fragment or ""), max_len=64)
     q = {k: vals[0] for k, vals in urllib.parse.parse_qs(u.query, keep_blank_values=True).items() if vals}
 
     net = q.get("type", "tcp").lower()
@@ -3213,7 +3474,7 @@ def _parse_vless_uri(uri):
         net = "tcp"
     elif net == "splithttp":
         net = "xhttp"
-    if _is_disallowed_vless_ip(u.hostname):
+    if _is_disallowed_local_or_private_host(host_norm):
         return None
     sec = q.get("security", "none").lower()
     if sec not in ("tls", "reality"):
@@ -3226,7 +3487,7 @@ def _parse_vless_uri(uri):
         user_obj["flow"] = ""
 
     stream = {"network": net, "security": sec}
-    sni = q.get("sni", "") or q.get("host", "") or u.hostname
+    sni = q.get("sni", "") or q.get("host", "") or host_norm
     fp = q.get("fp", "") or "firefox"
 
     if sec == "reality":
@@ -3258,10 +3519,12 @@ def _parse_vless_uri(uri):
             x_cfg["host"] = q["host"]
         if q.get("extra"):
             try:
-                x_cfg["extra"] = json.loads(q["extra"])
+                parsed_extra = json.loads(q["extra"])
+                if isinstance(parsed_extra, dict):
+                    x_cfg["extra"] = parsed_extra
             except Exception:
                 pass
-        stream["xhttpSettings"] = x_cfg
+        stream["xhttpSettings"] = _sanitize_xhttp_settings(x_cfg)
     elif net == "ws":
         w_cfg = {"path": q.get("path", "/") or "/"}
         if q.get("host"):
@@ -3276,10 +3539,10 @@ def _parse_vless_uri(uri):
     stream["sockopt"] = {"mark": 255}
     outbound = {
         "protocol": "vless",
-        "settings": {"vnext": [{"address": u.hostname, "port": int(port), "users": [user_obj]}]},
+        "settings": {"vnext": [{"address": host_norm, "port": int(port), "users": [user_obj]}]},
         "streamSettings": stream,
     }
-    return {"remark": remark, "address": u.hostname, "sni": sni, "outbound": outbound}
+    return {"remark": remark, "address": host_norm, "sni": sni, "outbound": outbound}
 
 
 def _outbound_cmp_key(ob):
@@ -3616,34 +3879,42 @@ def ai_fast_summary():
     return f"{rem}{extra}{lim}"
 
 
+_probe_lock_tls = threading.local()
+
+
 def _validate_xray_cfg_text(cfg_text):
-    """Проверяет JSON-конфиг Xray через xray run -test."""
-    cfg_dir = os.path.dirname(XRAY_CFG)
-    target_dir = cfg_dir if (cfg_dir and os.path.isdir(cfg_dir) and os.access(cfg_dir, os.W_OK)) else ("/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir())
-    fd, tmp_cfg = tempfile.mkstemp(prefix=".xray-chk-", suffix=".json", dir=target_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fd = None
-            if hasattr(os, "fchmod"):
-                os.fchmod(f.fileno(), 0o600)
-            if hasattr(os, "fchown") and hasattr(os, "geteuid") and os.geteuid() == 0:
-                os.fchown(f.fileno(), 0, 0)
-            f.write(cfg_text)
-        env = dict(os.environ)
-        env["GOMEMLIMIT"] = "24MiB"
-        chk = sp.run([XRAY_BIN, "run", "-test", "-format", "json", "-c", tmp_cfg], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, env=env)
-        if chk.returncode != 0:
-            return False, _redact_sub_secrets((chk.stderr or chk.stdout).strip())[:180]
-        return True, ""
-    finally:
+    """Проверяет JSON-конфиг Xray через xray run -test во временном файле в /run под _ai_probe_lock."""
+    def _do_validate():
+        target_dir = _probe_tmp_dir()
+        fd, tmp_cfg = tempfile.mkstemp(prefix="xray-probe-chk-", suffix=".json", dir=target_dir)
         try:
-            os.unlink(tmp_cfg)
-        except OSError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = None
+                if hasattr(os, "fchmod"):
+                    os.fchmod(f.fileno(), 0o600)
+                if hasattr(os, "fchown") and hasattr(os, "geteuid") and os.geteuid() == 0:
+                    os.fchown(f.fileno(), 0, 0)
+                f.write(cfg_text)
+            env = dict(os.environ)
+            env["GOMEMLIMIT"] = "24MiB"
+            chk = sp.run([XRAY_BIN, "run", "-test", "-format", "json", "-c", tmp_cfg], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, env=env)
+            if chk.returncode != 0:
+                return False, _redact_sub_secrets((chk.stderr or chk.stdout).strip())[:180]
+            return True, ""
+        finally:
+            try:
+                os.unlink(tmp_cfg)
+            except OSError:
+                pass
+
+    if getattr(_probe_lock_tls, "held", False):
+        return _do_validate()
+    with _ai_probe_lock:
+        return _do_validate()
 
 
 def _filter_valid_xray_batch(batch_items):
-    """Проверяет пачку outbounds через xray run -test под _ai_probe_lock; при ошибке отсеивает только битые записи."""
+    """Проверяет пачку outbounds через xray run -test под _ai_probe_lock; при ошибке отсеивает битые бинарным поиском O(log N)."""
     if not batch_items:
         return []
 
@@ -3658,10 +3929,23 @@ def _filter_valid_xray_batch(batch_items):
         ok, _ = _validate_xray_cfg_text(json.dumps(cfg, ensure_ascii=False))
         return ok
 
+    def _collect(sub_items):
+        if not sub_items:
+            return []
+        if _test_list(sub_items):
+            return list(sub_items)
+        if len(sub_items) == 1:
+            return []
+        mid = len(sub_items) // 2
+        return _collect(sub_items[:mid]) + _collect(sub_items[mid:])
+
     with _ai_probe_lock:
-        if _test_list(batch_items):
-            return batch_items
-        return [it for it in batch_items if _test_list([it])]
+        prev = getattr(_probe_lock_tls, "held", False)
+        _probe_lock_tls.held = True
+        try:
+            return _collect(batch_items)
+        finally:
+            _probe_lock_tls.held = prev
 
 
 def _select_tg_candidates(tg_pool, limit=2, avoid_hosts=None):
@@ -3907,8 +4191,19 @@ def _probe_outbound_tag_temp(tag, timeout=5):
             _stop_temp_xray(proc, tmp_cfg)
 
 
-def xray_all_candidate_ready(timeout=5):
+def xray_all_candidate_ready(timeout=5, non_blocking_probe=False):
     """Проверяет, есть ли живой Xray-узел (fast, с откатом на best) для безопасного авто-failover."""
+    if non_blocking_probe and _ai_probe_lock.locked():
+        if ai_service_active():
+            if ai_fast_exists():
+                cf_fast, _, _ = _curl_head_probe("https://cp.cloudflare.com/generate_204", proxy_url=AI_FAST_SOCKS, timeout=timeout)
+                if cf_fast in ("200", "204"):
+                    return True
+            if ai_best_exists():
+                cf_best, _, _ = _curl_head_probe("https://cp.cloudflare.com/generate_204", proxy_url=AI_SOCKS, timeout=timeout)
+                if cf_best in ("200", "204"):
+                    return True
+        return False
     if ai_fast_exists() and _probe_fast_outbound_alive(timeout=timeout):
         return True
     if ai_best_exists():
@@ -3916,7 +4211,9 @@ def xray_all_candidate_ready(timeout=5):
             cf_code, _, _ = _curl_head_probe("https://cp.cloudflare.com/generate_204", proxy_url=AI_SOCKS, timeout=timeout)
             if cf_code in ("200", "204"):
                 return True
-        else:
+        elif not non_blocking_probe:
+            return _probe_outbound_tag_temp("best", timeout=timeout)
+        elif not _ai_probe_lock.locked():
             return _probe_outbound_tag_temp("best", timeout=timeout)
     return False
 
@@ -4685,9 +4982,6 @@ def ai_install_best_candidate(idx):
 
                 _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
                 _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
-                _atomic_write(AI_BEST_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
-                if tg_meta_payload is not None:
-                    _atomic_write(AI_TG_META_FILE, json.dumps(tg_meta_payload, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
 
                 prev_preserve_bak = getattr(_xray_all_tls, "preserve_bak", False)
                 _xray_all_tls.preserve_bak = True
@@ -4697,23 +4991,14 @@ def ai_install_best_candidate(idx):
                     _xray_all_tls.preserve_bak = prev_preserve_bak
                 if not ok_sw:
                     _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
-                    if old_meta is not None:
-                        _atomic_write(AI_BEST_META_FILE, old_meta, mode=0o644, root_own=True)
-                    elif os.path.exists(AI_BEST_META_FILE):
-                        try:
-                            os.unlink(AI_BEST_META_FILE)
-                        except OSError:
-                            pass
-                    if tg_meta_payload is not None:
-                        if old_tg_meta is not None:
-                            _atomic_write(AI_TG_META_FILE, old_tg_meta, mode=0o644, root_own=True)
-                        elif os.path.exists(AI_TG_META_FILE):
-                            try:
-                                os.unlink(AI_TG_META_FILE)
-                            except OSError:
-                                pass
-                    sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                    try:
+                        sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                    except (sp.TimeoutExpired, OSError) as rb_e:
+                        sys.stderr.write(f"[ai_install_best] Ошибка перезапуска xray-ai при откате: {rb_e}\n")
                     return False, f"Сбой активации best (выполнен откат): {info_sw}"
+                _atomic_write(AI_BEST_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
+                if tg_meta_payload is not None:
+                    _atomic_write(AI_TG_META_FILE, json.dumps(tg_meta_payload, ensure_ascii=False, indent=2) + N, mode=0o644, root_own=True)
                 lim_note = " (⚠️ лимит)" if best_lim else ""
                 tg_note = ""
                 if tg_meta_payload is not None:
@@ -4920,10 +5205,22 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
     if mode != "best":
         return "unknown_mode"
 
+    def _is_usable_node(q):
+        if q.get("google_ok"):
+            return True
+        if q.get("gem_ok") and not q.get("google_captcha") and (q.get("chatgpt_ok") or q.get("claude_ok")):
+            return True
+        return False
+
     q1 = probe_node_quality(proxy_url=AI_SOCKS, timeout=8, attempts=1, check_chatgpt=False, check_claude=False)
     if q1["google_ok"]:
         _ai_fail_alert_ts = 0.0
         return "xray_ok"
+    if q1.get("gem_ok") and not q1.get("google_captcha"):
+        q1_full = probe_node_quality(proxy_url=AI_SOCKS, timeout=8, attempts=1, check_chatgpt=True, check_claude=True)
+        if _is_usable_node(q1_full):
+            _ai_fail_alert_ts = 0.0
+            return "xray_ok"
 
     sleep_fn(60)
     cur_mode = ai_get_mode()
@@ -4934,6 +5231,11 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
     if q2["google_ok"]:
         _ai_fail_alert_ts = 0.0
         return "xray_recovered"
+    if q2.get("gem_ok") and not q2.get("google_captcha"):
+        q2_full = probe_node_quality(proxy_url=AI_SOCKS, timeout=8, attempts=1, check_chatgpt=True, check_claude=True)
+        if _is_usable_node(q2_full):
+            _ai_fail_alert_ts = 0.0
+            return "xray_recovered"
 
     if q2["google_ru"]:
         reason = "RU-блок Google"
@@ -5121,19 +5423,32 @@ def ai_sub_tick(msg):
 
 
 def clean_wg(raw):
-    """Очищает конфиг WireGuard от DNS/IPv6/скриптов и добавляет Table=off, PostUp и MTU=1280."""
-    raw_lines = (raw or "").lstrip("\ufeff").splitlines()
-    has_mtu = any(
-        ln.lstrip("\ufeff").strip().split("=", 1)[0].strip().lower() == "mtu"
-        for ln in raw_lines
-        if "=" in ln and not ln.strip().startswith("#")
-    )
+    """Очищает конфиг WireGuard от DNS/IPv6/скриптов/нулей/дублей [Interface] и принудительно ставит Table=off, PostUp и MTU=1280."""
+    raw_lines = (raw or "").replace("\x00", "").lstrip("\ufeff").splitlines()
     o = []
+    seen_interface = False
+    skip_dup_interface = False
     for raw_line in raw_lines:
         l = raw_line.lstrip("\ufeff")
         s = l.strip()
+        sec_hdr = s.split("#", 1)[0].strip().lower()
+        if sec_hdr == "[interface]":
+            if seen_interface:
+                skip_dup_interface = True
+                continue
+            seen_interface = True
+            skip_dup_interface = False
+            o.append(l)
+            o += ["Table = off", "PostUp = /etc/wireguard/vpn-route.sh", "MTU = 1280"]
+            continue
+        if sec_hdr.startswith("[") and sec_hdr.endswith("]"):
+            skip_dup_interface = False
+            o.append(l)
+            continue
+        if skip_dup_interface:
+            continue
         k = s.split("=", 1)[0].strip().lower()
-        if k in ("dns", "table", "postup", "preup", "postdown", "predown", "saveconfig", "fwmark"):
+        if k in ("dns", "table", "postup", "preup", "postdown", "predown", "saveconfig", "fwmark", "mtu"):
             continue
         if k in ("address", "allowedips") and "=" in s:
             val_part = s.split("=", 1)[1].split("#", 1)[0]
@@ -5142,10 +5457,6 @@ def clean_wg(raw):
                 continue
             l = s.split("=", 1)[0].strip() + " = " + v
         o.append(l)
-        if s.split("#", 1)[0].strip().lower() == "[interface]":
-            o += ["Table = off", "PostUp = /etc/wireguard/vpn-route.sh"]
-            if not has_mtu:
-                o.append("MTU = 1280")
     return N.join(o) + N
 
 
@@ -5153,6 +5464,7 @@ def _validate_wg(text):
     checks = (
         ("[Interface]", r"^\s*\[interface\]\s*(?:#.*)?$"),
         ("PrivateKey", r"^\s*PrivateKey\s*=\s*\S+"),
+        ("Address", r"^\s*Address\s*=\s*\S+"),
         ("[Peer]", r"^\s*\[peer\]\s*(?:#.*)?$"),
         ("PublicKey", r"^\s*PublicKey\s*=\s*\S+"),
         ("Endpoint", r"^\s*Endpoint\s*=\s*\S+"),
@@ -5411,7 +5723,14 @@ def describe_mac(mac):
     if local_v:
         return local_v
     with _vendor_cache_lock:
-        return _vendor_cache.get(m[:8], "")
+        entry = _vendor_cache.get(m[:8])
+        if isinstance(entry, tuple) and len(entry) == 2:
+            val, exp = entry
+            if time.monotonic() < float(exp):
+                return str(val or "")
+            _vendor_cache.pop(m[:8], None)
+            return ""
+        return str(entry or "")
 
 
 _VENDOR_ALIASES = (
@@ -5941,10 +6260,14 @@ def ru_zone_health(now_ts=None):
     now = float(time.time() if now_ts is None else now_ts)
     exists = os.path.exists(RU_ZONE_FILE)
     age_days = None
+    file_mtime = 0.0
+    file_size = 0
     if exists:
         try:
             st = os.stat(RU_ZONE_FILE)
-            age_days = max(0.0, (now - float(st.st_mtime)) / 86400.0)
+            file_mtime = float(st.st_mtime)
+            file_size = int(st.st_size)
+            age_days = max(0.0, (now - file_mtime) / 86400.0)
         except OSError:
             exists = False
     status = ""
@@ -5970,8 +6293,19 @@ def ru_zone_health(now_ts=None):
                 count = 0
         except OSError:
             pass
-    stale = (not exists) or (age_days is None) or (age_days > RU_ZONE_MAX_AGE_DAYS)
-    ok = exists and not stale and status != "error"
+    unchanged_fresh = (
+        status == "unchanged"
+        and status_ts > 0
+        and float(status_ts) >= file_mtime
+        and ((now - float(status_ts)) / 86400.0) <= RU_ZONE_MAX_AGE_DAYS
+    )
+    stale = (
+        (not exists)
+        or (file_size <= 0)
+        or (age_days is None)
+        or (age_days > RU_ZONE_MAX_AGE_DAYS and not unchanged_fresh)
+    )
+    ok = exists and file_size > 0 and not stale and status != "error"
     return {
         "exists": exists,
         "age_days": age_days,

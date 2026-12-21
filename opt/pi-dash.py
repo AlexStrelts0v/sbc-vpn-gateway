@@ -3,6 +3,7 @@ import http.server
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -11,6 +12,7 @@ import subprocess as sp
 import sys
 import threading
 import time
+import urllib.parse
 from collections import deque
 
 import bot_ext
@@ -97,6 +99,8 @@ class HistoryCollector:
             f = float(val)
         except (TypeError, ValueError):
             return None
+        if not math.isfinite(f):
+            return None
         if f < 0.0 or f > _MAX_VALID_MBPS:
             return 0.0
         return round(f, 2)
@@ -109,7 +113,7 @@ class HistoryCollector:
             f = float(val)
         except (TypeError, ValueError):
             return None
-        if f < 0.0:
+        if not math.isfinite(f) or f < 0.0:
             return None
         return round(f, 1)
 
@@ -128,9 +132,27 @@ class HistoryCollector:
 
     def push(self, cpu, temp, ram=None, ts=None, rx=None, tx=None, vrx=None, vtx=None, pgw=None, pext=None):
         now_ts = int(time.time() if ts is None else ts)
-        cpu_val = round(min(100.0, max(0.0, float(cpu))), 1)
-        temp_val = round(float(temp), 1) if temp is not None else None
-        ram_val = round(min(100.0, max(0.0, float(ram))), 1) if ram is not None else None
+        try:
+            cpu_f = float(cpu)
+            cpu_val = round(min(100.0, max(0.0, cpu_f)), 1) if math.isfinite(cpu_f) else 0.0
+        except (TypeError, ValueError):
+            cpu_val = 0.0
+        temp_val = None
+        if temp is not None and not isinstance(temp, bool):
+            try:
+                temp_f = float(temp)
+                if math.isfinite(temp_f):
+                    temp_val = round(temp_f, 1)
+            except (TypeError, ValueError):
+                pass
+        ram_val = None
+        if ram is not None and not isinstance(ram, bool):
+            try:
+                ram_f = float(ram)
+                if math.isfinite(ram_f):
+                    ram_val = round(min(100.0, max(0.0, ram_f)), 1)
+            except (TypeError, ValueError):
+                pass
         rx_val = self._clean_speed(rx)
         tx_val = self._clean_speed(tx)
         vrx_val = self._clean_speed(vrx)
@@ -304,6 +326,10 @@ def _socks5_tcp_rtt_ms(target_ip, target_port=80, proxy_host="127.0.0.1", proxy_
         if not reply.startswith(b"HTTP/"):
             return None
         return round((time.monotonic() - t_probe) * 1000.0, 1)
+    except ConnectionRefusedError:
+        if raise_on_refused:
+            raise
+        return None
     except Exception:
         return None
     finally:
@@ -731,9 +757,14 @@ def _clone_cache_snap(src):
     }
 
 
+_cache_gen = 0
+
+
 def _invalidate_cache():
-    """Сбрасывает метку времени кэша для немедленного обновления при следующем запросе."""
+    """Сбрасывает метку времени кэша и увеличивает поколение, чтобы старый refresh не перезаписал свежую мутацию."""
+    global _cache_gen
     with _cache_lock:
+        _cache_gen += 1
         _cache["ts"] = -999.0
 
 
@@ -749,6 +780,7 @@ def refresh_cache():
         with _cache_lock:
             if now - _cache["ts"] < 12.0:
                 return _clone_cache_snap(_cache)
+            start_gen = _cache_gen
             snap = _clone_cache_snap(_cache)
 
         wg_val = bot_ext._run_out(["wg", "show", "wg0"], timeout=5)
@@ -793,8 +825,9 @@ def refresh_cache():
             pass
 
         with _cache_lock:
-            _cache.update(snap)
-            _cache["ts"] = time.monotonic()
+            if start_gen == _cache_gen:
+                _cache.update(snap)
+                _cache["ts"] = time.monotonic()
             return _clone_cache_snap(_cache)
 
 
@@ -1844,6 +1877,12 @@ class _PrefixReader:
         self._buf = b""
         return data
 
+    def close(self):
+        self._buf = b""
+        close_fn = getattr(self._base, "close", None)
+        if callable(close_fn):
+            close_fn()
+
 
 def _read_request_head(sock, rfile, deadline, max_lines=_HDR_MAX_LINES, max_bytes=_HDR_MAX_BYTES):
     """Читает request-line и заголовки с жёстким суммарным дедлайном и лимитами (против Slowloris)."""
@@ -1904,6 +1943,7 @@ class H(http.server.BaseHTTPRequestHandler):
         pass
 
     def _add_sec_headers(s, no_store=True):
+        s._sec_headers_added = True
         s.send_header("X-Frame-Options", "DENY")
         s.send_header("X-Content-Type-Options", "nosniff")
         s.send_header("Referrer-Policy", "no-referrer")
@@ -1911,6 +1951,15 @@ class H(http.server.BaseHTTPRequestHandler):
         if no_store:
             s.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             s.send_header("Pragma", "no-cache")
+
+    def send_response(s, code, message=None):
+        s._sec_headers_added = False
+        super().send_response(code, message)
+
+    def end_headers(s):
+        if not getattr(s, "_sec_headers_added", False):
+            s._add_sec_headers(no_store=True)
+        super().end_headers()
 
     def _write_body(s, data):
         try:
@@ -1932,15 +1981,36 @@ class H(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
+    def _check_same_origin(s):
+        sfs = (s.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            s._send_json({"error": "Forbidden"}, status=403)
+            return False
+        origin = (s.headers.get("Origin") or "").strip()
+        if origin:
+            try:
+                parsed = urllib.parse.urlparse(origin)
+                o_scheme = (parsed.scheme or "").lower()
+                o_host = (parsed.netloc or "").lower()
+            except Exception:
+                s._send_json({"error": "Forbidden"}, status=403)
+                return False
+            req_host = (s.headers.get("Host") or "").strip().lower()
+            if o_scheme not in ("http", "https") or not o_host or o_host != req_host:
+                s._send_json({"error": "Forbidden"}, status=403)
+                return False
+        return True
+
     def _send_json(s, payload, status=200, extra_headers=None):
         try:
+            body_bytes = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             s.send_response(status)
             s.send_header("Content-type", "application/json; charset=utf-8")
             s._add_sec_headers(no_store=True)
             for k, v in (extra_headers or {}).items():
                 s.send_header(k, v)
             s.end_headers()
-            s._write_body(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            s._write_body(body_bytes)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             s.close_connection = True
 
@@ -1951,8 +2021,18 @@ class H(http.server.BaseHTTPRequestHandler):
             if err:
                 s.close_connection = True
                 if err in ("too_large", "too_many_headers"):
+                    if sock is not None:
+                        try:
+                            sock.settimeout(5.0)
+                        except OSError:
+                            pass
                     s._send_json({"error": "Request Header Fields Too Large"}, status=431)
                 return
+            if sock is not None:
+                try:
+                    sock.settimeout(5.0)
+                except OSError:
+                    pass
             req_line, hdr_bytes = head
             s.raw_requestline = req_line
             orig_rfile = s.rfile
@@ -1978,12 +2058,31 @@ class H(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError):
             s.close_connection = True
 
+    def _parse_content_length(s, max_bytes=4096):
+        get_all = getattr(s.headers, "get_all", None)
+        te_vals = get_all("Transfer-Encoding") if callable(get_all) else (
+            [s.headers.get("Transfer-Encoding")] if s.headers.get("Transfer-Encoding") else []
+        )
+        if any(str(v or "").strip() for v in (te_vals or [])):
+            return None, 400, "Transfer-Encoding не поддерживается."
+        cl_vals = get_all("Content-Length") if callable(get_all) else (
+            [s.headers.get("Content-Length")] if s.headers.get("Content-Length") is not None else []
+        )
+        if not cl_vals:
+            return 0, 200, ""
+        if len(cl_vals) > 1:
+            return None, 400, "Дублирующийся заголовок Content-Length."
+        raw = str(cl_vals[0] or "").strip()
+        if not raw.isascii() or not raw.isdigit():
+            return None, 400, "Некорректный Content-Length."
+        clen = int(raw)
+        if clen > max_bytes:
+            return None, 413, f"Тело запроса превышает лимит {max_bytes} байт."
+        return clen, 200, ""
+
     def _read_json_body(s, max_bytes=4096):
-        try:
-            clen = int(s.headers.get("Content-Length") or 0)
-        except ValueError:
-            return None
-        if clen <= 0 or clen > max_bytes or getattr(s, "rfile", None) is None:
+        clen, _st, _err = s._parse_content_length(max_bytes=max_bytes)
+        if clen is None or clen <= 0 or getattr(s, "rfile", None) is None:
             return None
         try:
             obj = json.loads(s.rfile.read(clen).decode("utf-8"))
@@ -1993,6 +2092,8 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def do_POST(s):
         if not s._check_host():
+            return
+        if not s._check_same_origin():
             return
         client_ip = s.client_address[0]
         retry_after = _pin_retry_after(client_ip)
@@ -2016,6 +2117,10 @@ class H(http.server.BaseHTTPRequestHandler):
         if path != "/change_pin":
             _clear_pin_failures(client_ip)
         if path == "/change_pin":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
             body_obj = s._read_json_body()
             if body_obj is None:
                 s._send_json({"ok": False, "info": "Некорректный JSON (ожидается current_pin и new_pin)."}, status=400)
@@ -2056,6 +2161,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 _pin_lock.release()
             return
         if path == "/bypass":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
             body_obj = s._read_json_body()
             if body_obj is None:
                 s._send_json({"ok": False, "info": "Некорректный JSON (ожидается mac и enable)."}, status=400)
@@ -2090,65 +2199,60 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _restart_wg_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Перезапуск VPN уже выполняется..."}, status=409)
                 return
+            handed_off = False
             try:
-                st_c, body_c = bot_ext.ctl_request({"action": "restart"}, timeout=40.0)
+                try:
+                    st_c, body_c = bot_ext.ctl_request({"action": "restart"}, timeout=40.0)
+                    _invalidate_cache()
+                    s._send_json(body_c, status=st_c)
+                    return
+                except TimeoutError:
+                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (restart)."}, status=504)
+                    return
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                    sys.stderr.write("[dash] ctl_sock недоступен — fallback локального restart\n")
+                except Exception as e:
+                    sys.stderr.write(f"[dash] ctl_sock restart error ({type(e).__name__}: {e}) — без повтора\n")
+                    s._send_json({"ok": False, "info": f"Ошибка IPC при restart ({type(e).__name__})."}, status=502)
+                    return
                 _invalidate_cache()
-                _restart_wg_lock.release()
-                s._send_json(body_c, status=st_c)
-                return
-            except TimeoutError:
-                _restart_wg_lock.release()
-                s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (restart)."}, status=504)
-                return
-            except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                sys.stderr.write("[dash] ctl_sock недоступен — fallback локального restart\n")
-            except Exception as e:
-                _restart_wg_lock.release()
-                sys.stderr.write(f"[dash] ctl_sock restart error ({type(e).__name__}: {e}) — без повтора\n")
-                s._send_json({"ok": False, "info": f"Ошибка IPC при restart ({type(e).__name__})."}, status=502)
-                return
-            _invalidate_cache()
-            _run_bg_action(["systemctl", "restart", "wg-quick@wg0"], use_wg_lock=True, timeout=35, release_lock=_restart_wg_lock)
+                handed_off = True
+                _run_bg_action(["systemctl", "restart", "wg-quick@wg0"], use_wg_lock=True, timeout=35, release_lock=_restart_wg_lock)
+            finally:
+                if not handed_off:
+                    _restart_wg_lock.release()
         elif path == "/routes":
             if not _routes_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Обновление маршрутов уже выполняется..."}, status=409)
                 return
+            handed_off = False
             try:
-                st_c, body_c = bot_ext.ctl_request({"action": "routes"}, timeout=50.0)
-                _invalidate_cache()
-                _routes_lock.release()
-                s._send_json(body_c, status=st_c)
-                return
-            except TimeoutError:
-                _routes_lock.release()
-                s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (routes)."}, status=504)
-                return
-            except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                sys.stderr.write("[dash] ctl_sock недоступен — fallback локального routes\n")
-            except Exception as e:
-                _routes_lock.release()
-                sys.stderr.write(f"[dash] ctl_sock routes error ({type(e).__name__}: {e}) — без повтора\n")
-                s._send_json({"ok": False, "info": f"Ошибка IPC при routes ({type(e).__name__})."}, status=502)
-                return
-            _invalidate_cache()
-            _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock, extra_env={"SKIP_RU_DOWNLOAD": "1"})
-        elif path == "/xray_all":
-            if (s.headers.get("Transfer-Encoding") or "").strip():
-                s._send_json({"ok": False, "info": "Transfer-Encoding не поддерживается."}, status=400)
-                return
-            clen_raw = s.headers.get("Content-Length")
-            if clen_raw is not None:
                 try:
-                    clen_val = int(str(clen_raw).strip())
-                except ValueError:
-                    s._send_json({"ok": False, "info": "Некорректный Content-Length."}, status=400)
+                    st_c, body_c = bot_ext.ctl_request({"action": "routes"}, timeout=50.0)
+                    _invalidate_cache()
+                    s._send_json(body_c, status=st_c)
                     return
-                if clen_val < 0:
-                    s._send_json({"ok": False, "info": "Некорректный Content-Length."}, status=400)
+                except TimeoutError:
+                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (routes)."}, status=504)
                     return
-                has_body = (clen_val > 0)
-            else:
-                has_body = False
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                    sys.stderr.write("[dash] ctl_sock недоступен — fallback локального routes\n")
+                except Exception as e:
+                    sys.stderr.write(f"[dash] ctl_sock routes error ({type(e).__name__}: {e}) — без повтора\n")
+                    s._send_json({"ok": False, "info": f"Ошибка IPC при routes ({type(e).__name__})."}, status=502)
+                    return
+                _invalidate_cache()
+                handed_off = True
+                _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock, extra_env={"SKIP_RU_DOWNLOAD": "1"})
+            finally:
+                if not handed_off:
+                    _routes_lock.release()
+        elif path == "/xray_all":
+            clen_val, cl_st, cl_err = s._parse_content_length()
+            if clen_val is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            has_body = (clen_val > 0)
             if has_body:
                 body_obj = s._read_json_body()
                 if body_obj is None:
@@ -2202,25 +2306,28 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _dns_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}, status=409)
                 return
+            handed_off = False
             try:
-                st_c, body_c = bot_ext.ctl_request({"action": "dns"}, timeout=55.0)
+                try:
+                    st_c, body_c = bot_ext.ctl_request({"action": "dns"}, timeout=55.0)
+                    _invalidate_cache()
+                    s._send_json(body_c, status=st_c)
+                    return
+                except TimeoutError:
+                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (dns)."}, status=504)
+                    return
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                    sys.stderr.write("[dash] ctl_sock недоступен — fallback локального dns\n")
+                except Exception as e:
+                    sys.stderr.write(f"[dash] ctl_sock dns error ({type(e).__name__}: {e}) — без повтора\n")
+                    s._send_json({"ok": False, "info": f"Ошибка IPC при dns ({type(e).__name__})."}, status=502)
+                    return
                 _invalidate_cache()
-                _dns_lock.release()
-                s._send_json(body_c, status=st_c)
-                return
-            except TimeoutError:
-                _dns_lock.release()
-                s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (dns)."}, status=504)
-                return
-            except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                sys.stderr.write("[dash] ctl_sock недоступен — fallback локального dns\n")
-            except Exception as e:
-                _dns_lock.release()
-                sys.stderr.write(f"[dash] ctl_sock dns error ({type(e).__name__}: {e}) — без повтора\n")
-                s._send_json({"ok": False, "info": f"Ошибка IPC при dns ({type(e).__name__})."}, status=502)
-                return
-            _invalidate_cache()
-            _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock, wait_agh_53=True)
+                handed_off = True
+                _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock, wait_agh_53=True)
+            finally:
+                if not handed_off:
+                    _dns_lock.release()
         else:
             s._send_json({"error": "Not Found"}, status=404)
             return

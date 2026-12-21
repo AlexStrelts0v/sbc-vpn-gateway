@@ -90,7 +90,11 @@ elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s "$RU_ZONE_FILE" ]; then
 fi
 
 if [ "${VPN_ROUTE_LOCK_HELD:-0}" != "1" ]; then
+    prev_umask=$(umask)
+    umask 077
     exec 9>/run/vpn-route.lock
+    umask "$prev_umask"
+    chmod 600 /run/vpn-route.lock 2>/dev/null || true
     flock -x 9
     export VPN_ROUTE_LOCK_HELD=1
 fi
@@ -139,12 +143,15 @@ ipset create ru_ips_new hash:net maxelem 100000
 ipset swap ru_ips_new ru_ips
 ipset destroy ru_ips_new
 
-ipset flush tg_ips
+ipset destroy tg_ips_new 2>/dev/null || true
+ipset create tg_ips_new hash:net maxelem 1024
 {
     for net in 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.20.0/22 91.108.56.0/22 149.154.160.0/20 91.105.192.0/23 185.76.151.0/24; do
-        echo "add tg_ips $net -exist"
+        echo "add tg_ips_new $net -exist"
     done
 } | ipset restore
+ipset swap tg_ips_new tg_ips
+ipset destroy tg_ips_new
 
 BYPASS_MACS=""
 if [ -s /etc/wireguard/bypass-macs.txt ]; then
@@ -156,7 +163,7 @@ if [ -s /run/ag-pause.ts ]; then
     ag_until=$(cat /run/ag-pause.ts 2>/dev/null || true)
     ag_until=${ag_until%%.*}
     now_ts=$(date +%s)
-    if [[ "$ag_until" =~ ^[0-9]+$ ]] && [ "$ag_until" -gt "$now_ts" ]; then
+    if [[ "$ag_until" =~ ^[0-9]{1,12}$ ]] && [ "$ag_until" -gt "$now_ts" ] 2>/dev/null; then
         AG_PAUSE_ACTIVE=1
     fi
 fi
@@ -275,14 +282,15 @@ IPT_RULES=$(
         for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 169.254.0.0/16; do
             echo "-A TS_ISOLATE -i tailscale+ -d ${net} -j REJECT --reject-with icmp-admin-prohibited"
         done
+        echo "-A VPN_FORWARD -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        echo "-A VPN_FORWARD -i wg0 -j DROP"
+        echo "-A VPN_FORWARD -i ${LAN_IF} -j BYPASS_MAC"
         echo "-A VPN_FORWARD -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable"
         echo "-A VPN_FORWARD -p tcp --dport 853 -j REJECT --reject-with tcp-reset"
         echo "-A VPN_FORWARD -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable"
         echo "-A VPN_FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
-        echo "-A VPN_FORWARD -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-        echo "-A VPN_FORWARD -i wg0 -j DROP"
-        echo "-A VPN_FORWARD -i ${LAN_IF} -j BYPASS_MAC"
         if [ "$XRAY_ALL" -eq 1 ]; then
+            echo "-A VPN_FORWARD -i ${LAN_IF} -m mark --mark 0x66/0xff -j ACCEPT"
             for i in "$LAN_IF" tailscale+; do
                 echo "-A VPN_FORWARD -i ${i} -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable"
             done
@@ -351,14 +359,22 @@ if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables >/dev/nu
     IP6T_RULES=$(
         cat <<EOF
 *filter
+:VPN_INPUT6 - [0:0]
 :TS_ISOLATE6 - [0:0]
+-F VPN_INPUT6
 -F TS_ISOLATE6
+-A VPN_INPUT6 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset
 -A TS_ISOLATE6 -i tailscale+ -o ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
 COMMIT
 EOF
     )
     ip6tables-restore -w 5 --test --noflush <<< "$IP6T_RULES"
     ip6tables-restore -w 5 --noflush <<< "$IP6T_RULES"
+    in6_ok=$(ip6tables -w 5 -S INPUT | awk '/^-A INPUT /{idx++; if ($0=="-A INPUT -j VPN_INPUT6"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
+    if [ "${in6_ok:-0}" -ne 1 ]; then
+        while ip6tables -w 5 -D INPUT -j VPN_INPUT6 2>/dev/null; do :; done
+        ip6tables -w 5 -I INPUT 1 -j VPN_INPUT6
+    fi
     fwd6_ok=$(ip6tables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j TS_ISOLATE6"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
     if [ "${fwd6_ok:-0}" -ne 1 ]; then
         while ip6tables -w 5 -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done
