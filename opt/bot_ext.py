@@ -60,6 +60,8 @@ AI_FAST_SOCKS = "socks5h://127.0.0.1:10810"
 RU_ZONE_FILE = "/etc/wireguard/ru.zone"
 RU_ZONE_STATUS_FILE = "/run/ru-zone.status"
 RU_ZONE_MAX_AGE_DAYS = 14
+CTL_SOCK_PATH = "/run/vpnpi-ctl.sock"
+CTL_MAX_LINE_BYTES = 4096
 TG_FAST_MS = 700
 _NO_YT_ADS_COUNTRY_CODES = ("AL", "AM", "MD", "GE", "KZ", "UZ", "KG", "AZ", "MN", "BA", "ME", "MK")
 _FAST_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=3145728"
@@ -6000,6 +6002,47 @@ def format_ru_zone_age(health):
     if warns:
         return f"⚠️ {age_s} ({', '.join(warns)})"
     return age_s
+
+
+def ctl_request(payload, timeout=40.0, sock_path=None):
+    """Отправляет JSON-команду в локальный Unix-сокет tg-bot (/run/vpnpi-ctl.sock).
+
+    Возвращает кортеж (status_code, body_dict). При недоступности сокета пробрасывает OSError.
+    """
+    if not hasattr(socket, "AF_UNIX"):
+        raise FileNotFoundError("AF_UNIX не поддерживается на данной платформе")
+    target = sock_path or CTL_SOCK_PATH
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    if len(raw) > CTL_MAX_LINE_BYTES:
+        raise ValueError(f"Превышен лимит сообщения IPC ({CTL_MAX_LINE_BYTES} байт)")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(max(1.0, float(timeout)))
+        sock.connect(target)
+        sock.sendall(raw)
+        buf = bytearray()
+        while len(buf) < CTL_MAX_LINE_BYTES + 1:
+            chunk = sock.recv(1024)
+            if not chunk:
+                break
+            nl_idx = chunk.find(b"\n")
+            if nl_idx != -1:
+                buf.extend(chunk[:nl_idx])
+                break
+            buf.extend(chunk)
+        if not buf:
+            raise OSError("Пустой ответ от /run/vpnpi-ctl.sock")
+        resp = json.loads(buf.decode("utf-8", errors="replace"))
+        if not isinstance(resp, dict):
+            return 500, {"ok": False, "info": "Некорректный формат ответа IPC"}
+        status = int(resp.get("status", 500))
+        body = resp.get("body")
+        return status, (body if isinstance(body, dict) else {"ok": status < 400, "info": str(body or "")})
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 def get_lan_devices():

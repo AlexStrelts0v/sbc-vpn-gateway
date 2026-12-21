@@ -1,3 +1,4 @@
+import atexit
 import concurrent.futures
 import heapq
 import ipaddress
@@ -5,6 +6,7 @@ import json
 import os
 import queue
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -2797,10 +2799,247 @@ def _process_text_msg(t, in_mid):
         sys.stderr.write(f"[text] Ошибка обработки команды: {_mask_tok(e)}\n")
 
 
+_ctl_xray_all_lock = threading.Lock()
+_ctl_dns_lock = threading.Lock()
+_ctl_routes_lock = threading.Lock()
+_ctl_restart_lock = threading.Lock()
+_ctl_sem = threading.BoundedSemaphore(4)
+_ctl_sock_lock = threading.Lock()
+_ctl_sock_server = None
+_ctl_sock_path_active = None
+_ctl_stop_event = threading.Event()
+
+
+def _handle_ctl_payload(req):
+    """Обрабатывает одну JSON-команду IPC от pi-dash (/run/vpnpi-ctl.sock)."""
+    if not isinstance(req, dict):
+        return 400, {"ok": False, "info": "Ожидается JSON-объект."}
+    action = str(req.get("action") or "").strip().lower()
+    if action == "xray_all":
+        if "enable" in req and not isinstance(req["enable"], bool):
+            return 400, {"ok": False, "info": "Некорректное поле enable (ожидается bool)."}
+        if not _ctl_xray_all_lock.acquire(blocking=False):
+            return 409, {"ok": False, "info": "Переключение режима уже выполняется..."}
+        try:
+            target = req["enable"] if "enable" in req else (not bot_ext.xray_all_get_mode())
+            ok_x, info_x = bot_ext.xray_all_set_mode(target)
+            if ok_x:
+                reset_tg_conn_pool()
+            cur_x = bool(bot_ext.xray_all_get_mode())
+            return (200 if ok_x else 500), {
+                "ok": bool(ok_x),
+                "xray_all": cur_x,
+                "net_mode": "Xray-All" if cur_x else "WG",
+                "info": str(info_x),
+            }
+        finally:
+            _ctl_xray_all_lock.release()
+
+    if action == "dns":
+        if not _ctl_dns_lock.acquire(blocking=False):
+            return 409, {"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}
+        try:
+            with bot_ext.agh_file_lock():
+                res = subprocess.run(
+                    ["systemctl", "restart", "AdGuardHome"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35,
+                )
+                ok_d = (res.returncode == 0 and bot_ext._wait_agh_port_53(timeout=12.0))
+                info_d = "DNS (AdGuardHome) перезапущен." if ok_d else (
+                    (res.stderr or "").strip() or "AdGuardHome не поднял порт 53"
+                )
+            return (200 if ok_d else 500), {"ok": ok_d, "info": info_d}
+        except Exception as e:
+            return 500, {"ok": False, "info": str(e)[:180]}
+        finally:
+            _ctl_dns_lock.release()
+
+    if action == "routes":
+        if not _ctl_routes_lock.acquire(blocking=False):
+            return 409, {"ok": False, "info": "Обновление маршрутов уже выполняется..."}
+        try:
+            env = dict(os.environ)
+            env["SKIP_RU_DOWNLOAD"] = "1"
+            res = subprocess.run(
+                ["/etc/wireguard/vpn-route.sh"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=45, env=env,
+            )
+            ok_r = (res.returncode == 0)
+            info_r = "Маршруты обновлены." if ok_r else (
+                (res.stderr or "").strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
+            )
+            return (200 if ok_r else 500), {"ok": ok_r, "info": info_r}
+        except Exception as e:
+            return 500, {"ok": False, "info": str(e)[:180]}
+        finally:
+            _ctl_routes_lock.release()
+
+    if action == "restart":
+        if not _ctl_restart_lock.acquire(blocking=False):
+            return 409, {"ok": False, "info": "Перезапуск VPN уже выполняется..."}
+        try:
+            with bot_ext._wg_file_lock():
+                res = subprocess.run(
+                    ["systemctl", "restart", "wg-quick@wg0"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35,
+                )
+            if res.returncode == 0:
+                reset_tg_conn_pool()
+                return 200, {"ok": True, "info": "VPN (wg0) перезапущен."}
+            return 500, {"ok": False, "info": (res.stderr or "").strip() or f"Ошибка рестарта wg0 (код {res.returncode})"}
+        except Exception as e:
+            return 500, {"ok": False, "info": str(e)[:180]}
+        finally:
+            _ctl_restart_lock.release()
+
+    return 400, {"ok": False, "info": f"Неизвестное действие IPC: {action or '-'}"}
+
+
+def _ctl_send_reply(conn, status, body):
+    try:
+        payload = json.dumps({"status": int(status), "body": body}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        conn.sendall(payload)
+    except OSError:
+        pass
+
+
+def _serve_ctl_conn(conn):
+    try:
+        conn.settimeout(5.0)
+        buf = bytearray()
+        too_big = False
+        while True:
+            chunk = conn.recv(1024)
+            if not chunk:
+                break
+            nl_idx = chunk.find(b"\n")
+            if nl_idx != -1:
+                if len(buf) + nl_idx > bot_ext.CTL_MAX_LINE_BYTES:
+                    too_big = True
+                else:
+                    buf.extend(chunk[:nl_idx])
+                break
+            if len(buf) + len(chunk) > bot_ext.CTL_MAX_LINE_BYTES:
+                too_big = True
+                break
+            buf.extend(chunk)
+        if too_big:
+            _ctl_send_reply(conn, 413, {"ok": False, "info": "Сообщение IPC превышает лимит 4096 байт."})
+            return
+        if not buf:
+            _ctl_send_reply(conn, 400, {"ok": False, "info": "Пустой запрос IPC."})
+            return
+        try:
+            req = json.loads(buf.decode("utf-8"))
+        except Exception:
+            _ctl_send_reply(conn, 400, {"ok": False, "info": "Некорректный JSON IPC."})
+            return
+        status, body = _handle_ctl_payload(req)
+        _ctl_send_reply(conn, status, body)
+    except Exception as e:
+        sys.stderr.write(f"[ctl] Ошибка обработки запроса: {_mask_tok(e)}\n")
+        _ctl_send_reply(conn, 500, {"ok": False, "info": "Внутренняя ошибка IPC."})
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _ctl_sem.release()
+
+
+def stop_ctl_server():
+    """Аккуратно закрывает Unix-сокет /run/vpnpi-ctl.sock и удаляет файл сокета."""
+    global _ctl_sock_server, _ctl_sock_path_active
+    _ctl_stop_event.set()
+    with _ctl_sock_lock:
+        srv = _ctl_sock_server
+        path = _ctl_sock_path_active
+        _ctl_sock_server = None
+        _ctl_sock_path_active = None
+    if srv is not None:
+        try:
+            srv.close()
+        except Exception:
+            pass
+    if path and os.path.exists(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def start_ctl_server(sock_path=None):
+    """Запускает локальный Unix-сокет сервер IPC (/run/vpnpi-ctl.sock, права 0600 root:root)."""
+    global _ctl_sock_server, _ctl_sock_path_active
+    if not hasattr(socket, "AF_UNIX"):
+        return None
+    target = sock_path or bot_ext.CTL_SOCK_PATH
+    stop_ctl_server()
+    _ctl_stop_event.clear()
+    if os.path.exists(target):
+        try:
+            os.unlink(target)
+        except OSError as e:
+            sys.stderr.write(f"[ctl] Не удалось удалить старый сокет {target}: {e}\n")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(target)
+        os.chmod(target, 0o600)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            os.chown(target, 0, 0)
+        srv.listen(8)
+        srv.settimeout(1.0)
+    except Exception as e:
+        try:
+            srv.close()
+        except Exception:
+            pass
+        sys.stderr.write(f"[ctl] Не удалось запустить {target}: {e}\n")
+        return None
+    with _ctl_sock_lock:
+        _ctl_sock_server = srv
+        _ctl_sock_path_active = target
+
+    def _accept_loop():
+        while not _ctl_stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if _ctl_stop_event.is_set():
+                    break
+                continue
+            if not _ctl_sem.acquire(blocking=False):
+                _ctl_send_reply(conn, 503, {"ok": False, "info": "IPC перегружен, повтори позже."})
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            threading.Thread(target=_serve_ctl_conn, args=(conn,), daemon=True).start()
+
+    t = threading.Thread(target=_accept_loop, name="vpnpi-ctl", daemon=True)
+    t.start()
+    return t
+
+
 def run_bot():
     """Запускает фоновые потоки и цикл long-polling Telegram getUpdates."""
     with bot_ext._ai_probe_lock:
         bot_ext.cleanup_stale_probe_files(min_age_sec=0)
+    start_ctl_server()
+    atexit.register(stop_ctl_server)
+
+    def _on_term(_signum, _frame):
+        stop_ctl_server()
+        raise SystemExit(0)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_term)
+        except Exception:
+            pass
     threading.Thread(target=dl_worker, daemon=True).start()
     _init_alerts_tracker()
     threading.Thread(target=guard, daemon=True).start()

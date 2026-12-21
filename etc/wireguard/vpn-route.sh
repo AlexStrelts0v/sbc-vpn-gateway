@@ -146,132 +146,183 @@ ipset flush tg_ips
     done
 } | ipset restore
 
-iptables -w 5 -t mangle -F PREROUTING
-iptables -w 5 -t mangle -F OUTPUT
-iptables -w 5 -t mangle -F POSTROUTING
-iptables -w 5 -t mangle -N BYPASS_MAC 2>/dev/null || true
-iptables -w 5 -t mangle -N TG_DIRECT 2>/dev/null || true
-iptables -w 5 -t mangle -N AI_DIRECT 2>/dev/null || true
-iptables -w 5 -t mangle -F TG_DIRECT
-iptables -w 5 -t mangle -F AI_DIRECT
-iptables -w 5 -t mangle -A PREROUTING -m mark --mark 255/0xff -j ACCEPT
-iptables -w 5 -t mangle -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC
-if [ "$XRAY_ALL" -eq 0 ]; then
-    iptables -w 5 -t mangle -A PREROUTING -i "$LAN_IF" -j TG_DIRECT
-    iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -j TG_DIRECT
-    iptables -w 5 -t mangle -A PREROUTING -i "$LAN_IF" -j AI_DIRECT
-    iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -j AI_DIRECT
-    if [ ! -f /etc/wireguard/tg-via-wg ]; then
-        iptables -w 5 -t mangle -A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT
-    fi
-    iptables -w 5 -t mangle -A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT
-    iptables -w 5 -t mangle -A PREROUTING -i "$LAN_IF" -m set ! --match-set ru_ips dst -j MARK --set-mark 100
-    iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-mark 100
-    iptables -w 5 -t mangle -A PREROUTING -i "$LAN_IF" -m set --match-set vpn_ips dst -j MARK --set-mark 100
-    iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-mark 100
-    for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do
-        iptables -w 5 -t mangle -A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -d "$ip" -j MARK --set-mark 100
-    done
+BYPASS_MACS=""
+if [ -s /etc/wireguard/bypass-macs.txt ]; then
+    BYPASS_MACS=$(awk '{sub(/#.*/, ""); gsub(/[[:space:]]/, ""); m=tolower($0); if (m ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && !seen[m]++) print m}' /etc/wireguard/bypass-macs.txt || true)
 fi
-iptables -w 5 -t mangle -A OUTPUT -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j MARK --set-mark 100
-iptables -w 5 -t mangle -A POSTROUTING -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
-iptables -w 5 -t nat -N BYPASS_MAC 2>/dev/null || true
-iptables -w 5 -t nat -N BYPASS_MAC_DNS 2>/dev/null || true
-iptables -w 5 -t nat -F PREROUTING
-iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC_DNS
+AG_PAUSE_ACTIVE=0
 if [ -s /run/ag-pause.ts ]; then
     ag_until=$(cat /run/ag-pause.ts 2>/dev/null || true)
     ag_until=${ag_until%%.*}
     now_ts=$(date +%s)
     if [[ "$ag_until" =~ ^[0-9]+$ ]] && [ "$ag_until" -gt "$now_ts" ]; then
-        iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53
-        iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p tcp --dport 53 -j DNAT --to-destination 8.8.8.8:53
+        AG_PAUSE_ACTIVE=1
     fi
-fi
-for i in "$LAN_IF" tailscale+; do
-    iptables -w 5 -t nat -A PREROUTING -i "$i" -p udp --dport 53 -j REDIRECT --to-ports 53
-    iptables -w 5 -t nat -A PREROUTING -i "$i" -p tcp --dport 53 -j REDIRECT --to-ports 53
-done
-iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -j BYPASS_MAC
-if [ "$XRAY_ALL" -eq 1 ]; then
-    iptables -w 5 -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j ACCEPT
-    iptables -w 5 -t nat -A PREROUTING -d 224.0.0.0/4 -j ACCEPT
-    for i in "$LAN_IF" tailscale+; do
-        iptables -w 5 -t nat -A PREROUTING -i "$i" -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
-        iptables -w 5 -t nat -A PREROUTING -i "$i" -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
-        iptables -w 5 -t nat -A PREROUTING -i "$i" -p tcp -m mark ! --mark 255/0xff -m set --match-set vpn_ips dst -j REDIRECT --to-ports 12345
-        iptables -w 5 -t nat -A PREROUTING -i "$i" -p tcp -m mark ! --mark 255/0xff -m set ! --match-set ru_ips dst -j REDIRECT --to-ports 12345
-    done
-else
-    if [ ! -f /etc/wireguard/tg-via-wg ]; then
-        iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
-        iptables -w 5 -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
-    fi
-    iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
-    iptables -w 5 -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
 fi
 
-iptables -w 5 -t mangle -F BYPASS_MAC
-iptables -w 5 -t nat -F BYPASS_MAC
-iptables -w 5 -t nat -F BYPASS_MAC_DNS
-iptables -w 5 -t filter -N BYPASS_MAC 2>/dev/null || true
-iptables -w 5 -t filter -F BYPASS_MAC
-if [ -s /etc/wireguard/bypass-macs.txt ]; then
-    while IFS= read -r mac; do
-        if [ -n "$mac" ]; then
-            iptables -w 5 -t mangle -A BYPASS_MAC -m mac --mac-source "$mac" -j ACCEPT
-            iptables -w 5 -t nat -A BYPASS_MAC -m mac --mac-source "$mac" -j ACCEPT
-            iptables -w 5 -t nat -A BYPASS_MAC_DNS -p udp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"
-            iptables -w 5 -t nat -A BYPASS_MAC_DNS -p tcp --dport 53 -m mac --mac-source "$mac" -j DNAT --to-destination "${GW_IP}:53"
-            iptables -w 5 -t filter -A BYPASS_MAC -m mac --mac-source "$mac" -j ACCEPT
+IPT_RULES=$(
+    {
+        echo "*mangle"
+        echo ":PREROUTING ACCEPT [0:0]"
+        echo ":OUTPUT ACCEPT [0:0]"
+        echo ":POSTROUTING ACCEPT [0:0]"
+        echo ":BYPASS_MAC - [0:0]"
+        echo ":TG_DIRECT - [0:0]"
+        echo ":AI_DIRECT - [0:0]"
+        echo "-F PREROUTING"
+        echo "-F OUTPUT"
+        echo "-F POSTROUTING"
+        echo "-F BYPASS_MAC"
+        echo "-F TG_DIRECT"
+        echo "-F AI_DIRECT"
+        echo "-A PREROUTING -m mark --mark 255/0xff -j ACCEPT"
+        echo "-A PREROUTING -i ${LAN_IF} -j BYPASS_MAC"
+        if [ "$XRAY_ALL" -eq 0 ]; then
+            echo "-A PREROUTING -i ${LAN_IF} -j TG_DIRECT"
+            echo "-A PREROUTING -i tailscale+ -j TG_DIRECT"
+            echo "-A PREROUTING -i ${LAN_IF} -j AI_DIRECT"
+            echo "-A PREROUTING -i tailscale+ -j AI_DIRECT"
+            if [ ! -f /etc/wireguard/tg-via-wg ]; then
+                echo "-A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT"
+            fi
+            echo "-A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT"
+            echo "-A PREROUTING -i ${LAN_IF} -m set ! --match-set ru_ips dst -j MARK --set-mark 100"
+            echo "-A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-mark 100"
+            echo "-A PREROUTING -i ${LAN_IF} -m set --match-set vpn_ips dst -j MARK --set-mark 100"
+            echo "-A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-mark 100"
+            for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do
+                echo "-A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -d ${ip} -j MARK --set-mark 100"
+            done
         fi
-    done < <(awk '{sub(/#.*/, ""); gsub(/[[:space:]]/, ""); m=tolower($0); if (m ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && !seen[m]++) print m}' /etc/wireguard/bypass-macs.txt)
-fi
+        echo "-A OUTPUT -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j MARK --set-mark 100"
+        echo "-A POSTROUTING -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+        if [ -n "$BYPASS_MACS" ]; then
+            while IFS= read -r mac; do
+                [ -n "$mac" ] && echo "-A BYPASS_MAC -m mac --mac-source ${mac} -j ACCEPT"
+            done <<< "$BYPASS_MACS"
+        fi
+        echo "COMMIT"
 
+        echo "*nat"
+        echo ":PREROUTING ACCEPT [0:0]"
+        echo ":BYPASS_MAC - [0:0]"
+        echo ":BYPASS_MAC_DNS - [0:0]"
+        echo ":VPN_POSTROUTING - [0:0]"
+        echo "-F PREROUTING"
+        echo "-F BYPASS_MAC"
+        echo "-F BYPASS_MAC_DNS"
+        echo "-F VPN_POSTROUTING"
+        echo "-A PREROUTING -i ${LAN_IF} -j BYPASS_MAC_DNS"
+        if [ "$AG_PAUSE_ACTIVE" -eq 1 ]; then
+            echo "-A PREROUTING -i ${LAN_IF} -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53"
+            echo "-A PREROUTING -i ${LAN_IF} -p tcp --dport 53 -j DNAT --to-destination 8.8.8.8:53"
+        fi
+        for i in "$LAN_IF" tailscale+; do
+            echo "-A PREROUTING -i ${i} -p udp --dport 53 -j REDIRECT --to-ports 53"
+            echo "-A PREROUTING -i ${i} -p tcp --dport 53 -j REDIRECT --to-ports 53"
+        done
+        echo "-A PREROUTING -i ${LAN_IF} -j BYPASS_MAC"
+        if [ "$XRAY_ALL" -eq 1 ]; then
+            echo "-A PREROUTING -m addrtype --dst-type LOCAL -j ACCEPT"
+            echo "-A PREROUTING -d 224.0.0.0/4 -j ACCEPT"
+            for i in "$LAN_IF" tailscale+; do
+                echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345"
+                echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345"
+                echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set --match-set vpn_ips dst -j REDIRECT --to-ports 12345"
+                echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set ! --match-set ru_ips dst -j REDIRECT --to-ports 12345"
+            done
+        else
+            if [ ! -f /etc/wireguard/tg-via-wg ]; then
+                echo "-A PREROUTING -i ${LAN_IF} -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345"
+                echo "-A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345"
+            fi
+            echo "-A PREROUTING -i ${LAN_IF} -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345"
+            echo "-A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345"
+        fi
+        if [ -n "$BYPASS_MACS" ]; then
+            while IFS= read -r mac; do
+                if [ -n "$mac" ]; then
+                    echo "-A BYPASS_MAC -m mac --mac-source ${mac} -j ACCEPT"
+                    echo "-A BYPASS_MAC_DNS -p udp --dport 53 -m mac --mac-source ${mac} -j DNAT --to-destination ${GW_IP}:53"
+                    echo "-A BYPASS_MAC_DNS -p tcp --dport 53 -m mac --mac-source ${mac} -j DNAT --to-destination ${GW_IP}:53"
+                fi
+            done <<< "$BYPASS_MACS"
+        fi
+        echo "-A VPN_POSTROUTING -o wg0 -j MASQUERADE"
+        echo "-A VPN_POSTROUTING -o ${LAN_IF} -j MASQUERADE"
+        echo "COMMIT"
+
+        echo "*filter"
+        echo ":VPN_INPUT - [0:0]"
+        echo ":TS_ISOLATE - [0:0]"
+        echo ":VPN_FORWARD - [0:0]"
+        echo ":BYPASS_MAC - [0:0]"
+        echo "-F VPN_INPUT"
+        echo "-F TS_ISOLATE"
+        echo "-F VPN_FORWARD"
+        echo "-F BYPASS_MAC"
+        echo "-A VPN_INPUT -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset"
+        echo "-A VPN_INPUT -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        echo "-A VPN_INPUT -i wg0 -j DROP"
+        echo "-A TS_ISOLATE -i tailscale+ -p udp --dport 443 -m set ! --match-set ru_ips dst -j REJECT --reject-with icmp-port-unreachable"
+        echo "-A TS_ISOLATE -i tailscale+ -p tcp --dport 853 -j REJECT --reject-with tcp-reset"
+        echo "-A TS_ISOLATE -i tailscale+ -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable"
+        if [ "$XRAY_ALL" -eq 1 ]; then
+            echo "-A TS_ISOLATE -i tailscale+ -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable"
+        fi
+        echo "-A TS_ISOLATE -i tailscale+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+        for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 169.254.0.0/16; do
+            echo "-A TS_ISOLATE -i tailscale+ -d ${net} -j REJECT --reject-with icmp-admin-prohibited"
+        done
+        echo "-A VPN_FORWARD -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable"
+        echo "-A VPN_FORWARD -p tcp --dport 853 -j REJECT --reject-with tcp-reset"
+        echo "-A VPN_FORWARD -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable"
+        echo "-A VPN_FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+        echo "-A VPN_FORWARD -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        echo "-A VPN_FORWARD -i wg0 -j DROP"
+        echo "-A VPN_FORWARD -i ${LAN_IF} -j BYPASS_MAC"
+        if [ "$XRAY_ALL" -eq 1 ]; then
+            for i in "$LAN_IF" tailscale+; do
+                echo "-A VPN_FORWARD -i ${i} -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable"
+            done
+        fi
+        if [ -n "$BYPASS_MACS" ]; then
+            while IFS= read -r mac; do
+                [ -n "$mac" ] && echo "-A BYPASS_MAC -m mac --mac-source ${mac} -j ACCEPT"
+            done <<< "$BYPASS_MACS"
+        fi
+        echo "COMMIT"
+    }
+)
+
+# Обязательная предпроверка перед атомарным применением (не трогает живые таблицы при ошибке)
+iptables-restore -w 5 --test --noflush <<< "$IPT_RULES"
+iptables-restore -w 5 --noflush <<< "$IPT_RULES"
+
+# Идемпотентные переходы в nat POSTROUTING (без сброса ts-postrouting)
 while iptables -w 5 -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null; do :; done
 while iptables -w 5 -t nat -D POSTROUTING -o "$LAN_IF" -j MASQUERADE 2>/dev/null; do :; done
 if iptables -w 5 -t nat -L ts-postrouting -n >/dev/null 2>&1; then
     iptables -w 5 -t nat -C POSTROUTING -j ts-postrouting 2>/dev/null || iptables -w 5 -t nat -I POSTROUTING 1 -j ts-postrouting
 fi
-iptables -w 5 -t nat -A POSTROUTING -o wg0 -j MASQUERADE
-iptables -w 5 -t nat -A POSTROUTING -o "$LAN_IF" -j MASQUERADE
+vp_cnt=$(iptables -w 5 -t nat -S POSTROUTING | grep -cE '^-A POSTROUTING -j VPN_POSTROUTING$' || true)
+if [ "$vp_cnt" -ne 1 ]; then
+    while iptables -w 5 -t nat -D POSTROUTING -j VPN_POSTROUTING 2>/dev/null; do :; done
+    iptables -w 5 -t nat -A POSTROUTING -j VPN_POSTROUTING
+fi
 
+# Идемпотентный переход в filter INPUT (VPN_INPUT строго на позиции 1, без сброса ts-input)
 while iptables -w 5 -D INPUT -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset 2>/dev/null; do :; done
 while iptables -w 5 -D INPUT -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; do :; done
 while iptables -w 5 -D INPUT -i wg0 -j DROP 2>/dev/null; do :; done
-iptables -w 5 -I INPUT 1 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset
-iptables -w 5 -A INPUT -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -w 5 -A INPUT -i wg0 -j DROP
-
-iptables -w 5 -N TS_ISOLATE 2>/dev/null || true
-iptables -w 5 -F TS_ISOLATE
-iptables -w 5 -A TS_ISOLATE -i tailscale+ -p udp --dport 443 -m set ! --match-set ru_ips dst -j REJECT --reject-with icmp-port-unreachable
-iptables -w 5 -A TS_ISOLATE -i tailscale+ -p tcp --dport 853 -j REJECT --reject-with tcp-reset
-iptables -w 5 -A TS_ISOLATE -i tailscale+ -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable
-if [ "$XRAY_ALL" -eq 1 ]; then
-    iptables -w 5 -A TS_ISOLATE -i tailscale+ -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable
-fi
-iptables -w 5 -A TS_ISOLATE -i tailscale+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 169.254.0.0/16; do
-    iptables -w 5 -A TS_ISOLATE -i tailscale+ -d "$net" -j REJECT --reject-with icmp-admin-prohibited
-done
-
-iptables -w 5 -N VPN_FORWARD 2>/dev/null || true
-iptables -w 5 -F VPN_FORWARD
-iptables -w 5 -A VPN_FORWARD -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
-iptables -w 5 -A VPN_FORWARD -p tcp --dport 853 -j REJECT --reject-with tcp-reset
-iptables -w 5 -A VPN_FORWARD -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable
-iptables -w 5 -A VPN_FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-iptables -w 5 -A VPN_FORWARD -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -w 5 -A VPN_FORWARD -i wg0 -j DROP
-iptables -w 5 -A VPN_FORWARD -i "$LAN_IF" -j BYPASS_MAC
-if [ "$XRAY_ALL" -eq 1 ]; then
-    for i in "$LAN_IF" tailscale+; do
-        iptables -w 5 -A VPN_FORWARD -i "$i" -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable
-    done
+in_ok=$(iptables -w 5 -S INPUT | awk '/^-A INPUT /{idx++; if ($0=="-A INPUT -j VPN_INPUT"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
+if [ "${in_ok:-0}" -ne 1 ]; then
+    while iptables -w 5 -D INPUT -j VPN_INPUT 2>/dev/null; do :; done
+    iptables -w 5 -I INPUT 1 -j VPN_INPUT
 fi
 
+# Очистка legacy прямых правил в filter FORWARD (без сброса ts-forward)
 while iptables -w 5 -D FORWARD -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
 while iptables -w 5 -D FORWARD -p tcp --dport 853 -j REJECT --reject-with tcp-reset 2>/dev/null; do :; done
 while iptables -w 5 -D FORWARD -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
@@ -283,22 +334,36 @@ for i in "$LAN_IF" tailscale+; do
     while iptables -w 5 -D FORWARD -i "$i" -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
 done
 
-while iptables -w 5 -D FORWARD -j TS_ISOLATE 2>/dev/null; do :; done
-while iptables -w 5 -D FORWARD -j VPN_FORWARD 2>/dev/null; do :; done
-while iptables -w 5 -D FORWARD -j ACCEPT 2>/dev/null; do :; done
 if iptables -w 5 -L ts-forward -n >/dev/null 2>&1; then
     iptables -w 5 -C FORWARD -j ts-forward 2>/dev/null || iptables -w 5 -A FORWARD -j ts-forward
 fi
-iptables -w 5 -A FORWARD -j ACCEPT
-iptables -w 5 -I FORWARD 1 -j VPN_FORWARD
-iptables -w 5 -I FORWARD 1 -j TS_ISOLATE
+fwd_ok=$(iptables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j TS_ISOLATE"){c1++; p1=idx} if ($0=="-A FORWARD -j VPN_FORWARD"){c2++; p2=idx} if ($0=="-A FORWARD -j ACCEPT"){ca++}} END{print (c1==1 && p1==1 && c2==1 && p2==2 && ca==1) ? 1 : 0}' || true)
+if [ "${fwd_ok:-0}" -ne 1 ]; then
+    while iptables -w 5 -D FORWARD -j TS_ISOLATE 2>/dev/null; do :; done
+    while iptables -w 5 -D FORWARD -j VPN_FORWARD 2>/dev/null; do :; done
+    while iptables -w 5 -D FORWARD -j ACCEPT 2>/dev/null; do :; done
+    iptables -w 5 -A FORWARD -j ACCEPT
+    iptables -w 5 -I FORWARD 1 -j VPN_FORWARD
+    iptables -w 5 -I FORWARD 1 -j TS_ISOLATE
+fi
 
-if command -v ip6tables >/dev/null 2>&1; then
-    ip6tables -w 5 -N TS_ISOLATE6 2>/dev/null || true
-    ip6tables -w 5 -F TS_ISOLATE6
-    ip6tables -w 5 -A TS_ISOLATE6 -i tailscale+ -o "$LAN_IF" -j REJECT --reject-with icmp6-adm-prohibited
-    while ip6tables -w 5 -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done
-    ip6tables -w 5 -I FORWARD 1 -j TS_ISOLATE6
+if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1; then
+    IP6T_RULES=$(
+        cat <<EOF
+*filter
+:TS_ISOLATE6 - [0:0]
+-F TS_ISOLATE6
+-A TS_ISOLATE6 -i tailscale+ -o ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
+COMMIT
+EOF
+    )
+    ip6tables-restore -w 5 --test --noflush <<< "$IP6T_RULES"
+    ip6tables-restore -w 5 --noflush <<< "$IP6T_RULES"
+    fwd6_ok=$(ip6tables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j TS_ISOLATE6"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
+    if [ "${fwd6_ok:-0}" -ne 1 ]; then
+        while ip6tables -w 5 -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done
+        ip6tables -w 5 -I FORWARD 1 -j TS_ISOLATE6
+    fi
 fi
 
 if ip -4 rule show | grep -E 'lookup 200([[:space:]]|$)' >/dev/null; then

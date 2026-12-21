@@ -2090,12 +2090,40 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _restart_wg_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Перезапуск VPN уже выполняется..."}, status=409)
                 return
+            try:
+                st_c, body_c = bot_ext.ctl_request({"action": "restart"}, timeout=40.0)
+                _invalidate_cache()
+                _restart_wg_lock.release()
+                s._send_json(body_c, status=st_c)
+                return
+            except TimeoutError:
+                _restart_wg_lock.release()
+                s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (restart)."}, status=504)
+                return
+            except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError):
+                sys.stderr.write("[dash] ctl_sock недоступен — fallback локального restart\n")
+            except Exception as e:
+                sys.stderr.write(f"[dash] ctl_sock restart error ({e}) — fallback\n")
             _invalidate_cache()
             _run_bg_action(["systemctl", "restart", "wg-quick@wg0"], use_wg_lock=True, timeout=35, release_lock=_restart_wg_lock)
         elif path == "/routes":
             if not _routes_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Обновление маршрутов уже выполняется..."}, status=409)
                 return
+            try:
+                st_c, body_c = bot_ext.ctl_request({"action": "routes"}, timeout=50.0)
+                _invalidate_cache()
+                _routes_lock.release()
+                s._send_json(body_c, status=st_c)
+                return
+            except TimeoutError:
+                _routes_lock.release()
+                s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (routes)."}, status=504)
+                return
+            except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError):
+                sys.stderr.write("[dash] ctl_sock недоступен — fallback локального routes\n")
+            except Exception as e:
+                sys.stderr.write(f"[dash] ctl_sock routes error ({e}) — fallback\n")
             _invalidate_cache()
             _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock, extra_env={"SKIP_RU_DOWNLOAD": "1"})
         elif path == "/xray_all":
@@ -2131,10 +2159,22 @@ class H(http.server.BaseHTTPRequestHandler):
             try:
                 if getattr(s, "request", None) is not None:
                     try:
-                        s.request.settimeout(60.0)
+                        s.request.settimeout(70.0)
                     except Exception:
                         pass
                 target = body_obj["enable"] if (body_obj is not None and "enable" in body_obj) else (not bot_ext.xray_all_get_mode())
+                try:
+                    st_c, body_c = bot_ext.ctl_request({"action": "xray_all", "enable": target}, timeout=65.0)
+                    _invalidate_cache()
+                    s._send_json(body_c, status=st_c)
+                    return
+                except TimeoutError:
+                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (xray_all)."}, status=504)
+                    return
+                except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError):
+                    sys.stderr.write("[dash] ctl_sock недоступен — fallback локального xray_all\n")
+                except Exception as e:
+                    sys.stderr.write(f"[dash] ctl_sock xray_all error ({e}) — fallback\n")
                 ok_x, info_x = bot_ext.xray_all_set_mode(target)
                 cur_x = bool(bot_ext.xray_all_get_mode())
                 _invalidate_cache()
@@ -2154,6 +2194,20 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _dns_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}, status=409)
                 return
+            try:
+                st_c, body_c = bot_ext.ctl_request({"action": "dns"}, timeout=40.0)
+                _invalidate_cache()
+                _dns_lock.release()
+                s._send_json(body_c, status=st_c)
+                return
+            except TimeoutError:
+                _dns_lock.release()
+                s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (dns)."}, status=504)
+                return
+            except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError):
+                sys.stderr.write("[dash] ctl_sock недоступен — fallback локального dns\n")
+            except Exception as e:
+                sys.stderr.write(f"[dash] ctl_sock dns error ({e}) — fallback\n")
             _invalidate_cache()
             _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock, wait_agh_53=True)
         else:

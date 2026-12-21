@@ -687,7 +687,7 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
         self.assertNotIn("vpn_out_ips", vr)
         self.assertNotIn("ai-dns-bypass", vr)
         self.assertIn('[ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]', vr)
-        self.assertIn('PREROUTING -i "$LAN_IF" -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53', vr)
+        self.assertIn("PREROUTING -i ${LAN_IF} -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53", vr)
 
 
 
