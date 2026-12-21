@@ -96,14 +96,13 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         self.assertEqual(cfg_no_tg2["observatory"]["subjectSelector"], ["tg1"])
         self.assertEqual(cfg_no_tg2["routing"]["balancers"][0]["selector"], ["tg1"])
 
-        # Both supported AI modes keep observatory restricted to present tg nodes
-        for mode in ("best", "dns"):
-            cfg_m = copy.deepcopy(base)
-            bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg_m, ai_mode=mode)
-            self.assertEqual(cfg_m["observatory"]["subjectSelector"], ["tg1", "tg2"])
+        # Supported AI mode keeps observatory restricted to present tg nodes
+        cfg_m = copy.deepcopy(base)
+        bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg_m, ai_mode="best")
+        self.assertEqual(cfg_m["observatory"]["subjectSelector"], ["tg1", "tg2"])
 
-    def test_only_best_and_dns_modes_allowed_and_missing_best_message(self):
-        for bad_mode in ("auto", "pl", "us", "ai", "unknown"):
+    def test_only_best_mode_allowed_and_missing_best_message(self):
+        for bad_mode in ("auto", "dns", "pl", "us", "ai", "unknown"):
             ok, msg = bot_ext.ai_set_mode(bad_mode)
             self.assertFalse(ok)
             self.assertIn("Неизвестный режим", msg)
@@ -264,6 +263,99 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         m_stop.assert_called_once()
         self.assertEqual([r["kind"] for r in results], ["ai", "tg", "tg"])
         self.assertTrue(all(r["ok"] for r in results if r["kind"] == "tg"))
+
+    def test_us_node_partial_google_included_below_clean_and_cf_not_banned(self):
+        def _mk_node(rem, addr):
+            return {
+                "remark": rem,
+                "address": addr,
+                "sni": "example.com",
+                "outbound": {
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": "u", "encryption": "none"}]}]},
+                    "streamSettings": {"network": "xhttp", "security": "tls"},
+                },
+            }
+
+        nodes = [
+            _mk_node("Torrents Free", "10.0.0.1"),
+            _mk_node("США🇺🇸👍", "10.0.0.2"),
+            _mk_node("EU CF", "10.0.0.3"),
+            _mk_node("DeadNode", "10.0.0.4"),
+        ]
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        node_ports = [("s0", 23001), ("s1", 23002), ("s2", 23003), ("s3", 23004)]
+
+        def fake_pq(proxy_url=None, connect_timeout=None, fail_fast=False, **_kw):
+            self.assertEqual(connect_timeout, 2)
+            self.assertTrue(fail_fast)
+            if proxy_url.endswith(":23001"):
+                return {"google_ok": True, "google_captcha": False, "gem_ok": True, "gem_code": "200", "reach_count": 1, "chatgpt_ok": True, "chatgpt_status": "ok", "claude_ok": True, "claude_status": "ok", "ms": 380}
+            if proxy_url.endswith(":23002"):
+                # US node: notebooklm 302 unsupported, but Gemini 200 + ChatGPT 200 + Claude 200
+                return {"google_ok": False, "google_ru": True, "google_captcha": False, "gem_ok": True, "gem_code": "200", "reach_count": 1, "chatgpt_ok": True, "chatgpt_status": "ok", "claude_ok": True, "claude_status": "ok", "ms": 480}
+            if proxy_url.endswith(":23003"):
+                # Cloudflare challenge on ChatGPT must rank below GPT ok, not be dropped
+                return {"google_ok": False, "google_ru": True, "google_captcha": False, "gem_ok": True, "gem_code": "200", "reach_count": 1, "chatgpt_ok": False, "chatgpt_status": "cf", "claude_ok": True, "claude_status": "ok", "ms": 200}
+            return {"google_ok": False, "google_ru": False, "google_captcha": False, "gem_ok": False, "gem_code": "000", "reach_count": 0, "chatgpt_ok": False, "chatgpt_status": "skip", "claude_ok": False, "claude_status": "skip", "ms": 3000}
+
+        with mock.patch.object(bot_ext, "load_env_file", return_value={"AI_SUB_URL": "https://sub.example/1"}), \
+             mock.patch.object(bot_ext, "cleanup_stale_probe_files"), \
+             mock.patch.object(bot_ext, "_fetch_sub_nodes", return_value=(True, nodes, "")), \
+             mock.patch.object(bot_ext, "_save_sub_fingerprint"), \
+             mock.patch.object(bot_ext, "_filter_valid_xray_batch", side_effect=lambda b: b), \
+             mock.patch.object(bot_ext, "_start_temp_xray", return_value=(fake_proc, "/run/xray-probe-us.json", node_ports)), \
+             mock.patch.object(bot_ext, "_stop_temp_xray"), \
+             mock.patch.object(bot_ext, "probe_node_quality", side_effect=fake_pq), \
+             mock.patch.object(bot_ext, "_curl_head_probe", return_value=("302", "", 200)), \
+             mock.patch.object(bot_ext, "_atomic_write"):
+            ok, info = bot_ext.ai_scan_nodes()
+
+        self.assertTrue(ok)
+        self.assertEqual([c["remark"] for c in info["top"]], ["Torrents Free", "США🇺🇸👍", "EU CF"])
+        self.assertEqual(info["clean_total"], 1)
+        self.assertEqual(info["partial_total"], 2)
+        self.assertEqual(info["top"][0]["ai_tier"], "clean")
+        self.assertEqual(info["top"][1]["ai_tier"], "partial")
+        self.assertEqual(info["top"][2]["chatgpt_status"], "cf")
+
+    def test_probe_node_quality_fail_fast_and_gpt_cf_keeps_clean_status(self):
+        # Fail-fast stops after notebooklm 000 without calling gemini/chatgpt/claude
+        with mock.patch.object(bot_ext, "_curl_head_probe", return_value=("000", "", 2000)) as m_head, \
+             mock.patch.object(bot_ext, "_probe_chatgpt") as m_gpt, \
+             mock.patch.object(bot_ext, "_probe_claude") as m_cl:
+            q_dead = bot_ext.probe_node_quality(proxy_url="socks5h://127.0.0.1:20001", timeout=4, connect_timeout=2, fail_fast=True)
+        self.assertEqual(q_dead["status"], "fail")
+        self.assertEqual(m_head.call_count, 1)
+        m_gpt.assert_not_called()
+        m_cl.assert_not_called()
+
+        # Clean Google with ChatGPT CF challenge keeps status="clean"
+        with mock.patch.object(bot_ext, "_curl_head_probe", side_effect=[("301", "https://notebook.google.com/", 120), ("200", "", 150)]), \
+             mock.patch.object(bot_ext, "_probe_chatgpt", return_value={"ok": False, "status": "cf", "code": "403"}), \
+             mock.patch.object(bot_ext, "_probe_claude", return_value={"ok": True, "status": "ok", "code": "200"}):
+            q_cf = bot_ext.probe_node_quality(proxy_url="socks5h://127.0.0.1:20001", timeout=4, attempts=1)
+        self.assertEqual(q_cf["status"], "clean")
+        self.assertTrue(q_cf["google_ok"])
+        self.assertTrue(q_cf["gem_ok"])
+        self.assertEqual(q_cf["chatgpt_status"], "cf")
+
+    def test_no_malw_link_leftovers_in_runtime_files(self):
+        rel_paths = (
+            os.path.join("opt", "bot_ext.py"),
+            os.path.join("opt", "tg-bot.py"),
+            os.path.join("opt", "pi-dash.py"),
+            os.path.join("etc", "wireguard", "vpn-route.sh"),
+            os.path.join("usr", "local", "bin", "ai-node.sh"),
+            os.path.join("etc", "systemd", "system", "AdGuardHome.service"),
+            "restore.sh",
+        )
+        for rel in rel_paths:
+            with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as f:
+                txt = f.read()
+            for banned in ("malw.link", "ai-dns-bypass", "vpn_out_ips"):
+                self.assertNotIn(banned, txt, msg=f"{banned} found in {rel}")
 
 
 if __name__ == "__main__":

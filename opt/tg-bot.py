@@ -806,7 +806,6 @@ def ai_menu_data():
         else {"text": "🛡 Telegram: wg0 → в Xray", "callback_data": "tg:mode:xray"}
     )
     btns.extend([
-        [_btn("dns", "🌐 DNS (malw.link)")],
         [tg_toggle_btn],
         [{"text": "🔎 Найти живой узел", "callback_data": "ai:scan"}],
         [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "✈️ Найти узлы TG", "callback_data": "ai:scan:tgfast"}],
@@ -882,9 +881,10 @@ def _format_ai_scan_report(ok, info):
             idx = c["idx"]
             gpt_mark = "✅" if c.get("chatgpt_ok") else ("CF" if c.get("chatgpt_status") == "cf" else "❌")
             cl_mark = "✅" if c.get("claude_ok") else "❌"
+            g_mark = "Google ✅" if c.get("google_ok") else "NLM ⚠️ · Gem ✅"
             lim_s = " ⚠️ лимит" if c.get("limited") else ""
             lines.append(f"{idx}. {c['remark']}{lim_s} [{c['src_label']}] ({c['transport']})")
-            lines.append(f"   Google ✅ | ChatGPT {gpt_mark} | Claude {cl_mark} | {c['ms']} мс")
+            lines.append(f"   {g_mark} | ChatGPT {gpt_mark} | Claude {cl_mark} | {c['ms']} мс")
             btn_lbl = f"⚡ Поставить #{idx} ⚠️ лимит" if c.get("limited") else f"⚡ Поставить #{idx}"
             pick_row.append({"text": btn_lbl, "callback_data": f"ai:pick:{idx}"})
             if len(pick_row) == 2:
@@ -896,10 +896,10 @@ def _format_ai_scan_report(ok, info):
             lines.append(f"{N}ℹ️ Ещё {alt_cnt} узл. работают только для ChatGPT/Claude (с RU-блоком Google).")
     else:
         lines.append("")
-        lines.append("⚠️ Чистых узлов для Google/Gemini не найдено.")
+        lines.append("⚠️ Рабочих узлов для нейросетей не найдено.")
         if alt_cnt:
-            lines.append(f"ℹ️ Для ChatGPT/Claude живы: {alt_cnt} узл. (все с RU-меткой Google).")
-        lines.append("🌐 Активный режим не изменён.")
+            lines.append(f"ℹ️ Только ChatGPT/Claude (без Gemini/Google): {alt_cnt} узл.")
+        lines.append("Активный узел не изменён.")
     if tg_cands:
         tg_names = ", ".join(c["remark"] for c in tg_cands)
         tg_kind = "⚠️ лимит" if any(c.get("limited") for c in tg_cands) else "безлимит"
@@ -921,9 +921,9 @@ def _run_ai_scan_and_reply(target_mid):
         if done < total and (now - last_edit[0] < 1.5):
             return
         last_edit[0] = now
-        edit_msg(target_mid, f"🔎 Сканирую узлы ИИ: {done}/{total} (чистых для Google: {clean_cnt})...")
+        edit_msg(target_mid, f"🔎 Сканирую узлы ИИ: {done}/{total} (подходящих: {clean_cnt})...")
 
-    ok, info = bot_ext.ai_scan_nodes(progress_cb=_on_progress, timeout=7, batch_size=6)
+    ok, info = bot_ext.ai_scan_nodes(progress_cb=_on_progress)
     if not ok and info.get("busy"):
         msg(f"⏳ {info['err']}")
         return
@@ -1004,13 +1004,11 @@ def _run_tg_fast_scan_and_reply(target_mid):
 
 
 def _switch_ai_mode_and_reply(mid, target):
-    """Переключает режим ИИ и обновляет сообщение в боте с подсказкой при выходе из DNS."""
+    """Переключает режим ИИ и обновляет сообщение в боте."""
     ok, info = bot_ext.ai_set_mode(target)
     txt, kb = ai_menu_data()
     if not ok:
         txt = f"❌ {info}{N}{N}{txt}"
-    elif target != "dns" and "malw.link" in info:
-        txt = f"{txt}{N}{N}💡 Если нейронка не открылась сразу — подожди ~60 сек или переподключи Wi-Fi (сброс кэша malw.link)."
     edit_msg(mid, txt, inline_kb=kb)
 
 
@@ -1702,7 +1700,8 @@ def ai_watchdog_loop():
             next_ai = time.monotonic() + _AI_WATCHDOG_INTERVAL
             ran = True
             try:
-                bot_ext.ai_watchdog_step(send_alert)
+                if bot_ext.ai_watchdog_step(send_alert) == "auto_replaced":
+                    reset_tg_conn_pool()
             except Exception as e:
                 sys.stderr.write(f"[ai_watchdog] Ошибка сторожа ИИ: {e}\n")
         if not ran:
@@ -2345,12 +2344,9 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Проверяю Gemini..."})
 
         def _ai_t():
-            mode = bot_ext.ai_get_mode()
             ip, gem_st, ms = bot_ext.ai_probe(timeout=10)
             txt, kb = ai_menu_data()
-            kind = "wg0 + DNS malw.link" if mode == "dns" else "Xray"
-            ip_lbl = "DNS IP" if mode == "dns" else "IP"
-            probe = f"{N}{N}🩺 Тест {kind} ({ms} мс):{N}{ip_lbl}: {ip or 'СБОЙ'}{N}Gemini: {gem_st or 'СБОЙ'}"
+            probe = f"{N}{N}🩺 Тест Xray ({ms} мс):{N}IP: {ip or 'СБОЙ'}{N}Gemini: {gem_st or 'СБОЙ'}"
             edit_msg(cq_mid, txt + probe, inline_kb=kb)
 
         _ui(_ai_t)
@@ -2634,12 +2630,8 @@ def handle_text(t, mid=None):
             msg(txt, inline_kb=kb)
 
         _ui(_d_txt)
-    elif t_low in ("ии best", "ии найденный", "ии днс", "ии dns", "ии malw"):
-        node_map = {
-            "ии best": "best", "ии найденный": "best",
-            "ии днс": "dns", "ии dns": "dns", "ии malw": "dns",
-        }
-        target = node_map[t_low]
+    elif t_low in ("ии best", "ии найденный"):
+        target = "best"
         sw_mid = msg(f"⏳ Переключаю ИИ-режим на {bot_ext.AI_MODES[target]}...")
 
         def _sw_ai_txt():

@@ -135,98 +135,6 @@ class TestBatch3BotExtDurabilityAndRouting(unittest.TestCase):
         self.assertIn(["ipset", "add", "vpn_ips", "203.0.113.5", "-exist"], cmds)
         self.assertIn(["ipset", "add", "ru_ips", "203.0.113.5", "-exist"], cmds)
 
-    def test_ai_watchdog_skips_malw_under_xray_all_and_xray_all_disables_dns(self):
-        fail_probe = {"google_ok": False, "google_ru": True, "google_captcha": False, "nb_code": "302", "gem_code": "200"}
-        sent = []
-        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
-             mock.patch.object(bot_ext, "ai_best_label", return_value="NL"), \
-             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
-             mock.patch.object(bot_ext, "probe_node_quality", return_value=copy.deepcopy(fail_probe)), \
-             mock.patch.object(bot_ext, "ai_set_mode") as m_set, \
-             mock.patch.object(bot_ext, "check_malw_dns_health") as m_malw:
-            res = bot_ext.ai_watchdog_step(lambda txt, k=False, inline_kb=None: sent.append((txt, k, inline_kb)), sleep_fn=lambda _s: None)
-
-        self.assertEqual(res, "xray_all_no_parachute")
-        m_set.assert_not_called()
-        m_malw.assert_not_called()
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][2], [[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]])
-
-        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True):
-            ok_dns, err_dns = bot_ext._ai_set_mode_unlocked("dns")
-        self.assertFalse(ok_dns)
-        self.assertIn("Всё через Xray", err_dns)
-
-        # xray_all_set_mode(True) turns off dns bypass -> best before setting xray-all flag
-        with tempfile.TemporaryDirectory() as tmpdir:
-            flag_path = os.path.join(tmpdir, "xray-all.flag")
-            cfg_path = os.path.join(tmpdir, "config.json")
-            with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
-                base_cfg = json.load(f)
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(base_cfg, f)
-
-            call_seq = []
-
-            def fake_switch_best(m):
-                call_seq.append(("switch_ai", m, os.path.exists(flag_path)))
-                return True, "OK"
-
-            def _write_clean(p, c, **_k):
-                with open(p, "w", encoding="utf-8") as fh:
-                    fh.write(c)
-
-            with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_path), \
-                 mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
-                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "ai_get_mode", return_value="dns"), \
-                 mock.patch.object(bot_ext, "_ai_set_mode_unlocked", side_effect=fake_switch_best), \
-                 mock.patch.object(bot_ext, "_sync_xray_observatory_unlocked", return_value=(True, "")), \
-                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
-                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_write_clean), \
-                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
-                ok_x, _ = bot_ext.xray_all_set_mode(True)
-
-        self.assertTrue(ok_x)
-        self.assertEqual(call_seq, [("switch_ai", "best", False)])
-
-        # Also verify rollback restores malw.link (dns) when vpn-route.sh fails after disabling dns
-        with tempfile.TemporaryDirectory() as tmpdir:
-            flag_path = os.path.join(tmpdir, "xray-all.flag")
-            cfg_path = os.path.join(tmpdir, "config.json")
-            with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
-                base_cfg = json.load(f)
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(base_cfg, f)
-            rb_seq = []
-
-            def fake_switch_rb(m):
-                rb_seq.append(m)
-                return True, "OK"
-
-            def _write_rb(p, c, **_k):
-                with open(p, "w", encoding="utf-8") as fh:
-                    fh.write(c)
-
-            with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_path), \
-                 mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
-                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "ai_get_mode", return_value="dns"), \
-                 mock.patch.object(bot_ext, "_ai_set_mode_unlocked", side_effect=fake_switch_rb), \
-                 mock.patch.object(bot_ext, "_sync_xray_observatory_unlocked", return_value=(True, "")), \
-                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
-                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_write_rb), \
-                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="route fail")):
-                ok_rb, _ = bot_ext.xray_all_set_mode(True)
-
-            self.assertFalse(ok_rb)
-            self.assertEqual(rb_seq, ["best", "dns"])
-            self.assertFalse(os.path.exists(flag_path))
-
     def test_route_cmd_rollback_preserves_existing_ipset_and_diag_missing_vcgencmd(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             ag_path = os.path.join(tmpdir, "ag-ipset.txt")
@@ -261,9 +169,8 @@ class TestBatch3BotExtDurabilityAndRouting(unittest.TestCase):
         sent = []
         with mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
              mock.patch.object(bot_ext, "wg_ok", return_value=True), \
-             mock.patch.object(bot_ext, "ai_get_mode", return_value="dns"), \
+             mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
              mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
-             mock.patch.object(bot_ext, "ai_probe", return_value=("198.51.100.1", "HTTP/2 200", 120)), \
              mock.patch.object(bot_ext, "_run_out", return_value=""):
             bot_ext.diag(lambda t, **_kw: sent.append(t))
         self.assertIn("Питание: Н/Д", sent[-1])
@@ -301,37 +208,6 @@ class TestBatch3BotExtDurabilityAndRouting(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual((old_c, new_c), (cnt_val, cnt_val))
         m_save.assert_not_called()
-
-    def test_update_agh_ai_dns_rolls_back_when_port_53_not_ready_even_if_active(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            agh_path = os.path.join(tmpdir, "AdGuardHome.yaml")
-            orig = "dns:\n  upstream_dns:\n    - https://dns.google/dns-query\n  port: 53\n"
-            with open(agh_path, "w", encoding="utf-8") as f:
-                f.write(orig)
-
-            cmds = []
-
-            def fake_run(cmd, **_kw):
-                cmds.append(cmd)
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
-        # Verify rollback preserves orig YAML
-            def _write_yaml(p, c, **_k):
-                with open(p, "w", encoding="utf-8") as fh:
-                    fh.write(c)
-
-            with mock.patch.object(bot_ext, "AGH_YAML", agh_path), \
-                 mock.patch.object(bot_ext, "_get_ai_domains", return_value=["chatgpt.com"]), \
-                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_write_yaml), \
-                 mock.patch.object(bot_ext, "_wait_agh_port_53", return_value=False), \
-                 mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
-                ok, err = bot_ext._update_agh_ai_dns(True)
-
-            self.assertFalse(ok)
-            self.assertIn("откат", err)
-            with open(agh_path, encoding="utf-8") as f:
-                self.assertEqual(f.read(), orig)
-            self.assertIn(["systemctl", "restart", "AdGuardHome"], cmds)
 
     def test_validate_xray_cfg_text_passes_gomemlimit_and_ai_check_locks(self):
         seen_envs = []

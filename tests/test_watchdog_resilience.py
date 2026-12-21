@@ -4,7 +4,6 @@ import importlib.util
 import io
 import json
 import os
-import struct
 import sys
 import unittest
 from unittest import mock
@@ -34,16 +33,6 @@ tg_bot = _load_tg_bot()
 def _load_example_cfg():
     with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
         return json.load(f)
-
-
-def _make_dns_a_reply(domain, ipv4):
-    """Формирует корректный RFC 1035 бинарный ответ с A-записью (compressed name pointer)."""
-    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
-    header = b"\x00\x00\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
-    question = labels + b"\x00\x01\x00\x01"
-    rdata = bytes(int(x) for x in ipv4.split("."))
-    answer = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + rdata
-    return header + question + answer
 
 
 class TestTgHealthStepAndLoop(unittest.TestCase):
@@ -356,52 +345,11 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         )
 
 
-class TestMalwHealthAndAiWatchdogAlert(unittest.TestCase):
-    def test_check_malw_dns_health_success_and_failures(self):
-        wire_ok = _make_dns_a_reply("gemini.google.com", "198.51.100.10")
-        sp_ok = mock.Mock(returncode=0, stdout=wire_ok + b"\n__HTTP__:200", stderr=b"")
+class TestAiWatchdogAutoReplace(unittest.TestCase):
+    def setUp(self):
+        bot_ext._ai_fail_alert_ts = 0.0
 
-        with mock.patch.object(bot_ext.sp, "run", return_value=sp_ok) as m_run, \
-             mock.patch.object(bot_ext, "_curl_head_probe", return_value=("200", "", 190)) as m_head:
-            ok, info = bot_ext.check_malw_dns_health(timeout=5)
-
-        self.assertTrue(ok)
-        self.assertEqual(info, "OK")
-        doh_cmd = m_run.call_args[0][0]
-        self.assertIn("--interface", doh_cmd)
-        self.assertIn("wg0", doh_cmd)
-        self.assertIn(bot_ext.AI_MALW_DOH, doh_cmd)
-        m_head.assert_called_once_with(
-            "https://gemini.google.com/app",
-            interface="wg0",
-            timeout=5,
-            resolve="gemini.google.com:443:198.51.100.10",
-        )
-
-        # DoH HTTP 502 -> False
-        sp_502 = mock.Mock(returncode=0, stdout=b"\n__HTTP__:502", stderr=b"")
-        with mock.patch.object(bot_ext.sp, "run", return_value=sp_502):
-            ok_502, info_502 = bot_ext.check_malw_dns_health(timeout=5)
-        self.assertFalse(ok_502)
-        self.assertIn("502", info_502)
-
-        # DoH OK, TLS/HTTP 000 -> retries once on 000, still 000 -> False
-        with mock.patch.object(bot_ext.sp, "run", return_value=sp_ok), \
-             mock.patch.object(bot_ext, "_curl_head_probe", return_value=("000", "", 5000)), \
-             mock.patch("time.sleep"):
-            ok_tls, info_tls = bot_ext.check_malw_dns_health(timeout=5)
-        self.assertFalse(ok_tls)
-        self.assertIn("000", info_tls)
-
-        # DoH OK, transient TLS/HTTP 000 then 302 -> True
-        with mock.patch.object(bot_ext.sp, "run", return_value=sp_ok), \
-             mock.patch.object(bot_ext, "_curl_head_probe", side_effect=[("000", "", 5000), ("302", "", 220)]), \
-             mock.patch("time.sleep"):
-            ok_retry, info_retry = bot_ext.check_malw_dns_health(timeout=5)
-        self.assertTrue(ok_retry)
-        self.assertEqual(info_retry, "OK")
-
-    def test_ai_watchdog_step_includes_malw_health_status(self):
+    def test_ai_watchdog_auto_replaces_dead_best_node(self):
         fail_probe = {
             "google_ok": False,
             "google_ru": True,
@@ -409,27 +357,90 @@ class TestMalwHealthAndAiWatchdogAlert(unittest.TestCase):
             "nb_code": "302",
             "gem_code": "200",
         }
-        for malw_res, expected_line in (
-            ((True, "OK"), "Резерв malw.link: ✅ работает"),
-            ((False, "TLS/HTTP 000"), "⚠️ Резерв malw.link НЕ отвечает (TLS/HTTP 000) — срочно нужен новый узел!"),
-        ):
-            sent = []
+        scan_info = {
+            "top": [{
+                "idx": 1, "remark": "NewUS", "limited": False, "google_ok": False,
+                "chatgpt_ok": True, "chatgpt_status": "ok", "claude_ok": True, "ms": 340,
+            }]
+        }
+        sent = []
 
-            def fake_notify(text, k=False, inline_kb=None, silent=False):
-                sent.append((text, k, inline_kb, silent))
+        def fake_notify(text, k=False, inline_kb=None, silent=False):
+            sent.append((text, k, inline_kb, silent))
 
-            with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
-                 mock.patch.object(bot_ext, "ai_best_label", return_value="🇪🇸 Испания"), \
-                 mock.patch.object(bot_ext, "probe_node_quality", return_value=copy.deepcopy(fail_probe)), \
-                 mock.patch.object(bot_ext, "ai_set_mode", return_value=(True, "OK")), \
-                 mock.patch.object(bot_ext, "check_malw_dns_health", return_value=malw_res) as m_malw:
-                res = bot_ext.ai_watchdog_step(fake_notify, sleep_fn=lambda _s: None)
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="OldNode"), \
+             mock.patch.object(bot_ext, "probe_node_quality", return_value=copy.deepcopy(fail_probe)), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_scan_nodes", return_value=(True, scan_info)) as m_scan, \
+             mock.patch.object(bot_ext, "ai_install_best_candidate", return_value=(True, "OK")) as m_inst:
+            res = bot_ext.ai_watchdog_step(fake_notify, sleep_fn=lambda _s: None)
 
-            self.assertEqual(res, "parachute_dns")
-            m_malw.assert_called_once()
-            self.assertEqual(len(sent), 1)
-            self.assertTrue(sent[0][1])
-            self.assertIn(expected_line, sent[0][0])
+        self.assertEqual(res, "auto_replaced")
+        m_scan.assert_called_once()
+        m_inst.assert_called_once_with(1)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0][1])
+        self.assertIn("Автозамена ИИ-узла", sent[0][0])
+        self.assertIn("NewUS", sent[0][0])
+        self.assertIn("NLM ⚠️", sent[0][0])
+
+    def test_ai_watchdog_alerts_with_cooldown_when_no_live_nodes(self):
+        fail_probe = {
+            "google_ok": False,
+            "google_ru": False,
+            "google_captcha": False,
+            "nb_code": "000",
+            "gem_code": "000",
+        }
+        sent = []
+
+        def fake_notify(text, k=False, inline_kb=None, silent=False):
+            sent.append((text, k, inline_kb, silent))
+
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="OldNode"), \
+             mock.patch.object(bot_ext, "probe_node_quality", return_value=copy.deepcopy(fail_probe)), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_scan_nodes", return_value=(True, {"top": []})), \
+             mock.patch("time.monotonic", return_value=5000.0):
+            res1 = bot_ext.ai_watchdog_step(fake_notify, sleep_fn=lambda _s: None)
+            res2 = bot_ext.ai_watchdog_step(fake_notify, sleep_fn=lambda _s: None)
+
+        self.assertEqual(res1, "replace_failed")
+        self.assertEqual(res2, "replace_failed")
+        self.assertEqual(len(sent), 1)  # cooldown suppressed duplicate alert
+
+        # After cooldown expires -> alerts again
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="OldNode"), \
+             mock.patch.object(bot_ext, "probe_node_quality", return_value=copy.deepcopy(fail_probe)), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_scan_nodes", return_value=(True, {"top": []})), \
+             mock.patch("time.monotonic", return_value=5000.0 + bot_ext._AI_FAIL_ALERT_COOLDOWN):
+            res3 = bot_ext.ai_watchdog_step(fake_notify, sleep_fn=lambda _s: None)
+        self.assertEqual(res3, "replace_failed")
+        self.assertEqual(len(sent), 2)
+
+    def test_ai_watchdog_no_sub_and_scan_busy(self):
+        fail_probe = {"google_ok": False, "google_ru": True, "google_captcha": False, "nb_code": "302", "gem_code": "200"}
+        sent = []
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="OldNode"), \
+             mock.patch.object(bot_ext, "probe_node_quality", return_value=copy.deepcopy(fail_probe)), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
+             mock.patch("time.monotonic", return_value=1000.0):
+            res_ns = bot_ext.ai_watchdog_step(lambda t, **kw: sent.append(t), sleep_fn=lambda _s: None)
+        self.assertEqual(res_ns, "no_sub")
+        self.assertEqual(len(sent), 1)
+
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="OldNode"), \
+             mock.patch.object(bot_ext, "probe_node_quality", return_value=copy.deepcopy(fail_probe)), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_scan_nodes", return_value=(False, {"busy": True, "err": "busy"})):
+            res_b = bot_ext.ai_watchdog_step(lambda t, **kw: sent.append(t), sleep_fn=lambda _s: None)
+        self.assertEqual(res_b, "scan_busy")
 
 
 if __name__ == "__main__":

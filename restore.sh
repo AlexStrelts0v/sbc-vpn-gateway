@@ -77,7 +77,6 @@ if [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/bypass-macs.txt ]; then
     printf '# MAC-адреса устройств (по одному на строку, в нижнем регистре), идущих мимо VPN и Xray\n' > /etc/wireguard/bypass-macs.txt
 fi
 [ -f /etc/wireguard/bypass-macs.txt ] && chmod 644 /etc/wireguard/bypass-macs.txt && chown root:root /etc/wireguard/bypass-macs.txt
-[ -f /etc/wireguard/ai-dns-bypass ] && chmod 644 /etc/wireguard/ai-dns-bypass && chown root:root /etc/wireguard/ai-dns-bypass
 [ -f /etc/wireguard/tg-via-wg ] && chmod 644 /etc/wireguard/tg-via-wg && chown root:root /etc/wireguard/tg-via-wg
 [ -f /etc/wireguard/xray-all.flag ] && chmod 644 /etc/wireguard/xray-all.flag && chown root:root /etc/wireguard/xray-all.flag
 [ -f /etc/wireguard/xray-all-auto.flag ] && chmod 644 /etc/wireguard/xray-all-auto.flag && chown root:root /etc/wireguard/xray-all-auto.flag

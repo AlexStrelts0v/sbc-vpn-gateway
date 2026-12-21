@@ -188,12 +188,7 @@ class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
         self.assertIn("- https://cloudflare-dns.com/dns-query", agh)
         self.assertIn("- https://dns.quad9.net/dns-query", agh)
         self.assertIn("  ratelimit: 120", agh)
-
-        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=["gemini.google.com"]):
-            on_malw = bot_ext._build_agh_ai_dns_yaml(agh, True)
-            off_malw = bot_ext._build_agh_ai_dns_yaml(on_malw, False)
-        self.assertIn("https://dns.quad9.net/dns-query", on_malw)
-        self.assertIn("https://dns.quad9.net/dns-query", off_malw)
+        self.assertNotIn("malw.link", agh)
 
     def test_restore_sh_handles_xray_all_flag(self):
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:

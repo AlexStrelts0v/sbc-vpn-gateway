@@ -584,12 +584,8 @@ def _collect_ai_tg_status():
         best_meta = bot_ext.ai_best_meta()
     except Exception:
         best_meta = {}
-    if ai_mode == "dns":
-        ai_node = ""
-        ai_limited = False
-    else:
-        ai_node = str(best_meta.get("remark") or "").strip() if isinstance(best_meta, dict) else ""
-        ai_limited = bool(best_meta.get("limited")) if isinstance(best_meta, dict) else False
+    ai_node = str(best_meta.get("remark") or "").strip() if isinstance(best_meta, dict) else ""
+    ai_limited = bool(best_meta.get("limited")) if isinstance(best_meta, dict) else False
 
     try:
         tg_mode = bot_ext.tg_get_mode()
@@ -1297,14 +1293,10 @@ function renderGateway(d){
   }
 
   let ai=d.ai||{};
-  let aiModeTxt=ai.mode==="best"?"⚡ Найденный":(ai.mode==="dns"?"🌐 DNS (malw.link)":(ai.mode||"—"));
+  let aiModeTxt=ai.mode==="best"?"⚡ Найденный":(ai.mode||"—");
   document.getElementById("aim").textContent="Режим: "+aiModeTxt;
   let ain=document.getElementById("ain");
-  if(ai.mode==="dns"){
-    setLimBadge(ain,"Узел: через DoH malw.link",false);
-  }else{
-    setLimBadge(ain,"Узел: "+(ai.node||"—"),!!ai.limited);
-  }
+  setLimBadge(ain,"Узел: "+(ai.node||"—"),!!ai.limited);
 
   let fast=d.fast;
   let fastn=document.getElementById("fastn"),fasts=document.getElementById("fasts");

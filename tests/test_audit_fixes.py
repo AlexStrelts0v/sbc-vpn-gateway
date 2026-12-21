@@ -33,49 +33,6 @@ pi_dash = sys.modules.get("pi_dash") or _load_module("pi_dash", os.path.join(OPT
 
 
 class TestBotExtAuditFixes(unittest.TestCase):
-    def test_xray_all_disables_malw_when_only_fast_exists(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            flag_path = os.path.join(tmpdir, "xray-all.flag")
-            auto_path = os.path.join(tmpdir, "xray-all-auto.flag")
-            dns_flag = os.path.join(tmpdir, "ai-dns-bypass")
-            cfg_path = os.path.join(tmpdir, "config.json")
-            with open(dns_flag, "w", encoding="utf-8") as f:
-                f.write("1\n")
-            cfg = {
-                "outbounds": [
-                    {"tag": "fast", "protocol": "vless", "settings": {"vnext": []}, "streamSettings": {"sockopt": {"mark": 255}}},
-                    {"tag": "wg-direct", "protocol": "freedom", "streamSettings": {"sockopt": {"mark": 100}}},
-                ],
-                "routing": {"rules": []},
-            }
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(cfg, f)
-
-            calls = []
-
-            def _write(p, c, **_k):
-                with open(p, "w", encoding="utf-8") as fh:
-                    fh.write(c)
-
-            with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_path), \
-                 mock.patch.object(bot_ext, "XRAY_ALL_AUTO_FLAG", auto_path), \
-                 mock.patch.object(bot_ext, "AI_DNS_FLAG", dns_flag), \
-                 mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
-                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "_disable_dns_bypass_without_best_unlocked", side_effect=lambda: (calls.append("disable_dns"), os.unlink(dns_flag))[0] and (True, "") or (True, "")), \
-                 mock.patch.object(bot_ext, "_sync_xray_observatory_unlocked", return_value=(True, "")), \
-                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
-                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_write), \
-                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
-                ok, _ = bot_ext.xray_all_set_mode(True)
-
-            self.assertTrue(ok)
-            self.assertEqual(calls, ["disable_dns"])
-            self.assertFalse(os.path.exists(dns_flag))
-            self.assertTrue(os.path.exists(flag_path))
-
     def test_xray_all_timeout_rolls_back_and_manual_protected_from_auto(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             flag_path = os.path.join(tmpdir, "xray-all.flag")
@@ -104,16 +61,13 @@ class TestBotExtAuditFixes(unittest.TestCase):
             self.assertFalse(os.path.exists(auto_path))
             os.unlink(flag_path)
 
-            # Timeout on vpn-route.sh must roll back flag and malw.link
-            rb_modes = []
+            # Timeout on vpn-route.sh must roll back flags
             with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_path), \
                  mock.patch.object(bot_ext, "XRAY_ALL_AUTO_FLAG", auto_path), \
                  mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
                  mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
                  mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
                  mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "ai_get_mode", return_value="dns"), \
-                 mock.patch.object(bot_ext, "_ai_set_mode_unlocked", side_effect=lambda m: (rb_modes.append((m, getattr(bot_ext._xray_all_tls, "target_xray_all", None))), (True, "ok"))[1]), \
                  mock.patch.object(bot_ext, "_sync_xray_observatory_unlocked", return_value=(True, "")), \
                  mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
                  mock.patch.object(bot_ext, "_atomic_write", side_effect=_write), \
@@ -122,33 +76,11 @@ class TestBotExtAuditFixes(unittest.TestCase):
 
             self.assertFalse(ok_to)
             self.assertIn("Таймаут", msg_to)
-            self.assertEqual(rb_modes, [("best", True), ("dns", None)])
             self.assertFalse(os.path.exists(flag_path))
             self.assertFalse(os.path.exists(auto_path))
 
     def test_timeout_rollbacks_agh_xray_bypass_and_ai_check(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            agh_path = os.path.join(tmpdir, "AdGuardHome.yaml")
-            orig_yaml = "dns:\n  upstream_dns:\n    - https://dns.google/dns-query\n"
-            with open(agh_path, "w", encoding="utf-8") as f:
-                f.write(orig_yaml)
-            agh_cmds = []
-
-            def fake_agh_run(cmd, **kw):
-                agh_cmds.append(cmd)
-                if cmd[:2] == ["systemctl", "stop"]:
-                    raise sp.TimeoutExpired(cmd, 20)
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
-            with mock.patch.object(bot_ext, "AGH_YAML", agh_path), \
-                 mock.patch.object(bot_ext, "_get_ai_domains", return_value=["gemini.google.com"]), \
-                 mock.patch.object(bot_ext.sp, "run", side_effect=fake_agh_run):
-                ok_agh, _ = bot_ext._update_agh_ai_dns(True)
-            self.assertFalse(ok_agh)
-            self.assertIn(["systemctl", "start", "AdGuardHome"], agh_cmds)
-            with open(agh_path, encoding="utf-8") as f:
-                self.assertEqual(f.read(), orig_yaml)
-
             # _apply_xray_cfg_unlocked TimeoutExpired rollback
             cfg_path = os.path.join(tmpdir, "config.json")
             written = {}
@@ -175,9 +107,7 @@ class TestBotExtAuditFixes(unittest.TestCase):
             self.assertEqual(len(xr_calls), 2)
 
             # _sync_agh_after_ag_ipset_change_unlocked TimeoutExpired
-            with mock.patch.object(bot_ext, "AI_DNS_FLAG", os.path.join(tmpdir, "no-dns")), \
-                 mock.patch.object(bot_ext, "_agh_has_malw_dns", return_value=False), \
-                 mock.patch.object(bot_ext.sp, "run", side_effect=sp.TimeoutExpired("systemctl", 20)):
+            with mock.patch.object(bot_ext.sp, "run", side_effect=sp.TimeoutExpired("systemctl", 20)):
                 ok_s, _ = bot_ext._sync_agh_after_ag_ipset_change_unlocked()
             self.assertFalse(ok_s)
 
@@ -618,25 +548,7 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
                 bot_ext._build_curl_stdin_config(bad_u)
         self.assertEqual(bot_ext._sanitize_ctrl("Phone\r\n\x1b[31m\u202eEvil\x00"), "PhoneEvil")
 
-        # 5) _build_agh_ai_dns_yaml keeps list items at the same indent as upstream_dns:
-        yaml_zero_ind = (
-            "dns:\n"
-            "  upstream_dns:\n"
-            "  - https://dns.google/dns-query\n"
-            "  - https://cloudflare-dns.com/dns-query\n"
-            "  bootstrap_dns:\n"
-            "  - 77.88.8.8\n"
-        )
-        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=["gemini.google.com"]):
-            y_on = bot_ext._build_agh_ai_dns_yaml(yaml_zero_ind, True)
-            y_off = bot_ext._build_agh_ai_dns_yaml(y_on, False)
-        self.assertIn("dns.malw.link/dns-query", y_on)
-        self.assertIn("https://dns.google/dns-query", y_on)
-        self.assertIn("https://cloudflare-dns.com/dns-query", y_on)
-        self.assertNotIn("dns.malw.link", y_off)
-        self.assertEqual(y_off, yaml_zero_ind)
-
-        # 6) Corrupt meta JSON count/ms/mbps do not crash
+        # 5) Corrupt meta JSON count/ms/mbps do not crash
         with mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
              mock.patch.object(bot_ext, "ai_fast_meta", return_value={"remark": "F1", "ms": "bad", "mbps": "bad"}):
             self.assertEqual(bot_ext.ai_fast_summary(), "F1")
@@ -644,15 +556,12 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
              mock.patch.object(bot_ext, "_save_sub_fingerprint"):
             self.assertEqual(bot_ext._save_sub_fingerprint_if_changed("h", 3), ("h", 0))
 
-        # 7) _ai_set_mode_unlocked("dns") fails cleanly when q_dns_all is empty & rolls back vpn_out_ips
-        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
-             mock.patch.object(bot_ext, "_agh_has_malw_dns", return_value=False), \
-             mock.patch.object(bot_ext, "_sync_vpn_out_ips", return_value=(False, "no dns")):
-            ok_vo, err_vo = bot_ext._ai_set_mode_unlocked("dns")
+        # 6) _ai_set_mode_unlocked("dns") is rejected after removing malw.link
+        ok_vo, err_vo = bot_ext._ai_set_mode_unlocked("dns")
         self.assertFalse(ok_vo)
-        self.assertIn("no dns", err_vo)
+        self.assertIn("Неизвестный режим", err_vo)
 
-        # 8) ai_install_best_candidate preserves OLD config in config.json.bak
+        # 7) ai_install_best_candidate preserves OLD config in config.json.bak
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = os.path.join(tmpdir, "config.json")
             bak_path = cfg_path + ".bak"
@@ -684,7 +593,6 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
                  mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
                  mock.patch.object(bot_ext, "_sync_ai_mangle_direct", return_value=(True, "")), \
                  mock.patch.object(bot_ext, "_sync_ai_nat_redirect", return_value=(True, "")), \
-                 mock.patch.object(bot_ext, "_update_agh_ai_dns", return_value=(True, "")), \
                  mock.patch.object(bot_ext, "_atomic_write", side_effect=_w), \
                  mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
                 ok_inst, _ = bot_ext.ai_install_best_candidate(1)
@@ -772,11 +680,13 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
         self.assertEqual(m_bg.call_args_list[0].kwargs.get("extra_env"), {"SKIP_RU_DOWNLOAD": "1"})
         self.assertTrue(m_bg.call_args_list[1].kwargs.get("wait_agh_53"))
 
-        # 8) vpn-route.sh checks MALW_IPS octets and scopes pause DNAT to $LAN_IF
+        # 8) vpn-route.sh has no malw.link / vpn_out_ips and scopes pause DNAT to $LAN_IF
         with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
             vr = f.read()
-        self.assertIn('$1<=255 && $2<=255 && $3<=255 && $4<=255', vr)
-        self.assertIn('[ "${SKIP_RU_DOWNLOAD:-0}" != "1" ]', vr)
+        self.assertNotIn("malw.link", vr)
+        self.assertNotIn("vpn_out_ips", vr)
+        self.assertNotIn("ai-dns-bypass", vr)
+        self.assertIn('[ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]', vr)
         self.assertIn('PREROUTING -i "$LAN_IF" -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53', vr)
 
 

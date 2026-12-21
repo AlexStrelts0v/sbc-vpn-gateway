@@ -86,16 +86,8 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
             agh = f.read()
         self.assertIn("- https://dns.google/dns-query", agh)
         self.assertIn("- https://cloudflare-dns.com/dns-query", agh)
-        # Ensure _build_agh_ai_dns_yaml preserves both upstreams when toggling malw.link
-        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=["gemini.google.com"]):
-            on_malw = bot_ext._build_agh_ai_dns_yaml(agh, True)
-            off_malw = bot_ext._build_agh_ai_dns_yaml(on_malw, False)
-        self.assertIn("dns.malw.link", on_malw)
-        self.assertIn("- https://dns.google/dns-query", on_malw)
-        self.assertIn("- https://cloudflare-dns.com/dns-query", on_malw)
-        self.assertNotIn("dns.malw.link", off_malw)
-        self.assertIn("- https://dns.google/dns-query", off_malw)
-        self.assertIn("- https://cloudflare-dns.com/dns-query", off_malw)
+        self.assertNotIn("malw.link", agh)
+        self.assertNotIn("ai-dns-bypass", rsh)
 
 
 if __name__ == "__main__":

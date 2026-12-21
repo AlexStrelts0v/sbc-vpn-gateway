@@ -80,7 +80,7 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
             m_menu = tg_bot.msg("Пульт Малинки активен! Кнопки закреплены.", True)
             m_temp = tg_bot.msg("Временный ответ")
             m_alert = tg_bot.send_alert(
-                "Парашют ИИ: включён DNS (malw.link)",
+                "Автозамена ИИ-узла: установлен новый узел",
                 inline_kb=bot_ext.AI_SUB_RETRY_KB,
             )
 
@@ -121,7 +121,7 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
 
         with mock.patch.object(tg_bot, "api", side_effect=fake_api):
             m1 = tg_bot.send_alert(
-                "Парашют ИИ -> DNS malw.link",
+                "Автозамена ИИ-узла -> BestNode",
                 inline_kb=[[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]],
             )
             m2 = tg_bot.send_alert("Авто-сторож: VPN перезапущен!")
@@ -229,7 +229,7 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
         with mock.patch.object(tg_bot, "api", side_effect=fake_api):
             m_other = tg_bot.send_alert("Авто-сторож: служба xray-ai не запущена!")
             m_ai = tg_bot.send_alert(
-                "Парашют ИИ -> DNS (malw.link)",
+                "Автозамена ИИ-узла -> BestNode",
                 inline_kb=[[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]],
             )
 
@@ -411,17 +411,24 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
         self.assertEqual(stripped[0]["message_id"], m_heat)
         self.assertEqual(json.loads(stripped[0]["reply_markup"]), {"inline_keyboard": tg_bot._heat_kb()})
 
-        # 3) ai_watchdog_step parachute to malw.link via send_alert saves unread alert with ✅ Прочитано
+        # 3) ai_watchdog_step auto-replace via send_alert saves unread alert with ✅ Прочитано
         fail_probe = {"google_ok": False, "google_ru": True, "google_captcha": False, "nb_code": "302", "gem_code": "200"}
+        fake_scan_info = {
+            "top": [{
+                "idx": 1, "remark": "NewNode", "limited": False, "google_ok": True,
+                "chatgpt_ok": True, "chatgpt_status": "ok", "claude_ok": True, "ms": 180,
+            }]
+        }
         api_calls.clear()
         with mock.patch.object(tg_bot, "api", side_effect=fake_api), \
              mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
              mock.patch.object(bot_ext, "ai_best_label", return_value="ES"), \
              mock.patch.object(bot_ext, "probe_node_quality", return_value=fail_probe), \
-             mock.patch.object(bot_ext, "ai_set_mode", return_value=(True, "OK")), \
-             mock.patch.object(bot_ext, "check_malw_dns_health", return_value=(True, "OK")):
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_scan_nodes", return_value=(True, fake_scan_info)), \
+             mock.patch.object(bot_ext, "ai_install_best_candidate", return_value=(True, "OK")):
             res = bot_ext.ai_watchdog_step(tg_bot.send_alert, sleep_fn=lambda _s: None)
-        self.assertEqual(res, "parachute_dns")
+        self.assertEqual(res, "auto_replaced")
         sent_msg = [d for m, d in api_calls if m == "sendMessage"][-1]
         kb = json.loads(sent_msg["reply_markup"])["inline_keyboard"]
         self.assertEqual(kb[-1], [{"text": "✅ Прочитано", "callback_data": "alert:ack"}])

@@ -166,14 +166,6 @@ class TestBatch2SecurityAndParsers(unittest.TestCase):
         self.assertEqual(parsed["outbound"]["streamSettings"]["sockopt"], {"mark": 255})
         self.assertEqual(parsed["outbound"]["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision")
 
-        yaml_in = "dns:\n  upstream_dns:\n    - https://dns.google/dns-query\n  port: 53\n"
-        with mock.patch.object(bot_ext, "_get_ai_domains", return_value=["chatgpt.com", "gemini.google.com"]):
-            yaml_on = bot_ext._build_agh_ai_dns_yaml(yaml_in, True)
-            self.assertIn("dns.malw.link/dns-query", yaml_on)
-            self.assertIn("chatgpt.com/gemini.google.com", yaml_on)
-            yaml_off = bot_ext._build_agh_ai_dns_yaml(yaml_on, False)
-            self.assertEqual(yaml_off, yaml_in)
-
 
 class TestBatch2PiDashLocksAndLimit(unittest.TestCase):
     def _make_handler(self, path):

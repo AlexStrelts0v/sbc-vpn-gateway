@@ -444,8 +444,6 @@ class TestDynamicTgAndMetaSubUpdate(unittest.TestCase):
 
             with mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
                  mock.patch.object(bot_ext, "AI_TG_META_FILE", tg_meta_path), \
-                 mock.patch.object(bot_ext, "AI_DNS_FLAG", os.path.join(tmpdir, "no-dns")), \
-                 mock.patch.object(bot_ext, "_agh_has_malw_dns", return_value=False), \
                  mock.patch.object(bot_ext, "_atomic_write", side_effect=_win_safe_atomic_write), \
                  mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
                  mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \

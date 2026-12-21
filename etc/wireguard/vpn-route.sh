@@ -53,13 +53,6 @@ elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s /etc/wireguard/ru.zone ]; then
     fi
 fi
 
-MALW_IPS=""
-if [ -f /etc/wireguard/ai-dns-bypass ] && [ "${SKIP_RU_DOWNLOAD:-0}" != "1" ]; then
-    MALW_IPS=$({ dig +short +time=2 +tries=1 A dns.malw.link @127.0.0.1 2>/dev/null || true; dig +short +time=2 +tries=1 A dns.malw.link @8.8.8.8 2>/dev/null || true; } | awk -F. 'NF==4 && $1~/^(0|[1-9][0-9]{0,2})$/ && $2~/^(0|[1-9][0-9]{0,2})$/ && $3~/^(0|[1-9][0-9]{0,2})$/ && $4~/^(0|[1-9][0-9]{0,2})$/ && $1<=255 && $2<=255 && $3<=255 && $4<=255 && !seen[$0]++')
-elif [ -f /etc/wireguard/ai-dns-bypass ]; then
-    MALW_IPS=$(dig +short +time=2 +tries=1 A dns.malw.link @127.0.0.1 2>/dev/null | awk -F. 'NF==4 && $1~/^(0|[1-9][0-9]{0,2})$/ && $2~/^(0|[1-9][0-9]{0,2})$/ && $3~/^(0|[1-9][0-9]{0,2})$/ && $4~/^(0|[1-9][0-9]{0,2})$/ && $1<=255 && $2<=255 && $3<=255 && $4<=255 && !seen[$0]++' || true)
-fi
-
 if [ "${VPN_ROUTE_LOCK_HELD:-0}" != "1" ]; then
     exec 9>/run/vpn-route.lock
     flock -x 9
@@ -68,7 +61,6 @@ fi
 ipset create ai_ips hash:net maxelem 10000 -exist
 ipset create ru_ips hash:net maxelem 100000 -exist
 ipset create vpn_ips hash:net maxelem 10000 -exist
-ipset create vpn_out_ips hash:ip maxelem 1024 -exist
 ipset create tg_ips hash:net maxelem 1024 -exist
 
 if [ "$RU_READY" = "1" ] && [ -s "$RU_CLEAN" ]; then
@@ -107,15 +99,6 @@ ipset flush tg_ips
     done
 } | ipset restore
 
-ipset flush vpn_out_ips
-if [ -f /etc/wireguard/ai-dns-bypass ] && [ -n "$MALW_IPS" ]; then
-    while IFS= read -r malw_ip; do
-        if [ -n "$malw_ip" ]; then
-            ipset add vpn_out_ips "$malw_ip" -exist
-        fi
-    done <<< "$MALW_IPS"
-fi
-
 iptables -w 5 -t mangle -F PREROUTING
 iptables -w 5 -t mangle -F OUTPUT
 iptables -w 5 -t mangle -F POSTROUTING
@@ -134,9 +117,7 @@ if [ "$XRAY_ALL" -eq 0 ]; then
     if [ ! -f /etc/wireguard/tg-via-wg ]; then
         iptables -w 5 -t mangle -A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT
     fi
-    if [ ! -f /etc/wireguard/ai-dns-bypass ]; then
-        iptables -w 5 -t mangle -A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT
-    fi
+    iptables -w 5 -t mangle -A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT
     iptables -w 5 -t mangle -A PREROUTING -i "$LAN_IF" -m set ! --match-set ru_ips dst -j MARK --set-mark 100
     iptables -w 5 -t mangle -A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-mark 100
     iptables -w 5 -t mangle -A PREROUTING -i "$LAN_IF" -m set --match-set vpn_ips dst -j MARK --set-mark 100
@@ -144,7 +125,6 @@ if [ "$XRAY_ALL" -eq 0 ]; then
     for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do
         iptables -w 5 -t mangle -A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -d "$ip" -j MARK --set-mark 100
     done
-    iptables -w 5 -t mangle -A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -m set --match-set vpn_out_ips dst -j MARK --set-mark 100
 fi
 iptables -w 5 -t mangle -A OUTPUT -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j MARK --set-mark 100
 iptables -w 5 -t mangle -A POSTROUTING -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
@@ -181,10 +161,8 @@ else
         iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
         iptables -w 5 -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345
     fi
-    if [ ! -f /etc/wireguard/ai-dns-bypass ]; then
-        iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
-        iptables -w 5 -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
-    fi
+    iptables -w 5 -t nat -A PREROUTING -i "$LAN_IF" -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
+    iptables -w 5 -t nat -A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345
 fi
 
 iptables -w 5 -t mangle -F BYPASS_MAC

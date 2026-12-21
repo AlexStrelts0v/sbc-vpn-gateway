@@ -113,10 +113,10 @@ class TestFastTgScan(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertGreaterEqual(elapsed, 0.0)
-        # Only 1 batch of 6 unlimited nodes must have run (early exit before batch 2 and before limited nodes)
+        # Only 1 batch of 12 unlimited nodes must have run (early exit before batch 2 and before limited nodes)
         self.assertEqual(len(batch_calls), 1)
-        self.assertEqual(len(batch_calls[0]), 6)
-        self.assertTrue(all(u == "https://api.telegram.org/" and t == 4 for u, t in probed_urls))
+        self.assertEqual(len(batch_calls[0]), 12)
+        self.assertTrue(all(u == "https://api.telegram.org/" and t == 3 for u, t in probed_urls))
         m_inst.assert_called_once()
         self.assertEqual(len(installed), 2)
         self.assertFalse(any(c["limited"] for c in installed))

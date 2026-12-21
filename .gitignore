@@ -9,7 +9,6 @@ wg0.conf.bak
 /etc/tg-bot.conf
 /etc/xray/config.json
 /etc/xray/config.json.bak
-/etc/wireguard/ai-dns-bypass
 __pycache__/
 *.pyc
 *.tar.gz

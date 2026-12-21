@@ -11,7 +11,6 @@ import os
 import re
 import socket
 import ssl
-import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -35,7 +34,6 @@ AG_IPSET_FILE = "/etc/wireguard/ag-ipset.txt"
 DEVICES_JSON = "/etc/devices.json"
 XRAY_CFG = "/etc/xray/config.json"
 XRAY_BIN = "/usr/local/bin/xray"
-AI_DNS_FLAG = "/etc/wireguard/ai-dns-bypass"
 TG_WG_FLAG = "/etc/wireguard/tg-via-wg"
 XRAY_ALL_FLAG = "/etc/wireguard/xray-all.flag"
 XRAY_ALL_AUTO_FLAG = "/etc/wireguard/xray-all-auto.flag"
@@ -53,7 +51,6 @@ TG_DELETE_MAX_AGE_SEC = 48 * 3600
 TG_ALERTS_MAX_ITEMS = 100
 TG_ALERT_ACK_CB = "alert:ack"
 TG_ALERT_ACK_BTN = {"text": f"{chr(0x2705)} Прочитано", "callback_data": TG_ALERT_ACK_CB}
-AI_MALW_DOH = "https://dns.malw.link/dns-query"
 AI_SOCKS = "socks5h://127.0.0.1:10808"
 TG_NODE_TAGS = ("tg1", "tg2")
 FAST_NODE_TAG = "fast"
@@ -85,7 +82,6 @@ TG_CIDRS = [
 ]
 AI_MODES = {
     "best": "⚡ Найденный",
-    "dns": "🌐 DNS (malw.link)",
 }
 _BYPASS_HEADER = "# MAC-адреса устройств (по одному на строку, в нижнем регистре), идущих мимо VPN и Xray"
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9]{1,59})$")
@@ -596,15 +592,11 @@ def diag(msg, edit=None):
     mode = ai_get_mode()
     mode_lbl = AI_MODES.get(mode, mode)
     xray_ok = "ОК" if ai_service_active() else "СБОЙ"
-    if mode == "dns":
-        _, ai_head, _ = ai_probe(timeout=8)
-        ai_line = f"ИИ ({mode_lbl}): Gemini: {ai_head or 'СБОЙ'}"
-    else:
-        ai_head = ""
-        if xray_ok == "ОК":
-            ai_out = _run_out(["curl", "-4", "-sI", "-m", "8", "--proxy", AI_SOCKS, "https://gemini.google.com/app"], timeout=10)
-            ai_head = ai_out.splitlines()[0].strip() if ai_out else ""
-        ai_line = f"Xray ИИ ({mode_lbl}): {xray_ok} | Gemini: {ai_head or 'СБОЙ'}"
+    ai_head = ""
+    if xray_ok == "ОК":
+        ai_out = _run_out(["curl", "-4", "-sI", "-m", "8", "--proxy", AI_SOCKS, "https://gemini.google.com/app"], timeout=10)
+        ai_head = ai_out.splitlines()[0].strip() if ai_out else ""
+    ai_line = f"Xray ИИ ({mode_lbl}): {xray_ok} | Gemini: {ai_head or 'СБОЙ'}"
     cn = "0"
     if os.path.exists("/proc/sys/net/netfilter/nf_conntrack_count"):
         try:
@@ -1111,17 +1103,7 @@ def ai_check(msg):
 
 
 def _sync_agh_after_ag_ipset_change_unlocked():
-    """Перезапускает AdGuardHome или синхронизирует доменный список malw.link при уже взятом agh.lock."""
-    if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) and os.path.exists(AGH_YAML):
-        with open(AGH_YAML, encoding="utf-8") as f:
-            old_text = f.read()
-        new_text = _build_agh_ai_dns_yaml(old_text, True)
-        if new_text is not None and new_text != old_text:
-            ok_agh, err_agh = _update_agh_ai_dns(True)
-            if not ok_agh:
-                sys.stderr.write(f"[ag_ipset] Ошибка обновления malw.link: {err_agh}\n")
-                return False, err_agh
-            return True, ""
+    """Перезапускает AdGuardHome и ждёт поднятия порта 53 при уже взятом agh.lock."""
     try:
         res = sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=20)
     except (sp.TimeoutExpired, OSError) as e:
@@ -1238,17 +1220,13 @@ def xray(t, msg, edit=None):
         cur_ai_mode = ai_get_mode()
         mode_lbl = AI_MODES.get(cur_ai_mode, "Xray")
         t0 = time.monotonic()
-        if cur_ai_mode == "dns":
-            rt = f"{chr(0x1f310)} ИИ-обход (wg0 + DNS malw.link)"
-            st = _curl_head("wg0", d, ip, timeout=6)
-        else:
-            rt = f"{chr(0x1f916)} ИИ-прокси (Xray: {mode_lbl})"
-            raw_st = _run_out(["curl", "-4", "-sI", "-m", "6", "--proxy", AI_SOCKS, f"https://{d}"], timeout=8)
-            st = raw_st.splitlines()[0].strip() if raw_st else ""
+        rt = f"{chr(0x1f916)} ИИ-прокси (Xray: {mode_lbl})"
+        raw_st = _run_out(["curl", "-4", "-sI", "-m", "6", "--proxy", AI_SOCKS, f"https://{d}"], timeout=8)
+        st = raw_st.splitlines()[0].strip() if raw_st else ""
         ms = round((time.monotonic() - t0) * 1000)
         fx = ""
         if not st or " 403" in st or " 451" in st:
-            fx = f"{N}{N}{chr(0x26a0)} Возможна блокировка со стороны сайта или сбой узла ИИ. Попробуй другой режим в «🤖 ИИ-режим»."
+            fx = f"{N}{N}{chr(0x26a0)} Возможна блокировка со стороны сайта или сбой узла ИИ. Найди новый узел в «🤖 ИИ-режим»."
     elif xall and vp:
         rt = f"{chr(0x1f6a8)} Xray-All (слот fast; тест через best)"
         t0 = time.monotonic()
@@ -1293,7 +1271,7 @@ def xray(t, msg, edit=None):
     if last_row:
         btns.append(last_row)
     ok_hint = (
-        f"{N}{N}{chr(0x2705)} ИИ-домен работает через {'DNS malw.link' if cur_ai_mode == 'dns' else 'Xray'}."
+        f"{N}{N}{chr(0x2705)} ИИ-домен работает через Xray."
         if in_ai else
         f"{N}{N}{chr(0x2705)} Сайт работает! Не грузит в браузере -> нажми «Сброс DNS».{N}{chr(0x1f4a1)} впн {d} | мимо {d}"
     )
@@ -1406,97 +1384,6 @@ def _get_ai_domains():
     return domains
 
 
-def _agh_has_malw_dns(path=AGH_YAML):
-    if not os.path.exists(path):
-        return False
-    try:
-        with open(path, encoding="utf-8") as f:
-            in_dns = False
-            in_up = False
-            for raw in f:
-                s = raw.rstrip()
-                st = s.strip()
-                if not st or st.startswith("#"):
-                    continue
-                ind = len(s) - len(s.lstrip(" "))
-                if ind == 0:
-                    if in_dns:
-                        break
-                    in_dns = (st == "dns:")
-                    in_up = False
-                    continue
-                if in_dns:
-                    if ind == 2:
-                        in_up = (st == "upstream_dns:")
-                    elif in_up and "dns.malw.link" in st:
-                        return True
-    except Exception:
-        pass
-    return False
-
-
-def _build_agh_ai_dns_yaml(raw_text, enable):
-    lines = raw_text.splitlines()
-    out = []
-    in_dns = False
-    in_up = False
-    up_indent = 2
-    item_indent = "    "
-    up_items = []
-    found_up = False
-
-    def _flush_up():
-        filtered = [x for x in up_items if "dns.malw.link" not in x]
-        if enable:
-            domains = _get_ai_domains()
-            dom_part = ("/" + "/".join(domains)) if domains else ""
-            malw_entry = f"{item_indent}- '[/info.dns.malw.link{dom_part}/]{AI_MALW_DOH}'"
-            filtered.insert(0, malw_entry)
-        elif not filtered:
-            filtered.append(f"{item_indent}- https://dns.google/dns-query")
-        out.extend(filtered)
-
-    for line in lines:
-        stripped = line.strip()
-        ind = len(line) - len(line.lstrip(" ")) if stripped else 999
-        if stripped and not stripped.startswith("#") and ind == 0:
-            if in_up:
-                _flush_up()
-                in_up = False
-            in_dns = (stripped == "dns:")
-            out.append(line)
-            continue
-        if in_dns:
-            if in_up:
-                if stripped.startswith("- ") or stripped == "-":
-                    item_indent = line[:len(line) - len(line.lstrip(" "))]
-                    up_items.append(line)
-                    continue
-                if stripped == "[]":
-                    up_items = []
-                    continue
-                if stripped and not stripped.startswith("#"):
-                    _flush_up()
-                    in_up = False
-                else:
-                    out.append(line)
-                    continue
-            if stripped and not stripped.startswith("#") and ind <= up_indent:
-                if stripped == "upstream_dns:":
-                    found_up = True
-                    in_up = True
-                    up_indent = ind
-                    up_items = []
-                    out.append(line)
-                    continue
-        out.append(line)
-    if in_up:
-        _flush_up()
-    if not found_up:
-        return None
-    return N.join(out) + N
-
-
 def _wait_agh_port_53(timeout=12.0):
     deadline = time.monotonic() + float(timeout)
     while time.monotonic() < deadline:
@@ -1508,68 +1395,6 @@ def _wait_agh_port_53(timeout=12.0):
         except OSError:
             time.sleep(0.25)
     return False
-
-
-def _update_agh_ai_dns(enable):
-    """Включает или убирает условный DoH dns.malw.link в AdGuardHome.yaml по регламенту stop -> check -> start."""
-    if not os.path.exists(AGH_YAML):
-        return False, f"Не найден {AGH_YAML}"
-    with open(AGH_YAML, encoding="utf-8") as f:
-        old_text = f.read()
-    new_text = _build_agh_ai_dns_yaml(old_text, enable)
-    if new_text is None:
-        return False, "В AdGuardHome.yaml не найдена секция dns.upstream_dns"
-    if new_text == old_text:
-        return True, ""
-
-    tmp_dir = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
-    fd, tmp_path = tempfile.mkstemp(prefix="agh-ai-", suffix=".yaml", dir=tmp_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fd = None
-            if hasattr(os, "fchmod"):
-                os.fchmod(f.fileno(), 0o600)
-            f.write(new_text)
-        chk = sp.run([AGH_BIN, "--check-config", "-c", tmp_path], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15)
-        if chk.returncode != 0:
-            return False, f"AdGuardHome --check-config: {(chk.stderr or chk.stdout).strip()}"
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-    wrote_new = False
-    try:
-        sp.run(["systemctl", "stop", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-        _atomic_write(AGH_YAML, new_text, mode=0o600, root_own=True)
-        wrote_new = True
-        chk2 = sp.run([AGH_BIN, "--check-config", "-c", AGH_YAML], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15)
-        if chk2.returncode != 0:
-            _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
-            wrote_new = False
-            sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-            return False, f"Ошибка валидации AdGuardHome.yaml: {(chk2.stderr or chk2.stdout).strip()}"
-        st_res = sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-        if st_res.returncode != 0 or not _wait_agh_port_53(timeout=12.0):
-            _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
-            wrote_new = False
-            sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-            return False, "AdGuardHome не поднял порт 53 после обновления (выполнен откат)"
-    except Exception as e:
-        try:
-            if wrote_new:
-                _atomic_write(AGH_YAML, old_text, mode=0o600, root_own=True)
-            sp.run(["systemctl", "start", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-        except Exception:
-            pass
-        return False, str(e)
-    return True, ""
 
 
 def _lan_default_route():
@@ -1656,7 +1481,7 @@ def _mangle_ai_fallback_insert_pos():
 
 
 def _sync_ai_mangle_direct(enable):
-    """Управляет обходом wg0 для ai_ips в mangle (в DNS-режиме трафик malw.link идёт через wg0)."""
+    """Управляет обходом wg0 для ai_ips в mangle PREROUTING (трафик ai_ips идёт в Xray)."""
     chk_chain = sp.run(["iptables", "-w", "5", "-t", "mangle", "-L", "AI_DIRECT", "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
     if chk_chain.returncode == 0:
         sp.run(["iptables", "-w", "5", "-t", "mangle", "-F", "AI_DIRECT"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
@@ -1680,29 +1505,6 @@ def _sync_ai_mangle_direct(enable):
             res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=10)
             if res.returncode != 0:
                 return False, res.stderr.strip() or f"Ошибка iptables mangle ({iface})"
-    return True, ""
-
-
-def _flush_ai_ipset():
-    sp.run(["ipset", "create", "ai_ips", "hash:net", "maxelem", "10000", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-    sp.run(["ipset", "flush", "ai_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-
-
-def _sync_vpn_out_ips(enable):
-    """Наполняет или очищает ipset vpn_out_ips (адреса dns.malw.link для mangle OUTPUT -> wg0)."""
-    sp.run(["ipset", "create", "vpn_out_ips", "hash:ip", "maxelem", "1024", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-    if not enable:
-        sp.run(["ipset", "flush", "vpn_out_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-        return True, ""
-    ips = q_dns_all("dns.malw.link")
-    if not ips:
-        return False, "Не удалось определить IP-адреса dns.malw.link"
-    sp.run(["ipset", "flush", "vpn_out_ips"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-    rule = ["OUTPUT", "-m", "mark", "!", "--mark", "255/0xff", "-p", "tcp", "--dport", "443", "-m", "set", "--match-set", "vpn_out_ips", "dst", "-j", "MARK", "--set-mark", "100"]
-    if sp.run(["iptables", "-w", "5", "-t", "mangle", "-C", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode != 0:
-        sp.run(["iptables", "-w", "5", "-t", "mangle", "-A", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
-    for ip in ips:
-        sp.run(["ipset", "add", "vpn_out_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
     return True, ""
 
 
@@ -2163,9 +1965,7 @@ def _switch_xray_node_unlocked(mode):
 
 
 def ai_get_mode():
-    """Возвращает активный режим ИИ-маршрутизации ('dns', 'best' или 'unknown')."""
-    if os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns():
-        return "dns"
+    """Возвращает активный режим ИИ-маршрутизации ('best' или 'unknown')."""
     try:
         with open(XRAY_CFG, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -2197,137 +1997,32 @@ def _sync_xray_observatory_unlocked(mode, xray_all=None):
 
 
 def _ai_set_mode_unlocked(mode):
-    """Переключает режим ИИ под уже взятыми замками ai_node, _route_lock и agh_file_lock."""
+    """Переключает режим ИИ ('best') под уже взятыми замками ai_node, agh_file_lock и vpn_route_file_lock."""
     if mode not in AI_MODES:
-        return False, f"Неизвестный режим: {mode} (доступны: best, dns)"
-    if mode == "dns" and xray_all_get_mode():
-        return False, "Нельзя включить DNS (malw.link) при активном режиме «Всё через Xray» — сначала верни штатный режим."
+        return False, f"Неизвестный режим: {mode} (доступен только: best)"
     try:
-        prev_dns = os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()
-        if mode == "dns":
-            ok_vo, err_vo = _sync_vpn_out_ips(True)
-            if not ok_vo:
-                return False, err_vo
-            try:
-                _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
-            except OSError as e:
-                if not prev_dns:
-                    _sync_vpn_out_ips(False)
-                return False, str(e)
-            ok_nat, err_nat = _sync_ai_nat_redirect(False)
-            if not ok_nat:
-                if not prev_dns:
-                    if os.path.exists(AI_DNS_FLAG):
-                        os.unlink(AI_DNS_FLAG)
-                    _sync_ai_nat_redirect(True)
-                    _sync_vpn_out_ips(False)
-                return False, err_nat
-            ok_mng, err_mng = _sync_ai_mangle_direct(False)
-            if not ok_mng:
-                if not prev_dns:
-                    if os.path.exists(AI_DNS_FLAG):
-                        os.unlink(AI_DNS_FLAG)
-                    _sync_ai_mangle_direct(True)
-                    _sync_ai_nat_redirect(True)
-                    _sync_vpn_out_ips(False)
-                return False, err_mng
-            ok_agh, err_agh = _update_agh_ai_dns(True)
-            if not ok_agh:
-                if not prev_dns:
-                    if os.path.exists(AI_DNS_FLAG):
-                        os.unlink(AI_DNS_FLAG)
-                    _sync_ai_mangle_direct(True)
-                    _sync_ai_nat_redirect(True)
-                    _sync_vpn_out_ips(False)
-                return False, err_agh
-            if not prev_dns:
-                _flush_ai_ipset()
-            ok_obs, err_obs = _sync_xray_observatory_unlocked("dns")
-            if not ok_obs:
-                sys.stderr.write(f"[ai_set_mode] Предупреждение observatory (dns): {err_obs}\n")
-            return True, f"Активен обход через wg0 + DNS ({AI_MALW_DOH})"
-
         ok_x, out = _switch_xray_node_unlocked(mode)
         if not ok_x:
             return False, out
-        if prev_dns:
-            _flush_ai_ipset()
-            _sync_vpn_out_ips(False)
-        if os.path.exists(AI_DNS_FLAG):
-            os.unlink(AI_DNS_FLAG)
         ok_mng, err_mng = _sync_ai_mangle_direct(True)
         if not ok_mng:
-            if prev_dns:
-                _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
-                _sync_ai_mangle_direct(False)
-                _sync_vpn_out_ips(True)
             return False, err_mng
         ok_nat, err_nat = _sync_ai_nat_redirect(True)
         if not ok_nat:
-            if prev_dns:
-                _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
-                _sync_ai_nat_redirect(False)
-                _sync_ai_mangle_direct(False)
-                _sync_vpn_out_ips(True)
             return False, err_nat
-        ok_agh, err_agh = _update_agh_ai_dns(False)
-        if not ok_agh:
-            if prev_dns:
-                _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
-                _sync_ai_nat_redirect(False)
-                _sync_ai_mangle_direct(False)
-                _sync_vpn_out_ips(True)
-            return False, err_agh
-        hint = f"{N}Если нейронка не открылась сразу — подожди ~60 сек или переподключи Wi-Fi (сброс кэша malw.link)." if prev_dns else ""
-        return True, (out or f"Активен режим {AI_MODES[mode]}") + hint
+        return True, out or f"Активен режим {AI_MODES[mode]}"
     except Exception as e:
         return False, str(e)
 
 
 def ai_set_mode(mode):
-    """Переключает режим ИИ-обхода ('best' или 'dns') под полной иерархией файл-локов."""
+    """Переключает режим ИИ-обхода ('best') под полной иерархией файл-локов."""
     if mode not in AI_MODES:
-        return False, f"Неизвестный режим: {mode} (доступны: best, dns)"
+        return False, f"Неизвестный режим: {mode} (доступен только: best)"
     with ai_node_file_lock():
         with agh_file_lock():
             with vpn_route_file_lock():
                 return _ai_set_mode_unlocked(mode)
-
-
-def _disable_dns_bypass_without_best_unlocked():
-    """Отключает DNS-обход malw.link (когда слот best отсутствует, но есть fast) под уже взятыми локами."""
-    _flush_ai_ipset()
-    _sync_vpn_out_ips(False)
-    had_flag = os.path.exists(AI_DNS_FLAG)
-    if had_flag:
-        try:
-            os.unlink(AI_DNS_FLAG)
-        except OSError as e:
-            return False, str(e)
-    ok_mng, err_mng = _sync_ai_mangle_direct(True)
-    if not ok_mng:
-        if had_flag:
-            _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
-        _sync_ai_mangle_direct(False)
-        _sync_vpn_out_ips(True)
-        return False, err_mng
-    ok_nat, err_nat = _sync_ai_nat_redirect(True)
-    if not ok_nat:
-        if had_flag:
-            _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
-        _sync_ai_nat_redirect(False)
-        _sync_ai_mangle_direct(False)
-        _sync_vpn_out_ips(True)
-        return False, err_nat
-    ok_agh, err_agh = _update_agh_ai_dns(False)
-    if not ok_agh:
-        if had_flag:
-            _atomic_write(AI_DNS_FLAG, "1" + N, mode=0o644)
-        _sync_ai_nat_redirect(False)
-        _sync_ai_mangle_direct(False)
-        _sync_vpn_out_ips(True)
-        return False, err_agh
-    return True, ""
 
 
 def xray_all_set_mode(enable, auto=False):
@@ -2344,8 +2039,6 @@ def xray_all_set_mode(enable, auto=False):
                 if enable and auto and prev and not prev_auto:
                     return False, "Режим «Всё через Xray» включён вручную — авто-сторож не перезаписывает его."
 
-                rb_state = {"switched_from_dns": False}
-
                 def _rollback_flag():
                     try:
                         if prev:
@@ -2361,13 +2054,6 @@ def xray_all_set_mode(enable, auto=False):
                             os.unlink(XRAY_ALL_AUTO_FLAG)
                     except OSError as rb_exc:
                         sys.stderr.write(f"[xray_all] Ошибка отката флага xray-all-auto: {rb_exc}\n")
-                    if rb_state["switched_from_dns"]:
-                        try:
-                            ok_dns_rb, err_dns_rb = _ai_set_mode_unlocked("dns")
-                            if not ok_dns_rb:
-                                sys.stderr.write(f"[xray_all] Ошибка отката malw.link: {err_dns_rb}\n")
-                        except Exception as rb_exc:
-                            sys.stderr.write(f"[xray_all] Исключение отката malw.link: {rb_exc}\n")
 
                 def _safe_sync_obs():
                     try:
@@ -2387,19 +2073,6 @@ def xray_all_set_mode(enable, auto=False):
                     ob_tags = {ob.get("tag") for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag")}
                     if FAST_NODE_TAG not in ob_tags and "best" not in ob_tags:
                         return False, "Слоты fast и best пусты — сначала выбери узел."
-                    if ai_get_mode() == "dns" or os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns():
-                        if "best" in ob_tags:
-                            prev_tls_xall = getattr(_xray_all_tls, "target_xray_all", None)
-                            _xray_all_tls.target_xray_all = True
-                            try:
-                                ok_best, err_best = _ai_set_mode_unlocked("best")
-                            finally:
-                                _xray_all_tls.target_xray_all = prev_tls_xall
-                        else:
-                            ok_best, err_best = _disable_dns_bypass_without_best_unlocked()
-                        if not ok_best:
-                            return False, f"Не удалось отключить DNS-обход malw.link перед «Всё через Xray»: {err_best}"
-                        rb_state["switched_from_dns"] = True
                     try:
                         _atomic_write(XRAY_ALL_FLAG, "1" + N, mode=0o644, root_own=True)
                         if auto:
@@ -2467,20 +2140,8 @@ def xray_all_set_mode(enable, auto=False):
 
 
 def ai_probe(timeout=8):
-    """Проверяет внешний IP и отклик Gemini в текущем режиме ИИ (Xray или DNS malw.link)."""
-    mode = ai_get_mode()
+    """Проверяет внешний IP и отклик Gemini через Xray."""
     t0 = time.monotonic()
-    if mode == "dns":
-        ip = q_dns("gemini.google.com")
-        gem = ""
-        if ip and ip != "0.0.0.0":
-            gem = _run_out([
-                "curl", "-4", "--interface", "wg0", "-sI", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}",
-                "-m", str(timeout), "--resolve", f"gemini.google.com:443:{ip}",
-                "https://gemini.google.com/app"
-            ], timeout=timeout + 2).strip()
-        ms = round((time.monotonic() - t0) * 1000)
-        return ip, gem, ms
     raw_ip = _run_out(["curl", "-4", "-s", "-m", str(timeout), "--proxy", AI_SOCKS, "https://ifconfig.me"], timeout=timeout + 2).strip()
     ip = raw_ip if is_ipv4(raw_ip) else ""
     gem = _run_out([
@@ -2509,13 +2170,15 @@ def _alloc_local_ports(count):
                 pass
 
 
-def _curl_head_probe(url, proxy_url=None, interface=None, timeout=7, resolve=None):
+def _curl_head_probe(url, proxy_url=None, interface=None, timeout=7, resolve=None, connect_timeout=None):
     """Выполняет HEAD-запрос через curl и возвращает (final_code, location, ms)."""
     cmd = [
         "curl", "-4", "-sI", "-D", "-", "-o", "/dev/null",
         "-w", "\n__TIME__:%{time_total}\n__LOC__:%{redirect_url}",
         "-m", str(timeout), "-A", _PROBE_UA,
     ]
+    if connect_timeout is not None:
+        cmd.extend(["--connect-timeout", str(max(1, int(connect_timeout)))])
     if proxy_url:
         cmd.extend(["--proxy", proxy_url])
     if interface:
@@ -2564,12 +2227,14 @@ def _is_tg_probe_code_ok(code):
     return (s.isdigit() and 200 <= int(s) < 400) or s in _TG_OK_CODES
 
 
-def _probe_tg_head(proxy_url, timeout=6):
+def _probe_tg_head(proxy_url, timeout=6, connect_timeout=None):
     """Проверяет доступность api.telegram.org через локальный SOCKS5-прокси."""
+    ct = connect_timeout if connect_timeout is not None else min(2, max(1, int(timeout)))
     code, _, ms = _curl_head_probe(
         "https://api.telegram.org/",
         proxy_url=proxy_url,
         timeout=max(1, int(timeout)),
+        connect_timeout=ct,
     )
     return _is_tg_probe_code_ok(code), code, ms
 
@@ -2594,100 +2259,6 @@ def _probe_tg_slots_temp(proxy_outbounds, timeout=6):
                 return dict(pool.map(_one, node_ports))
         finally:
             _stop_temp_xray(proc, tmp_cfg)
-
-
-def _build_dns_a_query(domain):
-    """Строит минимальный бинарный DNS A-запрос (RFC 1035 / RFC 8484)."""
-    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.strip(".").split(".") if p)
-    return b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + b"\x00\x00\x01\x00\x01"
-
-
-def _skip_dns_name(data, pos):
-    n = len(data)
-    steps = 0
-    while pos < n and steps < n:
-        ln = data[pos]
-        if ln == 0:
-            return pos + 1
-        if (ln & 0xC0) == 0xC0:
-            return pos + 2 if pos + 2 <= n else n
-        pos += 1 + ln
-        steps += 1
-    return n
-
-
-def _parse_dns_a_response(data):
-    """Извлекает IPv4 A-записи из бинарного DNS-ответа RFC 1035."""
-    if not data or len(data) < 12:
-        return []
-    if (data[3] & 0x0F) != 0:
-        return []
-    qdcount, ancount = struct.unpack(">HH", data[4:8])
-    pos = 12
-    for _ in range(qdcount):
-        pos = _skip_dns_name(data, pos) + 4
-        if pos > len(data):
-            return []
-    ips = []
-    for _ in range(ancount):
-        pos = _skip_dns_name(data, pos)
-        if pos + 10 > len(data):
-            break
-        rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[pos:pos + 10])
-        pos += 10
-        if pos + rdlen > len(data):
-            break
-        if rtype == 1 and rdlen == 4:
-            ip_s = ".".join(str(b) for b in data[pos:pos + 4])
-            if ip_s != "0.0.0.0":
-                ips.append(ip_s)
-        pos += rdlen
-    return ips
-
-
-def check_malw_dns_health(timeout=5):
-    """Проверяет резерв malw.link (RFC 8484 POST A-запись + HEAD gemini.google.com/app через wg0)."""
-    t = max(1, int(timeout))
-    try:
-        q_wire = _build_dns_a_query("gemini.google.com")
-        doh_cmd = [
-            "curl", "-4", "-sS", "-m", str(t), "--interface", "wg0",
-            "-X", "POST",
-            "-H", "Content-Type: application/dns-message",
-            "-H", "Accept: application/dns-message",
-            "--data-binary", "@-",
-            "-w", "\n__HTTP__:%{http_code}",
-            AI_MALW_DOH,
-        ]
-        res = sp.run(doh_cmd, input=q_wire, stdout=sp.PIPE, stderr=sp.PIPE, timeout=t + 2)
-        raw = res.stdout or b""
-        body, sep, code_bytes = raw.rpartition(b"\n__HTTP__:")
-        http_code = code_bytes.decode("ascii", errors="ignore").strip() if sep else ""
-        if res.returncode != 0 and (not sep or http_code == "000"):
-            err_s = (res.stderr or b"").decode("utf-8", errors="ignore").strip()
-            return False, (f"DoH curl rc={res.returncode}: {err_s[:80]}" if err_s else f"DoH curl rc={res.returncode}")
-        if http_code != "200":
-            return False, f"DoH HTTP {http_code or '000'}"
-        ips = _parse_dns_a_response(body)
-        if not ips:
-            return False, "DoH не вернул A-запись"
-        proxy_ip = ips[0]
-        code = "000"
-        for attempt in range(2):
-            code, _, _ = _curl_head_probe(
-                "https://gemini.google.com/app",
-                interface="wg0",
-                timeout=t,
-                resolve=f"gemini.google.com:443:{proxy_ip}",
-            )
-            if code in ("200", "301", "302"):
-                return True, "OK"
-            if code != "000" or attempt == 1:
-                break
-            time.sleep(0.5)
-        return False, f"TLS/HTTP {code}"
-    except Exception as e:
-        return False, str(e)[:120]
 
 
 def _classify_google_probe(nb_code, nb_loc, gem_code, gem_loc):
@@ -2732,13 +2303,15 @@ def _parse_chatgpt_response(raw_stdout, returncode=0):
     return {"ok": False, "status": "fail", "code": code}
 
 
-def _probe_chatgpt(proxy_url=None, interface=None, timeout=8):
+def _probe_chatgpt(proxy_url=None, interface=None, timeout=8, connect_timeout=None):
     cmd = [
         "curl", "-4", "-sS", "-D", "-",
         "--proto", "=http,https", "--proto-redir", "=http,https",
         "--max-filesize", "262144",
         "-m", str(timeout), "-A", _PROBE_UA,
     ]
+    if connect_timeout is not None:
+        cmd.extend(["--connect-timeout", str(max(1, int(connect_timeout)))])
     if proxy_url:
         cmd.extend(["--proxy", proxy_url])
     if interface:
@@ -2768,15 +2341,15 @@ def _parse_claude_codes(plat_code, api_code=None):
     return {"ok": False, "status": "fail", "code": p, "source": "platform"}
 
 
-def _probe_claude(proxy_url=None, interface=None, timeout=7):
-    plat_code, _, _ = _curl_head_probe("https://platform.claude.com/", proxy_url=proxy_url, interface=interface, timeout=timeout)
+def _probe_claude(proxy_url=None, interface=None, timeout=7, connect_timeout=None):
+    plat_code, _, _ = _curl_head_probe("https://platform.claude.com/", proxy_url=proxy_url, interface=interface, timeout=timeout, connect_timeout=connect_timeout)
     if plat_code in ("200", "403"):
         return _parse_claude_codes(plat_code)
-    api_code, _, _ = _curl_head_probe("https://api.anthropic.com/v1/models", proxy_url=proxy_url, interface=interface, timeout=timeout)
+    api_code, _, _ = _curl_head_probe("https://api.anthropic.com/v1/models", proxy_url=proxy_url, interface=interface, timeout=timeout, connect_timeout=connect_timeout)
     return _parse_claude_codes(plat_code, api_code=api_code)
 
 
-def probe_node_quality(proxy_url=None, interface=None, timeout=7, attempts=1, check_chatgpt=True, check_claude=True):
+def probe_node_quality(proxy_url=None, interface=None, timeout=7, attempts=1, check_chatgpt=True, check_claude=True, connect_timeout=None, fail_fast=False):
     """Единая проверка качества узла по откалиброванным HTTP-маркерам Google, ChatGPT и Claude."""
     attempts = max(1, int(attempts))
     clean_count = 0
@@ -2788,13 +2361,25 @@ def probe_node_quality(proxy_url=None, interface=None, timeout=7, attempts=1, ch
     nb_codes = []
     gem_codes = []
 
+    nb_timeout = min(timeout, 3) if fail_fast else timeout
     for _ in range(attempts):
         nb_code, nb_loc, nb_ms = _curl_head_probe(
-            "https://notebooklm.google.com/", proxy_url=proxy_url, interface=interface, timeout=timeout
+            "https://notebooklm.google.com/",
+            proxy_url=proxy_url,
+            interface=interface,
+            timeout=nb_timeout,
+            connect_timeout=connect_timeout,
         )
-        gem_code, gem_loc, gem_ms = _curl_head_probe(
-            "https://gemini.google.com/app", proxy_url=proxy_url, interface=interface, timeout=timeout
-        )
+        if fail_fast and nb_code == "000":
+            gem_code, gem_loc, gem_ms = "000", "", 0
+        else:
+            gem_code, gem_loc, gem_ms = _curl_head_probe(
+                "https://gemini.google.com/app",
+                proxy_url=proxy_url,
+                interface=interface,
+                timeout=timeout,
+                connect_timeout=connect_timeout,
+            )
         cls = _classify_google_probe(nb_code, nb_loc, gem_code, gem_loc)
         nb_codes.append(nb_code)
         gem_codes.append(gem_code)
@@ -2816,9 +2401,9 @@ def probe_node_quality(proxy_url=None, interface=None, timeout=7, attempts=1, ch
     claude = {"ok": False, "status": "skip", "code": "-"}
     if reach_count > 0:
         if check_chatgpt:
-            gpt = _probe_chatgpt(proxy_url=proxy_url, interface=interface, timeout=timeout)
+            gpt = _probe_chatgpt(proxy_url=proxy_url, interface=interface, timeout=timeout, connect_timeout=connect_timeout)
         if check_claude:
-            claude = _probe_claude(proxy_url=proxy_url, interface=interface, timeout=timeout)
+            claude = _probe_claude(proxy_url=proxy_url, interface=interface, timeout=timeout, connect_timeout=connect_timeout)
 
     avg_ms = round(sum(ok_times) / len(ok_times)) if ok_times else (round(sum(all_times) / len(all_times)) if all_times else 0)
     if reach_count == 0:
@@ -2828,7 +2413,7 @@ def probe_node_quality(proxy_url=None, interface=None, timeout=7, attempts=1, ch
     elif captcha_count > 0:
         status = "captcha_cf"
     elif clean_count == attempts:
-        status = "captcha_cf" if (check_chatgpt and gpt["status"] == "cf") else "clean"
+        status = "clean"
     elif clean_count > 0 or reach_count > 0:
         status = "unstable"
     else:
@@ -2841,6 +2426,7 @@ def probe_node_quality(proxy_url=None, interface=None, timeout=7, attempts=1, ch
         "google_ok": clean_count == attempts,
         "google_ru": ru_count > 0 and clean_count == 0,
         "google_captcha": captcha_count > 0,
+        "gem_ok": rep_gem == "200",
         "nb_code": rep_nb,
         "gem_code": rep_gem,
         "chatgpt_ok": gpt["ok"],
@@ -4110,8 +3696,13 @@ def _collect_scan_candidates():
     total_valid = 0
     skipped_country = 0
 
-    for job in jobs:
-        ok_f, valid_nodes, note = _fetch_sub_nodes(job["url"], env)
+    if len(jobs) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:
+            fetched = list(pool.map(lambda j: _fetch_sub_nodes(j["url"], env), jobs))
+    else:
+        fetched = [_fetch_sub_nodes(j["url"], env) for j in jobs]
+
+    for job, (ok_f, valid_nodes, note) in zip(jobs, fetched):
         if not ok_f:
             fetch_errors.append(f"{job['src_label']}: {note}")
             continue
@@ -4341,8 +3932,7 @@ def _install_fast_outbound(chosen):
             ins_idx = next((i for i, ob in enumerate(new_outbounds) if isinstance(ob, dict) and ob.get("tag") == "wg-direct"), len(new_outbounds))
             new_outbounds.insert(ins_idx, fast_ob)
         new_cfg["outbounds"] = new_outbounds
-        sub_mode = "dns" if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) else None
-        _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=sub_mode)
+        _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=None)
         new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
         ok_app, err_app = _apply_xray_cfg_unlocked(old_text, new_text)
         if not ok_app:
@@ -4351,7 +3941,7 @@ def _install_fast_outbound(chosen):
     return True, meta
 
 
-def ai_scan_fast_node(progress_cb=None, stage1_timeout=4, speed_timeout=_FAST_SPEED_MAX_SEC, batch_size=6, top_n=5):
+def ai_scan_fast_node(progress_cb=None, stage1_timeout=3, speed_timeout=_FAST_SPEED_MAX_SEC, batch_size=12, top_n=5, connect_timeout=2, max_workers=6):
     """Двухэтапный подбор быстрого безлимитного узла fast (RTT+YT -> потоковый тест скорости)."""
     if not _ai_scan_lock.acquire(blocking=False):
         return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подожди..."}
@@ -4372,7 +3962,8 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=4, speed_timeout=_FAST_SP
         total = len(pool_cands)
         tested = 0
         stage1_ok = []
-        batch_size = max(1, min(7, int(batch_size)))
+        batch_size = max(1, min(16, int(batch_size)))
+        max_workers = max(1, min(6, int(max_workers)))
 
         for start in range(0, total, batch_size):
             raw_batch = pool_cands[start:start + batch_size]
@@ -4401,6 +3992,7 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=4, speed_timeout=_FAST_SP
                                 "https://cp.cloudflare.com/generate_204",
                                 proxy_url=proxy_url,
                                 timeout=stage1_timeout,
+                                connect_timeout=connect_timeout,
                             )
                             if cf_code not in ("200", "204"):
                                 return t, False, 0
@@ -4408,13 +4000,14 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=4, speed_timeout=_FAST_SP
                                 "https://www.youtube.com/generate_204",
                                 proxy_url=proxy_url,
                                 timeout=stage1_timeout,
+                                connect_timeout=connect_timeout,
                             )
                             if yt_code not in ("200", "204", "301", "302"):
                                 return t, False, 0
                             rtt = round((cf_ms + yt_ms) / 2) if (cf_ms and yt_ms) else (yt_ms or cf_ms)
                             return t, True, rtt
 
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(node_ports))) as pool:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(node_ports))) as pool:
                             for t, ok1, rtt in pool.map(_stage1_one, node_ports):
                                 if not ok1:
                                     continue
@@ -4497,8 +4090,8 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=4, speed_timeout=_FAST_SP
         _ai_scan_lock.release()
 
 
-def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
-    """Сканирует уникальные валидные узлы подписок и сохраняет топ-5 ИИ + до 2 TG-кандидатов в /run."""
+def ai_scan_nodes(progress_cb=None, timeout=4, batch_size=12, connect_timeout=2, max_workers=6):
+    """Сканирует уникальные валидные узлы подписок и сохраняет топ-5 ИИ (clean + partial fallback) и до 2 TG-кандидатов в /run."""
     if not _ai_scan_lock.acquire(blocking=False):
         return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подожди..."}
     try:
@@ -4515,10 +4108,15 @@ def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
 
         total = len(candidates)
         tested = 0
-        google_clean = []
+        ai_pool = []
+        clean_count = 0
+        partial_count = 0
         tg_pool = []
         alt_only_count = 0
-        batch_size = max(1, min(7, int(batch_size)))
+        batch_size = max(1, min(16, int(batch_size)))
+        max_workers = max(1, min(6, int(max_workers)))
+        timeout = max(1, int(timeout))
+        tg_timeout = min(4, timeout)
 
         for start in range(0, total, batch_size):
             raw_batch = candidates[start:start + batch_size]
@@ -4526,7 +4124,7 @@ def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
             if not valid_batch:
                 tested += len(raw_batch)
                 if progress_cb:
-                    progress_cb(tested, total, len(google_clean))
+                    progress_cb(tested, total, len(ai_pool))
                 continue
 
             batch_obs = []
@@ -4549,44 +4147,58 @@ def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
                                 attempts=1,
                                 check_chatgpt=True,
                                 check_claude=True,
+                                connect_timeout=connect_timeout,
+                                fail_fast=True,
                             )
                             tg_res = {"ok": False, "code": "000", "ms": 0}
                             if q.get("reach_count", 0) > 0:
                                 tg_code, _, tg_ms = _curl_head_probe(
                                     "https://api.telegram.org/",
                                     proxy_url=proxy_url,
-                                    timeout=5,
+                                    timeout=tg_timeout,
+                                    connect_timeout=connect_timeout,
                                 )
                                 tg_res = {
-                                    "ok": tg_code in ("200", "301", "302", "401", "404"),
+                                    "ok": _is_tg_probe_code_ok(tg_code),
                                     "code": tg_code,
                                     "ms": tg_ms,
                                 }
                             return t, q, tg_res
 
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(node_ports))) as pool:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(node_ports))) as pool:
                             for t, q, tg_res in pool.map(_scan_one, node_ports):
                                 item = meta_by_tag[t]
                                 node = item["node"]
                                 rem = (node.get("remark") or "VLESS node").strip()
                                 limited = is_limited_node(rem)
                                 clean_ob = _sanitize_outbound(node["outbound"])
-                                if q["google_ok"]:
-                                    google_clean.append({
+                                is_clean = bool(q.get("google_ok"))
+                                gem_ok = bool(q.get("gem_ok", q.get("gem_code") == "200"))
+                                gpt_ok = bool(q.get("chatgpt_ok"))
+                                cl_ok = bool(q.get("claude_ok"))
+                                is_partial = (not is_clean) and (not q.get("google_captcha")) and gem_ok and (gpt_ok or cl_ok)
+                                if is_clean or is_partial:
+                                    if is_clean:
+                                        clean_count += 1
+                                    else:
+                                        partial_count += 1
+                                    ai_pool.append({
                                         "remark": rem,
                                         "sub_key": item["sub_key"],
                                         "src_label": item["src_label"],
                                         "transport": _node_transport_label(node),
                                         "limited": limited,
-                                        "google_ok": True,
-                                        "chatgpt_ok": q["chatgpt_ok"],
+                                        "google_ok": is_clean,
+                                        "ai_tier": "clean" if is_clean else "partial",
+                                        "gem_ok": gem_ok,
+                                        "chatgpt_ok": gpt_ok,
                                         "chatgpt_status": q.get("chatgpt_status", ""),
-                                        "claude_ok": q["claude_ok"],
+                                        "claude_ok": cl_ok,
                                         "claude_status": q.get("claude_status", ""),
                                         "ms": q["ms"],
                                         "outbound": clean_ob,
                                     })
-                                elif q["chatgpt_ok"] or q["claude_ok"]:
+                                elif gpt_ok or cl_ok:
                                     alt_only_count += 1
                                 if tg_res.get("ok"):
                                     tg_pool.append({
@@ -4605,15 +4217,16 @@ def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
 
             tested += len(raw_batch)
             if progress_cb:
-                progress_cb(tested, total, len(google_clean))
+                progress_cb(tested, total, len(ai_pool))
 
         def _rank_key(cand):
-            score = (2 if cand["chatgpt_ok"] else 0) + (1 if cand["claude_ok"] else 0)
-            return (bool(cand.get("limited")), -score, int(cand.get("ms") or 99999))
+            gpt_score = 2 if cand["chatgpt_ok"] else (1 if cand.get("chatgpt_status") == "cf" else 0)
+            score = gpt_score + (1 if cand["claude_ok"] else 0)
+            return (bool(cand.get("limited")), 0 if cand.get("google_ok") else 1, -score, int(cand.get("ms") or 99999))
 
-        google_clean.sort(key=_rank_key)
+        ai_pool.sort(key=_rank_key)
         top5 = []
-        for idx, cand in enumerate(google_clean[:5], 1):
+        for idx, cand in enumerate(ai_pool[:5], 1):
             entry = dict(cand)
             entry["idx"] = idx
             top5.append(entry)
@@ -4625,7 +4238,8 @@ def ai_scan_nodes(progress_cb=None, timeout=7, batch_size=6):
             "total_valid": total_valid,
             "skipped_country": skipped_country,
             "unique_tested": total,
-            "clean_total": len(google_clean),
+            "clean_total": clean_count,
+            "partial_total": partial_count,
             "top": [{k: v for k, v in c.items() if k != "outbound"} for c in top5],
             "tg_candidates": [{k: v for k, v in c.items() if k not in ("outbound", "address")} for c in tg_selected],
             "alt_only_count": alt_only_count,
@@ -4667,7 +4281,7 @@ def _sort_tg_fast_candidates(cands):
     return ordered
 
 
-def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6, target_tags=None, avoid_hosts=None):
+def ai_scan_tg_fast(progress_cb=None, timeout=3, batch_size=12, target_tags=None, avoid_hosts=None, connect_timeout=2, max_workers=8):
     """Быстро ищет живые TG-узлы (только HEAD api.telegram.org) и устанавливает их в target_tags (по умолчанию tg1/tg2)."""
     t0 = time.monotonic()
     need_tags = [t for t in (target_tags or TG_NODE_TAGS) if t in TG_NODE_TAGS]
@@ -4686,7 +4300,8 @@ def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6, target_tags=None,
 
         candidates = col["candidates"]
         fetch_errors = col["fetch_errors"]
-        batch_size = max(1, min(7, int(batch_size)))
+        batch_size = max(1, min(16, int(batch_size)))
+        max_workers = max(1, min(8, int(max_workers)))
         timeout = max(1, int(timeout))
 
         unlimited_cands = []
@@ -4731,10 +4346,14 @@ def ai_scan_tg_fast(progress_cb=None, timeout=4, batch_size=6, target_tags=None,
                         if proc.poll() is None:
                             def _probe_tg_one(np_item):
                                 t, p = np_item
-                                ok_tg, code, ms = _probe_tg_head(f"socks5h://127.0.0.1:{p}", timeout=timeout)
+                                ok_tg, code, ms = _probe_tg_head(
+                                    f"socks5h://127.0.0.1:{p}",
+                                    timeout=timeout,
+                                    connect_timeout=connect_timeout,
+                                )
                                 return t, ok_tg, code, ms
 
-                            with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(node_ports))) as pool:
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(node_ports))) as pool:
                                 for t, ok_tg, code, ms in pool.map(_probe_tg_one, node_ports):
                                     if not ok_tg:
                                         continue
@@ -4931,8 +4550,7 @@ def ai_install_tg_candidates(tg_candidates, target_tags=None):
 
         new_cfg = json.loads(json.dumps(cfg))
         _apply_tg_outbounds_to_cfg(new_cfg, valid_cands, target_tags=slots if is_partial else None)
-        sub_mode = "dns" if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) else None
-        _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=sub_mode)
+        _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=None)
         new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
 
         ok_app, err_app = _apply_xray_cfg_unlocked(old_text, new_text)
@@ -5204,8 +4822,7 @@ def ai_sub_update():
 
                     new_cfg = json.loads(json.dumps(cfg))
                     new_cfg["outbounds"] = new_outbounds
-                    sub_mode = "dns" if (os.path.exists(AI_DNS_FLAG) or _agh_has_malw_dns()) else None
-                    healed_yt = _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=sub_mode)
+                    healed_yt = _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=None)
 
                     if not changed_tags and not healed_yt:
                         if fetch_errors:
@@ -5265,38 +4882,30 @@ def ai_sub_update():
         return res_tuple
 
 
-def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
-    """Один 12-часовой шаг сторожа ИИ: парашют на malw.link при 2/2 сбоях Xray или слежение за подписками в DNS-режиме."""
-    mode = ai_get_mode()
-    if mode == "dns":
-        if not ai_sub_configured():
-            return "no_sub"
-        ok_fp, changed, old_cnt, new_cnt, _ = refresh_sub_fingerprint()
-        if ok_fp and changed:
-            notify_fn(
-                f"{chr(0x1f504)} В подписках ИИ обновился список серверов ({old_cnt} -> {new_cnt} уник.).{N}"
-                f"Сейчас активен 🌐 DNS (malw.link). Можешь поискать чистый Xray-узел.",
-                k=True,
-                silent=True,
-                inline_kb=[[{"text": "🔎 Найти живой узел", "callback_data": "ai:scan"}]],
-            )
-            return "sub_changed"
-        return "dns_ok"
+_AI_FAIL_ALERT_COOLDOWN = 21600.0
+_ai_fail_alert_ts = 0.0
 
-    if mode not in ("best",):
+
+def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
+    """Один 12-часовой шаг сторожа ИИ: при 2/2 сбоях best автоматически подбирает и ставит новый живой узел из подписки."""
+    global _ai_fail_alert_ts
+    mode = ai_get_mode()
+    if mode != "best":
         return "unknown_mode"
 
     q1 = probe_node_quality(proxy_url=AI_SOCKS, timeout=8, attempts=1, check_chatgpt=False, check_claude=False)
     if q1["google_ok"]:
+        _ai_fail_alert_ts = 0.0
         return "xray_ok"
 
     sleep_fn(60)
     cur_mode = ai_get_mode()
-    if cur_mode == "dns" or cur_mode != mode:
+    if cur_mode != mode:
         return "mode_changed"
 
     q2 = probe_node_quality(proxy_url=AI_SOCKS, timeout=8, attempts=1, check_chatgpt=False, check_claude=False)
     if q2["google_ok"]:
+        _ai_fail_alert_ts = 0.0
         return "xray_recovered"
 
     if q2["google_ru"]:
@@ -5306,38 +4915,59 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
     else:
         reason = f"обрыв/сбой (nb:{q2['nb_code']}, gem:{q2['gem_code']})"
 
-    mode_lbl = f"{AI_MODES.get(mode, mode)} ({ai_best_label()})" if mode == "best" else AI_MODES.get(mode, mode)
-    if xray_all_get_mode():
-        notify_fn(
-            f"{chr(0x26a0)} Узел {mode_lbl} дважды провалил проверку ({reason}).{N}"
-            f"Активен аварийный режим «Всё через Xray», поэтому автооткат на malw.link пропущен — найди новый Xray-узел.",
-            k=True,
-            inline_kb=[[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]],
-        )
-        return "xray_all_no_parachute"
+    old_lbl = ai_best_label()
+    scan_kb = [[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]]
 
-    ok_sw, err_sw = ai_set_mode("dns")
-    if ok_sw:
-        malw_ok, malw_info = check_malw_dns_health(timeout=5)
-        malw_line = (
-            "Резерв malw.link: ✅ работает"
-            if malw_ok
-            else f"⚠️ Резерв malw.link НЕ отвечает ({malw_info}) — срочно нужен новый узел!"
+    def _alert_with_cooldown(text):
+        global _ai_fail_alert_ts
+        now_m = time.monotonic()
+        if not _ai_fail_alert_ts or (now_m - _ai_fail_alert_ts >= _AI_FAIL_ALERT_COOLDOWN):
+            _ai_fail_alert_ts = now_m
+            notify_fn(text, k=True, inline_kb=scan_kb)
+
+    if not ai_sub_configured():
+        _alert_with_cooldown(
+            f"{chr(0x26a0)} Узел {old_lbl} дважды провалил проверку ({reason}).{N}"
+            f"Подписки не настроены — авто-подбор невозможен, найди новый Xray-узел вручную."
         )
-        notify_fn(
-            f"{chr(0x1fa82)} Парашют ИИ: узел {mode_lbl} дважды провалил проверку ({reason}).{N}"
-            f"Автоматически включён резервный режим 🌐 DNS (malw.link).{N}"
-            f"{malw_line}",
-            k=True,
-            inline_kb=[[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]],
+        return "no_sub"
+
+    ok_s, info_s = ai_scan_nodes()
+    if not ok_s and isinstance(info_s, dict) and info_s.get("busy"):
+        return "scan_busy"
+
+    top = (info_s.get("top") or []) if (ok_s and isinstance(info_s, dict)) else []
+    if top:
+        cand = top[0]
+        idx = int(cand.get("idx") or 1)
+        ok_i, info_i = ai_install_best_candidate(idx)
+        if ok_i:
+            _ai_fail_alert_ts = 0.0
+            new_rem = str(cand.get("remark") or "новый узел").strip()
+            lim_s = " ⚠️ лимит" if cand.get("limited") else ""
+            g_mark = "Google ✅" if cand.get("google_ok") else "NLM ⚠️, Gem ✅"
+            gpt_mark = "✅" if cand.get("chatgpt_ok") else ("CF" if cand.get("chatgpt_status") == "cf" else "❌")
+            cl_mark = "✅" if cand.get("claude_ok") else "❌"
+            notify_fn(
+                f"{chr(0x267b)} Автозамена ИИ-узла: {old_lbl} дважды провалил проверку ({reason}).{N}"
+                f"Установлен: {new_rem}{lim_s} ({g_mark}, GPT {gpt_mark}, Claude {cl_mark}, ~{cand.get('ms', 0)} мс).",
+                k=True,
+                inline_kb=scan_kb,
+            )
+            return "auto_replaced"
+        err_i = _redact_sub_secrets(str(info_i or "ошибка установки"))
+        _alert_with_cooldown(
+            f"{chr(0x26a0)} Узел {old_lbl} провалил проверку ({reason}).{N}"
+            f"Найден кандидат {cand.get('remark', '?')}, но установка не удалась: {err_i}"
         )
-        return "parachute_dns"
-    notify_fn(
-        f"{chr(0x26a0)} Узел {mode_lbl} провалил проверку ({reason}), но переключить на malw.link не удалось: {err_sw}",
-        k=True,
-        inline_kb=[[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]],
+        return "replace_failed"
+
+    err_s = _redact_sub_secrets(str((info_s or {}).get("err") if isinstance(info_s, dict) else "живые узлы не найдены"))
+    _alert_with_cooldown(
+        f"{chr(0x26a0)} Узел {old_lbl} дважды провалил проверку ({reason}).{N}"
+        f"Авто-подбор не нашёл живых ИИ-узлов ({err_s}). Текущий маршрут не изменён."
     )
-    return "parachute_failed"
+    return "replace_failed"
 
 
 def ai_tg_health_step(timeout=6, retry_delay=15, sleep_fn=None):
