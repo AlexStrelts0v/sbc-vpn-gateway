@@ -504,6 +504,16 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
                 'for a in "$@"; do if [ "$a" = "-D" ]; then exit 1; fi; done\n'
                 'exit 0'
             ))
+            _mk_stub("iptables-restore", (
+                f'echo "iptables-restore $*" >> "{log_file}"\n'
+                f'cat >> "{log_file}"\n'
+                'exit 0'
+            ))
+            _mk_stub("ip6tables-restore", (
+                f'echo "ip6tables-restore $*" >> "{log_file}"\n'
+                f'cat >> "{log_file}"\n'
+                'exit 0'
+            ))
             _mk_stub("ip6tables", (
                 f'echo "ip6tables $*" >> "{log_file}"\n'
                 'for a in "$@"; do if [ "$a" = "-D" ]; then exit 1; fi; done\n'
@@ -544,7 +554,17 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             self.assertIn("ipset swap ru_ips_new ru_ips", calls)
             self.assertIn("blackhole default metric 1000 table 100", calls)
             self.assertIn("TS_ISOLATE6", calls)
-            self.assertIn("-I INPUT 1 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset", calls)
+            self.assertIn("iptables-restore -w 5 --test --noflush", calls)
+            self.assertIn("iptables-restore -w 5 --noflush", calls)
+            self.assertIn("ip6tables-restore -w 5 --test --noflush", calls)
+            self.assertIn("ip6tables-restore -w 5 --noflush", calls)
+            self.assertIn(":VPN_INPUT - [0:0]", calls)
+            self.assertIn("-A VPN_INPUT -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset", calls)
+            self.assertIn(":VPN_POSTROUTING - [0:0]", calls)
+            self.assertIn("-I INPUT 1 -j VPN_INPUT", calls)
+            self.assertIn("-F PREROUTING", calls)
+            self.assertNotIn("-F INPUT", calls)
+            self.assertNotIn("-F FORWARD", calls)
 
 
 if __name__ == "__main__":
