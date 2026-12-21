@@ -170,6 +170,258 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             self.assertIn(tok, vr)
         self.assertIn("/etc/wireguard/custom.sh", vr)
 
+    def test_ctl_long_stderr_utf8_truncation_fits_limit(self):
+        # Direct UTF-8 clipping must never break multibyte sequences or exceed max_bytes
+        long_utf8 = ("Ошибка🔥" * 500)
+        clipped = tg_bot._ctl_clip_utf8(long_utf8, 1600)
+        self.assertTrue(clipped.endswith("... [truncated]"))
+        self.assertLessEqual(len(clipped.encode("utf-8")), 1600)
+
+        # Simulate huge stderr (including JSON-escaped chars) across routes, dns, restart, xray_all
+        huge_err = ("Ошибка🔥\\\"\n" * 1000)
+
+        class _FakeConn:
+            def __init__(self):
+                self.sent = b""
+
+            def sendall(self, data):
+                self.sent += data
+
+        cases = [
+            (
+                {"action": "routes"},
+                [mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=1, stderr=huge_err))],
+            ),
+            (
+                {"action": "dns"},
+                [
+                    mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()),
+                    mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=1, stderr=huge_err)),
+                ],
+            ),
+            (
+                {"action": "restart"},
+                [
+                    mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()),
+                    mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=1, stderr=huge_err)),
+                ],
+            ),
+            (
+                {"action": "xray_all", "enable": True},
+                [
+                    mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(False, huge_err)),
+                    mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False),
+                ],
+            ),
+        ]
+        for payload, patches in cases:
+            with mock.patch.multiple(tg_bot, reset_tg_conn_pool=mock.DEFAULT):
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    st, body = tg_bot._handle_ctl_payload(payload)
+            conn = _FakeConn()
+            tg_bot._ctl_send_reply(conn, st, body)
+            self.assertTrue(conn.sent.endswith(b"\n"))
+            self.assertLessEqual(len(conn.sent), bot_ext.CTL_MAX_LINE_BYTES)
+            parsed = json.loads(conn.sent[:-1].decode("utf-8"))
+            self.assertEqual(parsed["status"], st)
+            self.assertLess(len(conn.sent[:-1]), bot_ext.CTL_MAX_LINE_BYTES)
+
+        # Even if caller passes oversized extra fields, _ctl_send_reply still enforces wire limit
+        conn_extra = _FakeConn()
+        tg_bot._ctl_send_reply(conn_extra, 500, {"ok": False, "info": huge_err, "extra": "Z" * 6000})
+        self.assertLessEqual(len(conn_extra.sent), bot_ext.CTL_MAX_LINE_BYTES)
+        parsed_extra = json.loads(conn_extra.sent[:-1].decode("utf-8"))
+        self.assertEqual(parsed_extra["status"], 500)
+
+    def test_pi_dash_ipc_fallback_policy_and_dns_timeout(self):
+        # /dns must pass timeout >= 55.0 (covers 35s restart + 12s port 53 wait)
+        h_dns_ok = self._make_post_handler("/dns")
+        with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "info": "ok"})) as m_ctl:
+            h_dns_ok.do_POST()
+        self.assertEqual(h_dns_ok._status, 200)
+        self.assertEqual(m_ctl.call_args[0][0], {"action": "dns"})
+        self.assertGreaterEqual(m_ctl.call_args.kwargs.get("timeout", 0), 55.0)
+
+        endpoints = [
+            ("/restart", b"", "_run_bg_action"),
+            ("/routes", b"", "_run_bg_action"),
+            ("/dns", b"", "_run_bg_action"),
+            ("/xray_all", b'{"enable":true}', "xray_all_set_mode"),
+        ]
+        # Pre-send socket-unavailable errors DO trigger fallback
+        for pre_err in (FileNotFoundError("no sock"), ConnectionRefusedError("refused"), PermissionError("denied")):
+            for path, body, fb_attr in endpoints:
+                h = self._make_post_handler(path, body=body)
+                fb_target = pi_dash if fb_attr == "_run_bg_action" else bot_ext
+                if fb_attr == "_run_bg_action":
+                    def _fake_bg(*args, **kwargs):
+                        lk = kwargs.get("release_lock")
+                        if lk is not None:
+                            lk.release()
+                    fb_patch = mock.patch.object(fb_target, fb_attr, side_effect=_fake_bg)
+                else:
+                    fb_patch = mock.patch.object(fb_target, fb_attr, return_value=(True, "fallback"))
+                with mock.patch.object(bot_ext, "ctl_request", side_effect=pre_err), \
+                     fb_patch as m_fb:
+                    h.do_POST()
+                m_fb.assert_called_once()
+                self.assertIn(h._status, (200, 204), msg=f"{path} on {type(pre_err).__name__}")
+
+        # Post-send / reply errors must NOT trigger fallback and must release locks cleanly
+        post_cases = [
+            (TimeoutError("slow"), 504),
+            (ConnectionResetError("reset"), 502),
+            (BrokenPipeError("broken"), 502),
+            (json.JSONDecodeError("bad", "", 0), 502),
+        ]
+        for exc, exp_status in post_cases:
+            for path, body, fb_attr in endpoints:
+                h = self._make_post_handler(path, body=body)
+                fb_target = pi_dash if fb_attr == "_run_bg_action" else bot_ext
+                with mock.patch.object(bot_ext, "ctl_request", side_effect=exc), \
+                     mock.patch.object(fb_target, fb_attr) as m_fb:
+                    h.do_POST()
+                self.assertEqual(h._status, exp_status, msg=f"{path} on {type(exc).__name__}")
+                m_fb.assert_not_called()
+
+        # Locks must all be released after errors (no sticky 409)
+        for lk in (pi_dash._restart_wg_lock, pi_dash._routes_lock, pi_dash._dns_lock, pi_dash._xray_all_lock):
+            self.assertTrue(lk.acquire(blocking=False))
+            lk.release()
+
+    def test_ctl_overload_503_sets_timeout_before_send(self):
+        events = []
+
+        class _FakeClientConn:
+            def settimeout(self, val):
+                events.append(("settimeout", val))
+
+            def sendall(self, data):
+                events.append(("sendall", data))
+
+            def close(self):
+                events.append(("close", None))
+
+        fake_conn = _FakeClientConn()
+
+        class _FakeServerSock:
+            def __init__(self, *_a, **_kw):
+                self._accepted = False
+
+            def bind(self, _path):
+                pass
+
+            def listen(self, _n):
+                pass
+
+            def settimeout(self, _val):
+                pass
+
+            def accept(self):
+                if not self._accepted:
+                    self._accepted = True
+                    return fake_conn, None
+                tg_bot._ctl_stop_event.set()
+                raise OSError("stop")
+
+            def close(self):
+                pass
+
+        class _FakeSocketMod:
+            AF_UNIX = 1
+            SOCK_STREAM = 1
+            timeout = TimeoutError
+            socket = _FakeServerSock
+
+        acquired = 0
+        while tg_bot._ctl_sem.acquire(blocking=False):
+            acquired += 1
+        try:
+            with mock.patch.object(tg_bot, "socket", _FakeSocketMod), \
+                 mock.patch.object(tg_bot.os, "chmod"), \
+                 mock.patch.object(tg_bot.os, "chown", create=True), \
+                 mock.patch.object(tg_bot.os, "unlink"), \
+                 mock.patch.object(tg_bot.os.path, "exists", return_value=False):
+                t = tg_bot.start_ctl_server(sock_path="/tmp/fake-vpnpi-ctl.sock")
+                self.assertIsNotNone(t)
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+                tg_bot.stop_ctl_server()
+        finally:
+            for _ in range(acquired):
+                tg_bot._ctl_sem.release()
+            tg_bot._ctl_stop_event.clear()
+
+        self.assertGreaterEqual(len(events), 3)
+        self.assertEqual(events[0], ("settimeout", 5.0))
+        self.assertEqual(events[1][0], "sendall")
+        self.assertEqual(json.loads(events[1][1].decode("utf-8"))["status"], 503)
+        self.assertEqual(events[-1], ("close", None))
+
+    def test_ctl_serve_conn_total_read_deadline(self):
+        chunks = [b"{", b'"action":', b'"routes"}']
+        sent = []
+        closed = []
+
+        class _SlowConn:
+            def settimeout(self, _v):
+                pass
+
+            def recv(self, _n):
+                return chunks.pop(0) if chunks else b""
+
+            def sendall(self, data):
+                sent.append(data)
+
+            def close(self):
+                closed.append(True)
+
+        self.assertTrue(tg_bot._ctl_sem.acquire(blocking=False))
+        # deadline=5.0, then iter1=0.0 (rem=5), iter2=2.0 (rem=3), iter3=4.0 (rem=1), iter4=5.5 (expired)
+        with mock.patch.object(tg_bot.time, "monotonic", side_effect=[0.0, 0.0, 2.0, 4.0, 5.5]), \
+             mock.patch.object(tg_bot, "_handle_ctl_payload") as m_handle:
+            tg_bot._serve_ctl_conn(_SlowConn())
+        m_handle.assert_not_called()
+        self.assertEqual(closed, [True])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(json.loads(sent[0].decode("utf-8"))["status"], 408)
+        # Semaphore must be released back
+        self.assertTrue(tg_bot._ctl_sem.acquire(blocking=False))
+        tg_bot._ctl_sem.release()
+
+    def test_vpn_xall_toggle_and_text_share_ctl_xray_all_lock(self):
+        # When IPC holds _ctl_xray_all_lock, both callback and text handlers must skip without calling xray_all_set_mode
+        tg_bot._ctl_xray_all_lock.acquire()
+        try:
+            with mock.patch.object(tg_bot, "api") as m_api, \
+                 mock.patch.object(tg_bot, "edit_msg"), \
+                 mock.patch.object(tg_bot, "msg") as m_msg, \
+                 mock.patch.object(tg_bot, "_heavy") as m_heavy, \
+                 mock.patch.object(bot_ext, "xray_all_set_mode") as m_set:
+                tg_bot.handle_callback({"id": "cb1", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:toggle", "message": {"message_id": 10}})
+                tg_bot.handle_text("всё через xray")
+            m_set.assert_not_called()
+            m_heavy.assert_not_called()
+            self.assertIn("выполняется", m_api.call_args[0][1]["text"])
+            self.assertIn("выполняется", m_msg.call_args[0][0])
+        finally:
+            tg_bot._ctl_xray_all_lock.release()
+
+        # Once lock is free, callback runs and releases _ctl_xray_all_lock afterwards
+        with mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg"), \
+             mock.patch.object(tg_bot, "manage_menu_data", return_value=("menu", [])), \
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a, **kw: fn(*a, **kw)), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "ON")) as m_set2:
+            tg_bot.handle_callback({"id": "cb2", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:toggle", "message": {"message_id": 11}})
+        m_set2.assert_called_once_with(True)
+        self.assertTrue(tg_bot._ctl_xray_all_lock.acquire(blocking=False))
+        tg_bot._ctl_xray_all_lock.release()
+
 
 if __name__ == "__main__":
     unittest.main()

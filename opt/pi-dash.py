@@ -2100,10 +2100,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 _restart_wg_lock.release()
                 s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (restart)."}, status=504)
                 return
-            except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError):
+            except (FileNotFoundError, ConnectionRefusedError, PermissionError):
                 sys.stderr.write("[dash] ctl_sock недоступен — fallback локального restart\n")
             except Exception as e:
-                sys.stderr.write(f"[dash] ctl_sock restart error ({e}) — fallback\n")
+                _restart_wg_lock.release()
+                sys.stderr.write(f"[dash] ctl_sock restart error ({type(e).__name__}: {e}) — без повтора\n")
+                s._send_json({"ok": False, "info": f"Ошибка IPC при restart ({type(e).__name__})."}, status=502)
+                return
             _invalidate_cache()
             _run_bg_action(["systemctl", "restart", "wg-quick@wg0"], use_wg_lock=True, timeout=35, release_lock=_restart_wg_lock)
         elif path == "/routes":
@@ -2120,10 +2123,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 _routes_lock.release()
                 s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (routes)."}, status=504)
                 return
-            except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError):
+            except (FileNotFoundError, ConnectionRefusedError, PermissionError):
                 sys.stderr.write("[dash] ctl_sock недоступен — fallback локального routes\n")
             except Exception as e:
-                sys.stderr.write(f"[dash] ctl_sock routes error ({e}) — fallback\n")
+                _routes_lock.release()
+                sys.stderr.write(f"[dash] ctl_sock routes error ({type(e).__name__}: {e}) — без повтора\n")
+                s._send_json({"ok": False, "info": f"Ошибка IPC при routes ({type(e).__name__})."}, status=502)
+                return
             _invalidate_cache()
             _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock, extra_env={"SKIP_RU_DOWNLOAD": "1"})
         elif path == "/xray_all":
@@ -2171,10 +2177,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 except TimeoutError:
                     s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (xray_all)."}, status=504)
                     return
-                except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError):
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
                     sys.stderr.write("[dash] ctl_sock недоступен — fallback локального xray_all\n")
                 except Exception as e:
-                    sys.stderr.write(f"[dash] ctl_sock xray_all error ({e}) — fallback\n")
+                    sys.stderr.write(f"[dash] ctl_sock xray_all error ({type(e).__name__}: {e}) — без повтора\n")
+                    s._send_json({"ok": False, "info": f"Ошибка IPC при xray_all ({type(e).__name__})."}, status=502)
+                    return
                 ok_x, info_x = bot_ext.xray_all_set_mode(target)
                 cur_x = bool(bot_ext.xray_all_get_mode())
                 _invalidate_cache()
@@ -2195,7 +2203,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}, status=409)
                 return
             try:
-                st_c, body_c = bot_ext.ctl_request({"action": "dns"}, timeout=40.0)
+                st_c, body_c = bot_ext.ctl_request({"action": "dns"}, timeout=55.0)
                 _invalidate_cache()
                 _dns_lock.release()
                 s._send_json(body_c, status=st_c)
@@ -2204,10 +2212,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 _dns_lock.release()
                 s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (dns)."}, status=504)
                 return
-            except (FileNotFoundError, ConnectionRefusedError, BrokenPipeError):
+            except (FileNotFoundError, ConnectionRefusedError, PermissionError):
                 sys.stderr.write("[dash] ctl_sock недоступен — fallback локального dns\n")
             except Exception as e:
-                sys.stderr.write(f"[dash] ctl_sock dns error ({e}) — fallback\n")
+                _dns_lock.release()
+                sys.stderr.write(f"[dash] ctl_sock dns error ({type(e).__name__}: {e}) — без повтора\n")
+                s._send_json({"ok": False, "info": f"Ошибка IPC при dns ({type(e).__name__})."}, status=502)
+                return
             _invalidate_cache()
             _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock, wait_agh_53=True)
         else:

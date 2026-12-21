@@ -285,11 +285,11 @@ class TestAghLeasesExpiration(unittest.TestCase):
         future_z = (now_utc + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         sample_leases = [
-            {"mac": "aa:bb:cc:00:00:01", "ip": "192.168.0.54", "hostname": "old-phone", "expires": past_offset, "static": False},
+            {"mac": "aa:bb:cc:00:00:01", "ip": "192.168.0.102", "hostname": "old-phone", "expires": past_offset, "static": False},
             {"mac": "aa:bb:cc:00:00:02", "ip": "192.168.0.55", "hostname": "old-z", "expires": past_z},
             {"mac": "aa:bb:cc:00:00:03", "ip": "192.168.0.56", "hostname": "fresh-offset", "expires": future_offset, "static": False},
             {"mac": "aa:bb:cc:00:00:04", "ip": "192.168.0.57", "hostname": "fresh-z", "expires": future_z},
-            {"mac": "aa:bb:cc:00:00:05", "ip": "192.168.0.160", "hostname": "laptop-static-past", "expires": past_offset, "static": True},
+            {"mac": "aa:bb:cc:00:00:05", "ip": "192.168.0.100", "hostname": "laptop-static-past", "expires": past_offset, "static": True},
             {"mac": "aa:bb:cc:00:00:06", "ip": "192.168.0.161", "hostname": "nas-static-empty", "expires": "", "static": True},
             {"mac": "aa:bb:cc:00:00:07", "ip": "192.168.0.58", "hostname": "no-expires"},
             {"mac": "aa:bb:cc:00:00:08", "ip": "192.168.0.59", "hostname": "bad-date", "expires": "not-a-date"},
@@ -306,7 +306,7 @@ class TestAghLeasesExpiration(unittest.TestCase):
         self.assertNotIn("aa:bb:cc:00:00:02", res)
         self.assertEqual(res["aa:bb:cc:00:00:03"]["ip"], "192.168.0.56")
         self.assertEqual(res["aa:bb:cc:00:00:04"]["ip"], "192.168.0.57")
-        self.assertEqual(res["aa:bb:cc:00:00:05"]["ip"], "192.168.0.160")
+        self.assertEqual(res["aa:bb:cc:00:00:05"]["ip"], "192.168.0.100")
         self.assertEqual(res["aa:bb:cc:00:00:06"]["ip"], "192.168.0.161")
         self.assertEqual(res["aa:bb:cc:00:00:07"]["ip"], "192.168.0.58")
         self.assertEqual(res["aa:bb:cc:00:00:08"]["ip"], "192.168.0.59")

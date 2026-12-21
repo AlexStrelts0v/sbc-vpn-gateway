@@ -410,7 +410,7 @@ class TestDeviceAutoNamingAndPruning(unittest.TestCase):
             "64:6b:e7:00:00:02": {"name": "Hisense", "ip": "192.168.0.53", "known": True},
         }
         # Random MAC ignored
-        self.assertEqual(bot_ext.auto_name_device("02:11:22:33:44:55", "192.168.0.54", "iPhone", devices), "")
+        self.assertEqual(bot_ext.auto_name_device("02:11:22:33:44:55", "192.168.0.100", "iPhone", devices), "")
         # Manual flag & legacy non-IP name untouched
         self.assertEqual(bot_ext.auto_name_device("00:11:22:dd:ee:01", "192.168.0.101", "HP-Jet", devices), "")
         self.assertEqual(bot_ext.auto_name_device("00:11:22:dd:ee:02", "192.168.0.51", "tablet-01", devices), "")
@@ -449,14 +449,14 @@ class TestDeviceAutoNamingAndPruning(unittest.TestCase):
             active_lease_mac: {"name": "Phone", "ip": "192.168.0.71", "known": True, "first_seen": old_ts, "last_seen": old_ts},
             reachable_mac: {"name": "Printer", "ip": "192.168.0.101", "known": True, "first_seen": old_ts, "last_seen": old_ts},
             fresh_mac: {"name": "Tablet", "ip": "192.168.0.51", "known": True, "first_seen": old_ts, "last_seen": fresh_ts},
-            stale_mac_1: {"name": "", "ip": "192.168.0.54", "known": False, "first_seen": old_ts, "last_seen": old_ts},
+            stale_mac_1: {"name": "", "ip": "192.168.0.102", "known": False, "first_seen": old_ts, "last_seen": old_ts},
             stale_mac_2: {"name": "Плеер", "ip": "192.168.0.55", "known": True, "first_seen": old_ts, "last_seen": old_ts},
         }
         leases = [
             {"mac": static_mac, "ip": "192.168.0.100", "hostname": "laptop", "static": True, "expires": ""},
             {"mac": active_lease_mac, "ip": "192.168.0.71", "hostname": "phone", "static": False,
              "expires": (datetime.fromtimestamp(now_ts, timezone.utc) + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")},
-            {"mac": stale_mac_1, "ip": "192.168.0.54", "hostname": "192-168-0-54", "static": False,
+            {"mac": stale_mac_1, "ip": "192.168.0.102", "hostname": "192-168-0-102", "static": False,
              "expires": (datetime.fromtimestamp(now_ts, timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")},
         ]
         neighs = [
@@ -543,7 +543,7 @@ class TestDeviceAutoNamingAndPruning(unittest.TestCase):
         leases = {
             real_new: {"mac": real_new, "ip": "192.168.0.53", "hostname": "192-168-0-53", "static": False},
             known_ip_named: {"mac": known_ip_named, "ip": "192.168.0.52", "hostname": "192-168-0-52", "static": False},
-            rand_mac: {"mac": rand_mac, "ip": "192.168.0.54", "hostname": "iPhone", "static": False},
+            rand_mac: {"mac": rand_mac, "ip": "192.168.0.100", "hostname": "iPhone", "static": False},
         }
         saved_patches = {}
         sent = []

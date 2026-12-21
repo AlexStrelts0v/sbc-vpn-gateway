@@ -349,7 +349,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
     def _make_post_handler(self, path, pin=None, body=b""):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.160", 55560)
+        h.client_address = ("192.168.0.100", 55560)
         h.headers = {"Host": "192.168.0.2:8888"}
         if pin is not None:
             h.headers["X-Auth-Token"] = pin
@@ -422,7 +422,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
              mock.patch.object(pi_dash.sp, "run", return_value=mock.Mock(stdout="throttled=0x0")):
             h_api = pi_dash.H.__new__(pi_dash.H)
             h_api.path = "/api"
-            h_api.client_address = ("192.168.0.160", 55561)
+            h_api.client_address = ("192.168.0.100", 55561)
             h_api.headers = {"Host": "192.168.0.2:8888"}
             h_api.wfile = io.BytesIO()
             h_api._status = None

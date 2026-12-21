@@ -310,7 +310,7 @@ class TestPiDashEndpoints(unittest.TestCase):
     def _make_get_handler(self, path):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.160", 55555)
+        h.client_address = ("192.168.0.100", 55555)
         h.headers = {"Host": "192.168.0.2:8888"}
         h.wfile = io.BytesIO()
         h._status = None
@@ -320,7 +320,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         h.end_headers = lambda: None
         return h
 
-    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.160"):
+    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.100"):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = (ip, 55556)
@@ -363,7 +363,7 @@ class TestPiDashEndpoints(unittest.TestCase):
 
         neigh_rows = [
             {"ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "state": "REACHABLE"},
-            {"ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
+            {"ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
             {"ip": "192.168.0.161", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
         ]
         vc_mock = mock.Mock(stdout="throttled=0x0\n")
@@ -429,7 +429,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(data["pgw"], 1.1)
         self.assertEqual(data["pext"], 44.5)
         self.assertEqual(len(data["devices"]), 3)
-        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
+        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
         self.assertEqual(data["devices"][1], {"name": "Роутер", "ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "online": True, "bypass": False, "is_gw": True})
         self.assertEqual(data["devices"][2]["mac"], "aa:bb:cc:dd:ee:02")
         self.assertTrue(data["devices"][2]["bypass"])

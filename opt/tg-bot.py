@@ -2130,17 +2130,27 @@ def handle_callback(cq):
 
         _heavy(_vpn_r)
     elif data == "vpn:xall:toggle":
-        target = not bot_ext.xray_all_get_mode()
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Переключаю режим сети..."})
-        edit_msg(cq_mid, f"⏳ {'Включаю аварийный режим «Всё через Xray»' if target else 'Возвращаю штатный режим WG'}...")
+        if not _ctl_xray_all_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Переключение режима уже выполняется..."})
+            return
+        try:
+            target = not bot_ext.xray_all_get_mode()
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Переключаю режим сети..."})
+            edit_msg(cq_mid, f"⏳ {'Включаю аварийный режим «Всё через Xray»' if target else 'Возвращаю штатный режим WG'}...")
 
-        def _xall_cb():
-            ok, info = bot_ext.xray_all_set_mode(target)
-            txt, kb = manage_menu_data()
-            prefix = info if ok else f"❌ {info}"
-            edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+            def _xall_cb():
+                try:
+                    ok, info = bot_ext.xray_all_set_mode(target)
+                    txt, kb = manage_menu_data()
+                    prefix = info if ok else f"❌ {info}"
+                    edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+                finally:
+                    _ctl_xray_all_lock.release()
 
-        _heavy(_xall_cb)
+            _heavy(_xall_cb)
+        except Exception:
+            _ctl_xray_all_lock.release()
+            raise
     elif data == "pi:ask":
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         msg("⚠️ Точно перезагрузить Raspberry Pi? Связь пропадёт на ~30-60 сек.", inline_kb=[[{"text": "✅ Да", "callback_data": "pi:reboot"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
@@ -2697,16 +2707,26 @@ def handle_text(t, mid=None):
         sw_mid = msg(f"⏳ Переключаю канал Telegram на {lbl}...")
         _ui(_switch_tg_mode_and_reply, sw_mid, target)
     elif t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall", "штатный режим", "вернуть wg", "выкл xray-all", "/wgmode"):
-        target = t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall")
-        sw_mid = msg(f"⏳ {'Включаю аварийный режим «Всё через Xray»' if target else 'Возвращаю штатный режим WG'}...")
+        if not _ctl_xray_all_lock.acquire(blocking=False):
+            msg("⏳ Переключение режима уже выполняется, подожди...")
+        else:
+            try:
+                target = t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall")
+                sw_mid = msg(f"⏳ {'Включаю аварийный режим «Всё через Xray»' if target else 'Возвращаю штатный режим WG'}...")
 
-        def _xall_txt():
-            ok, info = bot_ext.xray_all_set_mode(target)
-            txt, kb = manage_menu_data()
-            prefix = info if ok else f"❌ {info}"
-            edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+                def _xall_txt():
+                    try:
+                        ok, info = bot_ext.xray_all_set_mode(target)
+                        txt, kb = manage_menu_data()
+                        prefix = info if ok else f"❌ {info}"
+                        edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+                    finally:
+                        _ctl_xray_all_lock.release()
 
-        _heavy(_xall_txt)
+                _heavy(_xall_txt)
+            except Exception:
+                _ctl_xray_all_lock.release()
+                raise
     elif t_low in ("найти узел", "скан ии", "/aiscan"):
         if bot_ext._ai_scan_lock.locked():
             msg("⏳ Сканирование узлов уже выполняется, подожди...")
@@ -2810,6 +2830,18 @@ _ctl_sock_path_active = None
 _ctl_stop_event = threading.Event()
 
 
+def _ctl_clip_utf8(text, max_bytes=1600):
+    """UTF-8-безопасная обрезка текста для гарантированной укладки IPC-ответа в CTL_MAX_LINE_BYTES."""
+    s = str(text or "")
+    raw = s.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return s
+    suffix = "... [truncated]"
+    budget = max(0, max_bytes - len(suffix.encode("utf-8")))
+    clipped = raw[:budget].decode("utf-8", errors="ignore")
+    return clipped + suffix
+
+
 def _handle_ctl_payload(req):
     """Обрабатывает одну JSON-команду IPC от pi-dash (/run/vpnpi-ctl.sock)."""
     if not isinstance(req, dict):
@@ -2830,7 +2862,7 @@ def _handle_ctl_payload(req):
                 "ok": bool(ok_x),
                 "xray_all": cur_x,
                 "net_mode": "Xray-All" if cur_x else "WG",
-                "info": str(info_x),
+                "info": _ctl_clip_utf8(info_x, 1600),
             }
         finally:
             _ctl_xray_all_lock.release()
@@ -2846,11 +2878,11 @@ def _handle_ctl_payload(req):
                 )
                 ok_d = (res.returncode == 0 and bot_ext._wait_agh_port_53(timeout=12.0))
                 info_d = "DNS (AdGuardHome) перезапущен." if ok_d else (
-                    (res.stderr or "").strip() or "AdGuardHome не поднял порт 53"
+                    _ctl_clip_utf8((res.stderr or "").strip(), 1600) or "AdGuardHome не поднял порт 53"
                 )
             return (200 if ok_d else 500), {"ok": ok_d, "info": info_d}
         except Exception as e:
-            return 500, {"ok": False, "info": str(e)[:180]}
+            return 500, {"ok": False, "info": _ctl_clip_utf8(e, 500)}
         finally:
             _ctl_dns_lock.release()
 
@@ -2866,11 +2898,11 @@ def _handle_ctl_payload(req):
             )
             ok_r = (res.returncode == 0)
             info_r = "Маршруты обновлены." if ok_r else (
-                (res.stderr or "").strip() or f"Ошибка vpn-route.sh (код {res.returncode})"
+                _ctl_clip_utf8((res.stderr or "").strip(), 1600) or f"Ошибка vpn-route.sh (код {res.returncode})"
             )
             return (200 if ok_r else 500), {"ok": ok_r, "info": info_r}
         except Exception as e:
-            return 500, {"ok": False, "info": str(e)[:180]}
+            return 500, {"ok": False, "info": _ctl_clip_utf8(e, 500)}
         finally:
             _ctl_routes_lock.release()
 
@@ -2886,18 +2918,32 @@ def _handle_ctl_payload(req):
             if res.returncode == 0:
                 reset_tg_conn_pool()
                 return 200, {"ok": True, "info": "VPN (wg0) перезапущен."}
-            return 500, {"ok": False, "info": (res.stderr or "").strip() or f"Ошибка рестарта wg0 (код {res.returncode})"}
+            err_r = _ctl_clip_utf8((res.stderr or "").strip(), 1600) or f"Ошибка рестарта wg0 (код {res.returncode})"
+            return 500, {"ok": False, "info": err_r}
         except Exception as e:
-            return 500, {"ok": False, "info": str(e)[:180]}
+            return 500, {"ok": False, "info": _ctl_clip_utf8(e, 500)}
         finally:
             _ctl_restart_lock.release()
 
-    return 400, {"ok": False, "info": f"Неизвестное действие IPC: {action or '-'}"}
+    return 400, {"ok": False, "info": f"Неизвестное действие IPC: {_ctl_clip_utf8(action or '-', 120)}"}
 
 
 def _ctl_send_reply(conn, status, body):
     try:
-        payload = json.dumps({"status": int(status), "body": body}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        max_line = bot_ext.CTL_MAX_LINE_BYTES
+        out_body = dict(body) if isinstance(body, dict) else {"ok": int(status) < 400, "info": str(body or "")}
+        if "info" in out_body and isinstance(out_body["info"], str):
+            out_body["info"] = _ctl_clip_utf8(out_body["info"], 1600)
+        payload = json.dumps({"status": int(status), "body": out_body}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        if len(payload) > max_line:
+            out_body["info"] = _ctl_clip_utf8(out_body.get("info", ""), 512)
+            payload = json.dumps({"status": int(status), "body": out_body}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        if len(payload) > max_line:
+            payload = json.dumps(
+                {"status": int(status), "body": {"ok": int(status) < 400, "info": "Ответ IPC усечён."}},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8") + b"\n"
         conn.sendall(payload)
     except OSError:
         pass
@@ -2905,10 +2951,15 @@ def _ctl_send_reply(conn, status, body):
 
 def _serve_ctl_conn(conn):
     try:
-        conn.settimeout(5.0)
+        deadline = time.monotonic() + 5.0
         buf = bytearray()
         too_big = False
         while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _ctl_send_reply(conn, 408, {"ok": False, "info": "Таймаут чтения запроса IPC."})
+                return
+            conn.settimeout(max(0.05, rem))
             chunk = conn.recv(1024)
             if not chunk:
                 break
@@ -2923,6 +2974,7 @@ def _serve_ctl_conn(conn):
                 too_big = True
                 break
             buf.extend(chunk)
+        conn.settimeout(5.0)
         if too_big:
             _ctl_send_reply(conn, 413, {"ok": False, "info": "Сообщение IPC превышает лимит 4096 байт."})
             return
@@ -2936,6 +2988,8 @@ def _serve_ctl_conn(conn):
             return
         status, body = _handle_ctl_payload(req)
         _ctl_send_reply(conn, status, body)
+    except (TimeoutError, socket.timeout):
+        _ctl_send_reply(conn, 408, {"ok": False, "info": "Таймаут чтения запроса IPC."})
     except Exception as e:
         sys.stderr.write(f"[ctl] Ошибка обработки запроса: {_mask_tok(e)}\n")
         _ctl_send_reply(conn, 500, {"ok": False, "info": "Внутренняя ошибка IPC."})
@@ -3011,6 +3065,10 @@ def start_ctl_server(sock_path=None):
                     break
                 continue
             if not _ctl_sem.acquire(blocking=False):
+                try:
+                    conn.settimeout(5.0)
+                except OSError:
+                    pass
                 _ctl_send_reply(conn, 503, {"ok": False, "info": "IPC перегружен, повтори позже."})
                 try:
                     conn.close()
