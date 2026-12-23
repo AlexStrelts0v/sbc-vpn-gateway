@@ -759,12 +759,12 @@ def _send_start_hub():
 def status_kb():
     """Возвращает inline-клавиатуру главного хаба «Статус»."""
     return [
-        [{"text": "🔄 Обновить", "callback_data": "st:refresh"}, {"text": "🩺 Диагностика", "callback_data": "st:diag"}],
-        [{"text": "🤖 ИИ-режим", "callback_data": "ai:node:status"}, {"text": "ℹ️ Справка", "callback_data": "nav:help"}],
+        [{"text": "⚙️ Управление", "callback_data": "sys:manage"}, {"text": "🩺 Диагностика", "callback_data": "st:diag"}],
+        [{"text": "🤖 ИИ-режим", "callback_data": "ai:node:status"}, {"text": "📱 Устройства", "callback_data": "devmac:page:1"}],
         [
-            {"text": "📱 Устройства", "callback_data": "devmac:page:1"},
+            {"text": "🔄 Обновить", "callback_data": "st:refresh"},
             {"text": "📜 Правила", "callback_data": "rule:list:1"},
-            {"text": "⚙️ Управление", "callback_data": "sys:manage"},
+            {"text": "ℹ️ Справка", "callback_data": "nav:help"},
         ],
     ]
 

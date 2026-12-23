@@ -1312,7 +1312,7 @@ def _update_dash_env_pin(env_path, new_pin):
         new_lines.append(f"DASH_PIN={new_pin}")
     bot_ext._atomic_write(env_path, "\n".join(new_lines) + "\n", mode=0o600, root_own=True)
 
-P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>vpnpi · Pi Zero 2W</title><script>(function(){try{var t=localStorage.getItem("dash_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t)}else{document.documentElement.setAttribute("data-theme","dark")}}catch(_){document.documentElement.setAttribute("data-theme","dark")}})()</script><style>
+P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>vpnpi · Pi Zero 2W</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png"><meta name="theme-color" content="#05070e"><meta name="mobile-web-app-capable" content="yes"><script>(function(){try{var t=localStorage.getItem("dash_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t)}else{document.documentElement.setAttribute("data-theme","dark")}}catch(_){document.documentElement.setAttribute("data-theme","dark")}})()</script><style>
 :root,[data-theme="dark"]{
   --bg:#05070e;
   --orb-1:radial-gradient(circle,rgba(34,211,238,.18) 0%,rgba(14,165,233,.06) 40%,transparent 70%);
@@ -1448,7 +1448,7 @@ body::after{background:var(--orb-3);background-repeat:no-repeat;background-posit
 button:focus{outline:none}
 button:focus-visible,input:focus-visible{outline:none;box-shadow:var(--focus-ring)}
 
-.topbar{position:sticky;top:0;z-index:40;background:var(--bg-hdr);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);border-bottom:1px solid var(--glass-border);box-shadow:var(--glass-spec-soft),0 6px 24px rgba(0,0,0,.14)}
+.topbar{position:sticky;top:0;z-index:40;padding-top:env(safe-area-inset-top);background:var(--bg-hdr);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);border-bottom:1px solid var(--glass-border);box-shadow:var(--glass-spec-soft),0 6px 24px rgba(0,0,0,.14)}
 .topbar-in{max-width:1040px;margin:0 auto;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px}
 .brand{display:flex;align-items:center;gap:9px;min-width:0}
 .brand-mark{width:30px;height:30px;border-radius:9px;background:var(--accent-soft);border:1px solid var(--glass-border-strong);box-shadow:var(--glass-spec-soft);color:var(--accent);display:flex;align-items:center;justify-content:center;flex-shrink:0}
@@ -1688,9 +1688,10 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
   .topbar-in{padding:9px 10px}
   .wrap{padding:10px 10px 30px}
 }
-@media (max-width:420px){
-  .tab{padding:8px 8px;font-size:12px;gap:4px}
-  .tab .ico{width:14px;height:14px}
+@media (max-width:480px){
+  .tabs{overflow-x:hidden}
+  .tab{flex-direction:column;gap:3px;padding:6px 4px;font-size:10.5px;min-width:0}
+  .tab .ico{width:15px;height:15px}
 }
 </style></head><body>
 
@@ -2251,6 +2252,8 @@ function applyTheme(t){
   const next=t==="light"?"light":"dark";
   document.documentElement.setAttribute("data-theme",next);
   try{localStorage.setItem("dash_theme",next)}catch(_){}
+  const metaTheme=document.querySelector('meta[name="theme-color"]');
+  if(metaTheme)metaTheme.setAttribute("content",next==="light"?"#e9eff8":"#05070e");
   const btn=document.getElementById("themebtn");
   if(btn){
     btn.textContent="";
@@ -3423,6 +3426,7 @@ document.addEventListener("visibilitychange",()=>{
   }
 });
 u();uh();
+if("serviceWorker"in navigator&&window.isSecureContext){navigator.serviceWorker.register("/sw.js").catch(()=>{})}
 </script></body></html>"""
 
 
@@ -3440,6 +3444,33 @@ def _build_csp_header(html_doc):
 
 
 _CSP_HEADER = _build_csp_header(P)
+
+_PWA_MANIFEST_BYTES = json.dumps({
+    "name": "vpnpi",
+    "short_name": "vpnpi",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "background_color": "#05070e",
+    "theme_color": "#05070e",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+    ],
+}, ensure_ascii=False).encode("utf-8")
+
+_SW_JS_BYTES = (
+    b'self.addEventListener("install",()=>self.skipWaiting());\n'
+    b'self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));\n'
+    b'self.addEventListener("fetch",e=>{e.respondWith(fetch(e.request));});\n'
+)
+
+_ICON_192_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAAAMFBMVEUFBw4NHy0UNk0cTmwWOlQRJjwLEiQaS2sphLE4vfgpibkbVHkMIDobl7Ii0+4TXHYv7zIEAAAFYElEQVR42u2dDZaiQAyEhUVgQeT+t10cfwYQO5WkGuy3nQNgfVQl8sYhfTrlypUrV65cuXLl+l+qmKqMWLfrx9Neln92qRsHXf1e4mcQVPmLi1fRaslQ0OVX1fl8rqPW9AG/HBSEl/wqsvQFRsVCeMrfU/2SwYdQHCV/juAgKA+UP0MoffE5TP4PgiNGd/3VofqfJlgIiuNv/9yEIln9RoJ7fr5C/4NAmaJv0v8kSFe/nqD4Mv0PgiJd/UqCW4Aqxqc2TTtV0zCuVeEhIhkwqf/7KAaDwoKSoH+69X8XNRlBIChRAyqueg5DBVrgM2AWnE0IR5hACzwGCOq9DJgFZgM+BIcYJsgCowEK9Q4GxAKDAVBwKGFCLLgB7KLexCAD6BKkDo43THKGCjxBiPqu6/uu4zGcRQAwQVBwJvGXn5ogWGESM1QCCdKp5zJUEoDYAlDsu4X4F0Tnb4hbEzhaAIz95WO5G0JqgiAAkJxVcDYZACM+I3gAGoJ6mKFxAHyCbw2xD4Up7EFgDBW2KdoYY29siMY2RwNTtPEGRxemxjZHtQAu9UGGPQA6t/hAQ8QG6HjqtxsiKgAhOGKYogJEkf+DkAEyQAbIABkgA2SADJABMkAGyAAZIDbAMFyvw5AswDjJv9UwJgrw0D8RpAnw0n+9jikCzPSvLUgCYK4/RYCF/gQBlvrT64Fxqf+a2hRa60/te0DS/+0Aov4vB1jrHxJ7mBsHUf9XAyD6vxoA0X8owDhMNfr0HwkwBIWB+g8EGMLS1vrHgwG6wIQcZP3Xj0nb61fKNwuGYDxg/f1uP3R3IYmj+gt4w4AIAIt/twne49Go/4L8u40DIJChwFO+Qj+SIA/A3IIOTYlC/zxBbR0DALfgpRN4gNMZ4AKo0TZ+EWj0L1q4jgPQgpP0STAOCv090sJOgNAk3SLQ6IdmqBcgNEk3CFT6L5gBToDQt/E7gUo/1sJegMAklQiG8YImqK3jAYQtCBGMHAO8AKFJGiQQ9IMzlADQhi0YB5t+cIYSABrBgm0CST86QwkA4Un6gUDUf4EN8AMIbbxFIOuHW5gAIExS7QOEboZSAEQLVgSAfoUBBABpkq4IAP34DOUAtKIFs8doRD8+QzkAjWzB70/ZF6UBzQ4A4iR9/KVRfv5Rz1ASAGKBolQGUACQLjD9hwpgAAdg8TJHz9MPGMABqHlv0izfnqn3Ali8E9exGgBJEAlg9UIQST+SIBLAiqCnNACknwWwerGyZ+hv6z0BGAQW/TyAxt/IHfYKcSQAfyPrG5gL4CWw6WcC+NrA1ABkAA+BVT8XYPWN3FufIBT6yQDmNjA2AB3ASmDXzwawPVP0dv10AEsjmxs4CoCewKU/AkCjHEW96QkiIsB63UEYYb2/QL0pLALA28KGHo2PQT8A8Ed9zbetK59MeFsf0eo/S1hNUpgA3vfGdPL0t+mvPfuFVAS9ePtN+s+RADYWr3TC7bc0QDyATYI+dPtt+uU9beZVl1v7q54IW/KNu0elJWG2OfqhD54TtddscPJNUescDZlAvP01sCiv8K17xbYr+pa+yrsWHQt3sY2v9usDC0c9GYJMcC0OBveNunY2S0uDPddGFqb6lzYHELy7p6GtwYy12a1y+x3RAIoF2ya4V3+jm7NLzuZ1avMqDCBZsDahJWzAR1eXkyxYmMBY4A8vj+edn/A0oWXpR09QoB2gUN8PUKBcSnGAQvpHWCR/iEj6x7ikf5BO+kcZJX+YVPrHeaV/oFr6R9qdkj9U8JT+sY7pH6x5Sv5o0wVCmofLLhGSPN73jpD0Act3hqSPuP6lSPeQ8Vy5cuXKlStXrlxfV/8A8hkk7epaET0AAAAASUVORK5CYII="
+)
+_ICON_512_PNG = base64.b64decode(
+    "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"
+)
 
 
 def _pin_retry_after(client_ip):
@@ -3561,8 +3592,11 @@ _RFC1918_NETS = (
 )
 
 
+_TS_NET_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$")
+
+
 def _is_allowed_host(host_header):
-    """Защита от DNS rebinding: разрешены localhost, 127.0.0.1, [::1], RFC1918 и CGNAT 100.64.0.0/10 (опц. :8888)."""
+    """Защита от DNS rebinding: разрешены localhost, 127.0.0.1, [::1], RFC1918, CGNAT 100.64.0.0/10 (:8888) и *.ts.net (:443/:8888)."""
     if not isinstance(host_header, str):
         return False
     raw = host_header.strip()
@@ -3585,9 +3619,11 @@ def _is_allowed_host(host_header):
         return False
     else:
         host = raw
+    host_low = host.lower()
+    if len(host_low) <= 253 and _TS_NET_HOST_RE.match(host_low):
+        return port in (None, "443", "8888")
     if port is not None and port != "8888":
         return False
-    host_low = host.lower()
     if host_low in ("localhost", "::1"):
         return True
     try:
@@ -3808,7 +3844,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"error": "Forbidden"}, status=403)
                 return False
             req_host = (s.headers.get("Host") or "").strip().lower()
-            if o_scheme not in ("http", "https") or not o_host or o_host != req_host:
+            if o_scheme == "https":
+                o_base = o_host[:-4] if o_host.endswith(".ts.net:443") else o_host
+                r_base = req_host[:-4] if req_host.endswith(".ts.net:443") else req_host
+                host_ok = bool(o_base) and (o_base == r_base) if o_base.endswith(".ts.net") else (o_host == req_host)
+            else:
+                host_ok = (o_host == req_host)
+            if o_scheme not in ("http", "https") or not o_host or not host_ok:
                 s._send_json({"error": "Forbidden"}, status=403)
                 return False
         return True
@@ -4275,6 +4317,46 @@ class H(http.server.BaseHTTPRequestHandler):
                 })
             else:
                 s._send_json({"step": _HIST_STEP_SEC, "points": _history.snapshot()})
+        elif path == "/manifest.webmanifest":
+            try:
+                s.send_response(200)
+                s.send_header("Content-type", "application/manifest+json; charset=utf-8")
+                s._add_sec_headers(no_store=False)
+                s.send_header("Cache-Control", "public, max-age=3600")
+                s.end_headers()
+                s._write_body(_PWA_MANIFEST_BYTES)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                s.close_connection = True
+        elif path == "/icon-192.png":
+            try:
+                s.send_response(200)
+                s.send_header("Content-type", "image/png")
+                s._add_sec_headers(no_store=False)
+                s.send_header("Cache-Control", "public, max-age=86400")
+                s.end_headers()
+                s._write_body(_ICON_192_PNG)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                s.close_connection = True
+        elif path == "/icon-512.png":
+            try:
+                s.send_response(200)
+                s.send_header("Content-type", "image/png")
+                s._add_sec_headers(no_store=False)
+                s.send_header("Cache-Control", "public, max-age=86400")
+                s.end_headers()
+                s._write_body(_ICON_512_PNG)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                s.close_connection = True
+        elif path == "/sw.js":
+            try:
+                s.send_response(200)
+                s.send_header("Content-type", "application/javascript; charset=utf-8")
+                s._add_sec_headers(no_store=False)
+                s.send_header("Cache-Control", "no-cache")
+                s.end_headers()
+                s._write_body(_SW_JS_BYTES)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                s.close_connection = True
         elif path == "/":
             try:
                 s.send_response(200)

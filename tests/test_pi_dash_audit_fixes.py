@@ -287,6 +287,105 @@ class TestPiDashAuditRound2(unittest.TestCase):
         self.assertTrue(m_pop.call_args.kwargs.get("start_new_session"))
         m_killpg.assert_called_once_with(4321, sigkill)
 
+    def test_tailscale_host_and_origin_validation(self):
+        for good in (
+            "vpnpi.tail1234.ts.net",
+            "vpnpi.tail1234.ts.net:443",
+            "vpnpi.tail1234.ts.net:8888",
+            "a.ts.net",
+            "my-node-1.sub-tail.ts.net",
+        ):
+            self.assertTrue(pi_dash._is_allowed_host(good), msg=good)
+        for bad in (
+            "evil.ts.net.bad",
+            "ts.net",
+            ".vpnpi.ts.net",
+            "vpnpi.ts.net.",
+            "vpnpi..ts.net",
+            "-vpnpi.ts.net",
+            "vpnpi-.ts.net",
+            "vpnpi.tail1234.ts.net:8080",
+            "192.168.0.2:443",
+            "vpnpi.tail1234.ts.net@evil.com",
+        ):
+            self.assertFalse(pi_dash._is_allowed_host(bad), msg=bad)
+
+        # Same-origin accepts https://*.ts.net against Host with/without :443
+        for host_h, orig_h in (
+            ("vpnpi.tail1234.ts.net", "https://vpnpi.tail1234.ts.net"),
+            ("vpnpi.tail1234.ts.net:443", "https://vpnpi.tail1234.ts.net"),
+            ("vpnpi.tail1234.ts.net", "https://vpnpi.tail1234.ts.net:443"),
+        ):
+            h_ok = self._mk_handler("POST", "/xray_all", headers={"Host": host_h, "Origin": orig_h})
+            self.assertTrue(h_ok._check_same_origin(), msg=(host_h, orig_h))
+        h_bad = self._mk_handler("POST", "/xray_all", headers={"Host": "vpnpi.tail1234.ts.net", "Origin": "https://other.tail1234.ts.net"})
+        self.assertFalse(h_bad._check_same_origin())
+        self.assertEqual(h_bad._status, 403)
+
+    def test_pwa_endpoints_html_meta_and_mobile_tabs(self):
+        # manifest.webmanifest
+        hm = self._mk_handler("GET", "/manifest.webmanifest")
+        hm.do_GET()
+        self.assertEqual(hm._status, 200)
+        self.assertIn("application/manifest+json", hm._resp_headers.get("content-type", ""))
+        man = json.loads(hm.wfile.getvalue().decode("utf-8"))
+        self.assertEqual((man["name"], man["short_name"], man["start_url"], man["scope"], man["display"]), ("vpnpi", "vpnpi", "/", "/", "standalone"))
+        self.assertEqual(man["background_color"], "#05070e")
+        self.assertEqual(man["theme_color"], "#05070e")
+        icon_map = {ic["src"]: ic for ic in man["icons"]}
+        self.assertEqual(icon_map["/icon-192.png"]["sizes"], "192x192")
+        self.assertEqual(icon_map["/icon-512.png"]["sizes"], "512x512")
+        self.assertEqual(icon_map["/icon-512.png"].get("purpose"), "any maskable")
+
+        # icons (valid PNG magic + cache header)
+        for path, exp_size in (("/icon-192.png", 192), ("/icon-512.png", 512)):
+            hi = self._mk_handler("GET", path)
+            hi.do_GET()
+            self.assertEqual(hi._status, 200, msg=path)
+            self.assertEqual(hi._resp_headers.get("content-type"), "image/png")
+            self.assertEqual(hi._resp_headers.get("cache-control"), "public, max-age=86400")
+            raw = hi.wfile.getvalue()
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"), msg=path)
+            w = int.from_bytes(raw[16:20], "big")
+            h_px = int.from_bytes(raw[20:24], "big")
+            self.assertEqual((w, h_px), (exp_size, exp_size))
+
+        # sw.js
+        hs = self._mk_handler("GET", "/sw.js")
+        hs.do_GET()
+        self.assertEqual(hs._status, 200)
+        self.assertIn("application/javascript", hs._resp_headers.get("content-type", ""))
+        self.assertEqual(hs._resp_headers.get("cache-control"), "no-cache")
+        sw = hs.wfile.getvalue().decode("utf-8")
+        self.assertIn("skipWaiting", sw)
+        self.assertIn("clients.claim", sw)
+        self.assertNotIn("caches.open", sw)
+
+        # HTML meta, theme-color dynamic update, SW registration, mobile tab fix, safe-area
+        for needle in (
+            'rel="manifest" href="/manifest.webmanifest"',
+            'rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"',
+            'rel="apple-touch-icon" href="/icon-192.png"',
+            'name="theme-color" content="#05070e"',
+            'name="mobile-web-app-capable" content="yes"',
+            'navigator.serviceWorker.register("/sw.js")',
+            "padding-top:env(safe-area-inset-top)",
+            "@media (max-width:480px)",
+            "flex-direction:column",
+            "overflow-x:hidden",
+            "#e9eff8",
+        ):
+            self.assertIn(needle, pi_dash.P, msg=needle)
+
+        # CSP still matches both inline scripts after SW registration
+        scripts = re.findall(r"<script>(.*?)</script>", pi_dash.P, re.S)
+        self.assertEqual(len(scripts), 2)
+        script_src = re.search(r"script-src ([^;]+)", pi_dash._CSP_HEADER).group(1)
+        self.assertNotIn("'unsafe-inline'", script_src)
+        for body in scripts:
+            d = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
+            self.assertIn(f"'sha256-{d}'", script_src)
+
 
 if __name__ == "__main__":
     unittest.main()

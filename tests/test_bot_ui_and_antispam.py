@@ -173,9 +173,9 @@ class TestMenusStatusAndPagination(unittest.TestCase):
 
         kb = tg_bot.status_kb()
         self.assertEqual(len(kb), 3)
-        self.assertEqual([b["text"] for b in kb[0]], ["🔄 Обновить", "🩺 Диагностика"])
-        self.assertEqual([b["text"] for b in kb[1]], ["🤖 ИИ-режим", "ℹ️ Справка"])
-        self.assertEqual([b["text"] for b in kb[2]], ["📱 Устройства", "📜 Правила", "⚙️ Управление"])
+        self.assertEqual([b["text"] for b in kb[0]], ["⚙️ Управление", "🩺 Диагностика"])
+        self.assertEqual([b["text"] for b in kb[1]], ["🤖 ИИ-режим", "📱 Устройства"])
+        self.assertEqual([b["text"] for b in kb[2]], ["🔄 Обновить", "📜 Правила", "ℹ️ Справка"])
 
     def test_rules_pagination_8_per_page(self):
         rules = [(f"site{i}.example.com", "впн" if i % 2 else "мимо") for i in range(1, 20)]

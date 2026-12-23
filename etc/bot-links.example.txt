@@ -9,3 +9,5 @@
 🔍 Проверка DNS и IP:
 • https://ipleak.net
 • https://dnsleaktest.com
+
+📦 GitHub: https://github.com/AlexStrelts0v/sbc-vpn-gateway
