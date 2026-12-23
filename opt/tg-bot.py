@@ -72,8 +72,12 @@ def _register_bot_commands():
         return False
 
 
+_UI_MAX_PENDING = 32
+_HEAVY_MAX_PENDING = 16
 _UI_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-ui")
 _HEAVY_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="bot-hv")
+_ui_sem = threading.BoundedSemaphore(_UI_MAX_PENDING)
+_heavy_sem = threading.BoundedSemaphore(_HEAVY_MAX_PENDING)
 
 
 def _run_pool_task(pool_name, fn, args):
@@ -85,12 +89,31 @@ def _run_pool_task(pool_name, fn, args):
         return None
 
 
+def _submit_bounded(pool, sem, pool_name, fn, args):
+    if not sem.acquire(blocking=False):
+        sys.stderr.write(f"[{pool_name}] Очередь задач переполнена — задача {getattr(fn, '__name__', fn)} отклонена\n")
+        return False
+
+    def _wrapped():
+        try:
+            return _run_pool_task(pool_name, fn, args)
+        finally:
+            sem.release()
+
+    try:
+        pool.submit(_wrapped)
+        return True
+    except Exception:
+        sem.release()
+        raise
+
+
 def _ui(fn, *args):
-    _UI_POOL.submit(_run_pool_task, "bot-ui", fn, args)
+    return _submit_bounded(_UI_POOL, _ui_sem, "bot-ui", fn, args)
 
 
 def _heavy(fn, *args):
-    _HEAVY_POOL.submit(_run_pool_task, "bot-hv", fn, args)
+    return _submit_bounded(_HEAVY_POOL, _heavy_sem, "bot-hv", fn, args)
 
 
 def load_devices():
@@ -915,34 +938,12 @@ def help_menu_data():
 
 
 def _read_uptime():
-    try:
-        with open("/proc/uptime", encoding="utf-8") as f:
-            sec = int(float(f.read().split()[0]))
-        days, sec = divmod(sec, 86400)
-        hours, sec = divmod(sec, 3600)
-        mins, _ = divmod(sec, 60)
-        parts = []
-        if days:
-            parts.append(f"{days} д")
-        if hours:
-            parts.append(f"{hours} ч")
-        parts.append(f"{mins} мин")
-        return " ".join(parts)
-    except Exception:
-        return "--"
+    return bot_ext.read_uptime()
 
 
 def _read_mem_mb():
     try:
-        info = {}
-        with open("/proc/meminfo", encoding="utf-8") as f:
-            for line in f:
-                p = line.split(":", 1)
-                if len(p) == 2:
-                    info[p[0].strip()] = int(p[1].split()[0])
-        mt = info.get("MemTotal", 0) // 1024
-        ma = info.get("MemAvailable", info.get("MemFree", 0)) // 1024
-        mu = max(0, mt - ma)
+        mt, _mf, _ma, _bc, mu, _st, _su, _sf, _mp = bot_ext.read_mem_metrics()
         return str(mu), str(mt)
     except Exception:
         return "0", "0"
@@ -1602,6 +1603,8 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
 
     now_int = int(time.time()) if now_int is None else int(now_int)
     now_m = time.monotonic() if now_m is None else float(now_m)
+    with _last_alert_mem_lock:
+        _prune_last_alert_mem_unlocked(last_alert_mem, now_m=now_m)
     muted = bot_ext.new_devices_muted()
     updates = {}
     new_alerts = []
@@ -1642,7 +1645,8 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
             continue
 
         rec_alert = int((rec or {}).get("last_alert") or 0)
-        mem_alert = last_alert_mem.get(mac)
+        with _last_alert_mem_lock:
+            mem_alert = last_alert_mem.get(mac)
         cooldown_ok = (
             (not rec_alert or (now_int - rec_alert >= _ALERT_COOLDOWN))
             and (mem_alert is None or (now_m - mem_alert >= _ALERT_COOLDOWN))
@@ -1676,8 +1680,10 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
         bot_ext.save_devices_updates(updates)
 
     if new_alerts:
-        for mac, _ in new_alerts:
-            last_alert_mem[mac] = now_m
+        with _last_alert_mem_lock:
+            for mac, _ in new_alerts:
+                last_alert_mem[mac] = now_m
+            _prune_last_alert_mem_unlocked(last_alert_mem, now_m=now_m)
         if len(new_alerts) >= 3:
             lines = [f"<b>{chr(0x1f195)} Новых устройств в сети: {len(new_alerts)}</b>"]
             items = []
@@ -1958,7 +1964,28 @@ def wg_watchdog_loop():
         next_tick = max(next_tick + _WG_GUARD_INTERVAL, time.monotonic() + 1.0)
 
 
+_LAST_ALERT_MEM_MAX = 512
+_last_alert_mem_lock = threading.Lock()
 _last_alert_mem = {}
+
+
+def _prune_last_alert_mem_unlocked(cache, now_m=None, max_items=_LAST_ALERT_MEM_MAX):
+    """Удаляет протухшие записи старше _ALERT_COOLDOWN и ограничивает размер кэша сверху."""
+    cur_m = time.monotonic() if now_m is None else float(now_m)
+    expired = [k for k, ts in cache.items() if (cur_m - float(ts)) >= _ALERT_COOLDOWN]
+    for k in expired:
+        cache.pop(k, None)
+    cap = max(1, int(max_items))
+    if len(cache) > cap:
+        oldest = sorted(cache.items(), key=lambda kv: float(kv[1]))
+        for k, _ in oldest[:len(cache) - cap]:
+            cache.pop(k, None)
+
+
+def _prune_last_alert_mem(cache=None, now_m=None, max_items=_LAST_ALERT_MEM_MAX):
+    target = _last_alert_mem if cache is None else cache
+    with _last_alert_mem_lock:
+        _prune_last_alert_mem_unlocked(target, now_m=now_m, max_items=max_items)
 
 
 def _is_ascii_digits(s):
@@ -2178,7 +2205,7 @@ def speed(mid=None):
     edit_msg(mid, out, inline_kb=btns)
 
 
-AG_PAUSE_FILE = "/run/ag-pause.ts"
+AG_PAUSE_FILE = bot_ext.AG_PAUSE_FILE
 ag_pause_until = 0
 ag_pause_until_mono = 0.0
 ag_pause_gen = 0
@@ -2760,7 +2787,7 @@ def handle_callback(cq):
     elif data == "pi:reboot":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезагружаю Pi..."})
         edit_msg(cq_mid, "🔌 Перезагружаю Raspberry Pi...")
-        subprocess.Popen(["sh", "-c", "sleep 2 && systemctl reboot"])
+        subprocess.Popen(["sh", "-c", "sleep 2 && systemctl reboot"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     elif data in ("sys:poweroff", "pi:off_ask"):
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         _ask_poweroff(mid=cq_mid)
@@ -2770,7 +2797,7 @@ def handle_callback(cq):
             cq_mid,
             "⏻ Выключаю Raspberry Pi... Подожди ~15–20 секунд, пока перестанет мигать зелёный диод, прежде чем выдёргивать кабель питания.",
         )
-        subprocess.Popen(["sh", "-c", "sleep 2 && systemctl poweroff"])
+        subprocess.Popen(["sh", "-c", "sleep 2 && systemctl poweroff"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     elif data == "ui:cancel":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Отменено"})
         edit_msg(cq_mid, "❌ Отменено.", inline_kb=[[{"text": "◀️ Статус", "callback_data": "st:refresh"}]])
@@ -3248,7 +3275,8 @@ def handle_text(t, mid=None):
                     msg(f"❌ {esc(err_d)}")
                     return
                 mac_d = info_d["mac"]
-                _last_alert_mem.pop(mac_d, None)
+                with _last_alert_mem_lock:
+                    _last_alert_mem.pop(mac_d, None)
                 rec_d = info_d.get("rec") or {}
                 nm = rec_d.get("name") or rec_d.get("ip") or mac_d
                 byp_note = " (снято с обхода VPN)" if info_d.get("bypass_removed") else ""

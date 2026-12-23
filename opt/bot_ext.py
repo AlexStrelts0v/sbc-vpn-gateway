@@ -1,6 +1,7 @@
 import base64
 import concurrent.futures
 import contextlib
+import copy
 import errno
 import glob
 import hashlib
@@ -76,9 +77,12 @@ AI_FAST_SOCKS = "socks5h://127.0.0.1:10810"
 RU_ZONE_FILE = "/etc/wireguard/ru.zone"
 RU_ZONE_STATUS_FILE = "/run/ru-zone.status"
 RU_ZONE_MAX_AGE_DAYS = 14
+AG_PAUSE_FILE = "/run/ag-pause.ts"
 CTL_SOCK_PATH = "/run/vpnpi-ctl.sock"
 CTL_MAX_LINE_BYTES = 4096
 SERVICES_LIST = ("wg-quick@wg0", "AdGuardHome", "xray-ai", "tg-bot", "pi-dash", "tailscaled")
+JOURNAL_SYSLOG_TAGS = ("ru-zone", "vpnpi-cert")
+JOURNAL_LEVEL_PRIO = {"warn": "warning..emerg", "info": "info..emerg"}
 ALLOWED_RESTART_SERVICES = ("xray-ai", "pi-dash")
 _TG_BOT_TOKEN_PATH_RE = re.compile(r"/bot\d+(?::|%3[aA])[A-Za-z0-9_-]{10,}")
 _TG_HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>")
@@ -800,6 +804,193 @@ def smoke_probe():
     return results
 
 
+def read_uptime(path="/proc/uptime"):
+    """Читает /proc/uptime и форматирует время работы системы."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            sec = int(float(f.read().split()[0]))
+        days, sec = divmod(sec, 86400)
+        hours, sec = divmod(sec, 3600)
+        mins, _ = divmod(sec, 60)
+        parts = []
+        if days:
+            parts.append(f"{days} д")
+        if hours:
+            parts.append(f"{hours} ч")
+        parts.append(f"{mins} мин")
+        return " ".join(parts)
+    except Exception:
+        return "--"
+
+
+def read_mem_metrics(path="/proc/meminfo"):
+    """Читает /proc/meminfo и возвращает (mt, mf, ma, bc, mu, stot, sused, sfree, mp) в MiB и %."""
+    info = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            p = line.split(":", 1)
+            if len(p) == 2:
+                info[p[0].strip()] = int(p[1].split()[0])
+    mt = info.get("MemTotal", 0) // 1024
+    mf = info.get("MemFree", 0) // 1024
+    ma = info.get("MemAvailable", mf) // 1024
+    buf = info.get("Buffers", 0) // 1024
+    cac = (info.get("Cached", 0) + info.get("SReclaimable", 0)) // 1024
+    bc = buf + cac
+    mu = max(0, mt - ma)
+    stot = info.get("SwapTotal", 0) // 1024
+    sfree = info.get("SwapFree", 0) // 1024
+    sused = max(0, stot - sfree)
+    mp = round(mu / mt * 100, 1) if mt else 0.0
+    return mt, mf, ma, bc, mu, stot, sused, sfree, mp
+
+
+def _load_log_redact_context(extra_secrets=()):
+    """Загружает env подписок и секреты (TG_BOT_TOKEN, DASH_PIN, extra_secrets) для маскирования логов."""
+    try:
+        env = load_env_file(AI_SUB_ENV)
+    except Exception:
+        env = {}
+    secrets = list(extra_secrets or ())
+    for sec_path, sec_key in ((TG_BOT_ENV, "TG_BOT_TOKEN"), (PI_DASH_ENV, "DASH_PIN")):
+        try:
+            sec_env = load_env_file(sec_path)
+            val = str(sec_env.get(sec_key) or "").strip()
+            if val:
+                secrets.append(val)
+        except Exception:
+            pass
+    return env, secrets
+
+
+def _mask_log_text(text, env=None, secrets=()):
+    """Единая точка маскирования секретов в выводе журналов."""
+    return _redact_sub_secrets(text, env=env, extra_secrets=secrets)
+
+
+def _decode_journal_message(raw_msg):
+    """Безопасно декодирует поле MESSAGE из journalctl -o json (str или массив байтов list[int])."""
+    if isinstance(raw_msg, str):
+        return raw_msg
+    if isinstance(raw_msg, list):
+        data = bytes(b for b in raw_msg if isinstance(b, int) and not isinstance(b, bool) and 0 <= b <= 255)
+        return data.decode("utf-8", errors="replace")
+    if raw_msg is None:
+        return ""
+    return str(raw_msg)
+
+
+def _journal_prio_to_level(prio_raw):
+    try:
+        p = int(str(prio_raw).strip())
+    except (TypeError, ValueError):
+        return "info"
+    if p <= 3:
+        return "err"
+    if p == 4:
+        return "warn"
+    return "info"
+
+
+def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
+    """Возвращает (ok, entries, err) из journalctl -o json с маскированием секретов (от новых к старым)."""
+    if not isinstance(unit, str):
+        return False, [], "Некорректный параметр unit."
+    unit_s = unit.strip()
+    if unit_s != "all" and unit_s not in SERVICES_LIST:
+        return False, [], f"Недопустимая служба: {unit_s[:40] or '-'}"
+    if not isinstance(level, str):
+        return False, [], "Некорректный параметр level."
+    level_s = level.strip().lower()
+    if level_s not in JOURNAL_LEVEL_PRIO:
+        return False, [], "Некорректный параметр level (ожидается warn или info)."
+    if limit is None:
+        n_limit = 60
+    elif isinstance(limit, bool):
+        return False, [], "Некорректный параметр limit."
+    else:
+        try:
+            n_limit = max(10, min(100, int(limit)))
+        except (TypeError, ValueError):
+            return False, [], "Некорректный параметр limit."
+
+    cmd = [
+        "journalctl", "--no-pager",
+        "-n", str(n_limit),
+        "-p", JOURNAL_LEVEL_PRIO[level_s],
+        "-o", "json",
+        "--output-fields=__REALTIME_TIMESTAMP,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,MESSAGE",
+    ]
+    if unit_s == "all":
+        # В systemd -u и -t соединяются через AND; для OR используем позиционные match-термы с '+'
+        terms = [f"_SYSTEMD_UNIT={svc}.service" for svc in SERVICES_LIST]
+        terms.extend(f"UNIT={svc}.service" for svc in SERVICES_LIST)
+        terms.extend(f"SYSLOG_IDENTIFIER={tag}" for tag in JOURNAL_SYSLOG_TAGS)
+        for idx, term in enumerate(terms):
+            if idx > 0:
+                cmd.append("+")
+            cmd.append(term)
+    else:
+        cmd.extend(["-u", unit_s])
+
+    env, secrets = _load_log_redact_context(extra_secrets=extra_secrets)
+    try:
+        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True, errors="replace", timeout=8)
+        raw = (res.stdout or "").strip()
+        if res.returncode != 0 and not raw:
+            err = (res.stderr or "").strip() or f"код {res.returncode}"
+            return False, [], _mask_log_text(err, env=env, secrets=secrets)
+    except Exception as e:
+        return False, [], _mask_log_text(str(e), env=env, secrets=secrets)
+
+    if not raw or raw == "-- No entries --":
+        return True, [], ""
+
+    parsed = []
+    for idx, line in enumerate(raw.splitlines()):
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            rec = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        raw_ts = rec.get("__REALTIME_TIMESTAMP")
+        try:
+            rt_us = int(str(raw_ts).strip()) if raw_ts is not None else 0
+        except (TypeError, ValueError):
+            rt_us = 0
+        ts_sec = rt_us // 1_000_000 if rt_us > 1_000_000_000_000 else max(0, rt_us)
+        raw_unit = str(rec.get("_SYSTEMD_UNIT") or "").strip()
+        raw_ident = str(rec.get("SYSLOG_IDENTIFIER") or "").strip()
+        if raw_unit and raw_unit != "init.scope":
+            unit_lbl = raw_unit[:-8] if raw_unit.endswith(".service") else raw_unit
+        else:
+            unit_lbl = raw_ident or raw_unit or unit_s
+        if unit_lbl.endswith(".service"):
+            unit_lbl = unit_lbl[:-8]
+        msg_raw = _decode_journal_message(rec.get("MESSAGE"))
+        msg_masked = _mask_log_text(msg_raw, env=env, secrets=secrets)
+        msg_clean = " ".join(_CTRL_BIDI_RE.sub(" ", _ANSI_ESC_RE.sub("", msg_masked)).split())
+        if len(msg_clean) > 600:
+            msg_clean = msg_clean[:599] + "…"
+        parsed.append((
+            rt_us,
+            idx,
+            {
+                "ts": ts_sec,
+                "unit": _sanitize_ctrl(unit_lbl, max_len=32),
+                "level": _journal_prio_to_level(rec.get("PRIORITY")),
+                "msg": msg_clean,
+            },
+        ))
+
+    parsed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return True, [item[2] for item in parsed], ""
+
+
 def get_logs_tail(lines=20, extra_secrets=()):
     """Возвращает последние предупреждения/ошибки (warning..emerg) по 6 службам с маскировкой секретов."""
     n_lines = max(5, min(30, int(lines or 20)))
@@ -819,21 +1010,8 @@ def get_logs_tail(lines=20, extra_secrets=()):
         return False, _redact_sub_secrets(str(e))
     if not raw or raw == "-- No entries --":
         return True, ""
-    env = {}
-    secrets = list(extra_secrets or ())
-    try:
-        env = load_env_file(AI_SUB_ENV)
-    except Exception:
-        env = {}
-    for sec_path, sec_key in ((TG_BOT_ENV, "TG_BOT_TOKEN"), (PI_DASH_ENV, "DASH_PIN")):
-        try:
-            sec_env = load_env_file(sec_path)
-            val = str(sec_env.get(sec_key) or "").strip()
-            if val:
-                secrets.append(val)
-        except Exception:
-            pass
-    masked = _redact_sub_secrets(raw, env=env, extra_secrets=secrets)
+    env, secrets = _load_log_redact_context(extra_secrets=extra_secrets)
+    masked = _mask_log_text(raw, env=env, secrets=secrets)
     return True, masked
 
 
@@ -2137,20 +2315,16 @@ def _lan_default_route():
 
 
 def _lan_if_name():
-    out = _run_out(["ip", "route", "show", "default"], timeout=3)
-    for line in out.splitlines():
-        parts = line.split()
-        if "dev" in parts:
-            idx = parts.index("dev")
-            if idx + 1 < len(parts):
-                return parts[idx + 1]
-    return "eth0"
+    """Возвращает имя LAN-интерфейса маршрута по умолчанию."""
+    return _lan_default_route()[0]
 
 
 def _lan_gateway_ip(lan_if=None):
     """Возвращает IPv4-шлюз по умолчанию для LAN-интерфейса (по умолчанию 192.168.0.1)."""
-    iface = lan_if or _lan_if_name()
-    out = _run_out(["ip", "-4", "route", "show", "default", "dev", iface], timeout=3)
+    def_if, def_gw = _lan_default_route()
+    if not lan_if or lan_if == def_if:
+        return def_gw
+    out = _run_out(["ip", "-4", "route", "show", "default", "dev", lan_if], timeout=3)
     for line in out.splitlines():
         parts = line.split()
         if "via" in parts:
@@ -2493,7 +2667,7 @@ def _sanitize_stream_settings(ob):
     if isinstance(ob, dict):
         for k, v in ob.items():
             if str(k).lower() == "streamsettings" and isinstance(v, dict):
-                merged_ss.update(json.loads(json.dumps(v)))
+                merged_ss.update(copy.deepcopy(v))
     if _has_ci_dup_keys(merged_ss):
         raise ValueError("Обнаружены регистронезависимые дубли ключей в streamSettings")
     ss = {}
@@ -2528,7 +2702,7 @@ def _sanitize_stream_settings(ob):
 
 def _sanitize_outbound(ob, tag=None):
     """Возвращает копию outbound Xray с sockopt.mark=255 и без allowInsecure/dsSettings/proxySettings/sendThrough."""
-    raw = json.loads(json.dumps(ob))
+    raw = copy.deepcopy(ob)
     clean = {k: v for k, v in raw.items() if str(k).lower() not in ("streamsettings", "proxysettings", "sendthrough", "dssettings")}
     if tag:
         clean["tag"] = tag
@@ -2701,22 +2875,22 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
             new_inbounds.append(inb)
         elif inb.get("tag") == "tg-http-in":
             if not has_tg_http:
-                new_inbounds.append(json.loads(json.dumps(_XRAY_TG_HTTP_INBOUND)))
+                new_inbounds.append(dict(_XRAY_TG_HTTP_INBOUND))
                 has_tg_http = True
         elif inb.get("tag") == "socks-fast-in":
             if not has_fast_socks:
-                new_inbounds.append(json.loads(json.dumps(_XRAY_FAST_SOCKS_INBOUND)))
+                new_inbounds.append(copy.deepcopy(_XRAY_FAST_SOCKS_INBOUND))
                 has_fast_socks = True
         else:
             new_inbounds.append(inb)
     if not has_tg_http:
-        new_inbounds.append(json.loads(json.dumps(_XRAY_TG_HTTP_INBOUND)))
+        new_inbounds.append(dict(_XRAY_TG_HTTP_INBOUND))
     if not has_fast_socks:
-        new_inbounds.append(json.loads(json.dumps(_XRAY_FAST_SOCKS_INBOUND)))
+        new_inbounds.append(copy.deepcopy(_XRAY_FAST_SOCKS_INBOUND))
     cfg["inbounds"] = new_inbounds
 
     outbounds = list(cfg.get("outbounds") or [])
-    wg_direct = json.loads(json.dumps(_XRAY_WG_DIRECT_OUTBOUND))
+    wg_direct = copy.deepcopy(_XRAY_WG_DIRECT_OUTBOUND)
     new_outbounds = []
     replaced_wg = False
     for ob in outbounds:
@@ -2751,12 +2925,12 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
 
     routing = dict(cfg.get("routing") or {})
     if present_tg:
-        bal = json.loads(json.dumps(_XRAY_TG_BALANCER))
+        bal = copy.deepcopy(_XRAY_TG_BALANCER)
         bal["selector"] = list(present_tg)
         bal["fallbackTag"] = direct_or_general
         routing["balancers"] = [bal]
-        tg_http_rule = json.loads(json.dumps(_XRAY_TG_HTTP_RULE))
-        tg_ip_rule = json.loads(json.dumps(_XRAY_TG_IP_RULE))
+        tg_http_rule = copy.deepcopy(_XRAY_TG_HTTP_RULE)
+        tg_ip_rule = copy.deepcopy(_XRAY_TG_IP_RULE)
     else:
         routing["balancers"] = []
         tg_http_rule = {"type": "field", "inboundTag": ["tg-http-in"], "outboundTag": direct_or_general}
@@ -2764,9 +2938,9 @@ def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
 
     yt_domains = set(_XRAY_YOUTUBE_RULE["domain"])
     rules = [r for r in (routing.get("rules") or []) if not _is_managed_xray_rule(r, yt_domains)]
-    ssrf_rule = json.loads(json.dumps(_XRAY_PROXY_SSRF_BLOCK_RULE))
-    local_dom_rule = json.loads(json.dumps(_XRAY_PROXY_LOCAL_DOMAIN_BLOCK_RULE))
-    yt_rule = json.loads(json.dumps(_XRAY_YOUTUBE_RULE))
+    ssrf_rule = copy.deepcopy(_XRAY_PROXY_SSRF_BLOCK_RULE)
+    local_dom_rule = copy.deepcopy(_XRAY_PROXY_LOCAL_DOMAIN_BLOCK_RULE)
+    yt_rule = copy.deepcopy(_XRAY_YOUTUBE_RULE)
     yt_rule["outboundTag"] = direct_or_general
     fast_socks_target = FAST_NODE_TAG if has_fast else ("best" if has_best else "wg-direct")
     fast_socks_rule = {"type": "field", "inboundTag": ["socks-fast-in"], "outboundTag": fast_socks_target}
@@ -4139,7 +4313,6 @@ def _run_curl_sub_bounded(cmd, stdin_text, max_bytes=_SUB_MAX_BYTES, timeout=15.
             pass
 
     t_err = threading.Thread(target=_drain_stderr, daemon=True)
-    t_err.start()
     timed_out = [False]
 
     def _kill_on_timeout():
@@ -4151,10 +4324,13 @@ def _run_curl_sub_bounded(cmd, stdin_text, max_bytes=_SUB_MAX_BYTES, timeout=15.
 
     timer = threading.Timer(float(timeout), _kill_on_timeout)
     timer.daemon = True
-    timer.start()
+    t_err_started = False
     buf = bytearray()
     overflow = False
     try:
+        t_err.start()
+        t_err_started = True
+        timer.start()
         try:
             if proc.stdin is not None:
                 proc.stdin.write(stdin_text.encode("utf-8"))
@@ -4175,7 +4351,7 @@ def _run_curl_sub_bounded(cmd, stdin_text, max_bytes=_SUB_MAX_BYTES, timeout=15.
                     break
                 buf.extend(chunk)
         rc = proc.wait(timeout=3)
-    except sp.TimeoutExpired:
+    except Exception:
         try:
             proc.kill()
         except Exception:
@@ -4192,7 +4368,8 @@ def _run_curl_sub_bounded(cmd, stdin_text, max_bytes=_SUB_MAX_BYTES, timeout=15.
                     strm.close()
                 except Exception:
                     pass
-        t_err.join(timeout=1.0)
+        if t_err_started:
+            t_err.join(timeout=1.0)
     err_text = b"".join(err_chunks).decode("utf-8", errors="replace")
     if overflow:
         return -1, "", f"ответ подписки превышает лимит {max_bytes // (1024 * 1024)} МиБ"
@@ -4549,7 +4726,7 @@ def _parse_vless_uri(uri):
 
 
 def _outbound_cmp_key(ob):
-    data = json.loads(json.dumps(ob))
+    data = copy.deepcopy(ob)
     vnext = (data.get("settings") or {}).get("vnext") or []
     if vnext and isinstance(vnext[0], dict):
         for u in vnext[0].get("users", []):
@@ -4936,6 +5113,11 @@ def _validate_xray_cfg_text(cfg_text):
                 return False, _format_xray_test_err(chk.stderr, chk.stdout)
             return True, ""
         finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp_cfg)
             except OSError:
@@ -5298,7 +5480,7 @@ def _install_fast_outbound(chosen):
             cfg = json.loads(old_text)
         except Exception as e:
             return False, f"Ошибка чтения {XRAY_CFG}: {e}"
-        new_cfg = json.loads(json.dumps(cfg))
+        new_cfg = copy.deepcopy(cfg)
         outbounds = list(new_cfg.get("outbounds", []))
         new_outbounds = []
         replaced = False
@@ -5928,7 +6110,7 @@ def ai_install_tg_candidates(tg_candidates, target_tags=None):
         except Exception as e:
             return False, f"Ошибка чтения {XRAY_CFG}: {e}"
 
-        new_cfg = json.loads(json.dumps(cfg))
+        new_cfg = copy.deepcopy(cfg)
         _apply_tg_outbounds_to_cfg(new_cfg, valid_cands, target_tags=slots if is_partial else None)
         _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=None)
         new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
@@ -6213,7 +6395,7 @@ def ai_sub_update():
                             changed_tags.append(tag)
                             new_outbounds.insert(0, new_ob)
 
-                    new_cfg = json.loads(json.dumps(cfg))
+                    new_cfg = copy.deepcopy(cfg)
                     new_cfg["outbounds"] = new_outbounds
                     healed_yt = _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=None)
 
@@ -7098,12 +7280,12 @@ def _read_agh_leases(include_gateway=False):
 def read_ip_neigh(include_gateway=False, states=("REACHABLE", "DELAY", "STALE", "PROBE", "PERMANENT"), lan_if=None, gw_ip=None):
     """Читает ARP-таблицу LAN-интерфейса и возвращает записи с валидными IPv4 и MAC."""
     res = []
-    if lan_if is None:
-        lan_if = _lan_if_name()
-    if include_gateway:
-        gw = ""
+    if lan_if is None and not include_gateway and gw_ip is None:
+        lan_if, gw = _lan_default_route()
     else:
-        gw = gw_ip if gw_ip is not None else _lan_gateway_ip(lan_if)
+        if lan_if is None:
+            lan_if = _lan_if_name()
+        gw = "" if include_gateway else (gw_ip if gw_ip is not None else _lan_gateway_ip(lan_if))
     neigh_out = _run_out(["ip", "neigh", "show", "dev", lan_if], timeout=5)
     for line in neigh_out.splitlines():
         parts = line.split()

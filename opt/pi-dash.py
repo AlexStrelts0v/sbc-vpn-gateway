@@ -52,8 +52,10 @@ DASH_TLS_CERT = os.environ.get("DASH_TLS_CERT", "/etc/ssl/vpnpi/cert.pem")
 DASH_TLS_KEY = os.environ.get("DASH_TLS_KEY", "/etc/ssl/vpnpi/key.pem")
 DASH_TLS_PORT = 443
 _tls_active = False
-AG_PAUSE_FILE = "/run/ag-pause.ts"
+AG_PAUSE_FILE = bot_ext.AG_PAUSE_FILE
 _ALLOWED_AG_PAUSE_MINUTES = frozenset((0, 15, 30, 60))
+_ALLOWED_LOG_UNITS = frozenset(("all", *bot_ext.SERVICES_LIST))
+_ALLOWED_LOG_LEVELS = frozenset(("warn", "info"))
 _pin_fail_lock = threading.Lock()
 _pin_fails = {}
 
@@ -534,7 +536,9 @@ def mon():
             with open("/proc/stat") as f:
                 c = [int(x) for x in f.readline().split()[1:]]
             with open("/proc/net/dev") as f:
-                n = {p[0].strip(":"): (int(p[1]), int(p[9])) for l in f.readlines()[2:] for p in [l.split()]}
+                next(f, None)
+                next(f, None)
+                n = {p[0].strip(":"): (int(p[1]), int(p[9])) for l in f for p in [l.split()] if len(p) >= 10}
             return c, n
         except Exception:
             return [], {}
@@ -588,43 +592,20 @@ def mon():
 
 def get_uptime():
     """Читает /proc/uptime и форматирует время работы системы."""
-    try:
-        with open("/proc/uptime") as f:
-            sec = int(float(f.read().split()[0]))
-        days, sec = divmod(sec, 86400)
-        hours, sec = divmod(sec, 3600)
-        mins, _ = divmod(sec, 60)
-        parts = []
-        if days:
-            parts.append(f"{days} д")
-        if hours:
-            parts.append(f"{hours} ч")
-        parts.append(f"{mins} мин")
-        return " ".join(parts)
-    except Exception:
-        return "--"
+    return bot_ext.read_uptime()
 
 
 def _read_mem_metrics():
     """Читает /proc/meminfo и вычисляет показатели памяти в MiB и процент занятой RAM."""
-    info = {}
-    with open("/proc/meminfo") as f:
-        for line in f:
-            p = line.split(":")
-            if len(p) == 2:
-                info[p[0].strip()] = int(p[1].split()[0])
-    mt = info.get("MemTotal", 0) // 1024
-    mf = info.get("MemFree", 0) // 1024
-    ma = info.get("MemAvailable", mf) // 1024
-    buf = info.get("Buffers", 0) // 1024
-    cac = (info.get("Cached", 0) + info.get("SReclaimable", 0)) // 1024
-    bc = buf + cac
-    mu = max(0, mt - ma)
-    stot = info.get("SwapTotal", 0) // 1024
-    sfree = info.get("SwapFree", 0) // 1024
-    sused = max(0, stot - sfree)
-    mp = round(mu / mt * 100, 1) if mt else 0.0
-    return mt, mf, ma, bc, mu, stot, sused, sfree, mp
+    return bot_ext.read_mem_metrics()
+
+
+def _format_mem_table(mt, mf, ma, bc, mu, stot, sused, sfree):
+    return (
+        f"              total        used        free      buff/cache   available\n"
+        f"Mem:       {mt:>8}    {mu:>8}    {mf:>8}    {bc:>10}    {ma:>10} MB\n"
+        f"Swap:      {stot:>8}    {sused:>8}    {sfree:>8} MB"
+    )
 
 
 def get_ram_pct(default=None):
@@ -640,12 +621,7 @@ def get_mem():
     """Возвращает сводку RAM/ZRAM в текстовом формате и числовые метрики в MiB и процентах."""
     try:
         mt, mf, ma, bc, mu, stot, sused, sfree, mp = _read_mem_metrics()
-        mem_str = (
-            f"              total        used        free      buff/cache   available\n"
-            f"Mem:       {mt:>8}    {mu:>8}    {mf:>8}    {bc:>10}    {ma:>10} MB\n"
-            f"Swap:      {stot:>8}    {sused:>8}    {sfree:>8} MB"
-        )
-        return mem_str, str(mu), str(mt), mp
+        return _format_mem_table(mt, mf, ma, bc, mu, stot, sused, sfree), str(mu), str(mt), mp
     except Exception:
         return "--", "0", "0", 0.0
 
@@ -1249,11 +1225,7 @@ def dat():
     up = get_uptime()
     try:
         mt_i, mf_i, ma_i, bc_i, mu_i, st_i, su_i, sf_i, mp = _read_mem_metrics()
-        mem_str = (
-            f"              total        used        free      buff/cache   available\n"
-            f"Mem:       {mt_i:>8}    {mu_i:>8}    {mf_i:>8}    {bc_i:>10}    {ma_i:>10} MB\n"
-            f"Swap:      {st_i:>8}    {su_i:>8}    {sf_i:>8} MB"
-        )
+        mem_str = _format_mem_table(mt_i, mf_i, ma_i, bc_i, mu_i, st_i, su_i, sf_i)
         mu, mt = str(mu_i), str(mt_i)
     except Exception:
         mem_str, mu, mt, mp = "--", "0", "0", 0.0
@@ -1650,16 +1622,22 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .kv-k{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:var(--text-dim)}
 .kv-v{font-size:14px;font-weight:600;color:var(--text);margin-top:3px;font-variant-numeric:tabular-nums}
 
-.log-box{background:var(--glass-sub);border:1px solid var(--glass-border-soft);border-radius:11px;max-height:240px;overflow-y:auto;padding:4px 0;font-size:12px}
-.log-row{display:flex;gap:8px;padding:6px 12px;border-bottom:1px solid var(--glass-border-soft);align-items:baseline}
+.log-box{background:var(--glass-sub);border:1px solid var(--glass-border-soft);border-radius:11px;max-height:280px;overflow-y:auto;padding:4px 0;font-size:12px}
+.log-row{display:flex;flex-wrap:wrap;gap:6px 8px;padding:6px 12px;border-bottom:1px solid var(--glass-border-soft);align-items:baseline}
 .log-row:last-child{border-bottom:none}
 .log-ts{font-size:11px;color:var(--text-dim);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;flex-shrink:0}
+.log-unit{font-size:10px;font-weight:600;padding:1px 6px;border-radius:5px;flex-shrink:0;background:var(--card-sub);border:1px solid var(--glass-border-soft);color:var(--text-muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 .log-lv{font-size:10px;font-weight:600;padding:1px 6px;border-radius:5px;flex-shrink:0;text-transform:uppercase}
 .log-lv.info{background:var(--accent-soft);color:var(--accent)}
-.log-lv.ok{background:var(--ok-bg);color:var(--ok)}
 .log-lv.warn{background:var(--warn-bg);color:var(--warn)}
 .log-lv.err{background:var(--err-bg);color:var(--err)}
-.log-txt{color:var(--text);overflow-wrap:anywhere}
+.log-txt{color:var(--text);overflow-wrap:anywhere;flex:1;min-width:160px}
+.log-ctrls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.log-sel{height:30px;padding:0 8px;border-radius:9px;border:1px solid var(--glass-border);background:var(--ctrl-bg);color:var(--ctrl-text);font-size:11px;font-weight:600;font-family:inherit;outline:none;cursor:pointer}
+.log-sel:focus-visible{box-shadow:var(--focus-ring)}
+[data-theme="dark"] .log-sel option{background:#0f172a;color:#f1f5f9}
+[data-theme="light"] .log-sel option{background:#ffffff;color:#0f172a}
+.log-empty{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;color:var(--text-muted);font-size:12px}
 
 .pin-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 
@@ -2045,14 +2023,27 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
         <div class=card-hd>
           <h2 class=card-title>
             <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-            <span>Журнал сессии</span>
+            <span>Системный журнал</span>
           </h2>
-          <div style="display:flex;flex-wrap:wrap;gap:6px">
+          <div class=log-ctrls>
+            <select id=logunit class=log-sel aria-label="Фильтр службы">
+              <option value=all>Все</option>
+              <option value=wg-quick@wg0>wg0</option>
+              <option value=AdGuardHome>AdGuard</option>
+              <option value=xray-ai>xray-ai</option>
+              <option value=tg-bot>tg-bot</option>
+              <option value=pi-dash>pi-dash</option>
+              <option value=tailscaled>tailscaled</option>
+            </select>
+            <div class=seg id=loglvl role=group aria-label="Уровень журнала">
+              <button type=button data-lv=warn class=active>Warn+</button>
+              <button type=button data-lv=info>Все</button>
+            </div>
+            <button type=button id=logrefbtn class=mini-btn>Обновить</button>
             <button type=button id=expbtn class=mini-btn>Экспорт снимка JSON</button>
-            <button type=button id=clrlogbtn class=mini-btn>Очистить</button>
           </div>
         </div>
-        <div id=evlog class=log-box><div class=log-row><span class=log-txt style="color:var(--text-dim)">События текущей сессии появятся здесь.</span></div></div>
+        <div id=evlog class=log-box><div class=log-empty><span>Для просмотра системного журнала нужен PIN.</span></div></div>
       </div>
 
       <div class=card>
@@ -2164,7 +2155,6 @@ function sanitizeStoredPin(){
     const p=localStorage.getItem("dash_pin");
     if(p!==null&&!isAsciiPin(p)){
       localStorage.removeItem("dash_pin");
-      addLog("warn","Некорректный (не-ASCII) PIN автоматически удалён из браузера");
     }
   }catch(_){}
 }
@@ -2174,7 +2164,6 @@ function readStoredPin(){
     if(!p)return "";
     if(!isAsciiPin(p)){
       localStorage.removeItem("dash_pin");
-      addLog("warn","Некорректный (не-ASCII) PIN удалён из localStorage");
       return "";
     }
     return p;
@@ -2208,34 +2197,133 @@ function updateAuthUi(){
   }
 }
 
-let sessionLog=[];
+let sysLogEntries=[],logUnit="all",logLevel="warn",sysLogCtrl=null,sysLogState="nopin",sysLogMsg="";
+const LOG_UNIT_SHORT={"wg-quick@wg0":"wg0","AdGuardHome":"AdGuard","xray-ai":"xray-ai","tg-bot":"tg-bot","pi-dash":"pi-dash","tailscaled":"tailscaled","ru-zone":"ru-zone","vpnpi-cert":"vpnpi-cert"};
 function fmtTimeSec(d){
   return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")+":"+String(d.getSeconds()).padStart(2,"0");
 }
-function addLog(level,text){
-  const entry={ts:Math.floor(Date.now()/1000),time:fmtTimeSec(new Date()),level:level||"info",text:String(text||"")};
-  sessionLog.unshift(entry);
-  if(sessionLog.length>80)sessionLog.length=80;
-  renderLog();
+function fmtLogTs(ts){
+  if(!isNumVal(ts)||Number(ts)<=0)return "--:--:--";
+  const d=new Date(Number(ts)*1000);
+  return String(d.getDate()).padStart(2,"0")+"."+String(d.getMonth()+1).padStart(2,"0")+" "+fmtTimeSec(d);
 }
-function renderLog(){
+function renderSystemLogs(){
   const box=document.getElementById("evlog");
   if(!box)return;
   box.textContent="";
-  if(!sessionLog.length){
-    const r=mkEl("div","log-row");
-    const t=mkEl("span","log-txt","События текущей сессии появятся здесь.");
-    t.style.color="var(--text-dim)";
-    r.appendChild(t);
-    box.appendChild(r);
+  if(sysLogState==="nopin"){
+    const wrap=mkEl("div","log-empty");
+    wrap.appendChild(mkEl("span","",sysLogMsg||"Для просмотра системного журнала нужен PIN."));
+    const btn=mkEl("button","mini-btn","Ввести PIN");
+    btn.type="button";
+    btn.addEventListener("click",()=>{openAuthModal().then(p=>{if(p)loadSystemLogs(false)})});
+    wrap.appendChild(btn);
+    box.appendChild(wrap);
     return;
   }
-  for(const e of sessionLog){
+  if(sysLogState==="https_only"){
+    const wrap=mkEl("div","log-empty");
+    wrap.appendChild(mkEl("span","",sysLogMsg||"Системный журнал доступен только по HTTPS (:443)"));
+    box.appendChild(wrap);
+    return;
+  }
+  if(sysLogState==="loading"){
+    const wrap=mkEl("div","log-empty");
+    wrap.appendChild(mkEl("span","","Загрузка системного журнала..."));
+    box.appendChild(wrap);
+    return;
+  }
+  if(sysLogState==="error"){
+    const wrap=mkEl("div","log-empty");
+    const msgEl=mkEl("span","",sysLogMsg||"Не удалось загрузить системный журнал.");
+    msgEl.style.color="var(--err)";
+    wrap.appendChild(msgEl);
+    box.appendChild(wrap);
+    return;
+  }
+  if(!sysLogEntries.length){
+    const wrap=mkEl("div","log-empty");
+    wrap.appendChild(mkEl("span","","Записей по выбранному фильтру не найдено."));
+    box.appendChild(wrap);
+    return;
+  }
+  for(const e of sysLogEntries){
     const r=mkEl("div","log-row");
-    r.appendChild(mkEl("span","log-ts",e.time));
-    r.appendChild(mkEl("span","log-lv "+e.level,e.level));
-    r.appendChild(mkEl("span","log-txt",e.text));
+    r.appendChild(mkEl("span","log-ts",fmtLogTs(e.ts)));
+    r.appendChild(mkEl("span","log-unit",LOG_UNIT_SHORT[e.unit]||e.unit||"sys"));
+    const lv=(e.level==="err"||e.level==="warn"||e.level==="info")?e.level:"info";
+    r.appendChild(mkEl("span","log-lv "+lv,lv));
+    r.appendChild(mkEl("span","log-txt",String(e.msg||"")));
     box.appendChild(r);
+  }
+}
+async function loadSystemLogs(promptPin){
+  let pin=readStoredPin();
+  if(!pin&&promptPin)pin=await openAuthModal();
+  if(!pin){
+    sysLogEntries=[];
+    sysLogState="nopin";
+    sysLogMsg="";
+    renderSystemLogs();
+    return;
+  }
+  if(sysLogCtrl){try{sysLogCtrl.abort()}catch(_){}sysLogCtrl=null}
+  const ctrl=new AbortController();
+  sysLogCtrl=ctrl;
+  const refBtn=document.getElementById("logrefbtn");
+  if(refBtn)refBtn.disabled=true;
+  sysLogState="loading";
+  sysLogMsg="";
+  renderSystemLogs();
+  const tOut=setTimeout(()=>ctrl.abort(),12000);
+  try{
+    const r=await fetch("/api/logs",{
+      method:"POST",
+      headers:{"X-Auth-Token":pin,"Content-Type":"application/json"},
+      body:JSON.stringify({unit:logUnit,level:logLevel,limit:60}),
+      signal:ctrl.signal
+    });
+    if(sysLogCtrl!==ctrl)return;
+    if(r.status===401){
+      clearStoredPin();
+      sysLogEntries=[];
+      sysLogState="nopin";
+      sysLogMsg="Неверный PIN — введите его заново.";
+      renderSystemLogs();
+      toast("Неверный PIN","err");
+      return;
+    }
+    let d=null;try{d=await r.json()}catch(_){}
+    if(r.status===403){
+      sysLogEntries=[];
+      sysLogState="https_only";
+      sysLogMsg=(d&&d.error==="HTTPS Required")?"Системный журнал доступен только по HTTPS (:443)":((d&&d.info)||"Доступ к системному журналу запрещён.");
+      renderSystemLogs();
+      return;
+    }
+    if(r.ok&&d&&d.ok){
+      sysLogEntries=Array.isArray(d.entries)?d.entries:[];
+      sysLogState="ok";
+      sysLogMsg="";
+      renderSystemLogs();
+      return;
+    }
+    sysLogEntries=[];
+    sysLogState="error";
+    sysLogMsg=(d&&d.info)||("Ошибка HTTP "+r.status);
+    renderSystemLogs();
+  }catch(e){
+    if(sysLogCtrl!==ctrl)return;
+    sysLogEntries=[];
+    sysLogState="error";
+    sysLogMsg=(e&&e.name==="AbortError")?"Таймаут загрузки журнала.":"Сбой сети при загрузке журнала.";
+    renderSystemLogs();
+  }finally{
+    clearTimeout(tOut);
+    if(sysLogCtrl===ctrl){
+      sysLogCtrl=null;
+      if(refBtn)refBtn.disabled=false;
+    }
   }
 }
 
@@ -2297,7 +2385,6 @@ function toggleTheme(){
   const cur=document.documentElement.getAttribute("data-theme")==="light"?"light":"dark";
   const next=cur==="light"?"dark":"light";
   applyTheme(next);
-  addLog("info","Тема изменена: "+(next==="dark"?"тёмная":"светлая"));
 }
 
 let activeTab="overview";
@@ -2312,6 +2399,10 @@ function setTab(name){
     p.classList.toggle("active",p.id==="pane-"+name);
   }
   if(name==="telemetry"||name==="overview")renderAllCharts();
+  if(name==="system"){
+    if(readStoredPin())loadSystemLogs(false);
+    else{sysLogEntries=[];sysLogState="nopin";sysLogMsg="";renderSystemLogs()}
+  }
 }
 
 let authResolver=null;
@@ -2342,8 +2433,11 @@ async function getPin(){
 
 function logoutPin(){
   clearStoredPin();
-  setActMsg("PIN удалён из браузера","ok");
-  addLog("info","Выход: PIN удалён из браузера");
+  if(sysLogCtrl){try{sysLogCtrl.abort()}catch(_){}sysLogCtrl=null}
+  sysLogEntries=[];
+  sysLogState="nopin";
+  sysLogMsg="";
+  renderSystemLogs();
   toast("PIN удалён","ok");
 }
 function openPinModal(){
@@ -2386,14 +2480,12 @@ function submitPin(ev){
     if(r.ok&&d&&d.ok){
       saveStoredPin(nw);
       closePinModal();
-      setActMsg("PIN обновлён","ok");
-      addLog("ok","PIN дашборда успешно изменён");
       toast("PIN обновлён","ok");
+      if(activeTab==="system")loadSystemLogs(false);
     }else{
       err.textContent=(d&&d.info)?d.info:(r.status===401?"Неверный текущий PIN.":"Ошибка смены PIN ("+r.status+")");
-      addLog("err","Сбой смены PIN: HTTP "+r.status);
     }
-  }).catch(()=>{err.textContent="Сбой сети";addLog("err","Сбой сети при смене PIN")}).finally(()=>{btn.disabled=false;btn.textContent="Сохранить"});
+  }).catch(()=>{err.textContent="Сбой сети"}).finally(()=>{btn.disabled=false;btn.textContent="Сохранить"});
 }
 
 async function fetchWithTimeout(url,opts,timeoutMs){
@@ -2405,8 +2497,6 @@ async function fetchWithTimeout(url,opts,timeoutMs){
     clearTimeout(t);
   }
 }
-
-function setActMsg(){/* Статусы действий выводятся через toast */}
 
 function cloneChildren(el){
   const arr=[];
@@ -2430,7 +2520,6 @@ async function act(url,btn,opts){
     btn.appendChild(makeSpinnerSvg());
     btn.appendChild(mkEl("span","","..."));
   }
-  if(!cfg.silentMsg)setActMsg("","");
   const hdrs={"X-Auth-Token":p};
   const fetchOpts={method:"POST",headers:hdrs};
   if(cfg.body!==undefined){
@@ -2441,32 +2530,24 @@ async function act(url,btn,opts){
     const r=await fetchWithTimeout(url,fetchOpts,cfg.timeout||70000);
     if(r.status===401){
       clearStoredPin();
-      setActMsg("Неверный PIN","err");
-      addLog("warn","401 на "+url+" — PIN сброшен");
       toast("Неверный PIN","err");
       return null;
     }
     let d=null;try{d=await r.json()}catch(_){}
     if(r.ok){
       const msgTxt=(d&&d.info)?d.info:(cfg.okText||"Готово");
-      if(!cfg.silentMsg)setActMsg(msgTxt,"ok");
-      addLog("ok",(cfg.label||url)+": "+msgTxt);
       toast(msgTxt,"ok");
       if(cfg.onOk)cfg.onOk(d);
       u();
       return d||{ok:true};
     }else{
       const errTxt=(d&&d.info)?d.info:("Ошибка HTTP "+r.status);
-      if(!cfg.silentMsg)setActMsg(errTxt,"err");
-      addLog(r.status===409?"warn":"err",(cfg.label||url)+": "+errTxt);
       toast(errTxt,r.status===409?"warn":"err");
       return null;
     }
   }catch(e){
     const isAbort=e&&e.name==="AbortError";
     const errTxt=isAbort?"Таймаут запроса":"Сбой сети";
-    if(!cfg.silentMsg)setActMsg(errTxt,"err");
-    addLog("err",(cfg.label||url)+": "+errTxt);
     toast(errTxt,"err");
     return null;
   }finally{
@@ -2690,21 +2771,18 @@ async function toggleBypass(mac,btn,nextVal,isGw){
       headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
       body:JSON.stringify({mac:mac,enable:nextVal})
     },12000);
-    if(r.status===401){clearStoredPin();toast("Неверный PIN","err");addLog("warn","401 на /bypass");return}
+    if(r.status===401){clearStoredPin();toast("Неверный PIN","err");return}
     let d=null;try{d=await r.json()}catch(_){}
     if(r.ok&&d){
       btn.setAttribute("aria-checked",d.bypass?"true":"false");
       const txt=(d.bypass?"Мимо VPN: ":"Через VPN: ")+mac;
-      addLog("ok",txt);
       toast(txt,"ok");
       u();
     }else{
       const err=(d&&d.info)?d.info:"Ошибка переключения";
-      addLog("err","/bypass: "+err);
       toast(err,"err");
     }
   }catch(_){
-    addLog("err","Сбой сети на /bypass");
     toast("Сбой сети","err");
   }finally{
     btn.disabled=false;
@@ -3143,13 +3221,11 @@ let lastApiData=null,offlineStreak=0,tm=null,htm=null;
 function setConnState(online,errDetail){
   const dot=document.getElementById("conndot"),bar=document.getElementById("offlinebar"),txt=document.getElementById("offlinetxt");
   if(online){
-    if(offlineStreak>0)addLog("ok","Связь с pi-dash восстановлена");
     offlineStreak=0;
     if(dot)dot.className="dot on";
     if(bar)bar.classList.remove("show");
   }else{
     offlineStreak++;
-    if(offlineStreak===1)addLog("err","Ошибка опроса /api: "+(errDetail||"нет связи"));
     if(dot)dot.className="dot off";
     if(bar)bar.classList.add("show");
     if(txt)txt.textContent="Нет связи с сервером pi-dash ("+(errDetail||"сетевая ошибка")+"). Повтор...";
@@ -3248,7 +3324,6 @@ async function uh(force){
     if(e&&e.name==="AbortError"&&histCtrl!==ctrl)return;
     const msg=(e&&e.name==="AbortError")?"таймаут":(e&&e.message?e.message:"сбой сети");
     if(force)toast("История ("+(RANGE_LBL[reqRng]||reqRng)+"): "+msg,"err");
-    addLog("warn","Ошибка опроса /api/history?range="+reqRng+": "+msg);
   }finally{
     clearTimeout(tOut);
     if(histCtrl===ctrl)histCtrl=null;
@@ -3262,7 +3337,7 @@ function exportSnapshot(){
     api:lastApiData||null,
     history:{step:histStep,points:histPts},
     probe:lastProbe||null,
-    session_log:sessionLog.slice()
+    system_log:sysLogEntries.slice()
   };
   try{
     const blob=new Blob([JSON.stringify(snap,null,2)],{type:"application/json;charset=utf-8"});
@@ -3274,7 +3349,6 @@ function exportSnapshot(){
     a.click();
     document.body.removeChild(a);
     setTimeout(()=>URL.revokeObjectURL(url),1000);
-    addLog("ok","Экспортирован снимок JSON");
     toast("Снимок JSON скачан","ok");
   }catch(_){
     toast("Не удалось экспортировать JSON","err");
@@ -3381,11 +3455,19 @@ document.getElementById("prbbtn").addEventListener("click",function(){runProbe(t
 document.getElementById("prbbtn2").addEventListener("click",function(){runProbe(this)});
 document.getElementById("themebtn").addEventListener("click",toggleTheme);
 document.getElementById("cmdbtn").addEventListener("click",openCmd);
-document.getElementById("authbtn").addEventListener("click",()=>{if(readStoredPin())logoutPin();else openAuthModal()});
+document.getElementById("authbtn").addEventListener("click",()=>{if(readStoredPin())logoutPin();else openAuthModal().then(p=>{if(p&&activeTab==="system")loadSystemLogs(false)})});
 document.getElementById("openpinbtn").addEventListener("click",openPinModal);
 document.getElementById("logoutbtn").addEventListener("click",logoutPin);
 document.getElementById("expbtn").addEventListener("click",exportSnapshot);
-document.getElementById("clrlogbtn").addEventListener("click",()=>{sessionLog=[];renderLog()});
+document.getElementById("logrefbtn").addEventListener("click",()=>{loadSystemLogs(true)});
+document.getElementById("logunit").addEventListener("change",e=>{logUnit=e.target.value||"all";loadSystemLogs(false)});
+document.querySelectorAll("#loglvl button").forEach(b=>{
+  b.addEventListener("click",()=>{
+    document.querySelectorAll("#loglvl button").forEach(x=>x.classList.toggle("active",x===b));
+    logLevel=b.dataset.lv==="info"?"info":"warn";
+    loadSystemLogs(false);
+  });
+});
 document.getElementById("pinform").addEventListener("submit",submitPin);
 document.getElementById("pincancel").addEventListener("click",closePinModal);
 document.getElementById("pinmodal").addEventListener("click",e=>{if(e.target===e.currentTarget)closePinModal()});
@@ -3442,8 +3524,8 @@ bindChart("pchart","p",42,584,updatePingTip);
 sanitizeStoredPin();
 updateAuthUi();
 renderProbeMini();
+renderSystemLogs();
 applyTheme(document.documentElement.getAttribute("data-theme")||"dark");
-addLog("info","Дашборд загружен");
 
 document.addEventListener("visibilitychange",()=>{
   if(document.hidden===true){
@@ -3472,6 +3554,7 @@ def _build_csp_header(html_doc):
 
 
 _CSP_HEADER = _build_csp_header(P)
+P_BYTES = P.encode("utf-8")
 
 _PWA_MANIFEST_BYTES = json.dumps({
     "name": "vpnpi",
@@ -4004,6 +4087,58 @@ class H(http.server.BaseHTTPRequestHandler):
         path = s.path.split("?", 1)[0]
         if path != "/change_pin":
             _clear_pin_failures(client_ip)
+        if path == "/api/logs":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            if clen > 0:
+                body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается unit, level, limit).")
+                if not ok_body:
+                    return
+            else:
+                body_obj = {}
+            unit = body_obj.get("unit", "all")
+            level = body_obj.get("level", "warn")
+            limit = body_obj.get("limit", 60)
+            if not isinstance(unit, str) or unit.strip() not in _ALLOWED_LOG_UNITS:
+                s._send_json({"ok": False, "info": "Некорректный параметр unit."}, status=400)
+                return
+            if not isinstance(level, str) or level.strip().lower() not in _ALLOWED_LOG_LEVELS:
+                s._send_json({"ok": False, "info": "Некорректный параметр level (ожидается warn или info)."}, status=400)
+                return
+            if not isinstance(limit, int) or isinstance(limit, bool):
+                s._send_json({"ok": False, "info": "Некорректный параметр limit (ожидается целое число)."}, status=400)
+                return
+            unit_s = unit.strip()
+            level_s = level.strip().lower()
+            limit_n = max(10, min(100, limit))
+            if getattr(s, "request", None) is not None:
+                try:
+                    s.request.settimeout(12.0)
+                except Exception:
+                    pass
+            try:
+                ok_l, entries, err_l = bot_ext.get_journal_entries(
+                    unit=unit_s,
+                    level=level_s,
+                    limit=limit_n,
+                    extra_secrets=(_get_dash_pin(),),
+                )
+            finally:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(5.0)
+                    except Exception:
+                        pass
+            if ok_l:
+                s._send_json({"ok": True, "unit": unit_s, "level": level_s, "entries": entries}, status=200)
+            else:
+                s._send_json(
+                    {"ok": False, "unit": unit_s, "level": level_s, "entries": [], "info": err_l or "Ошибка чтения журнала."},
+                    status=500,
+                )
+            return
         if path == "/change_pin":
             clen, cl_st, cl_err = s._parse_content_length()
             if clen is None:
@@ -4349,7 +4484,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s.send_header("Content-type", "text/html; charset=utf-8")
                 s._add_sec_headers(no_store=True)
                 s.end_headers()
-                s._write_body(P.encode())
+                s._write_body(P_BYTES)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 s.close_connection = True
         else:

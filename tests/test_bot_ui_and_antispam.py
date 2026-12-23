@@ -392,7 +392,13 @@ class TestPoweroffFlow(unittest.TestCase):
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
              mock.patch.object(tg_bot.subprocess, "Popen") as m_popen2:
             tg_bot.handle_callback(self._make_cq("pi:poweroff", mid=778))
-        m_popen2.assert_called_once_with(["sh", "-c", "sleep 2 && systemctl poweroff"])
+        m_popen2.assert_called_once_with(
+            ["sh", "-c", "sleep 2 && systemctl poweroff"],
+            stdin=tg_bot.subprocess.DEVNULL,
+            stdout=tg_bot.subprocess.DEVNULL,
+            stderr=tg_bot.subprocess.DEVNULL,
+            close_fds=True,
+        )
 
 
 if __name__ == "__main__":
