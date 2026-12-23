@@ -4221,12 +4221,14 @@ def _fetch_sub_text(url, user_agent="v2rayN/6.45", extra_headers=None):
             if not ok_h:
                 return False, err_h
             parsed = urllib.parse.urlparse(cur_url.strip())
+            cur_scheme = (parsed.scheme or "").lower()
             host = (parsed.hostname or "").strip().strip("[]").rstrip(".")
-            port = parsed.port or (443 if (parsed.scheme or "").lower() == "https" else 80)
+            port = parsed.port or (443 if cur_scheme == "https" else 80)
             resolve_args = ["--resolve", f"{host}:{port}:{valid_ip}"] if (valid_ip and not is_ipv4(host)) else []
+            proto_redir = "=https" if cur_scheme == "https" else "=http,https"
             cmd = [
                 "curl", "-4fsS", "-D", "-",
-                "--proto", "=http,https", "--proto-redir", "=http,https",
+                "--proto", "=http,https", "--proto-redir", proto_redir,
                 "--max-filesize", str(_SUB_MAX_BYTES),
                 *resolve_args,
                 *iface_args, "-m", "12", "-A", user_agent, "-K", "-",
@@ -4240,7 +4242,10 @@ def _fetch_sub_text(url, user_agent="v2rayN/6.45", extra_headers=None):
                 if 300 <= code < 400:
                     if not loc:
                         return False, f"редирект HTTP {code} без Location"
-                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    next_url = urllib.parse.urljoin(cur_url, loc)
+                    if cur_scheme == "https" and (urllib.parse.urlparse(next_url.strip()).scheme or "").lower() != "https":
+                        return False, "Запрещён downgrade HTTPS -> HTTP при редиректе подписки"
+                    cur_url = next_url
                     last_err = "слишком много редиректов подписки"
                     continue
                 if code >= 400:

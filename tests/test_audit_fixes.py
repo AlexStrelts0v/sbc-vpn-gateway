@@ -692,17 +692,22 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
         self.assertEqual(snap["mu"], "215")
         m_mm.assert_called_once()
 
-        # 7) pi-dash POST /routes passes SKIP_RU_DOWNLOAD=1 and POST /dns waits for port 53
+        # 7) pi-dash POST /routes and POST /dns delegate exclusively via IPC (503 when socket missing)
         hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": pi_dash._get_dash_pin()}
-        with mock.patch.object(pi_dash, "_run_bg_action") as m_bg:
+        with mock.patch.object(pi_dash.bot_ext, "ctl_request", return_value=(200, {"ok": True})) as m_ctl:
             hr = self._mk_handler("POST", "/routes", headers=hdr)
             hr.do_POST()
             hd = self._mk_handler("POST", "/dns", headers=hdr)
             hd.do_POST()
-        self.assertEqual(hr._status, 204)
-        self.assertEqual(hd._status, 204)
-        self.assertEqual(m_bg.call_args_list[0].kwargs.get("extra_env"), {"SKIP_RU_DOWNLOAD": "1"})
-        self.assertTrue(m_bg.call_args_list[1].kwargs.get("wait_agh_53"))
+        self.assertEqual(hr._status, 200)
+        self.assertEqual(hd._status, 200)
+        self.assertEqual(m_ctl.call_args_list[0].args[0], {"action": "routes"})
+        self.assertEqual(m_ctl.call_args_list[1].args[0], {"action": "dns"})
+        self.assertGreaterEqual(m_ctl.call_args_list[1].kwargs.get("timeout", 0), 55.0)
+        with mock.patch.object(pi_dash.bot_ext, "ctl_request", side_effect=FileNotFoundError):
+            hr503 = self._mk_handler("POST", "/routes", headers=hdr)
+            hr503.do_POST()
+        self.assertEqual(hr503._status, 503)
 
         # 8) vpn-route.sh has no malw.link / vpn_out_ips and scopes pause DNAT to $LAN_IF
         with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:

@@ -191,7 +191,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
                 tg_bot.stop_ctl_server()
                 self.assertFalse(os.path.exists(sock_path))
 
-    def test_pi_dash_uses_ctl_socket_and_falls_back_when_missing(self):
+    def test_pi_dash_uses_ctl_socket_and_fails_closed_when_missing(self):
         # 1) IPC succeeds -> returns status/body directly without local fallback
         h_ipc = self._make_post_handler("/xray_all", body=b'{"enable":true}')
         with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "xray_all": True, "info": "via ipc"})) as m_ctl, \
@@ -202,29 +202,39 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         m_local.assert_not_called()
         self.assertEqual(json.loads(h_ipc.wfile.getvalue().decode())["info"], "via ipc")
 
-        # 2) Socket missing -> emergency local fallback runs
+        # 2) Socket missing -> fail-closed 503 JSON, no local execution
+        self.assertFalse(hasattr(pi_dash, "_run_bg_action"))
         h_fb = self._make_post_handler("/routes")
         with mock.patch.object(bot_ext, "ctl_request", side_effect=FileNotFoundError("no sock")), \
-             mock.patch.object(pi_dash, "_run_bg_action") as m_bg:
+             mock.patch.object(pi_dash.sp, "run") as m_sp:
             h_fb.do_POST()
-        self.assertEqual(h_fb._status, 204)
-        m_bg.assert_called_once()
+        self.assertEqual(h_fb._status, 503)
+        body_fb = json.loads(h_fb.wfile.getvalue().decode("utf-8"))
+        self.assertFalse(body_fb["ok"])
+        self.assertIn("/run/vpnpi-ctl.sock", body_fb["info"])
+        m_sp.assert_not_called()
 
         # 3) TimeoutError -> 504 without running duplicate local fallback
         h_to = self._make_post_handler("/dns")
         with mock.patch.object(bot_ext, "ctl_request", side_effect=TimeoutError("slow")), \
-             mock.patch.object(pi_dash, "_run_bg_action") as m_bg2:
+             mock.patch.object(pi_dash.sp, "run") as m_sp2:
             h_to.do_POST()
         self.assertEqual(h_to._status, 504)
-        m_bg2.assert_not_called()
+        m_sp2.assert_not_called()
 
     def test_vpn_route_sh_atomic_restore_modes(self):
         with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
             vr = f.read()
         for tok in (
+            "sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0",
             "*mangle", "*nat", "*filter",
             ":VPN_INPUT - [0:0]", ":TS_ISOLATE - [0:0]", ":VPN_FORWARD - [0:0]", ":VPN_POSTROUTING - [0:0]",
             ":BYPASS_MAC_DNS - [0:0]", ":BYPASS_MAC - [0:0]",
+            ":VPN_FORWARD6 - [0:0]",
+            "-F VPN_FORWARD6",
+            "-A VPN_FORWARD6 -i ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited",
+            "-A VPN_FORWARD6 -i tailscale+ -j REJECT --reject-with icmp6-adm-prohibited",
+            "-j VPN_FORWARD6",
             "iptables-restore -w 5 --test --noflush",
             "iptables-restore -w 5 --noflush",
             "ip6tables-restore -w 5 --test --noflush",
@@ -235,6 +245,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             "-F OUTPUT",
             "-F POSTROUTING",
             "-F TS_ISOLATE6",
+            "-j TS_ISOLATE6",
         ):
             self.assertIn(tok, vr)
         self.assertIn("/etc/wireguard/custom.sh", vr)
@@ -305,7 +316,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         parsed_extra = json.loads(conn_extra.sent[:-1].decode("utf-8"))
         self.assertEqual(parsed_extra["status"], 500)
 
-    def test_pi_dash_ipc_fallback_policy_and_dns_timeout(self):
+    def test_pi_dash_ipc_fail_closed_policy_and_dns_timeout(self):
         # /dns must pass timeout >= 55.0 (covers 35s restart + 12s port 53 wait)
         h_dns_ok = self._make_post_handler("/dns")
         with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "info": "ok"})) as m_ctl:
@@ -315,29 +326,24 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         self.assertGreaterEqual(m_ctl.call_args.kwargs.get("timeout", 0), 55.0)
 
         endpoints = [
-            ("/restart", b"", "_run_bg_action"),
-            ("/routes", b"", "_run_bg_action"),
-            ("/dns", b"", "_run_bg_action"),
-            ("/xray_all", b'{"enable":true}', "xray_all_set_mode"),
+            ("/restart", b""),
+            ("/routes", b""),
+            ("/dns", b""),
+            ("/xray_all", b'{"enable":true}'),
         ]
-        # Pre-send socket-unavailable errors DO trigger fallback
+        # Pre-send socket-unavailable errors MUST fail closed with 503 and NO local execution
         for pre_err in (FileNotFoundError("no sock"), ConnectionRefusedError("refused"), PermissionError("denied")):
-            for path, body, fb_attr in endpoints:
+            for path, body in endpoints:
                 h = self._make_post_handler(path, body=body)
-                fb_target = pi_dash if fb_attr == "_run_bg_action" else bot_ext
-                if fb_attr == "_run_bg_action":
-                    def _fake_bg(*args, **kwargs):
-                        lk = kwargs.get("release_lock")
-                        if lk is not None:
-                            lk.release()
-                    fb_patch = mock.patch.object(fb_target, fb_attr, side_effect=_fake_bg)
-                else:
-                    fb_patch = mock.patch.object(fb_target, fb_attr, return_value=(True, "fallback"))
                 with mock.patch.object(bot_ext, "ctl_request", side_effect=pre_err), \
-                     fb_patch as m_fb:
+                     mock.patch.object(pi_dash.sp, "run") as m_sp, \
+                     mock.patch.object(bot_ext, "xray_all_set_mode") as m_xa:
                     h.do_POST()
-                m_fb.assert_called_once()
-                self.assertIn(h._status, (200, 204), msg=f"{path} on {type(pre_err).__name__}")
+                m_sp.assert_not_called()
+                m_xa.assert_not_called()
+                self.assertEqual(h._status, 503, msg=f"{path} on {type(pre_err).__name__}")
+                resp = json.loads(h.wfile.getvalue().decode("utf-8"))
+                self.assertEqual(resp, {"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."})
 
         # Post-send / reply errors must NOT trigger fallback and must release locks cleanly
         post_cases = [
@@ -347,14 +353,15 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             (json.JSONDecodeError("bad", "", 0), 502),
         ]
         for exc, exp_status in post_cases:
-            for path, body, fb_attr in endpoints:
+            for path, body in endpoints:
                 h = self._make_post_handler(path, body=body)
-                fb_target = pi_dash if fb_attr == "_run_bg_action" else bot_ext
                 with mock.patch.object(bot_ext, "ctl_request", side_effect=exc), \
-                     mock.patch.object(fb_target, fb_attr) as m_fb:
+                     mock.patch.object(pi_dash.sp, "run") as m_sp, \
+                     mock.patch.object(bot_ext, "xray_all_set_mode") as m_xa:
                     h.do_POST()
                 self.assertEqual(h._status, exp_status, msg=f"{path} on {type(exc).__name__}")
-                m_fb.assert_not_called()
+                m_sp.assert_not_called()
+                m_xa.assert_not_called()
 
         # Locks must all be released after errors (no sticky 409)
         for lk in (pi_dash._restart_wg_lock, pi_dash._routes_lock, pi_dash._dns_lock, pi_dash._xray_all_lock):

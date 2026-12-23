@@ -52,6 +52,7 @@ DASH_ENV_FILE = "/etc/default/pi-dash"
 DASH_TLS_CERT = os.environ.get("DASH_TLS_CERT", "/etc/ssl/vpnpi/cert.pem")
 DASH_TLS_KEY = os.environ.get("DASH_TLS_KEY", "/etc/ssl/vpnpi/key.pem")
 DASH_TLS_PORT = 443
+_tls_active = False
 AG_PAUSE_FILE = "/run/ag-pause.ts"
 _ALLOWED_AG_PAUSE_MINUTES = frozenset((0, 15, 30, 60))
 _pin_fail_lock = threading.Lock()
@@ -3554,39 +3555,6 @@ def _run_popen_group(cmd, timeout=35, env=None):
         raise
 
 
-def _run_bg_action(cmd, use_agh_lock=False, use_wg_lock=False, timeout=35, release_lock=None, extra_env=None, wait_agh_53=False):
-    def _worker():
-        try:
-            run_env = None
-            if extra_env:
-                run_env = dict(os.environ)
-                run_env.update(extra_env)
-            if use_agh_lock:
-                with bot_ext.agh_file_lock():
-                    rc = _run_popen_group(cmd, timeout=timeout, env=run_env)
-                    if wait_agh_53 and rc == 0:
-                        if not bot_ext._wait_agh_port_53(timeout=12.0):
-                            sys.stderr.write("[dash] AdGuardHome не поднял порт 53 после перезапуска\n")
-            elif use_wg_lock:
-                with bot_ext._wg_file_lock():
-                    _run_popen_group(cmd, timeout=timeout, env=run_env)
-            else:
-                _run_popen_group(cmd, timeout=timeout, env=run_env)
-        except Exception as e:
-            sys.stderr.write(f"[dash] Ошибка команды {cmd[0]}: {e}\n")
-        finally:
-            _invalidate_cache()
-            if release_lock is not None:
-                release_lock.release()
-
-    try:
-        threading.Thread(target=_worker, daemon=True).start()
-    except Exception:
-        if release_lock is not None:
-            release_lock.release()
-        raise
-
-
 _RFC1918_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -3982,10 +3950,27 @@ class H(http.server.BaseHTTPRequestHandler):
             return None, False
         return body_obj, True
 
+    def _is_tls_request(s):
+        srv = getattr(s, "server", None)
+        if srv is not None and isinstance(srv, ThreadedTLSServer):
+            return True
+        conn = getattr(s, "connection", None)
+        return conn is not None and isinstance(conn, ssl.SSLSocket)
+
     def do_POST(s):
         if not s._check_host():
             return
         if not s._check_same_origin():
+            return
+        if _tls_active and not s._is_tls_request():
+            s._send_json(
+                {
+                    "ok": False,
+                    "error": "HTTPS Required",
+                    "info": "При активном HTTPS (:443) управление по HTTP (:8888) отключено. Открой панель по HTTPS.",
+                },
+                status=403,
+            )
             return
         get_all = getattr(s.headers, "get_all", None)
         if callable(get_all):
@@ -4164,7 +4149,6 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _restart_wg_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Перезапуск VPN уже выполняется..."}, status=409)
                 return
-            handed_off = False
             try:
                 try:
                     st_c, body_c = bot_ext.ctl_request({"action": "restart"}, timeout=40.0)
@@ -4175,22 +4159,18 @@ class H(http.server.BaseHTTPRequestHandler):
                     s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (restart)."}, status=504)
                     return
                 except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    sys.stderr.write("[dash] ctl_sock недоступен — fallback локального restart\n")
+                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    return
                 except Exception as e:
                     sys.stderr.write(f"[dash] ctl_sock restart error ({type(e).__name__}: {e}) — без повтора\n")
                     s._send_json({"ok": False, "info": f"Ошибка IPC при restart ({type(e).__name__})."}, status=502)
                     return
-                _invalidate_cache()
-                handed_off = True
-                _run_bg_action(["systemctl", "restart", "wg-quick@wg0"], use_wg_lock=True, timeout=35, release_lock=_restart_wg_lock)
             finally:
-                if not handed_off:
-                    _restart_wg_lock.release()
+                _restart_wg_lock.release()
         elif path == "/routes":
             if not _routes_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Обновление маршрутов уже выполняется..."}, status=409)
                 return
-            handed_off = False
             try:
                 try:
                     st_c, body_c = bot_ext.ctl_request({"action": "routes"}, timeout=50.0)
@@ -4201,17 +4181,14 @@ class H(http.server.BaseHTTPRequestHandler):
                     s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (routes)."}, status=504)
                     return
                 except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    sys.stderr.write("[dash] ctl_sock недоступен — fallback локального routes\n")
+                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    return
                 except Exception as e:
                     sys.stderr.write(f"[dash] ctl_sock routes error ({type(e).__name__}: {e}) — без повтора\n")
                     s._send_json({"ok": False, "info": f"Ошибка IPC при routes ({type(e).__name__})."}, status=502)
                     return
-                _invalidate_cache()
-                handed_off = True
-                _run_bg_action(["/etc/wireguard/vpn-route.sh"], timeout=45, release_lock=_routes_lock, extra_env={"SKIP_RU_DOWNLOAD": "1"})
             finally:
-                if not handed_off:
-                    _routes_lock.release()
+                _routes_lock.release()
         elif path == "/xray_all":
             clen_val, cl_st, cl_err = s._parse_content_length()
             if clen_val is None:
@@ -4247,19 +4224,12 @@ class H(http.server.BaseHTTPRequestHandler):
                     s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (xray_all)."}, status=504)
                     return
                 except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    sys.stderr.write("[dash] ctl_sock недоступен — fallback локального xray_all\n")
+                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    return
                 except Exception as e:
                     sys.stderr.write(f"[dash] ctl_sock xray_all error ({type(e).__name__}: {e}) — без повтора\n")
                     s._send_json({"ok": False, "info": f"Ошибка IPC при xray_all ({type(e).__name__})."}, status=502)
                     return
-                target = body_obj["enable"] if has_explicit_enable else (not bot_ext.xray_all_get_mode())
-                ok_x, info_x = bot_ext.xray_all_set_mode(target)
-                cur_x = bool(bot_ext.xray_all_get_mode())
-                _invalidate_cache()
-                s._send_json(
-                    {"ok": bool(ok_x), "xray_all": cur_x, "net_mode": "Xray-All" if cur_x else "WG", "info": info_x},
-                    status=200 if ok_x else 500,
-                )
             finally:
                 if getattr(s, "request", None) is not None:
                     try:
@@ -4272,7 +4242,6 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _dns_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}, status=409)
                 return
-            handed_off = False
             try:
                 try:
                     st_c, body_c = bot_ext.ctl_request({"action": "dns"}, timeout=55.0)
@@ -4283,23 +4252,17 @@ class H(http.server.BaseHTTPRequestHandler):
                     s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (dns)."}, status=504)
                     return
                 except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    sys.stderr.write("[dash] ctl_sock недоступен — fallback локального dns\n")
+                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    return
                 except Exception as e:
                     sys.stderr.write(f"[dash] ctl_sock dns error ({type(e).__name__}: {e}) — без повтора\n")
                     s._send_json({"ok": False, "info": f"Ошибка IPC при dns ({type(e).__name__})."}, status=502)
                     return
-                _invalidate_cache()
-                handed_off = True
-                _run_bg_action(["systemctl", "restart", "AdGuardHome"], use_agh_lock=True, timeout=35, release_lock=_dns_lock, wait_agh_53=True)
             finally:
-                if not handed_off:
-                    _dns_lock.release()
+                _dns_lock.release()
         else:
             s._send_json({"error": "Not Found"}, status=404)
             return
-        s.send_response(204)
-        s._add_sec_headers(no_store=True)
-        s.end_headers()
 
     def do_GET(s):
         if not s._check_host():
@@ -4482,6 +4445,7 @@ def _tls_files_readable(cert_file=None, key_file=None):
 
 
 def _start_tls_server_if_configured(cert_file=None, key_file=None, port=None, bind_host="0.0.0.0"):
+    global _tls_active
     cert_path = DASH_TLS_CERT if cert_file is None else cert_file
     key_path = DASH_TLS_KEY if key_file is None else key_file
     tls_port = DASH_TLS_PORT if port is None else int(port)
@@ -4493,6 +4457,7 @@ def _start_tls_server_if_configured(cert_file=None, key_file=None, port=None, bi
         sys.stderr.write(f"[dash] Ошибка запуска HTTPS :{tls_port}: {type(e).__name__}: {e}\n")
         return None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    _tls_active = True
     return srv
 
 

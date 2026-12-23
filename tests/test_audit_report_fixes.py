@@ -201,7 +201,7 @@ class TestBotExtAuditReportFixes(unittest.TestCase):
                 real_close()
             stdin_buf.close = _cap_close
             p.stdin = stdin_buf
-            p.stdout = io.BytesIO(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:8888/api\r\n\r\n")
+            p.stdout = io.BytesIO(b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:8888/api\r\n\r\n")
             p.stderr = io.BytesIO(b"")
             p.wait.return_value = 0
             return p
@@ -468,7 +468,7 @@ class TestPiDashAuditReportFixes(unittest.TestCase):
         h.send_response = lambda code, msg=None: None
         h.send_header = lambda k, v: None
         h.end_headers = lambda: None
-        with mock.patch.object(pi_dash.bot_ext, "ctl_request", side_effect=FileNotFoundError), \
+        with mock.patch.object(pi_dash.bot_ext, "ctl_request", side_effect=OSError("boom")), \
              mock.patch.object(pi_dash.sys.stderr, "write", side_effect=BrokenPipeError):
             with self.assertRaises(BrokenPipeError):
                 h.do_POST()

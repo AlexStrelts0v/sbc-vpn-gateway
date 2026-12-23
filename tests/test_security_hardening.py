@@ -391,15 +391,22 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
         h_bad_pin.do_POST()
         self.assertEqual(h_bad_pin._status, 401)
 
-        # Valid PIN toggles mode and returns JSON status
+        # Valid PIN toggles mode via IPC and returns JSON status
         state = {"xall": False}
 
-        def fake_set(val):
-            state["xall"] = bool(val)
-            return True, ("ON" if state["xall"] else "OFF")
+        def fake_ctl(payload, timeout=0):
+            if "enable" in payload:
+                state["xall"] = bool(payload["enable"])
+            else:
+                state["xall"] = not state["xall"]
+            return 200, {
+                "ok": True,
+                "xray_all": state["xall"],
+                "net_mode": "Xray-All" if state["xall"] else "WG",
+                "info": "ON" if state["xall"] else "OFF",
+            }
 
-        with mock.patch.object(bot_ext, "xray_all_get_mode", side_effect=lambda: state["xall"]), \
-             mock.patch.object(bot_ext, "xray_all_set_mode", side_effect=fake_set):
+        with mock.patch.object(bot_ext, "ctl_request", side_effect=fake_ctl):
             h_ok = self._make_post_handler("/xray_all", pin=pi_dash._get_dash_pin())
             h_ok.do_POST()
             self.assertEqual(h_ok._status, 200)
@@ -412,6 +419,14 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             self.assertEqual(h_off._status, 200)
             body2 = json.loads(h_off.wfile.getvalue().decode("utf-8"))
             self.assertEqual(body2, {"ok": True, "xray_all": False, "net_mode": "WG", "info": "OFF"})
+
+        # Missing IPC socket -> fail-closed 503 without calling xray_all_set_mode
+        with mock.patch.object(bot_ext, "ctl_request", side_effect=FileNotFoundError), \
+             mock.patch.object(bot_ext, "xray_all_set_mode") as m_xa:
+            h_503 = self._make_post_handler("/xray_all", pin=pi_dash._get_dash_pin())
+            h_503.do_POST()
+        self.assertEqual(h_503._status, 503)
+        m_xa.assert_not_called()
 
         # Locked -> 409
         pi_dash._xray_all_lock.acquire()

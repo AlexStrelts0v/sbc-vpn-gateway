@@ -7,6 +7,7 @@ import json
 import os
 import re
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -504,6 +505,73 @@ class TestPiDashAuditRound2(unittest.TestCase):
         with mock.patch.object(pi_dash.ThreadedDashServer, "shutdown_request") as m_sd2:
             srv_sd.shutdown_request(ssl_req_err)
         m_sd2.assert_called_once_with(ssl_req_err)
+
+    def test_http_readonly_when_tls_active(self):
+        orig_active = pi_dash._tls_active
+        try:
+            # 1) _start_tls_server_if_configured sets _tls_active=True only on success
+            pi_dash._tls_active = False
+            with tempfile.TemporaryDirectory() as tmp:
+                cert_p = os.path.join(tmp, "cert.pem")
+                key_p = os.path.join(tmp, "key.pem")
+                self.assertIsNone(pi_dash._start_tls_server_if_configured(cert_p, key_p))
+                self.assertFalse(pi_dash._tls_active)
+                with open(cert_p, "w", encoding="utf-8") as f:
+                    f.write("c")
+                with open(key_p, "w", encoding="utf-8") as f:
+                    f.write("k")
+                with mock.patch.object(pi_dash, "ThreadedTLSServer", side_effect=OSError("bind failed")):
+                    self.assertIsNone(pi_dash._start_tls_server_if_configured(cert_p, key_p, port=443))
+                self.assertFalse(pi_dash._tls_active)
+                fake_srv = mock.MagicMock()
+                with mock.patch.object(pi_dash, "ThreadedTLSServer", return_value=fake_srv), \
+                     mock.patch.object(pi_dash.threading, "Thread") as m_thr:
+                    got = pi_dash._start_tls_server_if_configured(cert_p, key_p, port=443)
+                self.assertIs(got, fake_srv)
+                self.assertTrue(pi_dash._tls_active)
+                m_thr.return_value.start.assert_called_once()
+
+            # 2) _tls_active=True + plain HTTP POST -> 403 HTTPS Required BEFORE PIN/rate-limit
+            pi_dash._tls_active = True
+            with mock.patch.object(pi_dash, "_pin_retry_after") as m_rl, \
+                 mock.patch.object(pi_dash, "_record_pin_failure") as m_rf:
+                h_http = self._mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"})
+                h_http.client_address = ("192.168.0.199", 50123)
+                h_http.server = mock.Mock(spec=pi_dash.ThreadedDashServer)
+                h_http.connection = mock.Mock(spec=socket.socket)
+                h_http.do_POST()
+            self.assertEqual(h_http._status, 403)
+            resp = json.loads(h_http.wfile.getvalue().decode("utf-8"))
+            self.assertEqual(resp["error"], "HTTPS Required")
+            m_rl.assert_not_called()
+            m_rf.assert_not_called()
+
+            # 3) _tls_active=True + TLS POST (via ThreadedTLSServer or SSLSocket) -> reaches PIN check (401)
+            h_tls_srv = self._mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"})
+            h_tls_srv.client_address = ("192.168.0.199", 50124)
+            h_tls_srv.server = mock.Mock(spec=pi_dash.ThreadedTLSServer)
+            h_tls_srv.do_POST()
+            self.assertEqual(h_tls_srv._status, 401)
+
+            h_tls_sock = self._mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"})
+            h_tls_sock.client_address = ("192.168.0.199", 50125)
+            h_tls_sock.server = mock.Mock(spec=pi_dash.ThreadedDashServer)
+            h_tls_sock.connection = mock.Mock(spec=ssl.SSLSocket)
+            h_tls_sock.do_POST()
+            self.assertEqual(h_tls_sock._status, 401)
+
+            # 4) _tls_active=False + plain HTTP POST -> reaches PIN check (401)
+            pi_dash._tls_active = False
+            h_plain_ok = self._mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"})
+            h_plain_ok.client_address = ("192.168.0.199", 50126)
+            h_plain_ok.server = mock.Mock(spec=pi_dash.ThreadedDashServer)
+            h_plain_ok.connection = mock.Mock(spec=socket.socket)
+            h_plain_ok.do_POST()
+            self.assertEqual(h_plain_ok._status, 401)
+
+            pi_dash._clear_pin_failures("192.168.0.199")
+        finally:
+            pi_dash._tls_active = orig_active
 
 
 if __name__ == "__main__":

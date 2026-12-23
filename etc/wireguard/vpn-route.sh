@@ -7,6 +7,7 @@ LAN_IF=${LAN_IF:-eth0}
 GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via") gw = $(i + 1)} END {if (gw) print gw}' || true)
 GW_IP=${GW_IP:-192.168.0.1}
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
+sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0
 ip link set dev wg0 mtu 1280 2>/dev/null || true
 
 XRAY_ALL=0
@@ -365,10 +366,14 @@ if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables >/dev/nu
         cat <<EOF
 *filter
 :VPN_INPUT6 - [0:0]
+:VPN_FORWARD6 - [0:0]
 :TS_ISOLATE6 - [0:0]
 -F VPN_INPUT6
+-F VPN_FORWARD6
 -F TS_ISOLATE6
 -A VPN_INPUT6 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset
+-A VPN_FORWARD6 -i ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
+-A VPN_FORWARD6 -i tailscale+ -j REJECT --reject-with icmp6-adm-prohibited
 -A TS_ISOLATE6 -i tailscale+ -o ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
 COMMIT
 EOF
@@ -380,10 +385,12 @@ EOF
         while ip6tables -w 5 -D INPUT -j VPN_INPUT6 2>/dev/null; do :; done
         ip6tables -w 5 -I INPUT 1 -j VPN_INPUT6
     fi
-    fwd6_ok=$(ip6tables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j TS_ISOLATE6"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
+    fwd6_ok=$(ip6tables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j VPN_FORWARD6"){c1++; p1=idx} if ($0=="-A FORWARD -j TS_ISOLATE6"){c2++; p2=idx}} END{print (c1==1 && p1==1 && c2==1 && p2==2) ? 1 : 0}' || true)
     if [ "${fwd6_ok:-0}" -ne 1 ]; then
+        while ip6tables -w 5 -D FORWARD -j VPN_FORWARD6 2>/dev/null; do :; done
         while ip6tables -w 5 -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done
         ip6tables -w 5 -I FORWARD 1 -j TS_ISOLATE6
+        ip6tables -w 5 -I FORWARD 1 -j VPN_FORWARD6
     fi
 fi
 

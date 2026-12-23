@@ -366,12 +366,12 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
         finally:
             pi_dash._dns_lock.release()
 
-        with mock.patch.object(pi_dash, "_run_bg_action") as m_bg:
+        with mock.patch.object(pi_dash.bot_ext, "ctl_request", return_value=(200, {"ok": True})) as m_ctl:
             h_ok = _mk_post("/dns", pi_dash._get_dash_pin(), ip="192.168.0.101")
             h_ok.do_POST()
-        self.assertEqual(h_ok._status, 204)
+        self.assertEqual(h_ok._status, 200)
         self.assertEqual(h_ok._hdrs.get("x-frame-options"), "DENY")
-        self.assertEqual(m_bg.call_args.kwargs.get("release_lock"), pi_dash._dns_lock)
+        self.assertEqual(m_ctl.call_args.args[0], {"action": "dns"})
 
         # GET / and 404 carry X-Frame-Options: DENY
         for p in ("/", "/nope"):

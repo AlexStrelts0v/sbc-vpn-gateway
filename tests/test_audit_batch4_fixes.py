@@ -373,6 +373,50 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertIn("Location", err3)
 
+        # _fetch_sub_text blocks HTTPS -> HTTP downgrade on 301/302/303/307/308 and narrows --proto-redir to =https
+        for status_code in (301, 302, 303, 307, 308):
+            seen_cmds = []
+
+            def fake_downgrade(cmd, **kw):
+                seen_cmds.append(cmd)
+                p = mock.Mock()
+                p.stdin = io.BytesIO()
+                p.stdout = io.BytesIO(f"HTTP/1.1 {status_code} Redirect\r\nLocation: http://sub.example.org/b\r\n\r\n".encode("ascii"))
+                p.stderr = io.BytesIO(b"")
+                p.wait.return_value = 0
+                return p
+
+            with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "93.184.216.34", "")), \
+                 mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_downgrade):
+                ok_dg, err_dg = bot_ext._fetch_sub_text("https://sub.example.org/a")
+            self.assertFalse(ok_dg, msg=status_code)
+            self.assertEqual(err_dg, "Запрещён downgrade HTTPS -> HTTP при редиректе подписки", msg=status_code)
+            self.assertEqual(len(seen_cmds), 1, msg=status_code)
+            idx_pr = seen_cmds[0].index("--proto-redir")
+            self.assertEqual(seen_cmds[0][idx_pr + 1], "=https", msg=status_code)
+
+        # _fetch_sub_text allows HTTPS -> HTTPS redirect
+        hop_calls = []
+
+        def fake_https_redir(cmd, **kw):
+            hop_calls.append(cmd)
+            p = mock.Mock()
+            p.stdin = io.BytesIO()
+            if len(hop_calls) == 1:
+                p.stdout = io.BytesIO(b"HTTP/1.1 302 Found\r\nLocation: https://sub2.example.org/b\r\n\r\n")
+            else:
+                p.stdout = io.BytesIO(b"HTTP/1.1 200 OK\r\n\r\nvless://ok")
+            p.stderr = io.BytesIO(b"")
+            p.wait.return_value = 0
+            return p
+
+        with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "93.184.216.34", "")), \
+             mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_https_redir):
+            ok_hr, body_hr = bot_ext._fetch_sub_text("https://sub.example.org/a")
+        self.assertTrue(ok_hr)
+        self.assertEqual(body_hr, "vless://ok")
+        self.assertEqual(len(hop_calls), 2)
+
         # _run_curl_sub_bounded kills process on > 2 MiB stdout
         big_proc = mock.Mock()
         big_proc.stdin = io.BytesIO()
