@@ -487,6 +487,24 @@ class TestPiDashAuditRound2(unittest.TestCase):
             self.assertFalse(h_bad._check_same_origin(), msg=bad_orig)
             self.assertEqual(h_bad._status, 403, msg=bad_orig)
 
+        # shutdown_request unwraps SSLSocket with short timeout to send TLS close_notify
+        ssl_req = mock.MagicMock(spec=ssl.SSLSocket)
+        raw_detached = mock.MagicMock()
+        ssl_req.unwrap.return_value = raw_detached
+        srv_sd = pi_dash.ThreadedTLSServer.__new__(pi_dash.ThreadedTLSServer)
+        with mock.patch.object(pi_dash.ThreadedDashServer, "shutdown_request") as m_sd:
+            srv_sd.shutdown_request(ssl_req)
+        ssl_req.settimeout.assert_called_once_with(0.5)
+        ssl_req.unwrap.assert_called_once_with()
+        m_sd.assert_called_once_with(raw_detached)
+
+        # shutdown_request tolerates unwrap errors and still closes the original socket
+        ssl_req_err = mock.MagicMock(spec=ssl.SSLSocket)
+        ssl_req_err.unwrap.side_effect = ssl.SSLError("not connected")
+        with mock.patch.object(pi_dash.ThreadedDashServer, "shutdown_request") as m_sd2:
+            srv_sd.shutdown_request(ssl_req_err)
+        m_sd2.assert_called_once_with(ssl_req_err)
+
 
 if __name__ == "__main__":
     unittest.main()

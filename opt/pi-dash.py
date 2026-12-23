@@ -4456,6 +4456,17 @@ class ThreadedTLSServer(ThreadedDashServer):
         finally:
             self._req_sem.release()
 
+    def shutdown_request(self, request):
+        if isinstance(request, ssl.SSLSocket):
+            try:
+                request.settimeout(0.5)
+                raw = request.unwrap()
+                if raw is not None:
+                    request = raw
+            except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
+                pass
+        super().shutdown_request(request)
+
 
 def _tls_files_readable(cert_file=None, key_file=None):
     cert_path = DASH_TLS_CERT if cert_file is None else cert_file
