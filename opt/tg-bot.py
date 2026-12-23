@@ -2903,6 +2903,20 @@ def _ctl_clip_utf8(text, max_bytes=1600):
     return clipped + suffix
 
 
+def _notify_ag_pause_bg(text, inline_kb=None):
+    """Неблокирующе отправляет уведомление о паузе/возобновлении AdGuard, не ломая IPC."""
+    def _send():
+        try:
+            send_alert(text, inline_kb=inline_kb)
+        except Exception as e:
+            sys.stderr.write(f"[ag_pause] Ошибка уведомления Telegram: {_mask_tok(e)}\n")
+
+    try:
+        _ui(_send)
+    except Exception as e:
+        sys.stderr.write(f"[ag_pause] Ошибка постановки уведомления в очередь: {_mask_tok(e)}\n")
+
+
 def _handle_ctl_payload(req):
     """Обрабатывает одну JSON-команду IPC от pi-dash (/run/vpnpi-ctl.sock)."""
     if not isinstance(req, dict):
@@ -2995,6 +3009,7 @@ def _handle_ctl_payload(req):
         try:
             if minutes == 0:
                 resume_ag(notify=False)
+                _notify_ag_pause_bg(f"{chr(0x1f6e1)} Защита AdGuard снова включена (из дашборда).")
                 return 200, {"ok": True, "ag_pause_until": 0, "info": "Защита AdGuard включена."}
             ok_p, err_p, until_ts = _pause_ag_core(sec=minutes * 60)
             if not ok_p:
@@ -3004,6 +3019,11 @@ def _handle_ctl_payload(req):
                     "info": _ctl_clip_utf8(err_p or "Не удалось поставить AdGuard на паузу.", 1600),
                 }
             lbl = "1 час" if minutes == 60 else f"{minutes} мин"
+            until_str = time.strftime("%H:%M", time.localtime(int(until_ts)))
+            _notify_ag_pause_bg(
+                f"{chr(0x23f8)} AdGuard поставлен на паузу ({lbl}, до {until_str}) — из дашборда.",
+                inline_kb=[[{"text": "▶️ Включить защиту сейчас", "callback_data": "ag:resume"}]],
+            )
             return 200, {"ok": True, "ag_pause_until": int(until_ts), "info": f"AdGuard на паузе ({lbl})."}
         except Exception as e:
             return 500, {"ok": False, "ag_pause_until": 0, "info": _ctl_clip_utf8(e, 500)}

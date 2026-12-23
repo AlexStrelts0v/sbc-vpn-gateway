@@ -103,6 +103,8 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             tg_bot._ctl_ag_pause_lock.release()
 
         with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(True, "", 1800000900)) as m_pc, \
+             mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "send_alert") as m_alert, \
              mock.patch.object(tg_bot, "edit_msg") as m_em, \
              mock.patch.object(tg_bot, "msg") as m_msg:
             st_p, body_p = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 15})
@@ -111,17 +113,52 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         m_pc.assert_called_once_with(sec=900)
         m_em.assert_not_called()
         m_msg.assert_not_called()
+        m_alert.assert_called_once()
+        alert_txt = m_alert.call_args[0][0]
+        self.assertIn("15 мин", alert_txt)
+        self.assertIn("из дашборда", alert_txt)
+        self.assertIn("до ", alert_txt)
+        kb = m_alert.call_args.kwargs.get("inline_kb") or []
+        self.assertTrue(any(b.get("callback_data") == "ag:resume" for row in kb for b in row))
 
-        with mock.patch.object(tg_bot, "resume_ag") as m_res:
+        with mock.patch.object(tg_bot, "resume_ag") as m_res, \
+             mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "send_alert") as m_alert0:
             st_r, body_r = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 0})
         self.assertEqual(st_r, 200)
         self.assertEqual(body_r["ag_pause_until"], 0)
         m_res.assert_called_once_with(notify=False)
+        m_alert0.assert_called_once()
+        self.assertIn("AdGuard", m_alert0.call_args[0][0])
+        self.assertIn("из дашборда", m_alert0.call_args[0][0])
 
-        with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(False, "BYPASS_MAC_DNS missing", 0)):
+        # Telegram failure (send_alert or _ui raising) must NOT break 200 OK IPC and must mask token
+        err_buf = io.StringIO()
+        tok = os.environ["TG_BOT_TOKEN"]
+        with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(True, "", 1800000900)), \
+             mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "send_alert", side_effect=RuntimeError(f"TG down {tok}")), \
+             mock.patch.object(tg_bot.sys, "stderr", err_buf):
+            st_ok1, body_ok1 = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 15})
+        self.assertEqual(st_ok1, 200)
+        self.assertTrue(body_ok1["ok"])
+        self.assertNotIn(tok, err_buf.getvalue())
+        self.assertIn("Ошибка уведомления Telegram", err_buf.getvalue())
+
+        with mock.patch.object(tg_bot, "resume_ag"), \
+             mock.patch.object(tg_bot, "_ui", side_effect=RuntimeError(f"pool closed {tok}")), \
+             mock.patch.object(tg_bot.sys, "stderr", io.StringIO()) as err2:
+            st_ok2, body_ok2 = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 0})
+        self.assertEqual(st_ok2, 200)
+        self.assertTrue(body_ok2["ok"])
+        self.assertNotIn(tok, err2.getvalue())
+
+        with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(False, "BYPASS_MAC_DNS missing", 0)), \
+             mock.patch.object(tg_bot, "send_alert") as m_no_alert:
             st_e, body_e = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 30})
         self.assertEqual(st_e, 500)
         self.assertIn("BYPASS_MAC_DNS", body_e["info"])
+        m_no_alert.assert_not_called()
 
     @unittest.skipIf(not hasattr(socket, "AF_UNIX"), "AF_UNIX not available")
     def test_ctl_unix_socket_roundtrip_and_size_limit(self):
