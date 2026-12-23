@@ -7,8 +7,11 @@ import json
 import os
 import re
 import signal
+import ssl
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -385,6 +388,104 @@ class TestPiDashAuditRound2(unittest.TestCase):
         for body in scripts:
             d = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
             self.assertIn(f"'sha256-{d}'", script_src)
+
+    def test_tls_server_missing_cert_handshake_and_ts_net_origin(self):
+        self.assertEqual(pi_dash.DASH_TLS_PORT, 443)
+        self.assertNotIn("Strict-Transport-Security", pi_dash.P)
+        with open(os.path.join(OPT_DIR, "pi-dash.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("Strict-Transport-Security", src)
+
+        # Missing cert/key must not fail and must not instantiate ThreadedTLSServer
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_cert = os.path.join(tmp, "missing-cert.pem")
+            missing_key = os.path.join(tmp, "missing-key.pem")
+            with mock.patch.object(pi_dash, "ThreadedTLSServer") as m_srv:
+                self.assertIsNone(pi_dash._start_tls_server_if_configured(missing_cert, missing_key))
+            m_srv.assert_not_called()
+
+            # Existing readable files, but ThreadedTLSServer raises OSError -> logs to stderr, returns None
+            with open(missing_cert, "w", encoding="utf-8") as fc:
+                fc.write("dummy")
+            with open(missing_key, "w", encoding="utf-8") as fk:
+                fk.write("dummy")
+            err_buf = io.StringIO()
+            with mock.patch.object(pi_dash, "ThreadedTLSServer", side_effect=OSError(98, "Address already in use")), \
+                 mock.patch.object(pi_dash.sys, "stderr", err_buf):
+                self.assertIsNone(pi_dash._start_tls_server_if_configured(missing_cert, missing_key, port=443))
+            self.assertIn("HTTPS :443", err_buf.getvalue())
+
+        # SSLContext uses TLSv1.2 minimum and loads provided cert/key paths
+        fake_ctx = mock.MagicMock()
+        with mock.patch.object(pi_dash.ssl, "SSLContext", return_value=fake_ctx) as m_ctx_cls:
+            srv = pi_dash.ThreadedTLSServer(
+                ("127.0.0.1", 0),
+                pi_dash.H,
+                cert_file="/etc/ssl/vpnpi/cert.pem",
+                key_file="/etc/ssl/vpnpi/key.pem",
+                bind_and_activate=False,
+            )
+        m_ctx_cls.assert_called_once_with(ssl.PROTOCOL_TLS_SERVER)
+        self.assertEqual(fake_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+        fake_ctx.load_cert_chain.assert_called_once_with(
+            certfile="/etc/ssl/vpnpi/cert.pem",
+            keyfile="/etc/ssl/vpnpi/key.pem",
+        )
+
+        # get_request wraps socket with do_handshake_on_connect=False
+        raw_conn = mock.MagicMock()
+        wrapped_conn = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = wrapped_conn
+        with mock.patch.object(pi_dash.ThreadedDashServer, "get_request", return_value=(raw_conn, ("127.0.0.1", 5555))):
+            got_conn, got_addr = srv.get_request()
+        fake_ctx.wrap_socket.assert_called_once_with(
+            raw_conn,
+            server_side=True,
+            do_handshake_on_connect=False,
+        )
+        self.assertIs(got_conn, wrapped_conn)
+        self.assertEqual(got_addr, ("127.0.0.1", 5555))
+
+        # get_request closes raw_conn if wrap_socket raises
+        raw_conn2 = mock.MagicMock()
+        fake_ctx.wrap_socket.side_effect = ssl.SSLError("wrap failed")
+        with mock.patch.object(pi_dash.ThreadedDashServer, "get_request", return_value=(raw_conn2, ("127.0.0.1", 5556))):
+            with self.assertRaises(ssl.SSLError):
+                srv.get_request()
+        raw_conn2.close.assert_called_once()
+
+        # process_request_thread performs do_handshake with 5.0s timeout and releases _req_sem exactly once
+        srv._req_sem = threading.BoundedSemaphore(8)
+        srv.shutdown_request = mock.MagicMock()
+        bad_tls_sock = mock.MagicMock()
+        bad_tls_sock.do_handshake.side_effect = ssl.SSLError("bad handshake")
+        self.assertTrue(srv._req_sem.acquire(blocking=False))
+        srv.process_request_thread(bad_tls_sock, ("127.0.0.1", 6000))
+        bad_tls_sock.settimeout.assert_called_once_with(5.0)
+        bad_tls_sock.do_handshake.assert_called_once_with()
+        srv.shutdown_request.assert_called_once_with(bad_tls_sock)
+        self.assertEqual(srv._req_sem._value, 8)
+
+        # Successful handshake delegates to ThreadingHTTPServer.process_request_thread without double-release
+        ok_tls_sock = mock.MagicMock()
+        self.assertTrue(srv._req_sem.acquire(blocking=False))
+        with mock.patch.object(pi_dash.http.server.ThreadingHTTPServer, "process_request_thread") as m_base:
+            srv.process_request_thread(ok_tls_sock, ("127.0.0.1", 6001))
+        ok_tls_sock.settimeout.assert_called_once_with(5.0)
+        ok_tls_sock.do_handshake.assert_called_once_with()
+        m_base.assert_called_once_with(srv, ok_tls_sock, ("127.0.0.1", 6001))
+        self.assertEqual(srv._req_sem._value, 8)
+
+        # Host/Origin checks for https://node.tail1234.ts.net (with and without :443) and foreign Origin rejection
+        for host_h in ("node.tail1234.ts.net", "node.tail1234.ts.net:443"):
+            self.assertTrue(pi_dash._is_allowed_host(host_h), msg=host_h)
+            for orig_h in ("https://node.tail1234.ts.net", "https://node.tail1234.ts.net:443"):
+                h_ok = self._mk_handler("POST", "/xray_all", headers={"Host": host_h, "Origin": orig_h})
+                self.assertTrue(h_ok._check_same_origin(), msg=(host_h, orig_h))
+        for bad_orig in ("https://evil.example", "https://other.tail1234.ts.net", "https://node.tail1234.ts.net:8888"):
+            h_bad = self._mk_handler("POST", "/xray_all", headers={"Host": "node.tail1234.ts.net", "Origin": bad_orig})
+            self.assertFalse(h_bad._check_same_origin(), msg=bad_orig)
+            self.assertEqual(h_bad._status, 403, msg=bad_orig)
 
 
 if __name__ == "__main__":

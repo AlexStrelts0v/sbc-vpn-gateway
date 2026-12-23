@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import socket
+import ssl
 import struct
 import subprocess as sp
 import sys
@@ -48,6 +49,9 @@ _PIN_BLOCK_SEC = 300.0
 _PIN_FORBIDDEN_CHARS = frozenset("'\"$`\\")
 _INVALID_DASH_PINS = frozenset(("", "your_pin_here"))
 DASH_ENV_FILE = "/etc/default/pi-dash"
+DASH_TLS_CERT = os.environ.get("DASH_TLS_CERT", "/etc/ssl/vpnpi/cert.pem")
+DASH_TLS_KEY = os.environ.get("DASH_TLS_KEY", "/etc/ssl/vpnpi/key.pem")
+DASH_TLS_PORT = 443
 AG_PAUSE_FILE = "/run/ag-pause.ts"
 _ALLOWED_AG_PAUSE_MINUTES = frozenset((0, 15, 30, 60))
 _pin_fail_lock = threading.Lock()
@@ -4416,8 +4420,74 @@ class ThreadedDashServer(http.server.ThreadingHTTPServer):
             self._req_sem.release()
 
 
+class ThreadedTLSServer(ThreadedDashServer):
+    """Опциональный HTTPS-сервер: неблокирующий accept с TLS-рукопожатием в рабочем потоке под _req_sem."""
+
+    def __init__(self, server_address, RequestHandlerClass, cert_file=None, key_file=None, bind_and_activate=True):
+        cert_path = DASH_TLS_CERT if cert_file is None else cert_file
+        key_path = DASH_TLS_KEY if key_file is None else key_file
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+        self._ssl_ctx = ctx
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def get_request(self):
+        conn, client_addr = super().get_request()
+        try:
+            ssl_conn = self._ssl_ctx.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+            return ssl_conn, client_addr
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            try:
+                request.settimeout(5.0)
+                request.do_handshake()
+            except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
+                self.shutdown_request(request)
+                return
+            http.server.ThreadingHTTPServer.process_request_thread(self, request, client_address)
+        finally:
+            self._req_sem.release()
+
+
+def _tls_files_readable(cert_file=None, key_file=None):
+    cert_path = DASH_TLS_CERT if cert_file is None else cert_file
+    key_path = DASH_TLS_KEY if key_file is None else key_file
+    if not cert_path or not key_path:
+        return False
+    return (
+        os.path.isfile(cert_path)
+        and os.path.isfile(key_path)
+        and os.access(cert_path, os.R_OK)
+        and os.access(key_path, os.R_OK)
+    )
+
+
+def _start_tls_server_if_configured(cert_file=None, key_file=None, port=None, bind_host="0.0.0.0"):
+    cert_path = DASH_TLS_CERT if cert_file is None else cert_file
+    key_path = DASH_TLS_KEY if key_file is None else key_file
+    tls_port = DASH_TLS_PORT if port is None else int(port)
+    if not _tls_files_readable(cert_path, key_path):
+        return None
+    try:
+        srv = ThreadedTLSServer((bind_host, tls_port), H, cert_file=cert_path, key_file=key_path)
+    except Exception as e:
+        sys.stderr.write(f"[dash] Ошибка запуска HTTPS :{tls_port}: {type(e).__name__}: {e}\n")
+        return None
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
 if __name__ == "__main__":
     _trigger_cache_refresh_bg()
     threading.Thread(target=ping_loop, daemon=True).start()
     threading.Thread(target=mon, daemon=True).start()
+    _start_tls_server_if_configured()
     ThreadedDashServer(("0.0.0.0", 8888), H).serve_forever()
