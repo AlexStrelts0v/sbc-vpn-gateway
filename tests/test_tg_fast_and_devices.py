@@ -356,7 +356,7 @@ class TestFastTgScan(unittest.TestCase):
 
         m_reset.assert_called_once()
         self.assertIn("11.4 с", edits[-1])
-        self.assertIn("tg1: 🇩🇪 WL #1 ⚠️ лимит (~60 мс)", edits[-1])
+        self.assertIn("<code>tg1</code>: 🇩🇪 WL #1 ⚠️ лимит (<code>~60 мс</code>)", edits[-1])
         self.assertIn("выбран лимитный", edits[-1])
 
 
@@ -570,7 +570,7 @@ class TestDeviceAutoNamingAndPruning(unittest.TestCase):
         self.assertFalse(saved_patches[real_new]["known"])
         self.assertEqual(saved_patches[known_ip_named]["name"], "Xiaomi")
         self.assertNotIn("name", saved_patches[rand_mac])
-        self.assertIn("Имя: Hisense", sent[0])
+        self.assertIn("Имя: <b>Hisense</b>", sent[0])
 
     def test_save_device_sets_manual_true_and_commands_route(self):
         calls = []
@@ -595,7 +595,7 @@ class TestDeviceAutoNamingAndPruning(unittest.TestCase):
         self.assertEqual(len(submitted), 3)
         self.assertEqual(submitted[0][0], tg_bot._run_tg_fast_scan_and_reply)
         self.assertEqual(submitted[1][0], tg_bot._run_tg_fast_scan_and_reply)
-        self.assertIn("❌ Формат: удалить устр IP|MAC", sent_msgs[-1])
+        self.assertIn("❌ Формат: <code>удалить устр IP|MAC</code>", sent_msgs[-1])
 
 
 if __name__ == "__main__":

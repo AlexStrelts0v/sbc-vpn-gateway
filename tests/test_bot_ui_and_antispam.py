@@ -115,15 +115,12 @@ class TestNewDeviceAntispamAndCard(unittest.TestCase):
 
 
 class TestMenusStatusAndPagination(unittest.TestCase):
-    def test_main_reply_keyboard_has_6_buttons_3x2(self):
-        kb = json.loads(tg_bot.KB)["keyboard"]
+    def test_main_reply_keyboard_removed_and_commands_registered(self):
+        self.assertFalse(hasattr(tg_bot, "KB"))
+        self.assertEqual(json.loads(tg_bot.REMOVE_KB), {"remove_keyboard": True})
         self.assertEqual(
-            [[b["text"] for b in row] for row in kb],
-            [
-                ["📊 Статус", "🤖 ИИ-режим"],
-                ["📱 Устройства", "📜 Правила"],
-                ["⚙️ Управление", "ℹ️ Справка"],
-            ],
+            [c["command"] for c in tg_bot.BOT_COMMANDS],
+            ["status", "ai", "devices", "rules", "manage", "diag", "speed", "help"],
         )
 
     def test_status_hides_wg_server_ip_and_formats_short_ru_handshake(self):
@@ -170,12 +167,15 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         self.assertIn("↓ 1.50 GiB / ↑ 250.00 MiB", txt)
         self.assertIn("🇩🇪 Германия) ⚠️ лимит", txt)
         self.assertIn("🇪🇪 Эстония, 🇫🇮 Финляндия", txt)
-        self.assertIn("11520 сетей", txt)
+        self.assertIn("<code>11520</code> сетей", txt)
+        self.assertEqual(txt.count("<blockquote>"), 2)
+        self.assertEqual(txt.count("</blockquote>"), 2)
 
         kb = tg_bot.status_kb()
-        self.assertEqual(len(kb), 2)
+        self.assertEqual(len(kb), 3)
         self.assertEqual([b["text"] for b in kb[0]], ["🔄 Обновить", "🩺 Диагностика"])
-        self.assertEqual([b["text"] for b in kb[1]], ["🌐 IP и Скорость"])
+        self.assertEqual([b["text"] for b in kb[1]], ["🤖 ИИ-режим", "ℹ️ Справка"])
+        self.assertEqual([b["text"] for b in kb[2]], ["📱 Устройства", "📜 Правила", "⚙️ Управление"])
 
     def test_rules_pagination_8_per_page(self):
         rules = [(f"site{i}.example.com", "впн" if i % 2 else "мимо") for i in range(1, 20)]
@@ -184,26 +184,26 @@ class TestMenusStatusAndPagination(unittest.TestCase):
             t2, kb2 = tg_bot.get_rules_data(page=2)
             t3, kb3 = tg_bot.get_rules_data(page=3)
 
-        self.assertIn("Страница 1/3", t1)
-        self.assertIn("Добавить: впн site.com или мимо site.com", t1)
+        self.assertIn("Стр. <code>1/3</code>", t1)
+        self.assertIn("Добавить: <code>впн site.com</code> или <code>мимо site.com</code>", t1)
         self.assertIn("site1.example.com", t1)
         self.assertIn("site8.example.com", t1)
         self.assertNotIn("site9.example.com", t1)
-        # 8 rule rows + nav row + refresh row = 10 rows
+        # 8 rule rows + nav row + refresh/back row = 10 rows
         self.assertEqual(len(kb1), 10)
         self.assertEqual(kb1[0][1]["text"], "🗑")
         self.assertEqual([b["text"] for b in kb1[8]], ["◀️", "1/3", "▶️"])
-        self.assertEqual([b["text"] for b in kb1[9]], ["🔄 Обновить"])
+        self.assertEqual([b["text"] for b in kb1[9]], ["🔄 Обновить", "◀️ Статус"])
 
-        self.assertIn("Страница 2/3", t2)
+        self.assertIn("Стр. <code>2/3</code>", t2)
         self.assertIn("site9.example.com", t2)
         self.assertIn("site16.example.com", t2)
         self.assertEqual([b["text"] for b in kb2[8]], ["◀️", "2/3", "▶️"])
 
-        self.assertIn("Страница 3/3", t3)
+        self.assertIn("Стр. <code>3/3</code>", t3)
         self.assertIn("site17.example.com", t3)
         self.assertIn("site19.example.com", t3)
-        # 3 rule rows + nav row + refresh row = 5 rows
+        # 3 rule rows + nav row + refresh/back row = 5 rows
         self.assertEqual(len(kb3), 5)
 
     def test_devices_unified_screen_online_first_and_pagination(self):
@@ -216,14 +216,14 @@ class TestMenusStatusAndPagination(unittest.TestCase):
             t1, kb1 = tg_bot.devices_menu_data(page=1)
             t2, kb2 = tg_bot.devices_menu_data(page=2)
 
-        self.assertIn("Стр. 1/2", t1)
-        self.assertIn("Переименовать: имя IP Название", t1)
+        self.assertIn("Стр. <code>1/2</code>", t1)
+        self.assertIn("<code>имя IP Название</code>", t1)
         # Dev11 and Dev12 are online -> must appear first on page 1
-        self.assertIn("🟢 Dev11 (192.168.0.61)", t1)
-        self.assertIn("🟢 Dev12 (192.168.0.62)", t1)
-        self.assertIn("Стр. 2/2", t2)
+        self.assertIn("🟢 Dev11 (<code>192.168.0.61</code>)", t1)
+        self.assertIn("🟢 Dev12 (<code>192.168.0.62</code>)", t1)
+        self.assertIn("Стр. <code>2/2</code>", t2)
         self.assertEqual([b["text"] for b in kb1[-2]], ["◀️", "1/2", "▶️"])
-        self.assertEqual([b["text"] for b in kb1[-1]], ["🔄 Обновить"])
+        self.assertEqual([b["text"] for b in kb1[-1]], ["🔄 Обновить", "◀️ Статус"])
 
     def test_ai_menu_has_no_duplicate_extra_subs_line_and_hubs_work(self):
         with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
@@ -243,19 +243,24 @@ class TestMenusStatusAndPagination(unittest.TestCase):
 
         with mock.patch.object(bot_ext, "new_devices_muted", return_value=True):
             mgr_txt, mgr_kb = tg_bot.manage_menu_data()
-        self.assertIn("Новые устройства: ВЫКЛ", mgr_txt)
+        self.assertIn("Новые устройства: <code>ВЫКЛ</code>", mgr_txt)
         mgr_flat = [b["text"] for row in mgr_kb for b in row]
         self.assertIn("🔔 Новые устр.: ВЫКЛ", mgr_flat)
+        self.assertIn("📋 Логи", mgr_flat)
+        self.assertIn("↩️ Откатить конфиг", mgr_flat)
+        self.assertIn("🔄 xray-ai", mgr_flat)
+        self.assertIn("🔄 pi-dash", mgr_flat)
         self.assertIn("♻️ Перезагрузить Pi", mgr_flat)
         self.assertIn("⏻ Выключить Pi", mgr_flat)
         mgr_cb_map = {b["text"]: b.get("callback_data") for row in mgr_kb for b in row}
         self.assertEqual(mgr_cb_map.get("⏻ Выключить Pi"), "sys:poweroff")
+        self.assertEqual(mgr_cb_map.get("◀️ Статус"), "st:refresh")
 
         help_txt, help_kb = tg_bot.help_menu_data()
         self.assertIn("Справка", help_txt)
         self.assertEqual(
             [[b["text"] for b in row] for row in help_kb],
-            [["📖 Инструкция", "⚡ Возможности"], ["🔗 Полезные ссылки"]],
+            [["📖 Инструкция", "⚡ Возможности"], ["🔗 Полезные ссылки"], ["◀️ Статус"]],
         )
 
 
@@ -323,28 +328,37 @@ class TestPoweroffFlow(unittest.TestCase):
 
     def test_poweroff_button_and_commands_always_require_confirmation(self):
         sent = []
+        edited = []
         with mock.patch.object(tg_bot, "api") as m_api, \
              mock.patch.object(tg_bot, "msg", side_effect=lambda txt, k=False, inline_kb=None: sent.append((txt, inline_kb))), \
-             mock.patch.object(tg_bot, "edit_msg") as m_edit, \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, txt, inline_kb=None: edited.append((mid, txt, inline_kb))), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
              mock.patch.object(tg_bot.subprocess, "Popen") as m_popen:
-            # Button in manage menu -> confirmation screen, NO poweroff
+            # Button in manage menu -> confirmation screen edited in place, NO poweroff
             tg_bot.handle_callback(self._make_cq("sys:poweroff"))
-            # Text commands -> confirmation screen, NO poweroff
+            # Text commands -> confirmation screen sent as new msg, NO poweroff
             tg_bot.handle_text("выключить")
             tg_bot.handle_text("/poweroff")
-            # Legacy heat alert callback -> same confirmation screen, NO poweroff
+            # Legacy heat alert callback -> confirmation screen edited in place, NO poweroff
             tg_bot.handle_callback(self._make_cq("pi:off_ask"))
 
         m_popen.assert_not_called()
-        m_edit.assert_not_called()
-        self.assertEqual(len(sent), 4)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(len(edited), 2)
         for txt, kb in sent:
             self.assertIn("DHCP", txt)
             self.assertIn("питани", txt.lower())
             self.assertEqual(
                 [(b["text"], b["callback_data"]) for b in kb[0]],
                 [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "ui:cancel")],
+            )
+        for mid, txt, kb in edited:
+            self.assertEqual(mid, 555)
+            self.assertIn("DHCP", txt)
+            self.assertIn("питани", txt.lower())
+            self.assertEqual(
+                [(b["text"], b["callback_data"]) for b in kb[0]],
+                [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "sys:manage")],
             )
         self.assertEqual(m_api.call_count, 2)
 

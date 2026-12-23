@@ -570,7 +570,7 @@ class TestDynamicTgAndMetaSubUpdate(unittest.TestCase):
             ],
         }
         txt, btns = tg_bot._format_ai_scan_report(True, info)
-        self.assertIn("1. 🇩🇪 Белые списки #1 ⚠️ лимит", txt)
+        self.assertIn("1. <b>🇩🇪 Белые списки #1</b> ⚠️ лимит", txt)
         self.assertIn("✈️ TG-пул (безлимит): 🇪🇪 Эстония, 🇩🇪 Германия", txt)
         flat_btns = [b for row in btns for b in row]
         self.assertTrue(any(b["text"] == "⚡ Поставить #1 ⚠️ лимит" and b["callback_data"] == "ai:pick:1" for b in flat_btns))

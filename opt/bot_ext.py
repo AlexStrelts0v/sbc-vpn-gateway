@@ -4,6 +4,7 @@ import contextlib
 import errno
 import glob
 import hashlib
+import html
 import http.client
 import ipaddress
 import json
@@ -11,6 +12,7 @@ import os
 import re
 import socket
 import ssl
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -62,6 +64,12 @@ RU_ZONE_STATUS_FILE = "/run/ru-zone.status"
 RU_ZONE_MAX_AGE_DAYS = 14
 CTL_SOCK_PATH = "/run/vpnpi-ctl.sock"
 CTL_MAX_LINE_BYTES = 4096
+SERVICES_LIST = ("wg-quick@wg0", "AdGuardHome", "xray-ai", "tg-bot", "pi-dash", "tailscaled")
+ALLOWED_RESTART_SERVICES = ("xray-ai", "pi-dash")
+_TG_BOT_TOKEN_PATH_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]{10,}")
+_TG_HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>")
+_TG_ENTITY_RE = re.compile(r"&(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);")
+_TG_SUPPORTED_HTML_TAGS = frozenset({"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "tg-spoiler", "blockquote", "tg-emoji"})
 TG_FAST_MS = 700
 _NO_YT_ADS_COUNTRY_CODES = ("AL", "AM", "MD", "GE", "KZ", "UZ", "KG", "AZ", "MN", "BA", "ME", "MK")
 _FAST_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=3145728"
@@ -599,9 +607,315 @@ def gateway_ok():
         return False
 
 
-def diag(msg, edit=None):
-    """Проверяет роутер, VPN, ИИ-прокси, nf_conntrack и питание Pi с выводом в чат."""
-    mid = msg(chr(0x23f3) + " Проверяю контуры...")
+def get_services_status():
+    """Проверяет активность 6 системных служб одним вызовом systemctl is-active."""
+    total = len(SERVICES_LIST)
+    status_map = {}
+    try:
+        res = sp.run(
+            ["systemctl", "is-active", *SERVICES_LIST],
+            stdout=sp.PIPE,
+            stderr=sp.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        lines = [ln.strip() for ln in (res.stdout or "").splitlines()]
+        for idx, svc in enumerate(SERVICES_LIST):
+            status_map[svc] = lines[idx] if idx < len(lines) else "unknown"
+    except Exception:
+        for svc in SERVICES_LIST:
+            status_map[svc] = "unknown"
+    down = [svc for svc in SERVICES_LIST if status_map.get(svc) != "active"]
+    active = total - len(down)
+    return active, total, down, status_map
+
+
+def _dns_udp_probe(host="127.0.0.1", port=53, qname="one.one.one.one", timeout=2.0):
+    """Выполняет минимальный UDP DNS A-запрос и возвращает (ok, ms, code)."""
+    t0 = time.monotonic()
+    tid = int(time.time() * 1000) & 0xFFFF
+    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in qname.split(".") if p)
+    packet = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0) + labels + b"\x00\x00\x01\x00\x01"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        sock.sendto(packet, (host, port))
+        data, _ = sock.recvfrom(512)
+        ms = max(1, round((time.monotonic() - t0) * 1000))
+        if len(data) < 12:
+            return False, ms, "SHORT"
+        r_tid, flags, _, ancount, _, _ = struct.unpack("!HHHHHH", data[:12])
+        rcode = flags & 0x000F
+        ok = (r_tid == tid and (flags & 0x8000) != 0 and rcode == 0 and ancount > 0)
+        return ok, ms, (f"OK" if ok else f"RC{rcode}")
+    except socket.timeout:
+        return False, round((time.monotonic() - t0) * 1000), "TO"
+    except OSError:
+        return False, round((time.monotonic() - t0) * 1000), "ERR"
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _curl_smoke_probe(url, proxy_url=None, interface=None, timeout=3):
+    """Короткая HTTP HEAD-проба контура с замером задержки в мс."""
+    cmd = [
+        "curl", "-4", "-sI", "-o", "/dev/null",
+        "-w", "%{http_code} %{time_total}",
+        "--connect-timeout", "2",
+        "-m", str(max(1, int(timeout))),
+    ]
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+    if interface:
+        cmd.extend(["--interface", interface])
+    cmd.append(url)
+    t0 = time.monotonic()
+    try:
+        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=timeout + 2)
+        parts = (res.stdout or "").strip().split()
+        code = parts[0] if parts else "000"
+        t_val = 0.0
+        if len(parts) > 1:
+            try:
+                t_val = float(parts[1].replace(",", "."))
+            except ValueError:
+                t_val = 0.0
+        ms = round(t_val * 1000) if t_val > 0 else round((time.monotonic() - t0) * 1000)
+        ok = (res.returncode == 0 and code.isdigit() and 200 <= int(code) < 500)
+        return ok, max(0, ms), code
+    except Exception:
+        return False, round((time.monotonic() - t0) * 1000), "000"
+
+
+def smoke_probe():
+    """Проверяет 5 контуров (DNS :53, wg0, best :10808, fast :10810, TG :10809) параллельно с мс."""
+    tasks = [
+        ("DNS :53", lambda: _dns_udp_probe("127.0.0.1", 53, "one.one.one.one", timeout=2.0)),
+        ("wg0", lambda: _curl_smoke_probe("https://dns.google", interface="wg0", timeout=3)),
+        ("best :10808", lambda: _curl_smoke_probe("https://www.gstatic.com/generate_204", proxy_url=AI_SOCKS, timeout=4)),
+        ("fast :10810", lambda: _curl_smoke_probe("https://www.gstatic.com/generate_204", proxy_url=AI_FAST_SOCKS, timeout=4)),
+        ("TG :10809", lambda: _curl_smoke_probe("https://api.telegram.org", proxy_url=f"http://{TG_PROXY_HOST}:{TG_HTTP_PORT}", timeout=4)),
+    ]
+    results = [None] * len(tasks)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="smoke") as ex:
+        futs = {ex.submit(fn): (idx, name) for idx, (name, fn) in enumerate(tasks)}
+        for fut in concurrent.futures.as_completed(futs):
+            idx, name = futs[fut]
+            try:
+                ok, ms, code = fut.result()
+            except Exception:
+                ok, ms, code = False, 0, "ERR"
+            results[idx] = {"name": name, "ok": bool(ok), "ms": int(ms), "code": str(code)}
+    return results
+
+
+def get_logs_tail(lines=20, extra_secrets=()):
+    """Возвращает последние предупреждения/ошибки (warning..emerg) по 6 службам с маскировкой секретов."""
+    n_lines = max(5, min(30, int(lines or 20)))
+    cmd = [
+        "journalctl", "-p", "warning..emerg", "-n", str(n_lines),
+        "--no-pager", "-o", "short",
+    ]
+    for svc in SERVICES_LIST:
+        cmd.extend(["-u", svc])
+    try:
+        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True, errors="replace", timeout=6)
+        raw = (res.stdout or "").strip()
+        if res.returncode != 0 and not raw:
+            err = (res.stderr or "").strip() or f"код {res.returncode}"
+            return False, _redact_sub_secrets(err)
+    except Exception as e:
+        return False, _redact_sub_secrets(str(e))
+    if not raw or raw == "-- No entries --":
+        return True, ""
+    env = {}
+    try:
+        env = load_env_file(AI_SUB_ENV)
+    except Exception:
+        env = {}
+    masked = raw
+    for sec in (extra_secrets or ()):
+        s_val = str(sec or "").strip()
+        if s_val and len(s_val) >= 6:
+            masked = masked.replace(s_val, "***")
+    masked = _TG_BOT_TOKEN_PATH_RE.sub("/bot***", masked)
+    masked = _redact_sub_secrets(masked, env=env)
+    return True, masked
+
+
+def _bak_meta(path):
+    if not os.path.exists(path):
+        return {"exists": False, "size": 0, "mtime": 0}
+    try:
+        st = os.stat(path)
+        return {"exists": st.st_size > 0, "size": int(st.st_size), "mtime": int(st.st_mtime)}
+    except OSError:
+        return {"exists": False, "size": 0, "mtime": 0}
+
+
+def rollback_status():
+    """Возвращает метаданные резервных копий wg0.conf.bak и config.json.bak без чтения секретов."""
+    return {
+        "wg": _bak_meta(WG_CONF + ".bak"),
+        "xray": _bak_meta(XRAY_CFG + ".bak"),
+    }
+
+
+def rollback_wg():
+    """Откатывает wg0.conf из wg0.conf.bak с валидацией, перезапуском и автооткатом при сбое."""
+    p = WG_CONF
+    b = p + ".bak"
+    with _wg_file_lock():
+        if not os.path.exists(b):
+            return False, "Резервная копия wg0.conf.bak не найдена."
+        try:
+            with open(b, encoding="utf-8") as f:
+                bak_cfg = f.read()
+        except Exception as e:
+            return False, f"Ошибка чтения wg0.conf.bak: {e}"
+        cleaned = clean_wg(bak_cfg)
+        missing = _validate_wg(cleaned)
+        if missing:
+            return False, f"wg0.conf.bak повреждён (нет {', '.join(missing)})."
+        old_cfg = ""
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    old_cfg = f.read()
+            except Exception as e:
+                return False, f"Ошибка чтения текущего wg0.conf: {e}"
+
+        def _restart():
+            try:
+                res = sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30)
+                return res.returncode == 0
+            except Exception:
+                return False
+
+        try:
+            _atomic_write(p, bak_cfg, mode=0o600, root_own=True)
+        except Exception as e:
+            return False, f"Ошибка записи wg0.conf: {e}"
+        _restart()
+        time.sleep(3)
+        if _wg_ok_unlocked():
+            if old_cfg:
+                try:
+                    _atomic_write(b, old_cfg, mode=0o600, root_own=True)
+                except Exception as e:
+                    sys.stderr.write(f"[rollback_wg] Не удалось обновить wg0.conf.bak: {e}\n")
+            return True, "WireGuard откатан из wg0.conf.bak и активен."
+        if old_cfg:
+            try:
+                _atomic_write(p, old_cfg, mode=0o600, root_own=True)
+                _restart()
+                time.sleep(3)
+            except Exception as e:
+                sys.stderr.write(f"[rollback_wg] Ошибка возврата прежнего wg0.conf: {e}\n")
+        return False, "Резервный wg0.conf.bak не поднял туннель — возвращён прежний конфиг."
+
+
+def rollback_xray():
+    """Откатывает /etc/xray/config.json из config.json.bak с валидацией, перезапуском и автооткатом при сбое."""
+    p = XRAY_CFG
+    b = p + ".bak"
+    with ai_node_file_lock():
+        if not os.path.exists(b):
+            return False, "Резервная копия config.json.bak не найдена."
+        try:
+            with open(b, encoding="utf-8") as f:
+                bak_cfg = f.read()
+        except Exception as e:
+            return False, f"Ошибка чтения config.json.bak: {_redact_sub_secrets(e)}"
+        try:
+            parsed = json.loads(bak_cfg)
+            if not isinstance(parsed, dict) or not parsed.get("outbounds"):
+                return False, "config.json.bak не содержит валидной конфигурации Xray."
+        except Exception:
+            return False, "config.json.bak содержит некорректный JSON."
+        ok_val, err_val = _validate_xray_cfg_text(bak_cfg)
+        if not ok_val:
+            return False, f"config.json.bak не прошёл проверку xray -test: {_redact_sub_secrets(err_val)}"
+        old_cfg = ""
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    old_cfg = f.read()
+            except Exception as e:
+                return False, f"Ошибка чтения текущего config.json: {_redact_sub_secrets(e)}"
+
+        def _restart_and_check():
+            try:
+                res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=25)
+                if res.returncode != 0:
+                    return False
+            except Exception:
+                return False
+            for _ in range(4):
+                if ai_service_active():
+                    return True
+                time.sleep(0.5)
+            return False
+
+        try:
+            _atomic_write(p, bak_cfg, mode=0o600, root_own=True)
+        except Exception as e:
+            return False, f"Ошибка записи config.json: {_redact_sub_secrets(e)}"
+        if _restart_and_check():
+            if old_cfg:
+                try:
+                    _atomic_write(b, old_cfg, mode=0o600, root_own=True)
+                except Exception as e:
+                    sys.stderr.write(f"[rollback_xray] Не удалось обновить config.json.bak: {_redact_sub_secrets(e)}\n")
+            return True, "Xray откатан из config.json.bak и активен."
+        if old_cfg:
+            try:
+                _atomic_write(p, old_cfg, mode=0o600, root_own=True)
+                _restart_and_check()
+            except Exception as e:
+                sys.stderr.write(f"[rollback_xray] Ошибка возврата прежнего config.json: {_redact_sub_secrets(e)}\n")
+        return False, "Резервный config.json.bak не запустил xray-ai — возвращён прежний конфиг."
+
+
+def restart_service(svc_name):
+    """Точечно перезапускает разрешённую службу (xray-ai или pi-dash) и проверяет is-active."""
+    name = str(svc_name or "").strip()
+    if name not in ALLOWED_RESTART_SERVICES:
+        return False, f"Служба {name or '-'} недоступна для точечного рестарта."
+
+    def _do():
+        try:
+            res = sp.run(["systemctl", "restart", name], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=25)
+            if res.returncode != 0:
+                err = (res.stderr or "").strip() or f"код {res.returncode}"
+                return False, f"Ошибка рестарта {name}: {_redact_sub_secrets(err)}"
+        except Exception as e:
+            return False, f"Ошибка рестарта {name}: {_redact_sub_secrets(e)}"
+        for _ in range(6):
+            try:
+                st = sp.run(["systemctl", "is-active", name], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=5)
+                if (st.stdout or "").strip() == "active":
+                    return True, f"Служба {name} перезапущена и активна."
+            except Exception:
+                pass
+            time.sleep(0.5)
+        return False, f"Служба {name} перезапущена, но не перешла в состояние active."
+
+    if name == "xray-ai":
+        with ai_node_file_lock():
+            return _do()
+    return _do()
+
+
+def diag(msg, edit=None, mid=None, include_probe=False):
+    """Проверяет роутер, VPN, ИИ-прокси, nf_conntrack, питание Pi и (опционально) 5-контурный Smoke Probe."""
+    if mid and edit:
+        edit(mid, chr(0x23f3) + " Проверяю контуры...")
+    else:
+        mid = msg(chr(0x23f3) + " Проверяю контуры...")
     r1 = "ОК" if gateway_ok() else "СБОЙ"
     r2 = "ОК" if wg_ok() else "СБОЙ"
     mode = ai_get_mode()
@@ -625,11 +939,25 @@ def diag(msg, edit=None):
         pw = "ОК" if int(m_thr.group(1), 16) == 0 else "ПРОСАДКА"
     else:
         pw = "Н/Д"
-    btns = [
-        [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🌍 Тест скорости", "callback_data": "st:speed"}],
-        [{"text": "🤖 ИИ-узел", "callback_data": "ai:node:status"}],
+    lines = [
+        f"{chr(0x1fa7a)} ДИАГНОСТИКА:",
+        "",
+        f"Роутер: {r1} | VPN: {r2}",
+        ai_line,
+        f"Сессий NAT: {cn} | Питание: {pw}",
     ]
-    out = f"{chr(0x1fa7a)} ДИАГНОСТИКА:{N}{N}Роутер: {r1} | VPN: {r2}{N}{ai_line}{N}Сессий NAT: {cn} | Питание: {pw}"
+    if include_probe:
+        lines.append("")
+        lines.append("🧪 Smoke Probe (5 контуров):")
+        for item in smoke_probe():
+            icon = "🟢" if item["ok"] else "🔴"
+            lines.append(f"{icon} {item['name']}: {item['ms']} мс ({item['code']})")
+    btns = [
+        [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🧪 Smoke Probe", "callback_data": "st:probe"}],
+        [{"text": "🌍 Тест скорости", "callback_data": "st:speed"}, {"text": "🤖 ИИ-режим", "callback_data": "ai:node:status"}],
+        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
+    ]
+    out = N.join(lines)
     (edit(mid, out, inline_kb=btns) if (edit and mid) else msg(out, inline_kb=btns))
 
 
@@ -675,24 +1003,143 @@ def _open_tg_https_conn(use_proxy=True, timeout=30.0):
     return conn
 
 
-def _split_tg_chunks(text):
-    """Разбивает длинный текст для Telegram Bot API на фрагменты не длиннее 4096 символов."""
+def _html_close_tags(stack):
+    return "".join(f"</{tag}>" for tag, _ in reversed(stack))
+
+
+def _html_open_tags(stack):
+    return "".join(raw for _, raw in stack)
+
+
+def _update_html_stack(stack, token):
+    m = _TG_HTML_TAG_RE.fullmatch(token)
+    if not m:
+        return
+    is_close = bool(m.group(1))
+    name = m.group(2).lower()
+    if name not in _TG_SUPPORTED_HTML_TAGS:
+        return
+    if is_close:
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i][0] == name:
+                del stack[i]
+                break
+    elif not token.endswith("/>"):
+        stack.append((name, token))
+
+
+def _split_tg_chunks(text, limit=4000):
+    """Разбивает текст для Telegram Bot API на фрагменты <= 4096 символов без разрыва HTML-тегов и сущностей."""
     s = str(text or "")
+    max_len = max(100, min(4000, int(limit or 4000)))
     if len(s) <= 4096:
         return [s]
+
+    # Если нет HTML-разметки, используем простую построчную разбивку с жёсткой нарезкой сверхдлинных строк
+    if "<" not in s and "&" not in s:
+        chunks = []
+        cur = []
+        cur_len = 0
+        for line in s.splitlines(True):
+            while len(line) > max_len:
+                if cur:
+                    chunks.append("".join(cur).rstrip(N))
+                    cur = []
+                    cur_len = 0
+                chunks.append(line[:max_len])
+                line = line[max_len:]
+            if cur and cur_len + len(line) > max_len:
+                chunks.append("".join(cur).rstrip(N))
+                cur = [line]
+                cur_len = len(line)
+            else:
+                cur.append(line)
+                cur_len += len(line)
+        if cur:
+            chunks.append("".join(cur).rstrip(N))
+        return [c for c in chunks if c] or [s[:4096]]
+
+    # Токенизация на атомарные HTML-теги, сущности и куски текста
+    tokens = []
+    pos = 0
+    for m in re.finditer(r"<(?:/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*)?)>|&(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);", s):
+        if m.start() > pos:
+            tokens.append(("text", s[pos:m.start()]))
+        tok = m.group(0)
+        tokens.append(("tag" if tok.startswith("<") else "ent", tok))
+        pos = m.end()
+    if pos < len(s):
+        tokens.append(("text", s[pos:]))
+
     chunks = []
+    stack = []
     cur = []
     cur_len = 0
-    for line in s.splitlines(True):
-        if cur and cur_len + len(line) > 4000:
-            chunks.append("".join(cur).rstrip(N))
-            cur = [line]
-            cur_len = len(line)
-        else:
-            cur.append(line)
-            cur_len += len(line)
-    if cur:
-        chunks.append("".join(cur).rstrip(N))
+
+    def _flush():
+        nonlocal cur, cur_len
+        if not cur:
+            return
+        close_str = _html_close_tags(stack)
+        piece = "".join(cur).rstrip(N) + close_str
+        if piece:
+            chunks.append(piece[:4096])
+        reopen = _html_open_tags(stack)
+        cur = [reopen] if reopen else []
+        cur_len = len(reopen)
+
+    def _close_budget():
+        return sum(len(tag) + 3 for tag, _ in stack)
+
+    for kind, tok in tokens:
+        if kind == "tag":
+            need = len(tok) + _close_budget() + 16
+            if cur and cur_len + need > 4096 and cur_len > len(_html_open_tags(stack)):
+                _flush()
+            cur.append(tok)
+            cur_len += len(tok)
+            _update_html_stack(stack, tok)
+            continue
+
+        if kind == "ent":
+            if cur and cur_len + len(tok) + _close_budget() > max_len:
+                _flush()
+            cur.append(tok)
+            cur_len += len(tok)
+            continue
+
+        # kind == "text": режем по переводам строк или по безопасному бюджету
+        rem = tok
+        while rem:
+            budget = max(32, max_len - cur_len - _close_budget())
+            if len(rem) <= budget:
+                cur.append(rem)
+                cur_len += len(rem)
+                break
+            nl = rem.rfind(N, 0, budget + 1)
+            if nl > 0:
+                part = rem[:nl + 1]
+                cur.append(part)
+                cur_len += len(part)
+                rem = rem[nl + 1:]
+                _flush()
+            else:
+                if cur_len > len(_html_open_tags(stack)):
+                    _flush()
+                    budget = max(32, max_len - cur_len - _close_budget())
+                sp_idx = rem.rfind(" ", 0, budget + 1)
+                cut = sp_idx + 1 if sp_idx > budget // 2 else budget
+                part = rem[:cut]
+                cur.append(part)
+                cur_len += len(part)
+                rem = rem[cut:]
+                if rem:
+                    _flush()
+
+    if cur and "".join(cur).strip():
+        tail = "".join(cur).rstrip(N) + _html_close_tags(stack)
+        if tail and tail != _html_open_tags(stack) + _html_close_tags(stack):
+            chunks.append(tail[:4096])
     return chunks or [s[:4096]]
 
 
@@ -940,14 +1387,14 @@ def send_tg_alert(text, k=True, inline_kb=None, silent=False, tok=None, adm=None
         adm = (adm or os.environ.get("TG_ADMIN_ID") or env.get("TG_ADMIN_ID", "")).strip()
     if not tok or not adm:
         return None
-    chunks = _split_tg_chunks(text)
+    chunks = _split_tg_chunks(html.escape(str(text or ""), quote=True))
     use_proxy = (tg_get_mode() != "wg0" or xray_all_get_mode())
     last_mid = None
     sent_ts = int(time.time())
     try:
         for idx, chunk in enumerate(chunks):
             is_last = idx == len(chunks) - 1
-            payload = {"chat_id": adm, "text": chunk[:4096]}
+            payload = {"chat_id": adm, "text": chunk[:4096], "parse_mode": "HTML"}
             if is_last:
                 payload["reply_markup"] = json.dumps({"inline_keyboard": build_alert_inline_kb(inline_kb)})
             if silent:
@@ -1223,8 +1670,8 @@ def route_cmd(t, msg):
                             sp.run(["ipset", "add", other_set, ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
                         if old_m.get("ai_ips"):
                             sp.run(["ipset", "add", "ai_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                    except (sp.TimeoutExpired, OSError):
-                        pass
+                    except (sp.TimeoutExpired, OSError) as e:
+                        sys.stderr.write(f"[route_cmd] Ошибка отката ipset для {ip}: {e}\n")
             try:
                 sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
             except (sp.TimeoutExpired, OSError) as e:
@@ -1397,8 +1844,8 @@ def del_rule(d):
                             sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
                         if old_m.get("ai_ips"):
                             sp.run(["ipset", "add", "ai_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                    except (sp.TimeoutExpired, OSError):
-                        pass
+                    except (sp.TimeoutExpired, OSError) as e:
+                        sys.stderr.write(f"[del_rule] Ошибка отката ipset для {ip}: {e}\n")
             try:
                 sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
             except (sp.TimeoutExpired, OSError) as e:

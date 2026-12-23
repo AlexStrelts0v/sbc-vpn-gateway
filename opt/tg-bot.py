@@ -1,6 +1,7 @@
 import atexit
 import concurrent.futures
 import heapq
+import html
 import ipaddress
 import json
 import os
@@ -41,12 +42,33 @@ BTN_RULES = f"{chr(0x1f4dc)} Правила"
 BTN_MANAGE = f"{chr(0x2699)}{chr(0xfe0f)} Управление"
 BTN_HELP = f"{chr(0x2139)}{chr(0xfe0f)} Справка"
 
-B = [
-    [BTN_STATUS, BTN_AI],
-    [BTN_DEVICES, BTN_RULES],
-    [BTN_MANAGE, BTN_HELP],
+REMOVE_KB = json.dumps({"remove_keyboard": True})
+
+BOT_COMMANDS = [
+    {"command": "status", "description": "Статус шлюза и главное меню"},
+    {"command": "ai", "description": "ИИ-режим и узлы Xray"},
+    {"command": "devices", "description": "Устройства в сети и обход VPN"},
+    {"command": "rules", "description": "Правила маршрутизации доменов"},
+    {"command": "manage", "description": "Управление, логи и бэкапы"},
+    {"command": "diag", "description": "Диагностика и smoke probe"},
+    {"command": "speed", "description": "IP, задержка и скорость"},
+    {"command": "help", "description": "Справка и команды"},
 ]
-KB = json.dumps({"keyboard": [[{"text": x} for x in r] for r in B], "resize_keyboard": True, "is_persistent": True})
+
+
+def esc(value):
+    """Жёстко экранирует произвольную строку для безопасной вставки в Telegram HTML."""
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def _register_bot_commands():
+    """Регистрирует список слэш-команд бота в Telegram через setMyCommands."""
+    try:
+        r = api("setMyCommands", {"commands": json.dumps(BOT_COMMANDS, ensure_ascii=False)})
+        return isinstance(r, dict) and bool(r.get("ok"))
+    except Exception as e:
+        sys.stderr.write(f"[init] Ошибка setMyCommands: {_mask_tok(e)}\n")
+        return False
 
 
 _UI_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-ui")
@@ -461,23 +483,29 @@ def _strip_ack_buttons_for_alerts(items):
 
 def _ack_single_alert(cq_id, cq_mid, cq_msg=None):
     """Отмечает конкретное уведомление прочитанным, снимает кнопку и ставит удаление через 5 минут."""
-    acked = bot_ext.ack_tg_alerts(mids=[cq_mid] if cq_mid else None)
     api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"{chr(0x2705)} Прочитано · удалится через 5 мин"})
-    if not cq_mid:
+    try:
+        mid_int = int(cq_mid)
+    except (TypeError, ValueError):
         return
+    if mid_int <= 0:
+        return
+    acked = bot_ext.ack_tg_alerts(mids=[mid_int])
     if acked:
         item = acked[0]
         base_kb = item.get("base_kb") or []
         sent_ts = item.get("sent_ts")
         has_btn = item.get("has_btn", True)
     else:
-        raw_kb = ((cq_msg or {}).get("reply_markup") or {}).get("inline_keyboard")
+        msg_obj = cq_msg if isinstance(cq_msg, dict) else {}
+        markup_obj = msg_obj.get("reply_markup") if isinstance(msg_obj.get("reply_markup"), dict) else {}
+        raw_kb = markup_obj.get("inline_keyboard")
         base_kb = bot_ext.strip_alert_ack_from_kb(raw_kb)
-        sent_ts = (cq_msg or {}).get("date")
+        sent_ts = msg_obj.get("date")
         has_btn = raw_kb is not None
-    dl(cq_mid, delay=bot_ext.TG_ALERT_TTL_SEC, sent_ts=sent_ts)
+    dl(mid_int, delay=bot_ext.TG_ALERT_TTL_SEC, sent_ts=sent_ts)
     if has_btn:
-        _strip_ack_markup(cq_mid, base_kb)
+        _strip_ack_markup(mid_int, base_kb)
 
 
 def _ack_alerts_on_interaction(skip_markup_mid=None):
@@ -502,8 +530,8 @@ def _init_alerts_tracker():
         dl(item["mid"], delay=delay, sent_ts=item["sent_ts"])
 
 
-def msg(t, k=False, inline_kb=None, silent=False, alert=None):
-    """Отправляет сообщение администратору с разбивкой длинного текста, трекером алертов и автоудалением."""
+def msg(t, k=False, inline_kb=None, silent=False, alert=None, remove_kb=False):
+    """Отправляет HTML-сообщение администратору с безопасной разбивкой чанков, трекером алертов и автоудалением."""
     try:
         is_alert = bool(k and inline_kb is not None) if alert is None else bool(alert)
         chunks = bot_ext._split_tg_chunks(t)
@@ -511,17 +539,18 @@ def msg(t, k=False, inline_kb=None, silent=False, alert=None):
         sent_ts = int(time.time())
         for idx, chunk in enumerate(chunks):
             is_last = idx == len(chunks) - 1
-            d = {"chat_id": ADM, "text": chunk[:4096]}
+            d = {"chat_id": ADM, "text": chunk[:4096], "parse_mode": "HTML"}
             if is_last and is_alert:
                 d["reply_markup"] = json.dumps({"inline_keyboard": bot_ext.build_alert_inline_kb(inline_kb)})
             elif is_last and inline_kb:
                 d["reply_markup"] = json.dumps({"inline_keyboard": inline_kb})
-            elif is_last and k:
-                d["reply_markup"] = KB
+            elif is_last and (remove_kb or k):
+                d["reply_markup"] = REMOVE_KB
             if silent:
                 d["disable_notification"] = True
             r = api("sendMessage", d)
-            mid = (r.get("result") or {}).get("message_id") if r.get("ok") else None
+            res_obj = r.get("result") if isinstance(r, dict) else None
+            mid = res_obj.get("message_id") if (isinstance(r, dict) and r.get("ok") and isinstance(res_obj, dict)) else None
             if mid:
                 if is_alert:
                     bot_ext.register_tg_alert(mid, base_kb=inline_kb if is_last else None, has_btn=is_last, sent_ts=sent_ts)
@@ -530,52 +559,87 @@ def msg(t, k=False, inline_kb=None, silent=False, alert=None):
                 last_mid = mid
         return last_mid
     except Exception as e:
-        sys.stderr.write(f"[msg] Ошибка отправки сообщения: {e}\n")
+        sys.stderr.write(f"[msg] Ошибка отправки сообщения: {_mask_tok(e)}\n")
         return None
 
 
-def send_alert(t, k=True, inline_kb=None, silent=False):
-    """Отправляет фоновое уведомление/алерт с кнопкой «✅ Прочитано» и удалением через 5 мин после чтения."""
-    return msg(t, k=k, inline_kb=inline_kb, silent=silent, alert=True)
+def send_alert(t, k=True, inline_kb=None, silent=False, is_html=False):
+    """Отправляет фоновое уведомление/алерт с HTML-экранированием, кнопкой «✅ Прочитано» и TTL 5 мин."""
+    body = t if is_html else esc(t)
+    return msg(body, k=k, inline_kb=inline_kb, silent=silent, alert=True)
 
 
-def edit_msg(mid, t, inline_kb=None):
-    """Редактирует сообщение mid, продлевает автоудаление и отправляет новое лишь при явной ошибке API."""
+def edit_msg(mid, t, inline_kb=None, is_html=True):
+    """Редактирует HTML-сообщение mid, продлевает автоудаление и отправляет новое лишь при явной ошибке API."""
+    body = t if is_html else esc(t)
     if not mid:
-        return msg(t, inline_kb=inline_kb)
+        return msg(body, inline_kb=inline_kb)
     try:
-        d = {"chat_id": ADM, "message_id": mid, "text": t}
-        if inline_kb is not None:
+        chunks = bot_ext._split_tg_chunks(body)
+        first = chunks[0][:4096]
+        d = {"chat_id": ADM, "message_id": mid, "text": first, "parse_mode": "HTML"}
+        if inline_kb is not None and len(chunks) == 1:
             d["reply_markup"] = json.dumps({"inline_keyboard": inline_kb})
         r = api("editMessageText", d)
-        desc = str(r.get("description", "")).lower()
-        if r.get("ok") or "not modified" in desc:
+        r_dict = r if isinstance(r, dict) else {}
+        desc = str(r_dict.get("description") or "").lower()
+        if r_dict.get("ok") or "not modified" in desc:
             bot_ext.ack_tg_alerts(mids=[mid])
             dl(mid)
+            if len(chunks) > 1:
+                tail = N.join(chunks[1:])
+                msg(tail, inline_kb=inline_kb)
             return
         # При сетевом сбое/таймауте api() возвращает {} и при 429 не плодим дубликаты в чат
-        if r and r.get("error_code") != 429:
+        if r_dict and r_dict.get("error_code") != 429:
             cancel_dl(mid)
             bot_ext.remove_tg_alerts([mid])
-            msg(t, inline_kb=inline_kb)
+            msg(body, inline_kb=inline_kb)
     except Exception as e:
-        sys.stderr.write(f"[edit_msg] Ошибка редактирования сообщения: {e}\n")
+        sys.stderr.write(f"[edit_msg] Ошибка редактирования сообщения: {_mask_tok(e)}\n")
+
+
+def _safe_msg(t, *args, **kwargs):
+    """Адаптер для функций bot_ext, возвращающих plain text."""
+    return msg(esc(t), *args, **kwargs)
+
+
+def _safe_edit(mid, t, *args, **kwargs):
+    """Адаптер редактирования для функций bot_ext, возвращающих plain text."""
+    return edit_msg(mid, esc(t), *args, **kwargs)
+
+
+def _send_start_hub():
+    """Снимает устаревшую нижнюю клавиатуру и выводит постоянный HTML-хаб «Статус»."""
+    rm_mid = msg(
+        esc("✅ Пульт Малинки обновлён. Нижняя клавиатура отключена — всё управление в меню ниже."),
+        k=False,
+        remove_kb=True,
+    )
+    if rm_mid:
+        dl(rm_mid, delay=15)
+    return msg(get_status_text(), k=True, inline_kb=status_kb(), alert=False)
 
 
 def status_kb():
-    """Возвращает inline-клавиатуру экрана «Статус»."""
+    """Возвращает inline-клавиатуру главного хаба «Статус»."""
     return [
         [{"text": "🔄 Обновить", "callback_data": "st:refresh"}, {"text": "🩺 Диагностика", "callback_data": "st:diag"}],
-        [{"text": "🌐 IP и Скорость", "callback_data": "st:speed"}],
+        [{"text": "🤖 ИИ-режим", "callback_data": "ai:node:status"}, {"text": "ℹ️ Справка", "callback_data": "nav:help"}],
+        [
+            {"text": "📱 Устройства", "callback_data": "devmac:page:1"},
+            {"text": "📜 Правила", "callback_data": "rule:list:1"},
+            {"text": "⚙️ Управление", "callback_data": "sys:manage"},
+        ],
     ]
 
 
 def manage_menu_data():
-    """Формирует текст и клавиатуру меню «Управление»."""
+    """Формирует HTML-текст и клавиатуру меню «Управление»."""
     rem = int(ag_pause_until - time.time())
     if rem > 0:
         mins = max(1, (rem + 59) // 60)
-        ag_line = f"{chr(0x1f6e1)} AdGuard: {chr(0x23f8)} На паузе (~{mins} мин)"
+        ag_line = f"{chr(0x1f6e1)} AdGuard: {chr(0x23f8)} На паузе (<code>~{mins} мин</code>)"
         ag_btn = {"text": "▶️ Включить AdGuard", "callback_data": "ag:resume:mgr"}
     else:
         ag_line = f"{chr(0x1f6e1)} AdGuard: {chr(0x1f7e2)} Активен"
@@ -583,34 +647,125 @@ def manage_menu_data():
     xall = bot_ext.xray_all_get_mode()
     xall_auto = bot_ext.xray_all_is_auto() if xall else False
     if xall and xall_auto:
-        xall_line = "🌐 Режим сети: 🚨 Всё через Xray (АВТО-failover)"
+        xall_line = "🌐 Режим сети: <b>🚨 Всё через Xray (АВТО-failover)</b>"
     elif xall:
-        xall_line = "🌐 Режим сети: 🚨 Всё через Xray (вручную)"
+        xall_line = "🌐 Режим сети: <b>🚨 Всё через Xray (вручную)</b>"
     else:
-        xall_line = "🌐 Режим сети: 🛡 Штатный (WG + Xray)"
-    fast_line = f"⚡ Слот fast (Xray-All): {bot_ext.ai_fast_summary()}"
+        xall_line = "🌐 Режим сети: <b>🛡 Штатный (WG + Xray)</b>"
+    fast_line = f"⚡ Слот fast (Xray-All): <code>{esc(bot_ext.ai_fast_summary())}</code>"
     xall_btn = {"text": "🛡 Вернуть штатный WG" if xall else "🚨 Всё через Xray", "callback_data": "vpn:xall:toggle"}
     muted = bot_ext.new_devices_muted()
-    nd_line = f"🔔 Новые устройства: {'ВЫКЛ' if muted else 'ВКЛ'}"
+    nd_line = f"🔔 Новые устройства: <code>{'ВЫКЛ' if muted else 'ВКЛ'}</code>"
     nd_btn = {"text": f"🔔 Новые устр.: {'ВЫКЛ' if muted else 'ВКЛ'}", "callback_data": "nd:mute:toggle"}
-    txt = f"{BTN_MANAGE} шлюзом{N}{N}{xall_line}{N}{fast_line}{N}{ag_line}{N}{nd_line}"
+    txt = (
+        f"<b>{esc(BTN_MANAGE)} шлюзом</b>{N}"
+        f"<blockquote>{xall_line}{N}{fast_line}{N}{ag_line}{N}{nd_line}</blockquote>"
+    )
     btns = [
-        [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}],
+        [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "📋 Логи", "callback_data": "sys:logs"}],
         [xall_btn],
-        [{"text": "⚡ Найти быстрый (fast)", "callback_data": "ai:scan:fast"}],
+        [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "↩️ Откатить конфиг", "callback_data": "rb:menu"}],
+        [{"text": "🔄 xray-ai", "callback_data": "svc:ask:xray-ai"}, {"text": "🔄 pi-dash", "callback_data": "svc:ask:pi-dash"}],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
         [{"text": "💾 Бэкап в чат", "callback_data": "sys:backup"}, nd_btn],
         [{"text": "♻️ Перезагрузить Pi", "callback_data": "pi:ask"}, {"text": "⏻ Выключить Pi", "callback_data": "sys:poweroff"}],
+        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
+    ]
+    return txt, btns
+
+
+def logs_menu_data():
+    """Формирует HTML-хвост последних предупреждений/ошибок 6 служб с маскировкой секретов."""
+    ok, raw = bot_ext.get_logs_tail(lines=20, extra_secrets=(TOK,))
+    btns = [
+        [{"text": "🔄 Обновить", "callback_data": "sys:logs"}],
+        [{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+    ]
+    if not ok:
+        return f"<b>📋 Логи служб (warning..emerg)</b>{N}<blockquote>❌ Не удалось прочитать journalctl: <code>{esc(raw)}</code></blockquote>", btns
+    if not raw:
+        return f"<b>📋 Логи служб (warning..emerg)</b>{N}<blockquote>🟢 Предупреждений и ошибок по 6 службам не найдено.</blockquote>", btns
+    header = f"<b>📋 Логи служб (warning..emerg, последние 20)</b>{N}"
+    wrapper_overhead = len(header) + len("<blockquote expandable><code></code></blockquote>") + 32
+    budget = max(200, 3950 - wrapper_overhead)
+    lines = raw.splitlines()
+    kept = []
+    used = 0
+    truncated = False
+    for ln in reversed(lines):
+        enc_len = len(esc(ln)) + 1
+        if kept and used + enc_len > budget:
+            truncated = True
+            break
+        kept.append(ln)
+        used += enc_len
+    kept.reverse()
+    body = esc(N.join(kept))
+    if len(body) > budget:
+        body = body[-budget:]
+        truncated = True
+    prefix = "<i>(показаны самые свежие строки)</i>" + N if truncated else ""
+    return f"{header}{prefix}<blockquote expandable><code>{body}</code></blockquote>", btns
+
+
+def rollback_menu_data():
+    """Формирует HTML-подменю ручного отката конфигов WG и Xray из .bak."""
+    st = bot_ext.rollback_status()
+
+    def _fmt_bak(meta, label):
+        if not meta.get("exists"):
+            return f"• {label}: <code>резервная копия не найдена</code>"
+        ts_str = time.strftime("%d.%m %H:%M", time.localtime(int(meta.get("mtime") or 0)))
+        kb_sz = max(1, (int(meta.get("size") or 0) + 1023) // 1024)
+        return f"• {label}: <code>{ts_str}</code> (<code>{kb_sz} КБ</code>)"
+
+    txt = (
+        f"<b>↩️ Откат конфигураций</b>{N}"
+        f"<blockquote>{_fmt_bak(st['wg'], 'wg0.conf.bak')}{N}"
+        f"{_fmt_bak(st['xray'], 'config.json.bak')}</blockquote>{N}"
+        "Перед применением конфиг проверяется, а при сбое выполняется автооткат."
+    )
+    row = []
+    if st["wg"].get("exists"):
+        row.append({"text": "↩️ Откатить WG", "callback_data": "rb:ask:wg"})
+    if st["xray"].get("exists"):
+        row.append({"text": "↩️ Откатить Xray", "callback_data": "rb:ask:xray"})
+    btns = []
+    if row:
+        btns.append(row)
+    btns.append([{"text": "🔄 Обновить", "callback_data": "rb:menu"}])
+    btns.append([{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}])
+    return txt, btns
+
+
+def smoke_probe_data():
+    """Выполняет 5-контурный Smoke Probe и возвращает HTML-отчёт с задержками в мс."""
+    results = bot_ext.smoke_probe()
+    lines = []
+    ok_cnt = 0
+    for item in results:
+        if item["ok"]:
+            ok_cnt += 1
+        icon = "🟢" if item["ok"] else "🔴"
+        lines.append(f"{icon} {esc(item['name'])}: <code>{int(item['ms'])} мс</code> (<code>{esc(item['code'])}</code>)")
+    txt = (
+        f"<b>🧪 Smoke Probe</b> · <code>{ok_cnt}/{len(results)}</code>{N}"
+        f"<blockquote>{N.join(lines)}</blockquote>"
+    )
+    btns = [
+        [{"text": "🔄 Повторить", "callback_data": "st:probe"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
+        [{"text": "◀️ Диагностика", "callback_data": "st:diag"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     return txt, btns
 
 
 def help_menu_data():
-    """Формирует текст и клавиатуру меню «Справка»."""
-    txt = f"{BTN_HELP} по шлюзу vpnpi{N}{N}Выберите раздел:"
+    """Формирует HTML-текст и клавиатуру меню «Справка»."""
+    txt = f"<b>{esc(BTN_HELP)} по шлюзу vpnpi</b>{N}<blockquote>Выберите раздел:</blockquote>"
     btns = [
         [{"text": "📖 Инструкция", "callback_data": "info:guide"}, {"text": "⚡ Возможности", "callback_data": "info:features"}],
         [{"text": "🔗 Полезные ссылки", "callback_data": "info:links"}],
+        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     return txt, btns
 
@@ -674,7 +829,7 @@ def _format_tg_status_line():
 
 
 def get_status_text():
-    """Собирает компактную сводку состояния Pi, WireGuard, ИИ, Telegram и базы РФ."""
+    """Собирает HTML-сводку «Статус» (2 blockquote: контуры + службы 6/6 и железо)."""
     tp = "--"
     if os.path.exists("/sys/class/thermal/thermal_zone0/temp"):
         try:
@@ -687,36 +842,50 @@ def get_status_text():
     wg = _read_wg_and_ru()
     if wg["active"]:
         wg_block = (
-            f"{chr(0x1f6e1)} WireGuard: {chr(0x1f7e2)} Работает ({wg['hs']}){N}"
-            f"{chr(0x1f4ca)} Трафик: ↓ {wg['rx']} / ↑ {wg['tx']}"
+            f"{chr(0x1f6e1)} WireGuard: {chr(0x1f7e2)} Работает (<code>{esc(wg['hs'])}</code>){N}"
+            f"{chr(0x1f4ca)} Трафик: <code>↓ {esc(wg['rx'])} / ↑ {esc(wg['tx'])}</code>"
         )
     else:
         wg_block = f"{chr(0x1f6e1)} WireGuard: {chr(0x1f534)} Не активен"
     xall = bot_ext.xray_all_get_mode()
     if xall:
         kind = "АВТО" if bot_ext.xray_all_is_auto() else "ручной"
-        net_line = f"🚨 Всё через Xray ({kind})"
+        net_line = f"🚨 Всё через Xray (<code>{kind}</code>)"
     else:
         net_line = "🛡 Штатный (WG)"
-    fast_line = f"⚡ Fast (Xray-All): {bot_ext.ai_fast_summary()}{N}" if (xall or bot_ext.ai_fast_exists()) else ""
-    return (
-        f"{chr(0x1f353)} Малинка: {tp} °C | RAM {mu}/{mt} МБ | {chr(0x23f1)} {up}{N}{N}"
+    fast_line = f"⚡ Fast (Xray-All): <code>{esc(bot_ext.ai_fast_summary())}</code>{N}" if (xall or bot_ext.ai_fast_exists()) else ""
+    svc_active, svc_total, svc_down, _ = bot_ext.get_services_status()
+    if svc_down:
+        svc_note = f"{chr(0x1f534)} сбой: <code>{esc(', '.join(svc_down))}</code>"
+    else:
+        svc_note = f"{chr(0x1f7e2)} все активны"
+    block_contours = (
         f"🌐 Режим сети: {net_line}{N}"
         f"{wg_block}{N}"
-        f"🤖 ИИ-шлюз: {_format_ai_status_line()}{N}"
+        f"🤖 ИИ-шлюз: {esc(_format_ai_status_line())}{N}"
         f"{fast_line}"
-        f"✈️ Telegram: {_format_tg_status_line()}{N}"
-        f"🇷🇺 База РФ: {wg['ru']} сетей ({bot_ext.format_ru_zone_age(wg.get('ru_health'))})"
+        f"✈️ Telegram: {esc(_format_tg_status_line())}{N}"
+        f"🇷🇺 База РФ: <code>{esc(wg['ru'])}</code> сетей (<code>{esc(bot_ext.format_ru_zone_age(wg.get('ru_health')))}</code>)"
     )
+    block_hw = (
+        f"🧩 Службы: <code>{svc_active}/{svc_total}</code> ({svc_note}){N}"
+        f"{chr(0x1f353)} CPU: <code>{esc(tp)} °C</code> · RAM: <code>{esc(mu)}/{esc(mt)} МБ</code>{N}"
+        f"{chr(0x23f1)} Аптайм: <code>{esc(up)}</code>"
+    )
+    return f"<b>{chr(0x1f4ca)} Статус шлюза vpnpi</b>{N}<blockquote>{block_contours}</blockquote>{N}<blockquote>{block_hw}</blockquote>"
 
 
 def get_rules_data(page=1):
-    """Формирует страницу списка пользовательских правил маршрутизации с пагинацией."""
+    """Формирует HTML-страницу списка пользовательских правил маршрутизации с пагинацией."""
     rules = bot_ext.get_rules()
     if not rules:
         return (
-            f"📜 Правила (0){N}{N}Пользовательских правил нет.{N}Добавить: впн site.com или мимо site.com",
-            [[{"text": "🔄 Обновить", "callback_data": "rule:list:1"}]],
+            f"<b>📜 Правила</b> (<code>0</code>){N}<blockquote>Пользовательских правил нет.{N}"
+            f"Добавить: <code>впн site.com</code> или <code>мимо site.com</code></blockquote>",
+            [
+                [{"text": "🔄 Обновить", "callback_data": "rule:list:1"}],
+                [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
+            ],
         )
     page_size = 8
     total = len(rules)
@@ -725,12 +894,16 @@ def get_rules_data(page=1):
     start = (page - 1) * page_size
     page_rules = rules[start:start + page_size]
 
-    hdr = f"📜 Правила ({total}) · Страница {page}/{total_pages}" if total_pages > 1 else f"📜 Правила ({total})"
-    lines = [hdr, "Добавить: впн site.com или мимо site.com", ""]
+    hdr = (
+        f"<b>📜 Правила</b> (<code>{total}</code>) · Стр. <code>{page}/{total_pages}</code>"
+        if total_pages > 1
+        else f"<b>📜 Правила</b> (<code>{total}</code>)"
+    )
+    rule_lines = []
     btns = []
     for i, (bd, mode) in enumerate(page_rules, start + 1):
         icon = f"{chr(0x1f7e2)} VPN" if mode == "впн" else f"{chr(0x26aa)} Мимо"
-        lines.append(f"{i}. {bd} — {icon}")
+        rule_lines.append(f"{i}. <code>{esc(bd)}</code> — {icon}")
         if len(bd.encode("utf-8")) <= 48:
             next_mode = "мимо" if mode == "впн" else "впн"
             btn_icon = chr(0x1f7e2) if mode == "впн" else chr(0x26aa)
@@ -749,12 +922,13 @@ def get_rules_data(page=1):
             {"text": f"{page}/{total_pages}", "callback_data": "noop"},
             {"text": "▶️", "callback_data": f"rule:list:{next_p}"},
         ])
-    btns.append([{"text": "🔄 Обновить", "callback_data": f"rule:list:{page}"}])
-    return N.join(lines), btns
+    btns.append([{"text": "🔄 Обновить", "callback_data": f"rule:list:{page}"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}])
+    txt = f"{hdr}{N}<blockquote>{N.join(rule_lines)}</blockquote>{N}Добавить: <code>впн site.com</code> или <code>мимо site.com</code>"
+    return txt, btns
 
 
 def ai_menu_data():
-    """Формирует текст и клавиатуру меню «ИИ-режим»."""
+    """Формирует HTML-текст и клавиатуру меню «ИИ-режим»."""
     mode = bot_ext.ai_get_mode()
     active = bot_ext.ai_service_active()
     st_str = f"{chr(0x1f7e2)} Работает" if active else f"{chr(0x1f534)} Остановлен"
@@ -770,38 +944,37 @@ def ai_menu_data():
     sub_st = bot_ext.ai_sub_status()
     if sub_ok:
         sub_desc = bot_ext.ai_sub_describe()
-        sub_line = f"{chr(0x2705)} Настроена ({sub_desc})" if sub_desc else f"{chr(0x2705)} Настроена"
+        sub_line = f"{chr(0x2705)} Настроена ({esc(sub_desc)})" if sub_desc else f"{chr(0x2705)} Настроена"
         if sub_st.get("ts"):
             ts_str = time.strftime("%d.%m %H:%M", time.localtime(int(sub_st["ts"])))
-            sub_line += f", проверка {ts_str}"
+            sub_line += f", проверка <code>{ts_str}</code>"
     else:
-        sub_line = f"{chr(0x26aa)} Не настроена (подписка [доп] https://...)"
+        sub_line = f"{chr(0x26aa)} Не настроена (<code>подписка [доп] https://...</code>)"
     tg_mode = bot_ext.tg_get_mode()
     if tg_mode == "xray":
         tg_meta = bot_ext.ai_tg_meta()
         tg_names = [tg_meta[t]["remark"] for t in bot_ext.TG_NODE_TAGS if t in tg_meta and tg_meta[t].get("remark")]
         if tg_names:
             tg_lim = " ⚠️ лимит" if any(tg_meta[t].get("limited") for t in bot_ext.TG_NODE_TAGS if t in tg_meta) else ""
-            tg_lbl = f"✈️ Xray ({', '.join(tg_names)}){tg_lim}"
+            tg_lbl = f"✈️ Xray ({esc(', '.join(tg_names))}){tg_lim}"
         else:
-            tg_lbl = "✈️ Xray (bal-tg: tg1/tg2)"
+            tg_lbl = "✈️ Xray (<code>tg1/tg2</code>)"
     else:
-        tg_lbl = "🛡 Напрямую (wg0)"
+        tg_lbl = "🛡 Напрямую (<code>wg0</code>)"
     xall = bot_ext.xray_all_get_mode()
     if xall:
         kind = "АВТО-failover" if bot_ext.xray_all_is_auto() else "вручную"
-        xall_note = f"⚠️ Активен режим «Всё через Xray» ({kind}){N}"
+        xall_note = f"⚠️ Активен режим «Всё через Xray» (<code>{kind}</code>){N}"
     else:
         xall_note = ""
-    fast_line = f"Слот fast (Xray-All): {bot_ext.ai_fast_summary()}{N}"
+    fast_line = f"Слот fast (Xray-All): <code>{esc(bot_ext.ai_fast_summary())}</code>"
     txt = (
-        f"{chr(0x1f916)} ИИ-прокси (Xray): {st_str}{N}"
-        f"{xall_note}"
-        f"Активный режим: {mode_lbl}{N}"
-        f"{fast_line}"
+        f"<b>{chr(0x1f916)} ИИ-прокси (Xray)</b>: {st_str}{N}"
+        f"<blockquote>{xall_note}"
+        f"Активный режим: {esc(mode_lbl)}{N}"
+        f"{fast_line}{N}"
         f"Канал Telegram: {tg_lbl}{N}"
-        f"Подписка: {sub_line}{N}{N}"
-        f"Выбери режим для нейросетей:"
+        f"Подписка: {sub_line}</blockquote>"
     )
 
     def _btn(key, label):
@@ -823,71 +996,75 @@ def ai_menu_data():
         [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "✈️ Найти узлы TG", "callback_data": "ai:scan:tgfast"}],
         [{"text": "🩺 Тест Gemini", "callback_data": "ai:test"}, {"text": "📡 Пинг узлов", "callback_data": "ai:ping"}],
         [{"text": "🔄 Обновить подписку", "callback_data": "ai:sub"}, {"text": "🔄 Обновить", "callback_data": "ai:node:status"}],
+        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ])
     return txt, btns
 
 
 def _format_ai_ping_report(ok, results, err):
     if not ok:
-        return f"{N}{N}❌ Пинг узлов: {err}"
+        return f"{N}<blockquote>❌ Пинг узлов: {esc(err)}</blockquote>"
     ai_items = [item for item in results if item.get("kind", "ai") != "tg"]
     tg_items = [item for item in results if item.get("kind") == "tg"]
-    lines = [f"{N}{N}📡 Пинг ИИ-узла (Google / ChatGPT / Claude):"]
-    best_lbl = f"⚡ Найденный ({bot_ext.ai_best_label()[:20]})"
+    lines = ["<b>📡 Пинг ИИ-узла</b> (Google / ChatGPT / Claude):"]
+    best_lbl = esc(f"⚡ Найденный ({bot_ext.ai_best_label()[:20]})")
     if not ai_items:
         lines.append("• ⚡ Найденный (best): не установлен — нажми «🔎 Найти живой узел».")
     for item in ai_items:
         tag = item["tag"]
-        lbl = best_lbl if tag == "best" else bot_ext.AI_MODES.get(tag, tag)
+        lbl = best_lbl if tag == "best" else esc(bot_ext.AI_MODES.get(tag, tag))
         ms = item.get("ms", 0)
         ok_cnt = item.get("ok_count", 0)
         total = item.get("total", 1)
         status = item.get("status", "fail")
         gpt_mark = "✅" if item.get("chatgpt_ok") else ("CF" if item.get("chatgpt_status") == "cf" else "❌")
         cl_mark = "✅" if item.get("claude_ok") else "❌"
-        extra = f"GPT {gpt_mark}, Claude {cl_mark}, ~{ms} мс"
+        extra = f"GPT {gpt_mark}, Claude {cl_mark}, <code>~{ms} мс</code>"
         if status == "clean":
-            lines.append(f"• {lbl}: 🟢 Чистый ({ok_cnt}/{total}, {extra})")
+            lines.append(f"• {lbl}: 🟢 Чистый (<code>{ok_cnt}/{total}</code>, {extra})")
         elif status == "ru_block":
-            lines.append(f"• {lbl}: 🟠 RU-блок (Google) ({extra})")
+            lines.append(f"• {lbl}: 🟠 RU-блок Google ({extra})")
         elif status == "captcha_cf":
             lines.append(f"• {lbl}: 🟠 Капча/CF ({extra})")
         elif status == "unstable":
-            lines.append(f"• {lbl}: 🟡 Нестабильно ({ok_cnt}/{total}, {extra})")
+            lines.append(f"• {lbl}: 🟡 Нестабильно (<code>{ok_cnt}/{total}</code>, {extra})")
         else:
-            lines.append(f"• {lbl}: 🔴 СБОЙ ({ok_cnt}/{total}, ~{ms} мс)")
+            lines.append(f"• {lbl}: 🔴 СБОЙ (<code>{ok_cnt}/{total}</code>, <code>~{ms} мс</code>)")
     if tg_items:
         tg_meta = bot_ext.ai_tg_meta()
         lines.append("")
-        lines.append("✈️ Каналы Telegram (api.telegram.org):")
+        lines.append("<b>✈️ Каналы Telegram</b> (<code>api.telegram.org</code>):")
         for item in tg_items:
             tag = item["tag"]
             meta = tg_meta.get(tag) or {}
             rem = meta.get("remark")
             lim_s = " ⚠️ лимит" if meta.get("limited") else ""
-            tag_lbl = f"{tag} ({rem}{lim_s})" if rem else tag
+            tag_lbl = f"{esc(tag)} ({esc(rem)}{lim_s})" if rem else esc(tag)
             ms = item.get("ms", 0)
-            code = item.get("code", "000")
+            code = esc(item.get("code", "000"))
             if item.get("ok"):
-                lines.append(f"• {tag_lbl}: 🟢 OK (~{ms} мс, HTTP {code})")
+                lines.append(f"• {tag_lbl}: 🟢 OK (<code>~{ms} мс</code>, HTTP <code>{code}</code>)")
             else:
-                lines.append(f"• {tag_lbl}: 🔴 СБОЙ (HTTP {code}, ~{ms} мс)")
-    return N.join(lines)
+                lines.append(f"• {tag_lbl}: 🔴 СБОЙ (HTTP <code>{code}</code>, <code>~{ms} мс</code>)")
+    return f"{N}<blockquote>{N.join(lines)}</blockquote>"
 
 
 def _format_ai_scan_report(ok, info):
     if not ok:
-        return f"❌ Сканер узлов: {info.get('err', 'неизвестная ошибка')}", [[{"text": "⬅️ Назад в ИИ-режим", "callback_data": "ai:node:status"}]]
+        return (
+            f"<blockquote>❌ Сканер узлов: {esc(info.get('err', 'неизвестная ошибка'))}</blockquote>",
+            [[{"text": "◀️ Назад", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+        )
     top = info.get("top") or []
     tg_cands = info.get("tg_candidates") or []
     tested = info.get("unique_tested", 0)
     total_valid = info.get("total_valid", 0)
     alt_cnt = info.get("alt_only_count", 0)
     fetch_errs = info.get("fetch_errors") or []
-    lines = [f"🔎 Результаты сканирования ({tested} уник. из {total_valid} узлов):"]
+    hdr = f"<b>🔎 Результаты сканирования</b> (<code>{tested}</code> уник. из <code>{total_valid}</code>)"
+    body = []
     btns = []
     if top:
-        lines.append("")
         pick_row = []
         for c in top:
             idx = c["idx"]
@@ -895,8 +1072,8 @@ def _format_ai_scan_report(ok, info):
             cl_mark = "✅" if c.get("claude_ok") else "❌"
             g_mark = "Google ✅" if c.get("google_ok") else "NLM ⚠️ · Gem ✅"
             lim_s = " ⚠️ лимит" if c.get("limited") else ""
-            lines.append(f"{idx}. {c['remark']}{lim_s} [{c['src_label']}] ({c['transport']})")
-            lines.append(f"   {g_mark} | ChatGPT {gpt_mark} | Claude {cl_mark} | {c['ms']} мс")
+            body.append(f"{idx}. <b>{esc(c['remark'])}</b>{lim_s} [{esc(c['src_label'])}] (<code>{esc(c['transport'])}</code>)")
+            body.append(f"   {g_mark} | GPT {gpt_mark} | Claude {cl_mark} | <code>{c['ms']} мс</code>")
             btn_lbl = f"⚡ Поставить #{idx} ⚠️ лимит" if c.get("limited") else f"⚡ Поставить #{idx}"
             pick_row.append({"text": btn_lbl, "callback_data": f"ai:pick:{idx}"})
             if len(pick_row) == 2:
@@ -905,24 +1082,23 @@ def _format_ai_scan_report(ok, info):
         if pick_row:
             btns.append(pick_row)
         if alt_cnt:
-            lines.append(f"{N}ℹ️ Ещё {alt_cnt} узл. работают только для ChatGPT/Claude (с RU-блоком Google).")
+            body.append(f"{N}ℹ️ Ещё <code>{alt_cnt}</code> узл. работают только для ChatGPT/Claude.")
     else:
-        lines.append("")
-        lines.append("⚠️ Рабочих узлов для нейросетей не найдено.")
+        body.append("⚠️ Рабочих узлов для нейросетей не найдено.")
         if alt_cnt:
-            lines.append(f"ℹ️ Только ChatGPT/Claude (без Gemini/Google): {alt_cnt} узл.")
-        lines.append("Активный узел не изменён.")
+            body.append(f"ℹ️ Только ChatGPT/Claude: <code>{alt_cnt}</code> узл.")
+        body.append("Активный узел не изменён.")
     if tg_cands:
-        tg_names = ", ".join(c["remark"] for c in tg_cands)
+        tg_names = ", ".join(esc(c["remark"]) for c in tg_cands)
         tg_kind = "⚠️ лимит" if any(c.get("limited") for c in tg_cands) else "безлимит"
-        lines.append(f"{N}✈️ TG-пул ({tg_kind}): {tg_names}")
+        body.append(f"{N}✈️ TG-пул ({tg_kind}): {tg_names}")
         btns.append([{"text": "✈️ Обновить только TG", "callback_data": "ai:scan:tg"}])
     else:
-        lines.append(f"{N}✈️ TG-пул: подходящие узлы не найдены")
+        body.append(f"{N}✈️ TG-пул: подходящие узлы не найдены")
     if fetch_errs:
-        lines.append(f"{N}⚠️ Ошибки подписок: {'; '.join(fetch_errs[:2])}")
-    btns.append([{"text": "🔄 Повторить поиск", "callback_data": "ai:scan"}, {"text": "⬅️ Назад", "callback_data": "ai:node:status"}])
-    return N.join(lines), btns
+        body.append(f"{N}⚠️ Ошибки подписок: {esc('; '.join(str(e) for e in fetch_errs[:2]))}")
+    btns.append([{"text": "🔄 Повторить поиск", "callback_data": "ai:scan"}, {"text": "◀️ Назад", "callback_data": "ai:node:status"}])
+    return f"{hdr}{N}<blockquote>{N.join(body)}</blockquote>", btns
 
 
 def _run_ai_scan_and_reply(target_mid):
@@ -933,11 +1109,11 @@ def _run_ai_scan_and_reply(target_mid):
         if done < total and (now - last_edit[0] < 1.5):
             return
         last_edit[0] = now
-        edit_msg(target_mid, f"🔎 Сканирую узлы ИИ: {done}/{total} (подходящих: {clean_cnt})...")
+        edit_msg(target_mid, f"🔎 Сканирую узлы ИИ: <code>{done}/{total}</code> (подходящих: <code>{clean_cnt}</code>)...")
 
     ok, info = bot_ext.ai_scan_nodes(progress_cb=_on_progress)
     if not ok and info.get("busy"):
-        msg(f"⏳ {info['err']}")
+        msg(f"⏳ {esc(info['err'])}")
         return
     txt, kb = _format_ai_scan_report(ok, info)
     edit_msg(target_mid, txt, inline_kb=kb)
@@ -946,28 +1122,30 @@ def _run_ai_scan_and_reply(target_mid):
 def _format_fast_scan_report(ok, info):
     if not ok:
         err = info.get("err", str(info)) if isinstance(info, dict) else str(info)
-        return f"❌ Поиск узла fast: {err}", [[{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}, {"text": "⬅️ Назад", "callback_data": "sys:manage"}]]
+        return (
+            f"<blockquote>❌ Поиск узла fast: {esc(err)}</blockquote>",
+            [[{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}, {"text": "◀️ Назад", "callback_data": "sys:manage"}]],
+        )
     ch = info.get("chosen") or {}
     lim = " ⚠️ лимит" if ch.get("limited") else ""
     no_ads = " · без рекламы YT" if ch.get("no_yt_ads") else ""
     fb_note = f"{N}⚠️ Безлимитных не нашлось — взят лимитный узел." if info.get("used_limited_fallback") else ""
-    lines = [
-        f"✅ Слот fast обновлён ({info.get('elapsed', 0)} с):",
-        f"• {ch.get('remark', 'fast')}{lim}{no_ads}",
-        f"• Скорость: {float(ch.get('mbps') or 0.0):.1f} Мбит/с · пинг: {int(ch.get('ms') or 0)} мс",
-        f"• Этап 1: {info.get('passed_stage1', 0)}/{info.get('tested_stage1', 0)} · тест скорости: {info.get('tested_stage2', 0)}",
+    body = [
+        f"• <b>{esc(ch.get('remark', 'fast'))}</b>{lim}{no_ads}",
+        f"• Скорость: <code>{float(ch.get('mbps') or 0.0):.1f} Мбит/с</code> · пинг: <code>{int(ch.get('ms') or 0)} мс</code>",
+        f"• Этап 1: <code>{info.get('passed_stage1', 0)}/{info.get('tested_stage1', 0)}</code> · тест скорости: <code>{info.get('tested_stage2', 0)}</code>",
     ]
     shortlist = (info.get("shortlist") or [])[:5]
     if shortlist:
-        lines.append("")
-        lines.append("Топ по замеру скорости:")
+        body.append("")
+        body.append("Топ по замеру скорости:")
         for i, item in enumerate(shortlist, 1):
             ads_tag = " [no-ads]" if item.get("no_yt_ads") else ""
-            lines.append(f"{i}. {item.get('remark', '?')}{ads_tag} — {float(item.get('mbps') or 0.0):.1f} Мбит/с · {int(item.get('ms') or 0)} мс")
+            body.append(f"{i}. {esc(item.get('remark', '?'))}{ads_tag} — <code>{float(item.get('mbps') or 0.0):.1f} Мбит/с</code> · <code>{int(item.get('ms') or 0)} мс</code>")
     btns = [
-        [{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}, {"text": "⬅️ Управление", "callback_data": "sys:manage"}],
+        [{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}, {"text": "◀️ Управление", "callback_data": "sys:manage"}],
     ]
-    return N.join(lines) + fb_note, btns
+    return f"<b>✅ Слот fast обновлён</b> (<code>{esc(info.get('elapsed', 0))} с</code>){N}<blockquote>{N.join(body)}</blockquote>{fb_note}", btns
 
 
 def _run_fast_scan_and_reply(target_mid):
@@ -979,9 +1157,9 @@ def _run_fast_scan_and_reply(target_mid):
             return
         last_edit[0] = now
         if stage == "stage1":
-            edit_msg(target_mid, f"⚡ Подбор fast — этап 1/2 (RTT+YT): {done}/{total} · живых: {found}")
+            edit_msg(target_mid, f"⚡ Подбор fast — этап 1/2 (RTT+YT): <code>{done}/{total}</code> · живых: <code>{found}</code>")
         else:
-            edit_msg(target_mid, f"⚡ Подбор fast — этап 2/2 (скорость): {done}/{total} · замерено: {found}")
+            edit_msg(target_mid, f"⚡ Подбор fast — этап 2/2 (скорость): <code>{done}/{total}</code> · замерено: <code>{found}</code>")
 
     ok_f, info_f = bot_ext.ai_scan_fast_node(progress_cb=_prog)
     txt, btns = _format_fast_scan_report(ok_f, info_f)
@@ -996,22 +1174,22 @@ def _run_tg_fast_scan_and_reply(target_mid):
         if done < total and (now - last_edit[0] < 1.5):
             return
         last_edit[0] = now
-        edit_msg(target_mid, f"✈️ Ищу быстрые узлы TG: {done}/{total} (найдено: {found_cnt})...")
+        edit_msg(target_mid, f"✈️ Ищу быстрые узлы TG: <code>{done}/{total}</code> (найдено: <code>{found_cnt}</code>)...")
 
     ok, summary, installed, elapsed = bot_ext.ai_scan_tg_fast(progress_cb=_on_progress)
     if ok:
         reset_tg_conn_pool()
-        lines = [f"{chr(0x2705)} Каналы Telegram обновлены за {elapsed:.1f} с:"]
+        lines = [f"{chr(0x2705)} Каналы Telegram обновлены за <code>{elapsed:.1f} с</code>:"]
         for item in installed:
             lim_s = " ⚠️ лимит" if item.get("limited") else ""
-            lines.append(f"• {item['tag']}: {item['remark']}{lim_s} (~{item['tg_ms']} мс)")
+            lines.append(f"• <code>{esc(item['tag'])}</code>: {esc(item['remark'])}{lim_s} (<code>~{item['tg_ms']} мс</code>)")
         if any(item.get("limited") for item in installed):
             lines.append("⚠️ Безлимитных узлов не найдено — выбран лимитный.")
         txt, kb = ai_menu_data()
         edit_msg(target_mid, f"{N.join(lines)}{N}{N}{txt}", inline_kb=kb)
         return
     txt, kb = ai_menu_data()
-    prefix = f"⏳ {summary}" if "уже выполняется" in str(summary) else f"❌ {summary}"
+    prefix = f"⏳ {esc(summary)}" if "уже выполняется" in str(summary) else f"❌ {esc(summary)}"
     edit_msg(target_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
 
@@ -1020,7 +1198,7 @@ def _switch_ai_mode_and_reply(mid, target):
     ok, info = bot_ext.ai_set_mode(target)
     txt, kb = ai_menu_data()
     if not ok:
-        txt = f"❌ {info}{N}{N}{txt}"
+        txt = f"❌ {esc(info)}{N}{N}{txt}"
     edit_msg(mid, txt, inline_kb=kb)
 
 
@@ -1030,12 +1208,12 @@ def _switch_tg_mode_and_reply(mid, target):
     if ok:
         reset_tg_conn_pool()
     txt, kb = ai_menu_data()
-    prefix = f"{chr(0x2705)} {info}" if ok else f"❌ {info}"
+    prefix = f"{chr(0x2705)} {esc(info)}" if ok else f"❌ {esc(info)}"
     edit_msg(mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
 
 def devices_menu_data(page=1):
-    """Формирует единый экран LAN-устройств с сортировкой онлайн сверху и пагинацией."""
+    """Формирует единый HTML-экран LAN-устройств с сортировкой онлайн сверху и пагинацией."""
     dhcp_on = bot_ext.get_dhcp_enabled()
     devs = list(bot_ext.get_lan_devices())
     devs.sort(key=lambda d: (
@@ -1052,10 +1230,10 @@ def devices_menu_data(page=1):
     start = (page - 1) * page_size
     page_devs = devs[start:start + page_size]
 
-    hdr = f"{chr(0x1f4f1)} Устройства ({total}) · DHCP: {dhcp_lbl}"
+    hdr = f"<b>{chr(0x1f4f1)} Устройства</b> (<code>{total}</code>) · DHCP: {dhcp_lbl}"
     if total_pages > 1:
-        hdr += f" · Стр. {page}/{total_pages}"
-    lines = [hdr, ""]
+        hdr += f" · Стр. <code>{page}/{total_pages}</code>"
+    dev_lines = []
     btns = []
     if page_devs:
         name_counts = {}
@@ -1069,12 +1247,12 @@ def devices_menu_data(page=1):
             ip_val = d.get("ip") or ""
             if ip_val:
                 if d["name"] != ip_val:
-                    disp = f"{d['name']} ({ip_val})"
+                    disp = f"{esc(d['name'])} (<code>{esc(ip_val)}</code>)"
                 else:
-                    disp = f"{ip_val} ({d['mac'][-8:]})"
+                    disp = f"<code>{esc(ip_val)}</code> (<code>{esc(d['mac'][-8:])}</code>)"
             else:
-                disp = d["name"] if d["name"] != d["mac"] else d["mac"]
-            lines.append(f"{on_icon} {disp} · {mode_txt}")
+                disp = esc(d["name"]) if d["name"] != d["mac"] else f"<code>{esc(d['mac'])}</code>"
+            dev_lines.append(f"{on_icon} {disp} · {mode_txt}")
 
             lbl_name = d["name"]
             if name_counts.get(lbl_name, 0) > 1 and ip_val:
@@ -1088,9 +1266,7 @@ def devices_menu_data(page=1):
         if row:
             btns.append(row)
     else:
-        lines.append("Устройства в локальной сети не найдены.")
-    lines.append("")
-    lines.append(f"{chr(0x1f4a1)} Переименовать: имя IP Название · Удалить: удалить устр IP")
+        dev_lines.append("Устройства в локальной сети не найдены.")
     if total_pages > 1:
         prev_p = page - 1 if page > 1 else total_pages
         next_p = page + 1 if page < total_pages else 1
@@ -1099,8 +1275,9 @@ def devices_menu_data(page=1):
             {"text": f"{page}/{total_pages}", "callback_data": "noop"},
             {"text": "▶️", "callback_data": f"devmac:page:{next_p}"},
         ])
-    btns.append([{"text": "🔄 Обновить", "callback_data": f"devmac:page:{page}"}])
-    return N.join(lines), btns
+    btns.append([{"text": "🔄 Обновить", "callback_data": f"devmac:page:{page}"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}])
+    txt = f"{hdr}{N}<blockquote>{N.join(dev_lines)}</blockquote>{N}{chr(0x1f4a1)} <code>имя IP Название</code> · <code>удалить устр IP</code>"
+    return txt, btns
 
 
 def format_wg_handshake(raw_hs):
@@ -1167,16 +1344,20 @@ def get_wg():
     )
 
 
-def _ask_poweroff():
+def _ask_poweroff(mid=None):
     """Показывает экран подтверждения безопасного выключения Raspberry Pi."""
-    msg(
-        f"⏻ Точно выключить Raspberry Pi?{N}"
-        "Домашний DHCP и интернет остановятся, а включить Pi обратно можно только физически передёрнув питание.",
-        inline_kb=[[
-            {"text": "✅ Да, выключить", "callback_data": "sys:poweroff:confirm"},
-            {"text": "❌ Отмена", "callback_data": "ui:cancel"},
-        ]],
+    txt = (
+        f"<b>⏻ Точно выключить Raspberry Pi?</b>{N}"
+        "<blockquote>Домашний DHCP и интернет остановятся, а включить Pi обратно можно только физически передёрнув питание.</blockquote>"
     )
+    kb = [[
+        {"text": "✅ Да, выключить", "callback_data": "sys:poweroff:confirm"},
+        {"text": "❌ Отмена", "callback_data": "sys:manage" if mid else "ui:cancel"},
+    ]]
+    if mid:
+        edit_msg(mid, txt, inline_kb=kb)
+    else:
+        msg(txt, inline_kb=kb)
 
 
 def _heat_kb():
@@ -1194,23 +1375,23 @@ def _format_new_dev_card(mac, info, bypass=False, saved_name="", ignored=False, 
     hn = str(info.get("hostname") or "").strip()
     ip = str(info.get("ip") or "").strip() or "без IP"
     meta = bot_ext.describe_mac(mac)
-    mac_line = f"MAC: {mac}" + (f" ({meta})" if meta else "")
+    mac_line = f"MAC: <code>{esc(mac)}</code>" + (f" ({esc(meta)})" if meta else "")
     mode_line = f"Режим: {chr(0x26aa) + ' Мимо VPN' if bypass else chr(0x1f7e2) + ' Через VPN'}"
-    title = f"{chr(0x2705)} Устройство настроено" if finalized else f"{chr(0x1f195)} Новое устройство в сети"
-    lines = [title, ""]
+    title = f"<b>{chr(0x2705)} Устройство настроено</b>" if finalized else f"<b>{chr(0x1f195)} Новое устройство в сети</b>"
+    body = []
     if saved_name:
-        lines.append(f"Имя: {saved_name}")
+        body.append(f"Имя: <b>{esc(saved_name)}</b>")
     elif ignored:
-        lines.append("Имя: без имени (запомнено)")
+        body.append("Имя: без имени (запомнено)")
     if hn and hn != saved_name:
-        lines.append(f"Имя (DHCP): {hn}")
-    lines.append(f"IP: {ip}")
-    lines.append(mac_line)
-    lines.append(mode_line)
+        body.append(f"Имя (DHCP): <code>{esc(hn)}</code>")
+    body.append(f"IP: <code>{esc(ip)}</code>")
+    body.append(mac_line)
+    body.append(mode_line)
+    tail = ""
     if not finalized and not ignored:
-        lines.append("")
-        lines.append(f"Можно переименовать: имя {mac} Название")
-    return N.join(lines)
+        tail = f"{N}Можно переименовать: <code>имя {esc(mac)} Название</code>"
+    return f"{title}{N}<blockquote>{N.join(body)}</blockquote>{tail}"
 
 
 def _new_dev_kb(mac, hostname="", include_route=True, include_name=True):
@@ -1255,9 +1436,9 @@ def _run_ai_sub_retry(cq_mid):
         if ok:
             bot_ext._ai_sub_err_ts = 0.0
             clean_info = bot_ext._redact_sub_secrets(info)
-            edit_msg(cq_mid, f"{chr(0x2705)} Подписки ИИ обновлены ({ts_str}).{N}{clean_info}", inline_kb=[])
+            edit_msg(cq_mid, f"{chr(0x2705)} Подписки ИИ обновлены (<code>{ts_str}</code>).{N}{esc(clean_info)}", inline_kb=[])
         else:
-            edit_msg(cq_mid, bot_ext.format_ai_sub_error_alert(info, attempt_ts=now_ts), inline_kb=bot_ext.AI_SUB_RETRY_KB)
+            edit_msg(cq_mid, esc(bot_ext.format_ai_sub_error_alert(info, attempt_ts=now_ts)), inline_kb=bot_ext.AI_SUB_RETRY_KB)
     finally:
         _ai_sub_retry_lock.release()
 
@@ -1775,7 +1956,7 @@ def _pick_xray_all_socks_proxy():
         return bot_ext.AI_SOCKS, "fallback best"
 
 
-def speed():
+def speed(mid=None):
     """Замеряет внешний IP, задержку и скорость скачивания (через wg0 или fast/fallback best в режиме Xray-All)."""
     xall = bot_ext.xray_all_get_mode()
     if xall:
@@ -1785,7 +1966,11 @@ def speed():
     else:
         lbl = "VPN (wg0)"
         curl_route = ["--interface", "wg0"]
-    mid = msg(f"{chr(0x23f3)} Замеряю скорость {lbl} (5 сек)...")
+    loading_txt = f"{chr(0x23f3)} Замеряю скорость {esc(lbl)} (5 сек)..."
+    if mid:
+        edit_msg(mid, loading_txt)
+    else:
+        mid = msg(loading_txt)
     info = {}
     try:
         res_ip = subprocess.run(
@@ -1828,7 +2013,18 @@ def speed():
     except Exception:
         mbps = 0.0
 
-    edit_msg(mid, f"{chr(0x1f30d)} {lbl}:{N}IP: {info.get('query', '—')}{N}Страна: {info.get('country', '—')} ({info.get('city', '—')}){N}Отклик: {pg} мс{N}{chr(0x1f680)} Скорость: {mbps} Мбит/с")
+    btns = [
+        [{"text": "🔄 Повторить", "callback_data": "st:speed"}, {"text": "🧪 Smoke Probe", "callback_data": "st:probe"}],
+        [{"text": "◀️ Диагностика", "callback_data": "st:diag"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+    ]
+    out = (
+        f"<b>{chr(0x1f30d)} {esc(lbl)}</b>{N}"
+        f"<blockquote>IP: <code>{esc(info.get('query', '—'))}</code>{N}"
+        f"Страна: {esc(info.get('country', '—'))} ({esc(info.get('city', '—'))}){N}"
+        f"Отклик: <code>{esc(pg)} мс</code>{N}"
+        f"{chr(0x1f680)} Скорость: <code>{esc(mbps)} Мбит/с</code></blockquote>"
+    )
+    edit_msg(mid, out, inline_kb=btns)
 
 
 AG_PAUSE_FILE = "/run/ag-pause.ts"
@@ -1930,19 +2126,30 @@ def _spawn_ag_resume_timer(delay=0.0, gen=None):
             _ag_pause_cv.notify_all()
 
 
-def ag_menu():
-    """Показывает меню паузы или статуса блокировщика AdGuard Home."""
+def ag_menu(mid=None):
+    """Показывает меню паузы (15м / 30м / 1ч) или статуса блокировщика AdGuard Home."""
     rem = int(ag_pause_until - time.time())
     if rem > 0:
         mins = max(1, (rem + 59) // 60)
-        msg(f"{chr(0x23f8)} AdGuard на паузе (осталось ~{mins} мин).", inline_kb=[[{"text": "▶️ Включить защиту сейчас", "callback_data": "ag:resume"}]])
+        txt = f"<b>{chr(0x23f8)} Пауза AdGuard</b>{N}<blockquote>Защита приостановлена (осталось <code>~{mins} мин</code>).</blockquote>"
+        btns = [
+            [{"text": "▶️ Включить защиту сейчас", "callback_data": "ag:resume:mgr" if mid else "ag:resume"}],
+            [{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        ]
     else:
-        btns = [[
-            {"text": "⏸ 5 мин", "callback_data": "ag:pause:300"},
-            {"text": "⏸ 15 мин", "callback_data": "ag:pause:900"},
-            {"text": "⏸ 1 час", "callback_data": "ag:pause:3600"},
-        ]]
-        msg(f"{chr(0x23f8)} На сколько поставить AdGuard на паузу?", inline_kb=btns)
+        txt = f"<b>{chr(0x23f8)} Пауза AdGuard</b>{N}<blockquote>На сколько приостановить фильтрацию DNS?</blockquote>"
+        btns = [
+            [
+                {"text": "⏸ 15 мин", "callback_data": "ag:pause:900"},
+                {"text": "⏸ 30 мин", "callback_data": "ag:pause:1800"},
+                {"text": "⏸ 1 час", "callback_data": "ag:pause:3600"},
+            ],
+            [{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        ]
+    if mid:
+        edit_msg(mid, txt, inline_kb=btns)
+    else:
+        msg(txt, inline_kb=btns)
 
 
 def resume_ag(notify=True, mid=None, expected_gen=None):
@@ -2084,7 +2291,7 @@ def handle_document(doc, caption=""):
         return
     if "[interface]" in raw.lower():
         sw_mid = msg(chr(0x23f3) + " Проверяю новый VPN...")
-        _heavy(bot_ext.swap_wg, raw, msg, get_wg, edit_msg, sw_mid)
+        _heavy(bot_ext.swap_wg, raw, _safe_msg, get_wg, _safe_edit, sw_mid)
     else:
         msg("❌ В файле не найдена секция [Interface].")
 
@@ -2103,26 +2310,54 @@ def _restart_agh_and_wait():
     return True, ""
 
 
+def _run_backup_bg(notify_busy=None):
+    """Запускает бэкап под неблокирующим _ctl_backup_lock (защита от дублей)."""
+    if not _ctl_backup_lock.acquire(blocking=False):
+        if notify_busy:
+            notify_busy("⏳ Бэкап уже создаётся, подожди...")
+        return False
+
+    def _job():
+        try:
+            bot_ext.backup(TOK, ADM)
+        finally:
+            _ctl_backup_lock.release()
+
+    try:
+        _heavy(_job)
+        return True
+    except Exception:
+        _ctl_backup_lock.release()
+        raise
+
+
 def handle_callback(cq):
     """Обрабатывает нажатия inline-кнопок Telegram от администратора."""
+    if not isinstance(cq, dict):
+        return
     cq_id = cq.get("id")
-    cq_mid = cq.get("message", {}).get("message_id")
-    from_id = str(cq.get("from", {}).get("id"))
+    cq_msg = cq.get("message") if isinstance(cq.get("message"), dict) else {}
+    cq_mid = cq_msg.get("message_id")
+    from_obj = cq.get("from") if isinstance(cq.get("from"), dict) else {}
+    from_id = str(from_obj.get("id") or "")
     if from_id != ADM:
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Доступ запрещен"})
         return
-    data = cq.get("data", "")
+    data = cq.get("data") if isinstance(cq.get("data"), str) else ""
     if data == bot_ext.TG_ALERT_ACK_CB:
-        _ack_single_alert(cq_id, cq_mid, cq.get("message"))
+        _ack_single_alert(cq_id, cq_mid, cq_msg)
         return
     _will_edit_cq_mid = (
         data in (
-            "vpn:restart", "vpn:xall:toggle", "pi:reboot", "pi:poweroff", "sys:poweroff:confirm", "ui:cancel",
-            "sys:manage", "ag:flush", "nd:mute:toggle", "st:refresh",
+            "vpn:ask", "vpn:restart", "vpn:xall:toggle", "pi:ask", "pi:reboot",
+            "sys:poweroff", "pi:off_ask", "pi:poweroff", "sys:poweroff:confirm", "ui:cancel",
+            "sys:manage", "sys:logs", "rb:menu", "nav:help", "ag:menu", "ag:flush",
+            "nd:mute:toggle", "st:refresh", "st:diag", "st:probe", "st:speed",
             "ag:resume", "ag:resume:mgr", "who:refresh", "rule:list", "ai:scan:tg",
             "ai:test", "ai:ping", "ai:sub", "devmac:refresh",
+            "info:guide", "info:features", "info:links",
         )
-        or data.startswith(("dev:", "ag:pause:", "rule:", "ai:node:", "tg:mode:", "ai:pick:", "devmac:", "nd:"))
+        or data.startswith(("dev:", "ag:pause:", "rule:", "ai:node:", "tg:mode:", "ai:pick:", "devmac:", "nd:", "svc:", "rb:"))
         or (data in ("ai:scan", "ai:scan:tgfast", "ai:scan:fast") and not bot_ext._ai_scan_lock.locked())
         or (data == bot_ext.AI_SUB_RETRY_CB and not _ai_sub_retry_lock.locked())
     )
@@ -2133,14 +2368,14 @@ def handle_callback(cq):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректные параметры"})
             return
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Переключаю {domain} -> {mode.upper()}..."})
-        _heavy(bot_ext.route_cmd, f"{mode} {domain}", msg)
+        _heavy(bot_ext.route_cmd, f"{mode} {domain}", _safe_msg)
     elif data.startswith("xray:") and ":" in data:
         _, domain = data.split(":", 1)
         if not bot_ext.parse_domain(domain):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректный домен"})
             return
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Тестирую {domain}..."})
-        _heavy(bot_ext.xray, domain, msg, edit_msg)
+        _heavy(bot_ext.xray, domain, _safe_msg, _safe_edit)
     elif data.startswith("dev:") and data.count(":") >= 2:
         rest_dev = data[4:]
         if len(rest_dev) > 18 and rest_dev[17] == ":" and bot_ext.norm_mac(rest_dev[:17]):
@@ -2162,10 +2397,21 @@ def handle_callback(cq):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Устройство не найдено в ARP/DHCP"})
             return
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Запомнил: {dev_name}"})
-        edit_msg(cq_mid, f"{chr(0x2705)} Запомнил: {dev_name} ({rec.get('ip') or dev_target})")
+        edit_msg(
+            cq_mid,
+            f"{chr(0x2705)} Запомнил: <b>{esc(dev_name)}</b> (<code>{esc(rec.get('ip') or dev_target)}</code>)",
+            inline_kb=[[{"text": "📱 Устройства", "callback_data": "devmac:page:1"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+        )
     elif data == "vpn:ask":
         api("answerCallbackQuery", {"callback_query_id": cq_id})
-        msg("🔄 Перезапустить WireGuard VPN?", inline_kb=[[{"text": "✅ Да, перезапустить", "callback_data": "vpn:restart"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
+        edit_msg(
+            cq_mid,
+            f"<b>🔄 Перезапустить WireGuard VPN?</b>{N}<blockquote>Туннель кратковременно переподключится (~3–5 сек).</blockquote>",
+            inline_kb=[[
+                {"text": "✅ Да, перезапустить", "callback_data": "vpn:restart"},
+                {"text": "❌ Отмена", "callback_data": "sys:manage"},
+            ]],
+        )
     elif data == "vpn:restart":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезапускаю VPN..."})
         edit_msg(cq_mid, "⏳ Перезапускаю VPN...")
@@ -2175,14 +2421,15 @@ def handle_callback(cq):
                 with bot_ext._wg_file_lock():
                     res = subprocess.run(["systemctl", "restart", "wg-quick@wg0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
             except Exception as e:
-                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {e}")
+                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(e)}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
                 return
             if res.returncode != 0:
                 err_s = (res.stderr or "").strip() or f"код {res.returncode}"
-                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {err_s}")
+                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(err_s)}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
                 return
             time.sleep(3)
-            edit_msg(cq_mid, chr(0x2705) + " VPN перезапущен!" + N + N + get_wg())
+            txt, kb = manage_menu_data()
+            edit_msg(cq_mid, f"{chr(0x2705)} VPN перезапущен!{N}<blockquote>{esc(get_wg())}</blockquote>{N}{txt}", inline_kb=kb)
 
         _heavy(_vpn_r)
     elif data == "vpn:xall:toggle":
@@ -2200,7 +2447,7 @@ def handle_callback(cq):
                     if ok:
                         reset_tg_conn_pool()
                     txt, kb = manage_menu_data()
-                    prefix = info if ok else f"❌ {info}"
+                    prefix = esc(info) if ok else f"❌ {esc(info)}"
                     edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
                 finally:
                     _ctl_xray_all_lock.release()
@@ -2209,16 +2456,117 @@ def handle_callback(cq):
         except Exception:
             _ctl_xray_all_lock.release()
             raise
+    elif data.startswith("svc:ask:") and data.count(":") >= 2:
+        svc = data.split(":", 2)[2].strip()
+        if svc not in bot_ext.ALLOWED_RESTART_SERVICES:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Недоступная служба"})
+            return
+        api("answerCallbackQuery", {"callback_query_id": cq_id})
+        edit_msg(
+            cq_mid,
+            f"<b>🔄 Перезапустить службу <code>{esc(svc)}</code>?</b>{N}<blockquote>Короткий простой (~1–3 сек).</blockquote>",
+            inline_kb=[[
+                {"text": "✅ Да, перезапустить", "callback_data": f"svc:restart:{svc}"},
+                {"text": "❌ Отмена", "callback_data": "sys:manage"},
+            ]],
+        )
+    elif data.startswith("svc:restart:") and data.count(":") >= 2:
+        svc = data.split(":", 2)[2].strip()
+        if svc not in bot_ext.ALLOWED_RESTART_SERVICES:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Недоступная служба"})
+            return
+        if not _ctl_svc_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Перезапуск службы уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Перезапускаю {svc}..."})
+            edit_msg(cq_mid, f"⏳ Перезапускаю службу <code>{esc(svc)}</code>...")
+
+            def _svc_r():
+                try:
+                    ok_s, info_s = bot_ext.restart_service(svc)
+                    if ok_s and svc == "xray-ai":
+                        reset_tg_conn_pool()
+                    txt, kb = manage_menu_data()
+                    prefix = f"{chr(0x2705)} {esc(info_s)}" if ok_s else f"❌ {esc(info_s)}"
+                    edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+                finally:
+                    _ctl_svc_lock.release()
+
+            _heavy(_svc_r)
+        except Exception:
+            _ctl_svc_lock.release()
+            raise
+    elif data == "sys:logs":
+        def _logs_r():
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Читаю логи..."})
+            txt, kb = logs_menu_data()
+            edit_msg(cq_mid, txt, inline_kb=kb)
+
+        _ui(_logs_r)
+    elif data == "rb:menu":
+        def _rb_m():
+            api("answerCallbackQuery", {"callback_query_id": cq_id})
+            txt, kb = rollback_menu_data()
+            edit_msg(cq_mid, txt, inline_kb=kb)
+
+        _ui(_rb_m)
+    elif data in ("rb:ask:wg", "rb:ask:xray"):
+        kind = data.split(":", 2)[2]
+        label = "wg0.conf.bak (WireGuard)" if kind == "wg" else "config.json.bak (Xray)"
+        api("answerCallbackQuery", {"callback_query_id": cq_id})
+        edit_msg(
+            cq_mid,
+            f"<b>↩️ Откатить {esc(label)}?</b>{N}<blockquote>Конфиг будет проверен и перезапущен. При сбое вернётся текущий рабочий конфиг.</blockquote>",
+            inline_kb=[[
+                {"text": "✅ Да, откатить", "callback_data": f"rb:do:{kind}"},
+                {"text": "❌ Отмена", "callback_data": "rb:menu"},
+            ]],
+        )
+    elif data in ("rb:do:wg", "rb:do:xray"):
+        kind = data.split(":", 2)[2]
+        if not _ctl_rollback_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Откат уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Выполняю откат..."})
+            edit_msg(cq_mid, f"⏳ Проверяю и откатываю <code>{esc('wg0.conf.bak' if kind == 'wg' else 'config.json.bak')}</code>...")
+
+            def _rb_do():
+                try:
+                    if kind == "wg":
+                        ok_rb, info_rb = bot_ext.rollback_wg()
+                    else:
+                        ok_rb, info_rb = bot_ext.rollback_xray()
+                    if ok_rb:
+                        reset_tg_conn_pool()
+                    txt, kb = rollback_menu_data()
+                    prefix = f"{chr(0x2705)} {esc(info_rb)}" if ok_rb else f"❌ {esc(info_rb)}"
+                    edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+                finally:
+                    _ctl_rollback_lock.release()
+
+            _heavy(_rb_do)
+        except Exception:
+            _ctl_rollback_lock.release()
+            raise
     elif data == "pi:ask":
         api("answerCallbackQuery", {"callback_query_id": cq_id})
-        msg("⚠️ Точно перезагрузить Raspberry Pi? Связь пропадёт на ~30-60 сек.", inline_kb=[[{"text": "✅ Да", "callback_data": "pi:reboot"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
+        edit_msg(
+            cq_mid,
+            f"<b>⚠️ Точно перезагрузить Raspberry Pi?</b>{N}<blockquote>Связь пропадёт на ~30–60 сек.</blockquote>",
+            inline_kb=[[
+                {"text": "✅ Да", "callback_data": "pi:reboot"},
+                {"text": "❌ Отмена", "callback_data": "sys:manage"},
+            ]],
+        )
     elif data == "pi:reboot":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезагружаю Pi..."})
         edit_msg(cq_mid, "🔌 Перезагружаю Raspberry Pi...")
         subprocess.Popen(["sh", "-c", "sleep 2 && reboot"])
     elif data in ("sys:poweroff", "pi:off_ask"):
         api("answerCallbackQuery", {"callback_query_id": cq_id})
-        _ask_poweroff()
+        _ask_poweroff(mid=cq_mid)
     elif data in ("sys:poweroff:confirm", "pi:poweroff"):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Выключаю Pi..."})
         edit_msg(
@@ -2228,7 +2576,7 @@ def handle_callback(cq):
         subprocess.Popen(["sh", "-c", "sleep 2 && systemctl poweroff"])
     elif data == "ui:cancel":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Отменено"})
-        edit_msg(cq_mid, "❌ Отменено.")
+        edit_msg(cq_mid, "❌ Отменено.", inline_kb=[[{"text": "◀️ Статус", "callback_data": "st:refresh"}]])
     elif data == "noop":
         api("answerCallbackQuery", {"callback_query_id": cq_id})
     elif data == "sys:manage":
@@ -2238,19 +2586,29 @@ def handle_callback(cq):
             edit_msg(cq_mid, txt, inline_kb=kb)
 
         _ui(_mgr_r)
+    elif data == "nav:help":
+        def _hlp_r():
+            api("answerCallbackQuery", {"callback_query_id": cq_id})
+            txt, kb = help_menu_data()
+            edit_msg(cq_mid, txt, inline_kb=kb)
+
+        _ui(_hlp_r)
     elif data == "sys:backup":
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Готовлю бэкап..."})
-        _heavy(bot_ext.backup, TOK, ADM)
+        started = _run_backup_bg(
+            notify_busy=lambda t: api("answerCallbackQuery", {"callback_query_id": cq_id, "text": t})
+        )
+        if started:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Готовлю бэкап..."})
     elif data == "ag:menu":
         api("answerCallbackQuery", {"callback_query_id": cq_id})
-        ag_menu()
+        ag_menu(mid=cq_mid)
     elif data == "ag:flush":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Сбрасываю кэш DNS..."})
 
         def _ag_fl():
             ok_fl, err_fl = _restart_agh_and_wait()
             txt, kb = manage_menu_data()
-            prefix = f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {err_fl}"
+            prefix = f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {esc(err_fl)}"
             edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
         _heavy(_ag_fl)
@@ -2271,34 +2629,50 @@ def handle_callback(cq):
         _ui(_st_r)
     elif data == "st:diag":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Запускаю диагностику..."})
-        _heavy(bot_ext.diag, msg, edit_msg)
+        _heavy(bot_ext.diag, _safe_msg, _safe_edit, cq_mid, True)
+    elif data == "st:probe":
+        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Запускаю Smoke Probe..."})
+        edit_msg(cq_mid, "⏳ Проверяю 5 контуров (DNS, wg0, best, fast, TG)...")
+
+        def _pr_r():
+            txt, kb = smoke_probe_data()
+            edit_msg(cq_mid, txt, inline_kb=kb)
+
+        _heavy(_pr_r)
     elif data == "st:speed":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Замеряю скорость..."})
-        _heavy(speed)
+        _heavy(speed, cq_mid)
     elif data == "info:guide":
         def _inf_g():
             api("answerCallbackQuery", {"callback_query_id": cq_id})
+            kb = [[{"text": "◀️ Назад", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
             if os.path.exists("/etc/bot-guide.txt"):
                 with open("/etc/bot-guide.txt", encoding="utf-8") as f:
-                    msg(f.read())
+                    edit_msg(cq_mid, esc(f.read()), inline_kb=kb)
+            else:
+                edit_msg(cq_mid, "❌ Файл /etc/bot-guide.txt не найден.", inline_kb=kb)
 
         _ui(_inf_g)
     elif data == "info:features":
         def _inf_f():
             api("answerCallbackQuery", {"callback_query_id": cq_id})
+            kb = [[{"text": "◀️ Назад", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
             if os.path.exists("/etc/bot-features.txt"):
                 with open("/etc/bot-features.txt", encoding="utf-8") as f:
-                    msg(f.read())
+                    edit_msg(cq_mid, esc(f.read()), inline_kb=kb)
+            else:
+                edit_msg(cq_mid, "❌ Файл /etc/bot-features.txt не найден.", inline_kb=kb)
 
         _ui(_inf_f)
     elif data == "info:links":
         def _inf_l():
             api("answerCallbackQuery", {"callback_query_id": cq_id})
+            kb = [[{"text": "◀️ Назад", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
             if os.path.exists("/etc/bot-links.txt"):
                 with open("/etc/bot-links.txt", encoding="utf-8") as f:
-                    msg(f.read())
+                    edit_msg(cq_mid, esc(f.read()), inline_kb=kb)
             else:
-                msg("❌ Файл /etc/bot-links.txt не найден.")
+                edit_msg(cq_mid, "❌ Файл /etc/bot-links.txt не найден.", inline_kb=kb)
 
         _ui(_inf_l)
     elif data.startswith("ag:pause:") and data.count(":") >= 2:
@@ -2338,12 +2712,15 @@ def handle_callback(cq):
             return
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         lbl = bot_ext.mac_from_hex12(target) or target
-        btns = [[
-            {"text": "📱 Телефон", "callback_data": f"dev:{target}:Телефон"},
-            {"text": "💻 Ноутбук", "callback_data": f"dev:{target}:Ноутбук"},
-            {"text": "📺 ТВ", "callback_data": f"dev:{target}:SmartTV"},
-        ]]
-        msg(f"Выбери имя для {lbl} или напиши:{N}имя {lbl} Имя", inline_kb=btns)
+        btns = [
+            [
+                {"text": "📱 Телефон", "callback_data": f"dev:{target}:Телефон"},
+                {"text": "💻 Ноутбук", "callback_data": f"dev:{target}:Ноутбук"},
+                {"text": "📺 ТВ", "callback_data": f"dev:{target}:SmartTV"},
+            ],
+            [{"text": "◀️ Устройства", "callback_data": "devmac:page:1"}],
+        ]
+        msg(f"Выбери имя для <code>{esc(lbl)}</code> или напиши:{N}<code>имя {esc(lbl)} Имя</code>", inline_kb=btns)
     elif data == "rule:list" or data.startswith("rule:list:"):
         raw_p = data.split(":", 2)[2] if data.count(":") >= 2 else "1"
         page = int(raw_p) if _is_ascii_digits(raw_p) else 1
@@ -2361,9 +2738,17 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Удаляю {domain}..."})
 
         def _del_r():
-            bot_ext.del_rule(domain)
+            try:
+                ok_del = bot_ext.del_rule(domain)
+                note = (
+                    f"{chr(0x2705)} Удалено правило: <code>{esc(domain)}</code>"
+                    if ok_del
+                    else f"⚠️ Не удалось удалить правило <code>{esc(domain)}</code> (защищено, отсутствует или откат AdGuard)."
+                )
+            except Exception as e:
+                note = f"❌ Ошибка удаления правила <code>{esc(domain)}</code>: {esc(e)}"
             txt, kb = get_rules_data(page=page)
-            edit_msg(cq_mid, txt, inline_kb=kb)
+            edit_msg(cq_mid, f"{note}{N}{N}{txt}", inline_kb=kb)
 
         _heavy(_del_r)
     elif data.startswith("rule:") and data.count(":") >= 2:
@@ -2376,9 +2761,14 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Переключаю {domain} -> {mode.upper()}..."})
 
         def _sw_r():
-            bot_ext.route_cmd(f"{mode} {domain}", lambda _: None)
+            out_msgs = []
+            try:
+                bot_ext.route_cmd(f"{mode} {domain}", out_msgs.append)
+                note = esc(out_msgs[-1]) if out_msgs else f"⚠️ Нет ответа при изменении правила <code>{esc(domain)}</code>."
+            except Exception as e:
+                note = f"❌ Ошибка переключения правила <code>{esc(domain)}</code>: {esc(e)}"
             txt, kb = get_rules_data(page=page)
-            edit_msg(cq_mid, txt, inline_kb=kb)
+            edit_msg(cq_mid, f"{note}{N}{N}{txt}", inline_kb=kb)
 
         _heavy(_sw_r)
     elif data.startswith("ai:node:") and data.count(":") >= 2:
@@ -2430,7 +2820,7 @@ def handle_callback(cq):
             if ok_p:
                 reset_tg_conn_pool()
             txt, kb = ai_menu_data()
-            prefix = f"{chr(0x2705)} {info_p}" if ok_p else f"❌ {info_p}"
+            prefix = f"{chr(0x2705)} {esc(info_p)}" if ok_p else f"❌ {esc(info_p)}"
             edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
         _heavy(_ai_pick)
@@ -2443,7 +2833,7 @@ def handle_callback(cq):
             if ok_t:
                 reset_tg_conn_pool()
             txt, kb = ai_menu_data()
-            prefix = f"{chr(0x2705)} {info_t}" if ok_t else f"❌ {info_t}"
+            prefix = f"{chr(0x2705)} {esc(info_t)}" if ok_t else f"❌ {esc(info_t)}"
             edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
         _heavy(_ai_scan_tg)
@@ -2467,7 +2857,7 @@ def handle_callback(cq):
         def _ai_t():
             ip, gem_st, ms = bot_ext.ai_probe(timeout=10)
             txt, kb = ai_menu_data()
-            probe = f"{N}{N}🩺 Тест Xray ({ms} мс):{N}IP: {ip or 'СБОЙ'}{N}Gemini: {gem_st or 'СБОЙ'}"
+            probe = f"{N}<blockquote>🩺 Тест Xray (<code>{ms} мс</code>):{N}IP: <code>{esc(ip or 'СБОЙ')}</code>{N}Gemini: <code>{esc(gem_st or 'СБОЙ')}</code></blockquote>"
             edit_msg(cq_mid, txt + probe, inline_kb=kb)
 
         _heavy(_ai_t)
@@ -2501,7 +2891,7 @@ def handle_callback(cq):
             ok, _, info = bot_ext.ai_sub_update()
             txt, kb = ai_menu_data()
             icon = chr(0x2705) if ok else "❌"
-            edit_msg(cq_mid, f"{txt}{N}{N}{icon} {info}", inline_kb=kb)
+            edit_msg(cq_mid, f"{txt}{N}{N}{icon} {esc(info)}", inline_kb=kb)
 
         _heavy(_ai_sub)
     elif data == "devmac:refresh" or data.startswith("devmac:page:"):
@@ -2528,7 +2918,7 @@ def handle_callback(cq):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": toast[:64]})
             txt, kb = devices_menu_data(page=page)
             if not ok:
-                txt = f"❌ {info}{N}{N}{txt}"
+                txt = f"❌ {esc(info)}{N}{N}{txt}"
             edit_msg(cq_mid, txt, inline_kb=kb)
 
         _heavy(_sw_devmac_p)
@@ -2544,7 +2934,7 @@ def handle_callback(cq):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": toast[:64]})
             txt, kb = devices_menu_data(page=1)
             if not ok:
-                txt = f"❌ {info}{N}{N}{txt}"
+                txt = f"❌ {esc(info)}{N}{N}{txt}"
             edit_msg(cq_mid, txt, inline_kb=kb)
 
         _heavy(_sw_devmac)
@@ -2644,61 +3034,62 @@ def handle_text(t, mid=None):
                 mac_resolved = bot_ext.resolve_device_mac(target)
                 ip_lbl = rec.get("ip")
                 extra = f"{mac_resolved}" + (f", {ip_lbl}" if ip_lbl else "")
-                msg(f"{chr(0x2705)} Запомнил: {name} ({extra})")
+                msg(f"{chr(0x2705)} Запомнил: <b>{esc(name)}</b> (<code>{esc(extra)}</code>)")
 
             _ui(_save_name)
         else:
-            msg("❌ Формат: имя IP|MAC Название")
+            msg("❌ Формат: <code>имя IP|MAC Название</code>")
     elif t_low == "удалить устр" or t_low.startswith("удалить устр "):
         parts = t.split(None, 2)
         target = parts[2].strip() if len(parts) >= 3 else ""
         if not target or not (bot_ext.is_ipv4(target) or bot_ext.norm_mac(target) or bot_ext.mac_from_hex12(target)):
-            msg("❌ Формат: удалить устр IP|MAC")
+            msg("❌ Формат: <code>удалить устр IP|MAC</code>")
         else:
             def _del_dev():
                 ok_d, info_d, err_d = bot_ext.delete_device_record(target)
                 if not ok_d:
-                    msg(f"❌ {err_d}")
+                    msg(f"❌ {esc(err_d)}")
                     return
                 mac_d = info_d["mac"]
                 _last_alert_mem.pop(mac_d, None)
                 rec_d = info_d.get("rec") or {}
                 nm = rec_d.get("name") or rec_d.get("ip") or mac_d
                 byp_note = " (снято с обхода VPN)" if info_d.get("bypass_removed") else ""
-                warn_note = f"{N}⚠️ {err_d}" if err_d else ""
-                msg(f"{chr(0x2705)} Удалено устройство: {nm} ({mac_d}){byp_note}{warn_note}")
+                warn_note = f"{N}⚠️ {esc(err_d)}" if err_d else ""
+                msg(f"{chr(0x2705)} Удалено устройство: <b>{esc(nm)}</b> (<code>{esc(mac_d)}</code>){byp_note}{warn_note}")
 
             _ui(_del_dev)
-    elif t_low in ("диагностика", "🩺 диагностика"):
-        _heavy(bot_ext.diag, msg, edit_msg)
+    elif t_low in ("диагностика", "🩺 диагностика", "/diag"):
+        _heavy(bot_ext.diag, _safe_msg, _safe_edit, None, True)
     elif t_low in ("бэкап в чат", "💾 бэкап в чат"):
-        _heavy(bot_ext.backup, TOK, ADM)
+        _run_backup_bg(notify_busy=msg)
     elif t_low.startswith(("впн ", "мимо ")):
-        _heavy(bot_ext.route_cmd, t, msg)
+        _heavy(bot_ext.route_cmd, t, _safe_msg)
     elif t_low in ("инструкция", "/guide"):
         def _g_txt():
             if os.path.exists("/etc/bot-guide.txt"):
                 with open("/etc/bot-guide.txt", encoding="utf-8") as f:
-                    msg(f.read())
+                    msg(esc(f.read()), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]])
 
         _ui(_g_txt)
     elif t_low in ("фичи", "/features"):
         def _f_txt():
             if os.path.exists("/etc/bot-features.txt"):
                 with open("/etc/bot-features.txt", encoding="utf-8") as f:
-                    msg(f.read())
+                    msg(esc(f.read()), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]])
 
         _ui(_f_txt)
     elif t_low in ("ссылки", "полезные ссылки", "🔗 полезные ссылки", "/links"):
         def _l_txt():
+            kb = [[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
             if os.path.exists("/etc/bot-links.txt"):
                 with open("/etc/bot-links.txt", encoding="utf-8") as f:
-                    msg(f.read())
+                    msg(esc(f.read()), inline_kb=kb)
             else:
-                msg("❌ Файл /etc/bot-links.txt не найден.")
+                msg("❌ Файл /etc/bot-links.txt не найден.", inline_kb=kb)
 
         _ui(_l_txt)
-    elif t_low in ("где vpn и тест", "🌍 где vpn и тест"):
+    elif t_low in ("где vpn и тест", "🌍 где vpn и тест", "/speed"):
         _heavy(speed)
     elif t_low in ("пауза adguard", "⏸ пауза adguard"):
         ag_menu()
@@ -2727,19 +3118,22 @@ def handle_text(t, mid=None):
 
         _ui(_a_txt)
     elif t_low in ("рестарт vpn", "🔄 рестарт vpn"):
-        msg("🔄 Перезапустить WireGuard VPN?", inline_kb=[[{"text": "✅ Да, перезапустить", "callback_data": "vpn:restart"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]])
+        msg(
+            f"<b>🔄 Перезапустить WireGuard VPN?</b>{N}<blockquote>Туннель кратковременно переподключится (~3–5 сек).</blockquote>",
+            inline_kb=[[{"text": "✅ Да, перезапустить", "callback_data": "vpn:restart"}, {"text": "❌ Отмена", "callback_data": "ui:cancel"}]],
+        )
     elif t_low in ("выключить", "выключить pi", "⏻ выключить pi", "/poweroff"):
         _ask_poweroff()
     elif t_low in ("сброс dns", "🧹 сброс dns"):
         def _flush():
             ok_fl, err_fl = _restart_agh_and_wait()
-            msg(f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {err_fl}")
+            msg(f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {esc(err_fl)}")
 
         _heavy(_flush)
-    elif t in (BTN_STATUS, "/start") or t_low == "статус":
+    elif t == "/start":
+        _ui(_send_start_hub)
+    elif t == BTN_STATUS or t_low in ("статус", "/status"):
         def _st_txt():
-            if t == "/start":
-                msg(chr(0x2705) + " Пульт Малинки активен! Кнопки закреплены.", True)
             msg(get_status_text(), inline_kb=status_kb())
 
         _ui(_st_txt)
@@ -2776,7 +3170,7 @@ def handle_text(t, mid=None):
                         if ok:
                             reset_tg_conn_pool()
                         txt, kb = manage_menu_data()
-                        prefix = info if ok else f"❌ {info}"
+                        prefix = esc(info) if ok else f"❌ {esc(info)}"
                         edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
                     finally:
                         _ctl_xray_all_lock.release()
@@ -2819,7 +3213,7 @@ def handle_text(t, mid=None):
             ok, _, info = bot_ext.ai_sub_update()
             txt, kb = ai_menu_data()
             icon = chr(0x2705) if ok else "❌"
-            edit_msg(s_mid, f"{txt}{N}{N}{icon} {info}", inline_kb=kb)
+            edit_msg(s_mid, f"{txt}{N}{N}{icon} {esc(info)}", inline_kb=kb)
 
         _heavy(_ai_s_txt)
     elif t_low.startswith(("подписка ", "/sub ", "подписка\n", "/sub\n")):
@@ -2845,27 +3239,27 @@ def handle_text(t, mid=None):
                     ok_e, msg_e = bot_ext.add_ai_sub_extra_url(arg)
                 txt, kb = ai_menu_data()
                 icon = chr(0x2705) if ok_e else "❌"
-                msg(f"{txt}{N}{N}{icon} {msg_e}", inline_kb=kb)
+                msg(f"{txt}{N}{N}{icon} {esc(msg_e)}", inline_kb=kb)
                 return
 
             ok_u, msg_u = bot_ext.set_ai_sub_url(rest)
             if not ok_u:
-                msg(f"❌ {msg_u}")
+                msg(f"❌ {esc(msg_u)}")
                 return
             if not bot_ext.ai_sub_configured():
                 txt, kb = ai_menu_data()
-                msg(f"{txt}{N}{N}{chr(0x2705)} {msg_u}", inline_kb=kb)
+                msg(f"{txt}{N}{N}{chr(0x2705)} {esc(msg_u)}", inline_kb=kb)
                 return
-            s_mid = msg(f"⏳ {msg_u} Проверяю узлы Xray...")
+            s_mid = msg(f"⏳ {esc(msg_u)} Проверяю узлы Xray...")
             ok, _, info = bot_ext.ai_sub_update()
             txt, kb = ai_menu_data()
             icon = chr(0x2705) if ok else "❌"
-            edit_msg(s_mid, f"{txt}{N}{N}{icon} {info}", inline_kb=kb)
+            edit_msg(s_mid, f"{txt}{N}{N}{icon} {esc(info)}", inline_kb=kb)
 
         _heavy(_ai_set_sub)
         return True
     elif bot_ext.is_xray_target(t):
-        _heavy(bot_ext.xray, t, msg, edit_msg)
+        _heavy(bot_ext.xray, t, _safe_msg, _safe_edit)
     return False
 
 
@@ -2884,6 +3278,9 @@ _ctl_dns_lock = threading.Lock()
 _ctl_routes_lock = threading.Lock()
 _ctl_restart_lock = threading.Lock()
 _ctl_ag_pause_lock = threading.Lock()
+_ctl_backup_lock = threading.Lock()
+_ctl_svc_lock = threading.Lock()
+_ctl_rollback_lock = threading.Lock()
 _ctl_sem = threading.BoundedSemaphore(4)
 _ctl_sock_lock = threading.Lock()
 _ctl_sock_server = None
@@ -3222,35 +3619,51 @@ def run_bot():
     threading.Thread(target=wg_watchdog_loop, daemon=True).start()
     threading.Thread(target=ai_watchdog_loop, daemon=True).start()
     _init_ag_pause()
-    _ui(msg, chr(0x2705) + " Пульт Малинки активен! Кнопки закреплены.", True)
+    _ui(_register_bot_commands)
+    _ui(_send_start_hub)
     off = 0
     err_delay = 3
     while True:
         try:
             resp = api("getUpdates", {"offset": off, "timeout": 25})
-            if not resp.get("ok"):
+            if not isinstance(resp, dict) or not resp.get("ok"):
                 time.sleep(err_delay)
                 err_delay = min(err_delay * 2, 30)
                 continue
             err_delay = 3
-            updates = resp.get("result", [])
+            updates = resp.get("result")
+            if not isinstance(updates, list):
+                continue
             for x in updates:
-                off = x["update_id"] + 1
-                if "callback_query" in x:
-                    _ui(handle_callback, x["callback_query"])
+                if not isinstance(x, dict):
                     continue
-                m = x.get("message", {})
-                if str(m.get("chat", {}).get("id")) != ADM:
+                upd_id = x.get("update_id")
+                if isinstance(upd_id, int) and not isinstance(upd_id, bool):
+                    off = upd_id + 1
+                cq = x.get("callback_query")
+                if isinstance(cq, dict):
+                    _ui(handle_callback, cq)
                     continue
-                if "from" in m and str((m.get("from") or {}).get("id")) != ADM:
+                m = x.get("message")
+                if not isinstance(m, dict):
                     continue
-                t = m.get("text", "").strip()
+                chat = m.get("chat") if isinstance(m.get("chat"), dict) else {}
+                if str(chat.get("id") or "") != ADM:
+                    continue
+                if "from" in m:
+                    from_obj = m.get("from") if isinstance(m.get("from"), dict) else {}
+                    if str(from_obj.get("id") or "") != ADM:
+                        continue
+                raw_text = m.get("text")
+                t = raw_text.strip() if isinstance(raw_text, str) else ""
                 in_mid = m.get("message_id")
-                if "document" in m:
+                doc = m.get("document")
+                if isinstance(doc, dict):
                     _ui(_ack_alerts_on_interaction)
                     if in_mid:
                         dl(in_mid)
-                    _heavy(handle_document, m["document"], m.get("caption", ""))
+                    raw_cap = m.get("caption")
+                    _heavy(handle_document, doc, raw_cap if isinstance(raw_cap, str) else "")
                 elif t:
                     _ui(_process_text_msg, t, in_mid)
                 elif in_mid:

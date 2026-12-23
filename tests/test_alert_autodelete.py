@@ -406,10 +406,13 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
                     "message": {"message_id": m_heat},
                 })
         self.assertIn(m_heat, tg_bot.del_deadlines)
+        edited = [d for m, d in api_calls if m == "editMessageText"]
+        self.assertEqual(len(edited), 1)
+        self.assertEqual(edited[0]["message_id"], m_heat)
+        self.assertEqual(edited[0]["parse_mode"], "HTML")
+        self.assertEqual([b["callback_data"] for b in json.loads(edited[0]["reply_markup"])["inline_keyboard"][0]], ["pi:reboot", "sys:manage"])
         stripped = [d for m, d in api_calls if m == "editMessageReplyMarkup"]
-        self.assertEqual(len(stripped), 1)
-        self.assertEqual(stripped[0]["message_id"], m_heat)
-        self.assertEqual(json.loads(stripped[0]["reply_markup"]), {"inline_keyboard": tg_bot._heat_kb()})
+        self.assertEqual(len(stripped), 0)
 
         # 3) ai_watchdog_step auto-replace via send_alert saves unread alert with ✅ Прочитано
         fail_probe = {"google_ok": False, "google_ru": True, "google_captcha": False, "nb_code": "302", "gem_code": "200"}

@@ -549,8 +549,8 @@ class TestTgBotAuditReportFixes(unittest.TestCase):
              mock.patch.object(tg_bot.subprocess, "run", return_value=fake_fail):
             tg_bot.speed()
         self.assertTrue(edited)
-        self.assertIn("Отклик: — мс", edited[0])
-        self.assertIn("0.0 Мбит/с", edited[0])
+        self.assertIn("Отклик: <code>— мс</code>", edited[0])
+        self.assertIn("<code>0.0 Мбит/с</code>", edited[0])
 
     def test_m8_reset_tg_conn_pool_increments_api_epoch(self):
         before = tg_bot._API_EPOCH
