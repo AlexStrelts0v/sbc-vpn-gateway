@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import signal
 import socket
 import ssl
 import subprocess
@@ -267,7 +266,7 @@ class TestPiDashAuditRound2(unittest.TestCase):
         self.assertEqual(wg_calls, [1])
         self.assertLessEqual(m_tcp.call_args.kwargs.get("timeout", 99), 2.5)
 
-    def test_trigger_cache_refresh_resets_flag_and_popen_group_kills(self):
+    def test_trigger_cache_refresh_resets_flag_on_thread_start_error(self):
         with pi_dash._cache_bg_lock:
             pi_dash._cache_bg_running = False
         fake_thread = mock.Mock()
@@ -277,19 +276,7 @@ class TestPiDashAuditRound2(unittest.TestCase):
                 pi_dash._trigger_cache_refresh_bg()
         with pi_dash._cache_bg_lock:
             self.assertFalse(pi_dash._cache_bg_running)
-
-        fake_proc = mock.Mock()
-        fake_proc.pid = 4321
-        fake_proc.wait.side_effect = [subprocess.TimeoutExpired(["x"], 1), 0]
-        sigkill = getattr(signal, "SIGKILL", 9)
-        with mock.patch.object(pi_dash.os, "name", "posix"), \
-             mock.patch.object(pi_dash.sp, "Popen", return_value=fake_proc) as m_pop, \
-             mock.patch.object(pi_dash.signal, "SIGKILL", sigkill, create=True), \
-             mock.patch.object(pi_dash.os, "killpg", create=True) as m_killpg:
-            with self.assertRaises(subprocess.TimeoutExpired):
-                pi_dash._run_popen_group(["sleep", "5"], timeout=1)
-        self.assertTrue(m_pop.call_args.kwargs.get("start_new_session"))
-        m_killpg.assert_called_once_with(4321, sigkill)
+        self.assertFalse(hasattr(pi_dash, "_run_popen_group"))
 
     def test_tailscale_host_and_origin_validation(self):
         for good in (
@@ -488,8 +475,22 @@ class TestPiDashAuditRound2(unittest.TestCase):
             self.assertFalse(h_bad._check_same_origin(), msg=bad_orig)
             self.assertEqual(h_bad._status, 403, msg=bad_orig)
 
-        # shutdown_request unwraps SSLSocket with short timeout to send TLS close_notify
+        # ThreadedTLSServer uses an independent semaphore (6) and drops on exhaustion without plaintext 503 / unwrap
+        self.assertIsNot(pi_dash.ThreadedTLSServer._req_sem, pi_dash.ThreadedDashServer._req_sem)
+        self.assertEqual(pi_dash.ThreadedTLSServer._req_sem._value, 6)
+        srv_busy = pi_dash.ThreadedTLSServer.__new__(pi_dash.ThreadedTLSServer)
+        srv_busy._req_sem = mock.MagicMock()
+        srv_busy._req_sem.acquire.return_value = False
+        busy_sock = mock.MagicMock(spec=ssl.SSLSocket)
+        srv_busy.shutdown_request = mock.MagicMock()
+        srv_busy.process_request(busy_sock, ("192.168.0.50", 4444))
+        busy_sock.sendall.assert_not_called()
+        busy_sock.unwrap.assert_not_called()
+        srv_busy.shutdown_request.assert_called_once_with(busy_sock)
+
+        # shutdown_request unwraps SSLSocket ONLY when handshake succeeded (_vpnpi_tls_ok=True)
         ssl_req = mock.MagicMock(spec=ssl.SSLSocket)
+        ssl_req._vpnpi_tls_ok = True
         raw_detached = mock.MagicMock()
         ssl_req.unwrap.return_value = raw_detached
         srv_sd = pi_dash.ThreadedTLSServer.__new__(pi_dash.ThreadedTLSServer)
@@ -499,12 +500,43 @@ class TestPiDashAuditRound2(unittest.TestCase):
         ssl_req.unwrap.assert_called_once_with()
         m_sd.assert_called_once_with(raw_detached)
 
+        ssl_req_no_hs = mock.MagicMock(spec=ssl.SSLSocket)
+        ssl_req_no_hs._vpnpi_tls_ok = False
+        with mock.patch.object(pi_dash.ThreadedDashServer, "shutdown_request") as m_sd_no:
+            srv_sd.shutdown_request(ssl_req_no_hs)
+        ssl_req_no_hs.unwrap.assert_not_called()
+        m_sd_no.assert_called_once_with(ssl_req_no_hs)
+
         # shutdown_request tolerates unwrap errors and still closes the original socket
         ssl_req_err = mock.MagicMock(spec=ssl.SSLSocket)
+        ssl_req_err._vpnpi_tls_ok = True
         ssl_req_err.unwrap.side_effect = ssl.SSLError("not connected")
         with mock.patch.object(pi_dash.ThreadedDashServer, "shutdown_request") as m_sd2:
             srv_sd.shutdown_request(ssl_req_err)
         m_sd2.assert_called_once_with(ssl_req_err)
+
+    def test_http_431_oversized_headers_and_ag_pause_ipc_timeout(self):
+        h = pi_dash.H.__new__(pi_dash.H)
+        h.client_address = ("192.168.0.105", 50129)
+        h.request = None
+        h.connection = None
+        h.rfile = io.BytesIO(b"GET / HTTP/1.1\r\nHost: 192.168.0.2:8888\r\nX-Pad: " + b"a" * 9000 + b"\r\n\r\n")
+        h.wfile = io.BytesIO()
+        h.handle_one_request()
+        raw_resp = h.wfile.getvalue().decode("utf-8", "replace")
+        self.assertTrue(raw_resp.startswith("HTTP/1.0 431 "), msg=raw_resp[:120])
+        self.assertIn("Request Header Fields Too Large", raw_resp)
+
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": pi_dash._get_dash_pin()}
+        hp = self._mk_handler("POST", "/ag_pause", headers=hdr, body=b'{"minutes":15}')
+        hp.request = mock.MagicMock()
+        with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "ag_pause_until": 1})) as m_ctl:
+            hp.do_POST()
+        self.assertEqual(hp._status, 200)
+        hp.request.settimeout.assert_any_call(40.0)
+        m_ctl.assert_called_once_with({"action": "ag_pause", "minutes": 15}, timeout=35.0)
 
     def test_http_readonly_when_tls_active(self):
         orig_active = pi_dash._tls_active

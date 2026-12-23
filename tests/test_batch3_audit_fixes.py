@@ -300,6 +300,16 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
         self.assertIn("file_id", sent[0])
         self.assertIn("Не удалось получить файл", sent[1])
 
+    def test_handle_document_rejects_unsafe_file_path(self):
+        for bad_fp in ("../etc/passwd", "/etc/passwd", "dir/file name.conf", "dir/file\n.conf", "dir\\wg.conf"):
+            sent = []
+            with mock.patch.object(tg_bot, "msg", side_effect=lambda txt, **_kw: sent.append(txt)), \
+                 mock.patch.object(tg_bot, "api", return_value={"ok": True, "result": {"file_path": bad_fp}}), \
+                 mock.patch.object(tg_bot, "_open_tg_conn") as m_dl:
+                tg_bot.handle_document({"file_id": "fid1", "file_size": 100})
+            self.assertTrue(any("Некорректный путь" in s for s in sent), msg=(bad_fp, sent))
+            m_dl.assert_not_called()
+
     def test_dev_callback_rejects_empty_name_and_rename_handles_multispaces(self):
         cb_answers = []
         with mock.patch.object(tg_bot, "api", side_effect=lambda m, d=None: cb_answers.append((m, d))), \

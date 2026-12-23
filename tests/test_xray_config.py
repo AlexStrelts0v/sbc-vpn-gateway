@@ -1,7 +1,10 @@
 import copy
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -399,6 +402,44 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
                 txt = f.read()
             for banned in ("malw.link", "ai-dns-bypass", "vpn_out_ips"):
                 self.assertNotIn(banned, txt, msg=f"{banned} found in {rel}")
+
+    def test_ai_node_sh_get_mode_skips_block_domain_and_ip_rules(self):
+        sh_path = os.path.join(REPO_ROOT, "usr", "local", "bin", "ai-node.sh")
+        with open(sh_path, encoding="utf-8") as f:
+            sh_txt = f.read()
+        m_get = re.search(r"get_mode\(\)\s*\{\s*python3 - \"\$CFG\" <<'PY'\n(.*?)\nPY", sh_txt, re.S)
+        m_redir = re.search(r"get_redir_mode\(\)\s*\{\s*python3 - \"\$CFG\" <<'PY'\n(.*?)\nPY", sh_txt, re.S)
+        self.assertIsNotNone(m_get)
+        self.assertIsNotNone(m_redir)
+
+        ex_path = os.path.join(REPO_ROOT, "etc", "xray", "config.example.json")
+        res = subprocess.run([sys.executable, "-c", m_get.group(1), ex_path], capture_output=True, text=True, timeout=5)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(res.stdout.strip(), "best")
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
+            cfg = _load_example_cfg()
+            cfg["routing"]["rules"].insert(0, {"type": "field", "inboundTag": ["redir-in"], "ip": ["127.0.0.0/8"], "outboundTag": "block"})
+            json.dump(cfg, tf)
+            tmp_cfg = tf.name
+        try:
+            res2 = subprocess.run([sys.executable, "-c", m_redir.group(1), tmp_cfg], capture_output=True, text=True, timeout=5)
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertEqual(res2.stdout.strip(), "")
+        finally:
+            os.unlink(tmp_cfg)
+
+    def test_legacy_redir_in_ssrf_block_rule_is_cleaned(self):
+        cfg = _load_example_cfg()
+        legacy_rule = {"type": "field", "inboundTag": ["redir-in"], "ip": ["127.0.0.0/8", "10.0.0.0/8"], "outboundTag": "block"}
+        custom_rule = {"type": "field", "inboundTag": ["redir-in"], "ip": ["203.0.113.10/32"], "outboundTag": "block"}
+        cfg["routing"]["rules"].insert(0, legacy_rule)
+        cfg["routing"]["rules"].insert(1, custom_rule)
+        with mock.patch("os.path.exists", return_value=False):
+            changed = bot_ext._ensure_xray_wg_direct_and_youtube_rule(cfg)
+        self.assertTrue(changed)
+        self.assertNotIn(legacy_rule, cfg["routing"]["rules"])
+        self.assertIn(custom_rule, cfg["routing"]["rules"])
 
 
 if __name__ == "__main__":

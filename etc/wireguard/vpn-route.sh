@@ -42,7 +42,12 @@ RU_READY=0
 RU_UPDATE_ATTEMPTED=0
 RU_UPDATE_ERR=""
 RU_COUNT=0
-trap 'rm -f "${RU_TMP:-}" "${RU_CLEAN:-}" "${RU_STAGE:-}" "${RU_STATUS_TMP:-}"' EXIT
+_cleanup_ru_tmp() {
+    rm -f "${RU_TMP:-}" "${RU_CLEAN:-}" "${RU_STAGE:-}" "${RU_STATUS_TMP:-}"
+}
+trap '_cleanup_ru_tmp' EXIT
+trap '_cleanup_ru_tmp; exit 130' INT
+trap '_cleanup_ru_tmp; exit 143' TERM
 
 write_ru_zone_status() {
     local st="$1"
@@ -200,15 +205,15 @@ IPT_RULES=$(
                 echo "-A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT"
             fi
             echo "-A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT"
-            echo "-A PREROUTING -i ${LAN_IF} -m set ! --match-set ru_ips dst -j MARK --set-mark 100"
-            echo "-A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-mark 100"
-            echo "-A PREROUTING -i ${LAN_IF} -m set --match-set vpn_ips dst -j MARK --set-mark 100"
-            echo "-A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-mark 100"
+            echo "-A PREROUTING -i ${LAN_IF} -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
+            echo "-A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
+            echo "-A PREROUTING -i ${LAN_IF} -m set --match-set vpn_ips dst -j MARK --set-xmark 0x64/0xff"
+            echo "-A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-xmark 0x64/0xff"
             for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do
-                echo "-A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -d ${ip} -j MARK --set-mark 100"
+                echo "-A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -d ${ip} -j MARK --set-xmark 0x64/0xff"
             done
         fi
-        echo "-A OUTPUT -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j MARK --set-mark 100"
+        echo "-A OUTPUT -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j MARK --set-xmark 0x64/0xff"
         echo "-A POSTROUTING -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
         if [ -n "$BYPASS_MACS" ]; then
             while IFS= read -r mac; do

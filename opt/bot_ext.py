@@ -32,7 +32,6 @@ N = chr(10)
 WG_CONF = "/etc/wireguard/wg0.conf"
 BYPASS_MACS_FILE = "/etc/wireguard/bypass-macs.txt"
 AGH_YAML = "/opt/AdGuardHome/AdGuardHome.yaml"
-AGH_BIN = "/opt/AdGuardHome/AdGuardHome"
 AGH_LEASES = "/opt/AdGuardHome/data/leases.json"
 AG_IPSET_FILE = "/etc/wireguard/ag-ipset.txt"
 DEVICES_JSON = "/etc/devices.json"
@@ -83,7 +82,6 @@ SERVICES_LIST = ("wg-quick@wg0", "AdGuardHome", "xray-ai", "tg-bot", "pi-dash", 
 ALLOWED_RESTART_SERVICES = ("xray-ai", "pi-dash")
 _TG_BOT_TOKEN_PATH_RE = re.compile(r"/bot\d+(?::|%3[aA])[A-Za-z0-9_-]{10,}")
 _TG_HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>")
-_TG_ENTITY_RE = re.compile(r"&(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);")
 _TG_SUPPORTED_HTML_TAGS = frozenset({"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "tg-spoiler", "blockquote", "tg-emoji"})
 TG_FAST_MS = 700
 _NO_YT_ADS_COUNTRY_CODES = ("AL", "AM", "MD", "GE", "KZ", "UZ", "KG", "AZ", "MN", "BA", "ME", "MK")
@@ -184,11 +182,6 @@ class _CrossProcessLock:
 _ai_lock = threading.Lock()
 _agh_lock = threading.Lock()
 _ai_probe_lock = _CrossProcessLock("ai-probe.lock")
-
-
-def _ai_probe_file_lock():
-    """Межпроцессный лок /run/ai-probe.lock для временного xray и xray run -test."""
-    return _ai_probe_lock
 
 
 @contextlib.contextmanager
@@ -1583,6 +1576,7 @@ def backup(tok=None, adm=None):
         "/etc/systemd/system/tailscaled.service.d",
         "/etc/systemd/system/wg-quick@wg0.service.d",
         "/etc/ssh/sshd_config.d/00-no-password.conf",
+        "/etc/ssl/vpnpi",
         "/var/lib/tailscale/tailscaled.state",
     ]
     existing = sorted({p for p in candidates if os.path.exists(p) and not os.path.islink(p)})
@@ -2666,6 +2660,10 @@ def _is_managed_xray_rule(r, yt_domains):
         if r.get("ip"):
             return True
         if set(r.get("domain") or []) == set(_LOCAL_DOMAIN_BLOCK_LIST):
+            return True
+    if ob == "block" and inb == ["redir-in"] and r.get("ip") and not r.get("domain"):
+        ssrf_ips = set(_XRAY_PROXY_SSRF_BLOCK_RULE["ip"])
+        if set(r.get("ip") or []).issubset(ssrf_ips):
             return True
     if ob == "wg-direct" or r.get("balancerTag") == "bal-tg" or inb == ["tg-http-in"]:
         return True
@@ -6265,7 +6263,7 @@ def ai_sub_update():
                                 res_tuple = (
                                     True,
                                     True,
-                                    f"Обновлены узлы: {', '.join(changed_tags) if changed_tags else 'wg-direct'} (проверено {len(selected)} узлов)",
+                                    f"Обновлены узлы: {', '.join(changed_tags) if changed_tags else 'правила/routing'} (проверено {len(selected)} узлов)",
                                 )
 
         with _ai_sub_file_lock():

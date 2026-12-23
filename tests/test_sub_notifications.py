@@ -576,6 +576,43 @@ class TestDynamicTgAndMetaSubUpdate(unittest.TestCase):
         self.assertTrue(any(b["text"] == "⚡ Поставить #1 ⚠️ лимит" and b["callback_data"] == "ai:pick:1" for b in flat_btns))
         self.assertTrue(any(b["text"] == "✈️ Обновить только TG" and b["callback_data"] == "ai:scan:tg" for b in flat_btns))
 
+    def test_sub_update_reports_routing_when_no_node_tag_changed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            tg_meta_path = os.path.join(tmpdir, "ai-tg-meta.json")
+            cfg = {
+                "inbounds": [{"tag": "redir-in", "listen": "0.0.0.0", "port": 12345, "protocol": "dokodemo-door", "settings": {"network": "tcp"}}],
+                "outbounds": [
+                    _make_sample_node("best", "1.1.1.1")["outbound"] | {"tag": "best"},
+                    _make_sample_node("tg1", "2.2.2.2")["outbound"] | {"tag": "tg1"},
+                ],
+                "routing": {"rules": []},
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            with open(tg_meta_path, "w", encoding="utf-8") as f:
+                json.dump({"tg1": {"remark": "🇪🇪 Эстония", "sub_key": "AI_SUB_URL_PL", "limited": False}}, f)
+
+            with mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
+                 mock.patch.object(bot_ext, "AI_TG_META_FILE", tg_meta_path), \
+                 mock.patch.object(bot_ext, "AI_BEST_META_FILE", os.path.join(tmpdir, "best-meta.json")), \
+                 mock.patch.object(bot_ext, "AI_FAST_META_FILE", os.path.join(tmpdir, "fast-meta.json")), \
+                 mock.patch.object(bot_ext, "AI_SUB_STATUS_FILE", os.path.join(tmpdir, "status.json")), \
+                 mock.patch.object(bot_ext, "AI_SUB_FP_FILE", os.path.join(tmpdir, "fp.json")), \
+                 mock.patch.object(bot_ext, "load_env_file", return_value={"AI_SUB_URL_PL": "https://sub.example/1"}), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=_win_safe_atomic_write), \
+                 mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
+                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
+                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+                 mock.patch.object(bot_ext.time, "sleep"), \
+                 mock.patch.object(bot_ext, "_fetch_sub_nodes", return_value=(True, [_make_sample_node("🇪🇪 Эстония", "2.2.2.2")], "")):
+                ok, changed, info = bot_ext.ai_sub_update()
+
+            self.assertTrue(ok)
+            self.assertTrue(changed)
+            self.assertIn("правила/routing", info)
+            self.assertNotIn("wg-direct", info)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,14 +51,84 @@ if printf '%s\n' "$tar_verbose" | awk '!/^[-d]/ { bad=1 } END { exit bad ? 0 : 1
     exit 1
 fi
 
-trap 'rm -f /etc/vpnpi-root.crontab' EXIT
+STAGE_DIR=""
+cleanup_tmp() {
+    rm -f /etc/vpnpi-root.crontab
+    [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
+}
+trap 'cleanup_tmp' EXIT
+trap 'cleanup_tmp; exit 130' INT
+trap 'cleanup_tmp; exit 143' TERM
+
+echo "🔍 Предпроверка критичных конфигов в архиве до остановки служб..."
+STAGE_DIR=$(mktemp -d /tmp/vpnpi-restore-XXXXXX)
+chmod 700 "$STAGE_DIR"
+extract_staged() {
+    local member="$1"
+    if printf '%s\n' "$tar_list" | grep -qxF "$member"; then
+        (umask 077 && tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" -C "$STAGE_DIR" -- "$member")
+        return 0
+    fi
+    return 1
+}
+
+if extract_staged "etc/wireguard/wg0.conf"; then
+    if ! python3 - "$STAGE_DIR/etc/wireguard/wg0.conf" <<'PY'
+import re, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    txt = f.read()
+need = [
+    ("[Interface]", r"^\s*\[interface\]\s*(?:#.*)?$"),
+    ("PrivateKey", r"^\s*PrivateKey\s*=\s*\S+"),
+    ("[Peer]", r"^\s*\[peer\]\s*(?:#.*)?$"),
+    ("PublicKey", r"^\s*PublicKey\s*=\s*\S+"),
+    ("Endpoint", r"^\s*Endpoint\s*=\s*\S+"),
+]
+missing = [k for k, p in need if not re.search(p, txt, re.I | re.M)]
+if missing:
+    print("missing: " + ", ".join(missing), file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+        echo "❌ Ошибка: etc/wireguard/wg0.conf в архиве повреждён или неполон!" >&2
+        exit 1
+    fi
+fi
+
+if extract_staged "etc/xray/config.json"; then
+    if ! python3 - "$STAGE_DIR/etc/xray/config.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    cfg = json.load(f)
+if not isinstance(cfg, dict) or not cfg.get("outbounds"):
+    sys.exit(1)
+PY
+    then
+        echo "❌ Ошибка: etc/xray/config.json в архиве не является валидным конфигом Xray!" >&2
+        exit 1
+    fi
+fi
+
+if extract_staged "opt/AdGuardHome/AdGuardHome.yaml"; then
+    if ! python3 - "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    txt = f.read()
+if not txt.strip() or "\t" in txt or "\ndns:" not in ("\n" + txt):
+    sys.exit(1)
+PY
+    then
+        echo "❌ Ошибка: opt/AdGuardHome/AdGuardHome.yaml в архиве повреждён!" >&2
+        exit 1
+    fi
+fi
 
 echo "⏹ Остановка служб перед распаковкой..."
 echo "⚠️ Внимание: остановка служб включает tailscaled и wg-quick@wg0 — при подключении по Tailscale SSH сессия оборвётся."
 systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev/null || true
 
-# Распаковка файлов в корень файловой системы
-tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" -C /
+# Распаковка файлов в корень файловой системы строго под umask 077 (без окна 0644 на секретах)
+(umask 077 && tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" -C /)
 
 echo "🔒 Настройка прав доступа к файлам и секретам..."
 # Секреты и ключи
@@ -89,6 +159,11 @@ fi
 [ -f /etc/default/tg-bot ] && chmod 600 /etc/default/tg-bot && chown root:root /etc/default/tg-bot
 [ -f /etc/default/pi-dash ] && chmod 600 /etc/default/pi-dash && chown root:root /etc/default/pi-dash
 [ -f /etc/default/ai-sub ] && chmod 600 /etc/default/ai-sub && chown root:root /etc/default/ai-sub
+if [ -d /etc/ssl/vpnpi ]; then
+    chmod 700 /etc/ssl/vpnpi && chown root:root /etc/ssl/vpnpi
+    [ -f /etc/ssl/vpnpi/cert.pem ] && chmod 644 /etc/ssl/vpnpi/cert.pem && chown root:root /etc/ssl/vpnpi/cert.pem
+    [ -f /etc/ssl/vpnpi/key.pem ] && chmod 600 /etc/ssl/vpnpi/key.pem && chown root:root /etc/ssl/vpnpi/key.pem
+fi
 [ -f "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" ] && chmod 600 "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" && chown root:root "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
 command -v nmcli >/dev/null 2>&1 && nmcli connection reload 2>/dev/null || true
 if [ -f /etc/ssh/sshd_config.d/00-no-password.conf ]; then

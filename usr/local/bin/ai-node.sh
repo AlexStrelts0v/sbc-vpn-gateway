@@ -18,6 +18,8 @@ socks_target = ""
 for rule in (cfg.get("routing") or {}).get("rules", []):
     if not isinstance(rule, dict):
         continue
+    if rule.get("outboundTag") == "block" or rule.get("domain") or rule.get("ip"):
+        continue
     inb = rule.get("inboundTag") or []
     out_tag = rule.get("outboundTag")
     if not out_tag:
@@ -38,6 +40,8 @@ with open(sys.argv[1], encoding="utf-8") as f:
     cfg = json.load(f)
 for rule in (cfg.get("routing") or {}).get("rules", []):
     if not isinstance(rule, dict):
+        continue
+    if rule.get("outboundTag") == "block" or rule.get("domain") or rule.get("ip"):
         continue
     inb = rule.get("inboundTag") or []
     out_tag = rule.get("outboundTag")

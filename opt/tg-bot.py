@@ -2196,7 +2196,7 @@ def _nat_pause_insert_pos():
     return None
 
 
-def _ensure_ag_pause_iptables():
+def _ensure_ag_pause_iptables(inserted_out=None):
     lan_if = bot_ext._lan_if_name()
     inserted = []
     for p in ("udp", "tcp"):
@@ -2226,6 +2226,8 @@ def _ensure_ag_pause_iptables():
                     )
                 return False, (res.stderr or "").strip() or f"Ошибка iptables nat ({p})"
             inserted.append(rule_spec)
+    if inserted_out is not None:
+        inserted_out.extend(inserted)
     return True, ""
 
 
@@ -2313,12 +2315,7 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
     lan_if = bot_ext._lan_if_name()
     with bot_ext.vpn_route_file_lock():
         if expected_gen is not None and ag_pause_gen != expected_gen:
-            return
-        with _ag_pause_cv:
-            ag_pause_until = 0
-            ag_pause_until_mono = 0.0
-            ag_pause_gen += 1
-            _ag_pause_cv.notify_all()
+            return False
         for iface_args in (["-i", lan_if], []):
             for p in ("udp", "tcp"):
                 while subprocess.run(
@@ -2326,6 +2323,20 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
                 ).returncode == 0:
                     pass
+        if _has_ag_pause_rules():
+            sys.stderr.write("[resume_ag] Не удалось удалить правила паузы AdGuard из iptables — сохраняю ag-pause.ts\n")
+            if notify:
+                err_txt = "⚠️ Не удалось снять правило паузы AdGuard в iptables — защита пока на паузе."
+                if mid:
+                    edit_msg(mid, err_txt)
+                else:
+                    send_alert(err_txt)
+            return False
+        with _ag_pause_cv:
+            ag_pause_until = 0
+            ag_pause_until_mono = 0.0
+            ag_pause_gen += 1
+            _ag_pause_cv.notify_all()
         if os.path.exists(AG_PAUSE_FILE):
             try:
                 os.unlink(AG_PAUSE_FILE)
@@ -2336,26 +2347,37 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
             edit_msg(mid, chr(0x1f6e1) + " Защита AdGuard снова включена!")
         else:
             send_alert(chr(0x1f6e1) + " Защита AdGuard снова включена!")
+    return True
 
 
 def _pause_ag_core(sec=300):
     """Ставит AdGuard на паузу на sec секунд; возвращает (ok, err_msg, until_ts)."""
     global ag_pause_until, ag_pause_until_mono, ag_pause_gen
     with bot_ext.vpn_route_file_lock():
-        ok_ipt, err_ipt = _ensure_ag_pause_iptables()
+        inserted = []
+        ok_ipt, err_ipt = _ensure_ag_pause_iptables(inserted_out=inserted)
         if not ok_ipt:
             return False, err_ipt, 0
+        until_ts = int(time.time() + sec)
+        try:
+            bot_ext._atomic_write(AG_PAUSE_FILE, f"{until_ts}{N}", mode=0o644)
+        except Exception as e:
+            sys.stderr.write(f"[pause_ag] Ошибка записи {AG_PAUSE_FILE}: {e}\n")
+            for prev_spec in inserted:
+                try:
+                    subprocess.run(
+                        ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *prev_spec],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                    )
+                except Exception:
+                    pass
+            return False, f"Ошибка записи {AG_PAUSE_FILE}: {e}", 0
         with _ag_pause_cv:
             ag_pause_until = time.time() + sec
             ag_pause_until_mono = time.monotonic() + sec
             ag_pause_gen += 1
             gen = ag_pause_gen
-            until_ts = int(ag_pause_until)
             _ag_pause_cv.notify_all()
-        try:
-            bot_ext._atomic_write(AG_PAUSE_FILE, f"{until_ts}{N}", mode=0o644)
-        except Exception as e:
-            sys.stderr.write(f"[pause_ag] Ошибка записи {AG_PAUSE_FILE}: {e}\n")
     _spawn_ag_resume_timer(sec, gen)
     return True, "", until_ts
 
@@ -2413,6 +2435,15 @@ def handle_document(doc, caption=""):
     fp = ((file_info or {}).get("result") or {}).get("file_path")
     if not fp:
         msg("❌ Не удалось получить файл от Telegram.")
+        return
+    if (
+        not isinstance(fp, str)
+        or fp.startswith("/")
+        or "\\" in fp
+        or ".." in fp.split("/")
+        or any(ord(c) < 0x21 or ord(c) == 0x7F for c in fp)
+    ):
+        msg("❌ Некорректный путь файла от Telegram.")
         return
     last_err = None
     xall = bot_ext.xray_all_get_mode()
@@ -2729,7 +2760,7 @@ def handle_callback(cq):
     elif data == "pi:reboot":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезагружаю Pi..."})
         edit_msg(cq_mid, "🔌 Перезагружаю Raspberry Pi...")
-        subprocess.Popen(["sh", "-c", "sleep 2 && reboot"])
+        subprocess.Popen(["sh", "-c", "sleep 2 && systemctl reboot"])
     elif data in ("sys:poweroff", "pi:off_ask"):
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         _ask_poweroff(mid=cq_mid)

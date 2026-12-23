@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import signal
 import socket
 import ssl
 import struct
@@ -3532,29 +3531,6 @@ def _clear_pin_failures(client_ip):
         _pin_fails.pop(client_ip, None)
 
 
-def _run_popen_group(cmd, timeout=35, env=None):
-    """Запускает процесс в новой сессии и при таймауте гасит всю группу процессов (killpg на POSIX)."""
-    kwargs = {"stdout": sp.DEVNULL, "stderr": sp.DEVNULL, "env": env}
-    if os.name == "posix":
-        kwargs["start_new_session"] = True
-    proc = sp.Popen(cmd, **kwargs)
-    try:
-        return proc.wait(timeout=timeout)
-    except sp.TimeoutExpired:
-        try:
-            if os.name == "posix" and hasattr(os, "killpg"):
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=3)
-        except Exception:
-            pass
-        raise
-
-
 _RFC1918_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -3852,6 +3828,9 @@ class H(http.server.BaseHTTPRequestHandler):
                             sock.settimeout(5.0)
                         except OSError:
                             pass
+                    s.requestline = ""
+                    s.request_version = s.protocol_version
+                    s.command = ""
                     s._send_json({"error": "Request Header Fields Too Large"}, status=431)
                 return
             if sock is not None:
@@ -4099,11 +4078,11 @@ class H(http.server.BaseHTTPRequestHandler):
             try:
                 if getattr(s, "request", None) is not None:
                     try:
-                        s.request.settimeout(25.0)
+                        s.request.settimeout(40.0)
                     except Exception:
                         pass
                 try:
-                    st_c, body_c = bot_ext.ctl_request({"action": "ag_pause", "minutes": minutes}, timeout=20.0)
+                    st_c, body_c = bot_ext.ctl_request({"action": "ag_pause", "minutes": minutes}, timeout=35.0)
                     _invalidate_cache()
                     s._send_json(body_c, status=st_c)
                     return
@@ -4384,7 +4363,9 @@ class ThreadedDashServer(http.server.ThreadingHTTPServer):
 
 
 class ThreadedTLSServer(ThreadedDashServer):
-    """Опциональный HTTPS-сервер: неблокирующий accept с TLS-рукопожатием в рабочем потоке под _req_sem."""
+    """Опциональный HTTPS-сервер: неблокирующий accept с TLS-рукопожатием в рабочем потоке под отдельным _req_sem."""
+
+    _req_sem = threading.BoundedSemaphore(6)
 
     def __init__(self, server_address, RequestHandlerClass, cert_file=None, key_file=None, bind_and_activate=True):
         cert_path = DASH_TLS_CERT if cert_file is None else cert_file
@@ -4394,6 +4375,17 @@ class ThreadedTLSServer(ThreadedDashServer):
         ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
         self._ssl_ctx = ctx
         super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._req_sem.acquire(blocking=False):
+            # До TLS handshake нельзя слать plaintext HTTP 503 и звать unwrap() на accept-потоке.
+            self.shutdown_request(request)
+            return
+        try:
+            http.server.ThreadingHTTPServer.process_request(self, request, client_address)
+        except Exception:
+            self._req_sem.release()
+            raise
 
     def get_request(self):
         conn, client_addr = super().get_request()
@@ -4412,6 +4404,7 @@ class ThreadedTLSServer(ThreadedDashServer):
             try:
                 request.settimeout(5.0)
                 request.do_handshake()
+                request._vpnpi_tls_ok = True
             except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
                 self.shutdown_request(request)
                 return
@@ -4420,7 +4413,7 @@ class ThreadedTLSServer(ThreadedDashServer):
             self._req_sem.release()
 
     def shutdown_request(self, request):
-        if isinstance(request, ssl.SSLSocket):
+        if isinstance(request, ssl.SSLSocket) and getattr(request, "_vpnpi_tls_ok", False):
             try:
                 request.settimeout(0.5)
                 raw = request.unwrap()

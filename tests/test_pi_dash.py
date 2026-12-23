@@ -564,8 +564,8 @@ class TestPiDashEndpoints(unittest.TestCase):
         with open(svc_path, encoding="utf-8") as f:
             txt = f.read()
         self.assertIn("Environment=MALLOC_ARENA_MAX=2", txt)
-        self.assertIn("MemoryHigh=48M", txt)
-        self.assertIn("MemoryMax=64M", txt)
+        self.assertIn("MemoryHigh=56M", txt)
+        self.assertIn("MemoryMax=72M", txt)
 
     def test_post_change_pin_auth_validation_lock_atomic_write_and_memory_update(self):
         orig_pin = pi_dash._get_dash_pin()
@@ -1112,7 +1112,7 @@ class TestPiDashEndpoints(unittest.TestCase):
             h200 = self._make_post_handler("/ag_pause", pin=pin, body=b'{"minutes":15}')
             h200.do_POST()
         self.assertEqual(h200._status, 200)
-        m_ctl.assert_called_once_with({"action": "ag_pause", "minutes": 15}, timeout=20.0)
+        m_ctl.assert_called_once_with({"action": "ag_pause", "minutes": 15}, timeout=35.0)
         self.assertEqual(json.loads(h200.wfile.getvalue().decode("utf-8"))["ag_pause_until"], 1800000900)
 
         # 503 when tg-bot socket missing, 504 on timeout, 502 on unexpected error

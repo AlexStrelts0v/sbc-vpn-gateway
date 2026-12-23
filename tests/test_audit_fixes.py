@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -717,6 +718,44 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
         self.assertNotIn("ai-dns-bypass", vr)
         self.assertIn('[ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]', vr)
         self.assertIn("PREROUTING -i ${LAN_IF} -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53", vr)
+
+    def test_ag_pause_write_failure_rolls_back_and_resume_keeps_flag_if_rule_remains(self):
+        ipt_cmds = []
+
+        def fake_ipt_insert(cmd, **kw):
+            ipt_cmds.append(cmd)
+            return mock.Mock(returncode=0, stderr="")
+
+        with mock.patch.object(bot_ext, "vpn_route_file_lock", return_value=contextlib.nullcontext()), \
+             mock.patch.object(bot_ext, "_lan_if_name", return_value="eth0"), \
+             mock.patch.object(tg_bot, "_ensure_ag_pause_iptables", side_effect=lambda inserted_out=None: (inserted_out.extend([["-i", "eth0", "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"]]) if inserted_out is not None else None, (True, ""))[1]), \
+             mock.patch.object(bot_ext, "_atomic_write", side_effect=OSError("disk full")), \
+             mock.patch.object(tg_bot.subprocess, "run", side_effect=fake_ipt_insert), \
+             mock.patch.object(tg_bot, "_spawn_ag_resume_timer") as m_timer, \
+             mock.patch.object(tg_bot.sys, "stderr", io.StringIO()):
+            ok_p, err_p, until_p = tg_bot._pause_ag_core(300)
+        self.assertFalse(ok_p)
+        self.assertEqual(until_p, 0)
+        self.assertIn("disk full", err_p)
+        m_timer.assert_not_called()
+        self.assertTrue(any("-D" in c and "8.8.8.8:53" in c for c in ipt_cmds))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf = os.path.join(tmpdir, "ag-pause.ts")
+            with open(pf, "w", encoding="utf-8") as f:
+                f.write("9999999999\n")
+            with mock.patch.object(tg_bot, "AG_PAUSE_FILE", pf), \
+                 mock.patch.object(bot_ext, "vpn_route_file_lock", return_value=contextlib.nullcontext()), \
+                 mock.patch.object(bot_ext, "_lan_if_name", return_value="eth0"), \
+                 mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="")), \
+                 mock.patch.object(tg_bot, "_has_ag_pause_rules", return_value=True), \
+                 mock.patch.object(tg_bot, "send_alert") as m_alert, \
+                 mock.patch.object(tg_bot.sys, "stderr", io.StringIO()):
+                res_ok = tg_bot.resume_ag(notify=True)
+            self.assertFalse(res_ok)
+            self.assertTrue(os.path.exists(pf))
+            m_alert.assert_called_once()
+            self.assertIn("iptables", m_alert.call_args[0][0])
 
 
 

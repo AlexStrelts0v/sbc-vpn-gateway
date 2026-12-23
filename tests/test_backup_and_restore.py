@@ -24,6 +24,7 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
             "/etc/systemd/system/tailscaled.service.d",
             "/etc/systemd/system/wg-quick@wg0.service.d",
             "/etc/ssh/sshd_config.d/00-no-password.conf",
+            "/etc/ssl/vpnpi",
             "/var/lib/tailscale/tailscaled.state",
         }
         tar_calls = []
@@ -59,6 +60,7 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
         self.assertIn("/etc/systemd/system/tailscaled.service.d", tar_args)
         self.assertIn("/etc/systemd/system/wg-quick@wg0.service.d", tar_args)
         self.assertIn("/etc/ssh/sshd_config.d/00-no-password.conf", tar_args)
+        self.assertIn("/etc/ssl/vpnpi", tar_args)
         self.assertNotIn("/etc/ssh/sshd_config.d/99-no-password.conf", tar_args)
 
     def test_restore_sh_and_agh_yaml_sync(self):
@@ -81,6 +83,16 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
         self.assertIn("sshd -t", rsh)
         self.assertIn("chmod 600 /var/lib/tailscale/tailscaled.state", rsh)
         self.assertIn("/etc/sysctl.d/98-rpi.conf", rsh)
+        self.assertIn("umask 077 && tar --no-same-owner --no-same-permissions -xzf", rsh)
+        self.assertIn("trap 'cleanup_tmp' EXIT", rsh)
+        self.assertIn("trap 'cleanup_tmp; exit 130' INT", rsh)
+        self.assertIn("trap 'cleanup_tmp; exit 143' TERM", rsh)
+        stop_idx = rsh.index("systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled")
+        for staged in ("etc/wireguard/wg0.conf", "etc/xray/config.json", "opt/AdGuardHome/AdGuardHome.yaml"):
+            self.assertLess(rsh.index(f'extract_staged "{staged}"'), stop_idx)
+        self.assertIn("chmod 700 /etc/ssl/vpnpi", rsh)
+        self.assertIn("chmod 644 /etc/ssl/vpnpi/cert.pem", rsh)
+        self.assertIn("chmod 600 /etc/ssl/vpnpi/key.pem", rsh)
 
         with open(os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.example.yaml"), encoding="utf-8") as f:
             agh = f.read()
