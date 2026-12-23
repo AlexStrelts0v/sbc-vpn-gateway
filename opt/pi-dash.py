@@ -51,8 +51,17 @@ _pin_fail_lock = threading.Lock()
 _pin_fails = {}
 
 _HIST_STEP_SEC = 30
+_HIST_LONG_STEP_SEC = 300
 _HIST_WINDOW_TICKS = 15
 _HIST_MAXLEN = 120
+_HIST_LONG_BUCKET_SIZE = 10
+_HIST_LONG_MAXLEN = 288
+_HIST_RANGES = {
+    "15m": ("raw", 30, _HIST_STEP_SEC),
+    "1h": ("raw", 120, _HIST_STEP_SEC),
+    "6h": ("long", 72, _HIST_LONG_STEP_SEC),
+    "24h": ("long", 288, _HIST_LONG_STEP_SEC),
+}
 _PING_INTERVAL_SEC = 30.0
 _ICMP_FAIL_THRESHOLD = 2
 _ICMP_SKIP_SEC = 600.0
@@ -81,12 +90,21 @@ _SERVICES = (
 
 
 class HistoryCollector:
-    """Хранит 1-часовую историю CPU, RAM, температуры, скоростей и пингов с агрегацией по 30-с окну."""
+    """Двухуровневый кольцевой буфер: raw (120×30с = 1ч) и long (288×5мин = 24ч)."""
 
-    def __init__(self, window_ticks=_HIST_WINDOW_TICKS, maxlen=_HIST_MAXLEN):
+    def __init__(
+        self,
+        window_ticks=_HIST_WINDOW_TICKS,
+        maxlen=_HIST_MAXLEN,
+        long_bucket_size=_HIST_LONG_BUCKET_SIZE,
+        long_maxlen=_HIST_LONG_MAXLEN,
+    ):
         self.window_ticks = max(1, int(window_ticks))
+        self.long_bucket_size = max(1, int(long_bucket_size))
         self._lock = threading.Lock()
         self._points = deque(maxlen=maxlen)
+        self._long_points = deque(maxlen=long_maxlen)
+        self._long_buf = []
         self._cpus = []
         self._temps = []
         self._rams = []
@@ -125,6 +143,52 @@ class HistoryCollector:
     @staticmethod
     def _avg_opt(arr):
         return round(sum(arr) / len(arr), 2) if arr else None
+
+    @staticmethod
+    def _finite_vals(bucket, key):
+        out = []
+        for row in bucket:
+            v = row.get(key)
+            if v is None or isinstance(v, bool):
+                continue
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(f):
+                out.append(f)
+        return out
+
+    @classmethod
+    def _aggregate_long(cls, bucket):
+        cpus = cls._finite_vals(bucket, "cpu")
+        temps = cls._finite_vals(bucket, "temp")
+        rams = cls._finite_vals(bucket, "ram")
+        rxs = cls._finite_vals(bucket, "rx")
+        txs = cls._finite_vals(bucket, "tx")
+        vrxs = cls._finite_vals(bucket, "vrx")
+        vtxs = cls._finite_vals(bucket, "vtx")
+        pgws = cls._finite_vals(bucket, "pgw")
+        pexts = cls._finite_vals(bucket, "pext")
+        return {
+            "ts": int(bucket[-1]["ts"]),
+            "cpu": round(sum(cpus) / len(cpus), 1) if cpus else 0.0,
+            "temp": round(max(temps), 1) if temps else None,
+            "ram": round(sum(rams) / len(rams), 1) if rams else None,
+            "rx": round(sum(rxs) / len(rxs), 2) if rxs else None,
+            "tx": round(sum(txs) / len(txs), 2) if txs else None,
+            "vrx": round(sum(vrxs) / len(vrxs), 2) if vrxs else None,
+            "vtx": round(sum(vtxs) / len(vtxs), 2) if vtxs else None,
+            "pgw": round(sum(pgws) / len(pgws), 1) if pgws else None,
+            "pext": round(max(pexts), 1) if pexts else None,
+        }
+
+    def _record_point_unlocked(self, pt):
+        self._points.append(pt)
+        self._long_buf.append(pt)
+        if len(self._long_buf) >= self.long_bucket_size:
+            self._long_points.append(self._aggregate_long(self._long_buf))
+            self._long_buf.clear()
 
     def _clear_bufs(self):
         self._cpus.clear()
@@ -192,7 +256,7 @@ class HistoryCollector:
                     "pgw": pgw_val,
                     "pext": pext_val,
                 }
-                self._points.append(pt)
+                self._record_point_unlocked(pt)
                 self._clear_bufs()
                 return pt
             if len(self._cpus) >= self.window_ticks:
@@ -208,7 +272,7 @@ class HistoryCollector:
                     "pgw": pgw_val,
                     "pext": pext_val,
                 }
-                self._points.append(pt)
+                self._record_point_unlocked(pt)
                 self._clear_bufs()
                 return pt
             return None
@@ -216,6 +280,20 @@ class HistoryCollector:
     def snapshot(self):
         with self._lock:
             return list(self._points)
+
+    def query(self, rng=None):
+        """Возвращает (norm_range, step_sec, points) для 15m/1h/6h/24h."""
+        norm = str(rng or "").strip().lower()
+        if norm not in _HIST_RANGES:
+            norm = "1h"
+        tier, limit, step_sec = _HIST_RANGES[norm]
+        with self._lock:
+            if tier == "raw":
+                return norm, step_sec, list(self._points)[-limit:]
+            if self._long_points:
+                return norm, step_sec, list(self._long_points)[-limit:]
+            # Сразу после старта нет завершённых 5-мин бакетов — отдаём накопленные raw-точки
+            return norm, _HIST_STEP_SEC, list(self._points)
 
 
 _history = HistoryCollector()
@@ -1442,7 +1520,10 @@ button:focus-visible,input:focus-visible{outline:none;box-shadow:var(--focus-rin
 .badge.err{background:var(--err-bg);color:var(--err);border-color:var(--err-bd)}
 .badge.gw{background:var(--card-sub);color:var(--text-muted);border-color:var(--glass-border-strong);margin-left:0;font-size:10px;padding:2px 8px;border-radius:999px;flex-shrink:0}
 
-.svcs{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
+.ov-bottom{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:13px;align-items:stretch}
+.ov-bottom .card,.sys-bottom .card{margin-bottom:0;display:flex;flex-direction:column}
+.sys-bottom{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:13px;align-items:stretch}
+.svcs{display:flex;flex-wrap:wrap;gap:7px;margin-top:auto;padding-top:13px}
 .svc{background:var(--card-sub);border:1px solid var(--glass-border-soft);border-radius:999px;padding:4px 10px;font-size:11px;font-weight:600;display:inline-flex;align-items:center;gap:6px;color:var(--text-muted);box-shadow:var(--glass-spec-soft)}
 .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
 .dot.on{background:var(--ok);box-shadow:0 0 8px rgba(52,211,153,.55),0 0 0 2px var(--ok-bg)}
@@ -1450,12 +1531,12 @@ button:focus-visible,input:focus-visible{outline:none;box-shadow:var(--focus-rin
 .dot.warn{background:var(--warn);box-shadow:0 0 8px rgba(251,191,36,.45),0 0 0 2px var(--warn-bg)}
 .dot.stale{background:var(--text-dim)}
 
-.btn-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:13px}
+.ctl-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:9px}
 button.actbtn{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:var(--ctrl-bg);color:var(--ctrl-text);border:1px solid var(--glass-border);box-shadow:var(--glass-spec-soft);min-height:40px;padding:8px 11px;border-radius:11px;font-size:12.5px;font-weight:600;cursor:pointer;line-height:1.2;width:100%;font-family:inherit;transition:background .18s,border-color .18s,box-shadow .18s,color .18s}
 button.actbtn:hover{background:var(--glass-hover);border-color:var(--glass-border-strong);box-shadow:var(--glass-spec)}
 button.actbtn:active{filter:brightness(1.06)}
 button.actbtn:disabled{cursor:not-allowed;opacity:.5}
-button.actbtn.wide{grid-column:1/-1;min-height:42px;font-size:13px}
+button.actbtn.wide{min-height:42px;font-size:13px}
 button.actbtn.xall-off{background:var(--ctrl-bg);color:var(--ctrl-text);border-color:var(--glass-border)}
 button.actbtn.xall-off:hover{border-color:var(--warn-bd);box-shadow:var(--glass-spec),0 0 18px rgba(251,191,36,.12)}
 button.actbtn.xall-on{background:var(--xall-on-bg);color:#fff;border-color:var(--xall-on-bd);box-shadow:var(--xall-on-glow)}
@@ -1479,9 +1560,14 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .mini-btn.active{border-color:var(--warn-bd);background:var(--warn-bg);color:var(--warn)}
 .mini-btn.resume{border-color:var(--ok-bd);background:var(--ok-bg);color:var(--ok)}
 
-.act-msg{margin-top:10px;font-size:12px;color:var(--accent);min-height:16px}
-.act-msg.ok{color:var(--ok)}
-.act-msg.err{color:var(--err)}
+.probe-mini{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;margin-top:auto;padding-top:11px}
+.pm-chip{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 4px;border-radius:9px;border:1px solid var(--glass-border-soft);background:var(--card-sub);color:var(--text-muted);font-size:10px;font-weight:600;cursor:pointer;font-family:inherit;font-variant-numeric:tabular-nums;transition:border-color .15s,background .15s}
+.pm-chip:hover{border-color:var(--glass-border-strong);background:var(--card-hover)}
+.pm-top{display:inline-flex;align-items:center;gap:4px;color:var(--text)}
+.pm-ms{font-size:10px;color:var(--text-dim);font-weight:600}
+.pm-chip.ok .pm-ms{color:var(--ok)}
+.pm-chip.warn .pm-ms{color:var(--warn)}
+.pm-chip.err .pm-ms{color:var(--err)}
 
 .probe-list{display:flex;flex-direction:column;gap:8px}
 .probe-row{display:grid;grid-template-columns:minmax(140px,1.2fr) 74px minmax(100px,1.5fr) 110px;align-items:center;gap:10px;padding:10px 12px;border-radius:11px;background:var(--glass-sub);border:1px solid var(--glass-border-soft);transition:border-color .15s,box-shadow .15s}
@@ -1571,9 +1657,11 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .toast.err{border-color:var(--err-bd);color:var(--err)}
 .toast.warn{border-color:var(--warn-bd)}
 
+@media (max-width:860px){
+  .ov-bottom,.sys-bottom{grid-template-columns:1fr}
+}
 @media (max-width:780px){
   .kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .btn-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .probe-row{grid-template-columns:1fr auto;gap:4px 10px}
   .probe-bar{grid-column:1/-1}
   .probe-detail{grid-column:1/-1}
@@ -1585,6 +1673,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
   .gw-grid{grid-template-columns:1fr}
   .mem-grid{grid-template-columns:1fr}
   .live-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .probe-mini{grid-template-columns:repeat(3,minmax(0,1fr))}
   .sw-lbl{display:none}
   .topbar-in{padding:9px 10px}
   .wrap{padding:10px 10px 30px}
@@ -1675,9 +1764,11 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
           <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M3 3v18h18"/><path d="M18.7 8l-5.1 5.2-2.8-2.7L7 14.3"/></svg>
           <span>Нагрузка, RAM и температура</span>
         </h2>
-        <div class=seg data-win=h role=group aria-label="Окно графика нагрузки">
-          <button type=button data-m=15>15м</button>
-          <button type=button data-m=60 class=active>1ч</button>
+        <div class=seg data-win=h role=group aria-label="Диапазон графика нагрузки">
+          <button type=button data-r=15m>15м</button>
+          <button type=button data-r=1h class=active>1ч</button>
+          <button type=button data-r=6h>6ч</button>
+          <button type=button data-r=24h>24ч</button>
         </div>
       </div>
       <div id=hs class=chart-meta>Загрузка истории...</div>
@@ -1695,75 +1786,84 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
       </div>
     </div>
 
-    <div class=card>
-      <div class=card-hd>
-        <h2 class=card-title>
-          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span>Состояние шлюза и управление</span>
-        </h2>
-        <span id=netmode class="badge ok" style="margin-left:0">WG · Штатный</span>
-      </div>
-      <div class=gw-grid>
-        <div class=box>
-          <div class=box-hd><span>WireGuard (wg0)</span><span id=wgdot class="dot stale"></span></div>
-          <div id=wgs class=sub>--</div>
-          <div id=wgh class=sub></div>
-          <div id=wgt class=sub></div>
+    <div class=ov-bottom>
+      <div class=card>
+        <div class=card-hd>
+          <h2 class=card-title>
+            <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Состояние шлюза</span>
+          </h2>
+          <span id=netmode class="badge ok" style="margin-left:0">WG · Штатный</span>
         </div>
-        <div class=box>
-          <div class=box-hd><span>ИИ-шлюз (best)</span><span id=aidot class="dot stale"></span></div>
-          <div id=aim class=sub>--</div>
-          <div id=ain class=sub></div>
+        <div class=gw-grid>
+          <div class=box>
+            <div class=box-hd><span>WireGuard (wg0)</span><span id=wgdot class="dot stale"></span></div>
+            <div id=wgs class=sub>--</div>
+            <div id=wgh class=sub></div>
+            <div id=wgt class=sub></div>
+          </div>
+          <div class=box>
+            <div class=box-hd><span>ИИ-шлюз (best)</span><span id=aidot class="dot stale"></span></div>
+            <div id=aim class=sub>--</div>
+            <div id=ain class=sub></div>
+          </div>
+          <div class=box>
+            <div class=box-hd><span>Слот fast</span><span id=fastdot class="dot stale"></span></div>
+            <div id=fastn class=sub>--</div>
+            <div id=fasts class=sub></div>
+          </div>
+          <div class=box>
+            <div class=box-hd><span>Telegram</span><span id=tgdot class="dot stale"></span></div>
+            <div id=tgm class=sub>--</div>
+            <div id=tgn class=sub></div>
+          </div>
         </div>
-        <div class=box>
-          <div class=box-hd><span>Слот fast</span><span id=fastdot class="dot stale"></span></div>
-          <div id=fastn class=sub>--</div>
-          <div id=fasts class=sub></div>
-        </div>
-        <div class=box>
-          <div class=box-hd><span>Telegram</span><span id=tgdot class="dot stale"></span></div>
-          <div id=tgm class=sub>--</div>
-          <div id=tgn class=sub></div>
-        </div>
+        <div id=svcs class=svcs></div>
       </div>
 
-      <div id=svcs class=svcs></div>
-
-      <div class=btn-grid>
+      <div class=card>
+        <div class=card-hd>
+          <h2 class=card-title>
+            <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
+            <span>Управление</span>
+          </h2>
+        </div>
         <button id=xallbtn type=button class="actbtn wide xall-off" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">Всё через Xray: ВЫКЛ</button>
-        <button id=rstbtn type=button class="actbtn prim">
-          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-          <span>Рестарт VPN</span>
-        </button>
-        <button id=dnsbtn type=button class="actbtn ok-tint">
-          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg>
-          <span>Сброс DNS</span>
-        </button>
-        <button id=rtbtn type=button class="actbtn warn-tint">
-          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
-          <span>Маршруты</span>
-        </button>
-        <button id=prbbtn type=button class="actbtn info-tint">
-          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-          <span>Проверить тракт</span>
-        </button>
-      </div>
-
-      <div class=ag-pause-bar>
-        <div class=ag-pause-info>
-          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
-          <span>Пауза AdGuard</span>
-          <span id=agtimer class=ag-timer></span>
+        <div class=ctl-grid>
+          <button id=rstbtn type=button class="actbtn prim">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>Рестарт VPN</span>
+          </button>
+          <button id=dnsbtn type=button class="actbtn ok-tint">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg>
+            <span>Сброс DNS</span>
+          </button>
+          <button id=rtbtn type=button class="actbtn warn-tint">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
+            <span>Маршруты</span>
+          </button>
+          <button id=prbbtn type=button class="actbtn info-tint">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>Проверить тракт</span>
+          </button>
         </div>
-        <div class=ag-btns>
-          <button type=button class=mini-btn data-agp=15>15м</button>
-          <button type=button class=mini-btn data-agp=30>30м</button>
-          <button type=button class=mini-btn data-agp=60>1ч</button>
-          <button type=button id=agresbtn class="mini-btn resume" data-agp=0>Возобновить</button>
-        </div>
-      </div>
 
-      <div id=actmsg class=act-msg></div>
+        <div class=ag-pause-bar>
+          <div class=ag-pause-info>
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+            <span>Пауза AdGuard</span>
+            <span id=agtimer class=ag-timer></span>
+          </div>
+          <div class=ag-btns>
+            <button type=button class=mini-btn data-agp=15>15м</button>
+            <button type=button class=mini-btn data-agp=30>30м</button>
+            <button type=button class=mini-btn data-agp=60>1ч</button>
+            <button type=button id=agresbtn class="mini-btn resume" data-agp=0>Возобновить</button>
+          </div>
+        </div>
+
+        <div id=probemin class=probe-mini title="Нажмите для перехода к карте контуров"></div>
+      </div>
     </div>
   </section>
 
@@ -1781,9 +1881,11 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
           <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4"/></svg>
           <span>Скорость (Мбит/с)</span>
         </h2>
-        <div class=seg data-win=s role=group aria-label="Окно графика скорости">
-          <button type=button data-m=15>15м</button>
-          <button type=button data-m=60 class=active>1ч</button>
+        <div class=seg data-win=s role=group aria-label="Диапазон графика скорости">
+          <button type=button data-r=15m>15м</button>
+          <button type=button data-r=1h class=active>1ч</button>
+          <button type=button data-r=6h>6ч</button>
+          <button type=button data-r=24h>24ч</button>
         </div>
       </div>
       <div class=chart-wrap>
@@ -1806,9 +1908,11 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
           <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
           <span>Пинг (мс)</span>
         </h2>
-        <div class=seg data-win=p role=group aria-label="Окно графика пинга">
-          <button type=button data-m=15>15м</button>
-          <button type=button data-m=60 class=active>1ч</button>
+        <div class=seg data-win=p role=group aria-label="Диапазон графика пинга">
+          <button type=button data-r=15m>15м</button>
+          <button type=button data-r=1h class=active>1ч</button>
+          <button type=button data-r=6h>6ч</button>
+          <button type=button data-r=24h>24ч</button>
         </div>
       </div>
       <div id=ps class=chart-meta>Ожидание замеров...</div>
@@ -1832,7 +1936,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
         </h2>
         <div style="display:flex;align-items:center;gap:8px">
           <span id=probets class=sub style="margin:0">Не запускалась</span>
-          <button type=button id=prbbtn2 class="mini-btn">Запустить проверку</button>
+          <button type=button id=prbbtn2 class="mini-btn">Проверить тракт</button>
         </div>
       </div>
       <div id=probemap class=probe-list>
@@ -1862,7 +1966,6 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
           <button type=button data-flt=bypass>Мимо VPN</button>
         </div>
       </div>
-      <div id=devmsg class=sub style="margin:0 0 8px;color:var(--accent)"></div>
       <div id=devlist class=dev-list><div class=sub>Загрузка...</div></div>
     </div>
   </section>
@@ -1898,32 +2001,34 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
       </div>
     </div>
 
-    <div class=card>
-      <div class=card-hd>
-        <h2 class=card-title>
-          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-          <span>Журнал сессии</span>
-        </h2>
-        <div style="display:flex;flex-wrap:wrap;gap:6px">
-          <button type=button id=expbtn class=mini-btn>Экспорт снимка JSON</button>
-          <button type=button id=clrlogbtn class=mini-btn>Очистить</button>
+    <div class=sys-bottom>
+      <div class=card>
+        <div class=card-hd>
+          <h2 class=card-title>
+            <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span>Журнал сессии</span>
+          </h2>
+          <div style="display:flex;flex-wrap:wrap;gap:6px">
+            <button type=button id=expbtn class=mini-btn>Экспорт снимка JSON</button>
+            <button type=button id=clrlogbtn class=mini-btn>Очистить</button>
+          </div>
         </div>
+        <div id=evlog class=log-box><div class=log-row><span class=log-txt style="color:var(--text-dim)">События текущей сессии появятся здесь.</span></div></div>
       </div>
-      <div id=evlog class=log-box><div class=log-row><span class=log-txt style="color:var(--text-dim)">События текущей сессии появятся здесь.</span></div></div>
-    </div>
 
-    <div class=card>
-      <div class=card-hd>
-        <h2 class=card-title>
-          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <span>Управление доступом</span>
-        </h2>
-        <span id=pinstate class="badge gw">PIN не сохранён</span>
-      </div>
-      <div class=sub style="margin:0 0 12px">PIN хранится только в вашем браузере и отправляется в заголовке X-Auth-Token для управляющих действий.</div>
-      <div class=pin-actions>
-        <button type=button id=openpinbtn class="actbtn" style="width:auto;padding:0 14px">Сменить PIN</button>
-        <button type=button id=logoutbtn class="actbtn" style="width:auto;padding:0 14px">Выйти</button>
+      <div class=card>
+        <div class=card-hd>
+          <h2 class=card-title>
+            <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>Управление доступом</span>
+          </h2>
+          <span id=pinstate class="badge gw">PIN не сохранён</span>
+        </div>
+        <div class=sub style="margin:0 0 14px">PIN хранится только в вашем браузере и отправляется в заголовке X-Auth-Token для управляющих действий.</div>
+        <div class=pin-actions style="margin-top:auto">
+          <button type=button id=openpinbtn class="actbtn prim" style="flex:1;min-width:120px">Сменить PIN</button>
+          <button type=button id=logoutbtn class="actbtn" style="flex:1;min-width:100px">Выйти</button>
+        </div>
       </div>
     </div>
   </section>
@@ -2260,12 +2365,7 @@ async function fetchWithTimeout(url,opts,timeoutMs){
   }
 }
 
-function setActMsg(txt,kind){
-  const m=document.getElementById("actmsg");
-  if(!m)return;
-  m.textContent=txt||"";
-  m.className="act-msg"+(kind?" "+kind:"");
-}
+function setActMsg(){/* Статусы действий выводятся через toast */}
 
 function cloneChildren(el){
   const arr=[];
@@ -2340,22 +2440,56 @@ async function act(url,btn,opts){
 async function runProbe(triggerBtn){
   const b1=document.getElementById("prbbtn"),b2=document.getElementById("prbbtn2");
   const btn=triggerBtn||b1;
-  const d=await act("/probe",btn,{label:"Smoke Probe",okText:"Проверка контуров завершена",timeout:12000,silentMsg:false,onOk:res=>{
+  const d=await act("/probe",btn,{label:"Smoke Probe",okText:"Проверка контуров завершена",timeout:12000,silentMsg:true,onOk:res=>{
     lastProbe=res;
     renderProbeMap();
-    if(activeTab!=="telemetry"){
-      const okCnt=(res.results||[]).filter(x=>x.ok).length;
-      const tot=(res.results||[]).length;
-      setActMsg("Smoke Probe: "+okCnt+"/"+tot+" контуров ОК (см. Телеметрия)",res.all_ok?"ok":"err");
-    }
+    const okCnt=(res.results||[]).filter(x=>x.ok).length;
+    const tot=(res.results||[]).length;
+    if(activeTab!=="telemetry")toast("Тракт: "+okCnt+"/"+tot+" контуров ОК",res.all_ok?"ok":"warn");
   }});
   if(b1&&b1!==btn)b1.disabled=false;
   if(b2&&b2!==btn)b2.disabled=false;
   return d;
 }
 
+const PROBE_SHORT={dns:"DNS",wg0:"WG",best:"AI",fast:"Fast",tg:"TG"};
 let lastProbe=null;
+function renderProbeMini(){
+  const mini=document.getElementById("probemin");
+  if(!mini)return;
+  mini.textContent="";
+  const byId={};
+  if(lastProbe&&Array.isArray(lastProbe.results)){
+    for(const r of lastProbe.results)byId[r.id]=r;
+  }
+  for(const cid of ["dns","wg0","best","fast","tg"]){
+    const r=byId[cid];
+    let cls="pm-chip",dotCls="dot stale",msTxt="—";
+    if(r){
+      if(r.ok){
+        const mv=isNumVal(r.ms)?Number(r.ms):0;
+        cls+=mv<120?" ok":" warn";
+        dotCls="dot "+(mv<120?"on":"warn");
+        msTxt=isNumVal(r.ms)?Math.round(mv)+" мс":"OK";
+      }else{
+        cls+=" err";
+        dotCls="dot off";
+        msTxt="сбой";
+      }
+    }
+    const chip=mkEl("button",cls);
+    chip.type="button";
+    const top=mkEl("span","pm-top");
+    top.appendChild(mkEl("span",dotCls));
+    top.appendChild(document.createTextNode(PROBE_SHORT[cid]||cid));
+    chip.appendChild(top);
+    chip.appendChild(mkEl("span","pm-ms",msTxt));
+    chip.onclick=()=>setTab("telemetry");
+    mini.appendChild(chip);
+  }
+}
 function renderProbeMap(){
+  renderProbeMini();
   const box=document.getElementById("probemap"),tsEl=document.getElementById("probets");
   if(!box)return;
   if(!lastProbe||!Array.isArray(lastProbe.results)){
@@ -2376,9 +2510,9 @@ function renderProbeMap(){
     const det=mkEl("div","probe-detail",r.detail||(r.ok?"OK":"Сбой"));
     const bar=mkEl("div","probe-bar");
     const bf=mkEl("div","");
-    const pct=r.ok&&isNumVal(r.ms)?Math.max(8,Math.min(100,(Number(r.ms)/maxMs)*100)):(r.ok?100:100);
+    const pct=r.ok&&isNumVal(r.ms)?Math.max(8,Math.min(100,(Number(r.ms)/maxMs)*100)):100;
     bf.style.width=pct.toFixed(1)+"%";
-    bf.style.background=r.ok?(Number(r.ms||0)<120?"var(--ok)":"var(--warn)"):"var(--err)";
+    bf.style.background=r.ok?(Number(r.ms||0)<120?"var(--grad-ok)":"var(--grad-warn)"):"var(--grad-err)";
     bar.appendChild(bf);
     row.appendChild(lbl);
     row.appendChild(ms);
@@ -2632,16 +2766,24 @@ function renderGateway(d){
   }
 }
 
-let histPts=[],histStep=30;
-let winMin={h:60,s:60,p:60};
+let histPts=[],histStep=30,curRange="1h",histCtrl=null;
+const RANGE_LBL={"15m":"15 мин","1h":"1 ч","6h":"6 ч","24h":"24 ч"};
 let hiddenSeries={h:{},s:{},p:{}};
 let selIdx={h:-1,s:-1,p:-1};
 
-function slicedPts(key){
-  const mins=winMin[key]||60;
-  const maxN=Math.max(2,Math.round((mins*60)/(histStep||30)));
-  if(histPts.length<=maxN)return histPts;
-  return histPts.slice(histPts.length-maxN);
+function slicedPts(){
+  return histPts;
+}
+function fmtStepLbl(sec){
+  const s=Number(sec)||30;
+  return s>=60?Math.round(s/60)+" мин":s+" с";
+}
+function setRange(rng){
+  const norm=(rng==="15m"||rng==="1h"||rng==="6h"||rng==="24h")?rng:"1h";
+  curRange=norm;
+  selIdx={h:-1,s:-1,p:-1};
+  document.querySelectorAll("[data-win] button").forEach(x=>x.classList.toggle("active",x.dataset.r===norm));
+  uh(true);
 }
 function fmtTs(ts){
   const d=new Date(ts*1000);
@@ -2748,13 +2890,14 @@ function renderHistory(){
   if(!svg||!hs)return;
   svg.textContent="";
   const pts=slicedPts("h");
-  const n=pts.length,mins=Math.max(1,Math.round((n*histStep)/60));
+  const n=pts.length;
   if(n===0){hs.textContent="Собираем историю... (точек: 0)"}
   else{
     const cpuPk=Math.max(...pts.map(p=>Number(p.cpu)||0));
     const rams=pts.map(p=>p.ram).filter(isNumVal).map(Number);
     const temps=pts.map(p=>p.temp).filter(isNumVal).map(Number);
-    hs.textContent=(n<2?"Собираем... · ":"")+"CPU пик: "+cpuPk.toFixed(0)+"% · RAM пик: "+(rams.length?Math.max(...rams).toFixed(1)+"%":"--")+" · Temp пик: "+(temps.length?Math.max(...temps).toFixed(1)+" °C":"--")+" · "+n+" ("+mins+" мин)";
+    const rngTxt=RANGE_LBL[curRange]||curRange;
+    hs.textContent=(n<2?"Собираем... · ":"")+"CPU пик: "+cpuPk.toFixed(0)+"% · RAM пик: "+(rams.length?Math.max(...rams).toFixed(1)+"%":"--")+" · Temp пик: "+(temps.length?Math.max(...temps).toFixed(1)+" °C":"--")+" · "+rngTxt+" · "+n+" т. ("+fmtStepLbl(histStep)+")";
   }
   const L=36,R=564,T=12,B=158,W=R-L,H=B-T;
   const tempsAll=pts.map(p=>p.temp).filter(isNumVal).map(Number);
@@ -3047,21 +3190,32 @@ async function u(){
   if(document.hidden!==true)tm=setTimeout(u,4000);
 }
 
-async function uh(){
+async function uh(force){
   if(htm){clearTimeout(htm);htm=null}
   if(document.hidden===true)return;
+  if(histCtrl){try{histCtrl.abort()}catch(_){}histCtrl=null}
+  const reqRng=curRange;
+  const ctrl=new AbortController();
+  histCtrl=ctrl;
+  const tOut=setTimeout(()=>ctrl.abort(),10000);
   try{
-    const resp=await fetchWithTimeout("/api/history",{},10000);
+    const resp=await fetch("/api/history?range="+encodeURIComponent(reqRng),{signal:ctrl.signal});
     if(!resp.ok)throw new Error("HTTP "+resp.status);
     const r=await resp.json();
+    if(histCtrl!==ctrl||reqRng!==curRange)return;
     if(Array.isArray(r.points)){
-      histStep=Number(r.step)||30;
+      histStep=Number(r.step_sec||r.step)||30;
       histPts=r.points;
       renderAllCharts();
     }
   }catch(e){
+    if(e&&e.name==="AbortError"&&histCtrl!==ctrl)return;
     const msg=(e&&e.name==="AbortError")?"таймаут":(e&&e.message?e.message:"сбой сети");
-    addLog("warn","Ошибка опроса /api/history: "+msg);
+    if(force)toast("История ("+(RANGE_LBL[reqRng]||reqRng)+"): "+msg,"err");
+    addLog("warn","Ошибка опроса /api/history?range="+reqRng+": "+msg);
+  }finally{
+    clearTimeout(tOut);
+    if(histCtrl===ctrl)histCtrl=null;
   }
   if(document.hidden!==true)htm=setTimeout(uh,30000);
 }
@@ -3098,6 +3252,10 @@ const CMD_ITEMS=[
   {id:"t-dv",label:"Перейти: Устройства",grp:"Раздел",run:()=>setTab("devices")},
   {id:"t-sy",label:"Перейти: Система",grp:"Раздел",run:()=>setTab("system")},
   {id:"theme",label:"Переключить тему (тёмная / светлая)",grp:"Вид",run:toggleTheme},
+  {id:"r-15m",label:"Диапазон графиков: 15м",grp:"Графики",run:()=>setRange("15m")},
+  {id:"r-1h",label:"Диапазон графиков: 1ч",grp:"Графики",run:()=>setRange("1h")},
+  {id:"r-6h",label:"Диапазон графиков: 6ч",grp:"Графики",run:()=>setRange("6h")},
+  {id:"r-24h",label:"Диапазон графиков: 24ч",grp:"Графики",run:()=>setRange("24h")},
   {id:"probe",label:"Запустить проверку тракта (Smoke Probe)",grp:"Диагностика",run:()=>runProbe(document.getElementById("prbbtn2"))},
   {id:"xall",label:"Переключить режим Всё через Xray",grp:"Управление",run:()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"})},
   {id:"rst",label:"Рестарт VPN (wg0)",grp:"Управление",run:()=>act("/restart",document.getElementById("rstbtn"),{label:"Рестарт VPN",okText:"VPN перезапускается..."})},
@@ -3163,16 +3321,7 @@ async function pauseAg(minutes,btn){
 /* Wire events */
 document.querySelectorAll(".tab").forEach(b=>b.addEventListener("click",()=>setTab(b.dataset.tab)));
 document.querySelectorAll("[data-win] button").forEach(b=>{
-  b.addEventListener("click",()=>{
-    const wrap=b.closest("[data-win]");
-    const k=wrap.dataset.win;
-    wrap.querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));
-    winMin[k]=Number(b.dataset.m)||60;
-    selIdx[k]=-1;
-    if(k==="h")renderHistory();
-    else if(k==="s")renderSpeedChart();
-    else if(k==="p")renderPingChart();
-  });
+  b.addEventListener("click",()=>setRange(b.dataset.r));
 });
 document.querySelectorAll(".leg-btn[data-chart]").forEach(b=>{
   b.addEventListener("click",()=>{
@@ -3256,6 +3405,7 @@ bindChart("pchart","p",42,584,updatePingTip);
 
 sanitizeStoredPin();
 updateAuthUi();
+renderProbeMini();
 applyTheme(document.documentElement.getAttribute("data-theme")||"dark");
 addLog("info","Дашборд загружен");
 
@@ -4009,7 +4159,19 @@ class H(http.server.BaseHTTPRequestHandler):
         if path == "/api":
             s._send_json(dat())
         elif path == "/api/history":
-            s._send_json({"step": _HIST_STEP_SEC, "points": _history.snapshot()})
+            qs_raw = s.path.split("?", 1)[1] if "?" in s.path else ""
+            qs = urllib.parse.parse_qs(qs_raw, keep_blank_values=True)
+            if "range" in qs:
+                req_rng = (qs.get("range") or [""])[0]
+                norm_rng, step_sec, pts = _history.query(req_rng)
+                s._send_json({
+                    "range": norm_rng,
+                    "step": step_sec,
+                    "step_sec": step_sec,
+                    "points": pts,
+                })
+            else:
+                s._send_json({"step": _HIST_STEP_SEC, "points": _history.snapshot()})
         elif path == "/":
             try:
                 s.send_response(200)

@@ -719,7 +719,8 @@ class TestPiDashEndpoints(unittest.TestCase):
             "hrdot", "schart", "pchart", "hchart", "devlist", "modepill",
             "ZRAM / Swap", "memrb", "memsb", "Шлюз", "Xray-All АВТО",
             "pane-overview", "pane-telemetry", "pane-devices", "pane-system",
-            "Ctrl+K", "Shift+T", "data-theme", "tabular-nums", "15м", "1ч",
+            "Ctrl+K", "Shift+T", "data-theme", "tabular-nums", "15м", "1ч", "6ч", "24ч",
+            "ov-bottom", "ctl-grid", "sys-bottom", "probemin", "Управление",
             "100% потерь", "execCommand", "AbortController", "isAsciiPin",
         ):
             self.assertIn(token, html)
@@ -1210,6 +1211,79 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertTrue(ok_c)
         self.assertIsNotNone(ms_c)
         self.assertEqual(det_c, "HTTP 200")
+
+    def test_history_collector_two_tier_aggregation_nan_guard_and_288_cap(self):
+        hc = pi_dash.HistoryCollector(window_ticks=1, maxlen=120, long_bucket_size=10, long_maxlen=288)
+        # First 10 raw points aggregate into 1 long bucket (temp=max, pext=max, others=avg)
+        for i in range(10):
+            hc.push(
+                cpu=10.0 + i,
+                temp=45.0 + (20.0 if i == 4 else float(i)),
+                ram=float("nan") if i == 2 else 50.0 + i,
+                ts=1000 + i * 30,
+                rx=float("inf") if i == 1 else 2.0,
+                tx=1.0,
+                vrx=0.5,
+                vtx=0.2,
+                pgw=1.0,
+                pext=88.5 if i == 7 else 20.0,
+            )
+        rng_15m, step_15m, pts_15m = hc.query("15m")
+        self.assertEqual((rng_15m, step_15m, len(pts_15m)), ("15m", 30, 10))
+        rng_24h, step_24h, pts_24h = hc.query("24h")
+        self.assertEqual((rng_24h, step_24h, len(pts_24h)), ("24h", 300, 1))
+        b = pts_24h[0]
+        self.assertEqual(b["ts"], 1270)
+        self.assertEqual(b["temp"], 65.0)   # peak preserved
+        self.assertEqual(b["pext"], 88.5)   # peak preserved
+        self.assertEqual(b["cpu"], 14.5)    # average 10..19
+        self.assertEqual(b["rx"], 2.0)      # inf ignored
+        self.assertIsNotNone(json.dumps(b, allow_nan=False))
+
+        # Before long bucket completes, 6h/24h falls back to raw points (never empty screen)
+        hc_fresh = pi_dash.HistoryCollector(window_ticks=1, maxlen=120, long_bucket_size=10, long_maxlen=288)
+        hc_fresh.push(cpu=12.0, temp=48.0, ram=51.0, ts=5000)
+        self.assertEqual(hc_fresh.query("6h"), ("6h", 30, [{"ts": 5000, "cpu": 12.0, "temp": 48.0, "ram": 51.0, "rx": None, "tx": None, "vrx": None, "vtx": None, "pgw": None, "pext": None}]))
+
+        # Cap at 288 long points and 120 raw points
+        hc_cap = pi_dash.HistoryCollector(window_ticks=1, maxlen=120, long_bucket_size=2, long_maxlen=288)
+        for i in range(600):
+            hc_cap.push(cpu=10.0, temp=40.0, ram=50.0, ts=10000 + i * 30)
+        self.assertEqual(len(hc_cap.query("1h")[2]), 120)
+        self.assertEqual(len(hc_cap.query("15m")[2]), 30)
+        self.assertEqual(len(hc_cap.query("6h")[2]), 72)
+        self.assertEqual(len(hc_cap.query("24h")[2]), 288)
+        # Unknown range normalizes to 1h
+        self.assertEqual(hc_cap.query("99y")[0], "1h")
+        self.assertEqual(hc_cap.query("99y")[1], 30)
+
+    def test_api_history_range_param_and_backward_compat(self):
+        hc = pi_dash.HistoryCollector(window_ticks=1, maxlen=120, long_bucket_size=2, long_maxlen=288)
+        for i in range(160):
+            hc.push(cpu=15.0, temp=50.0, ram=52.0, ts=1700000000 + i * 30)
+        with mock.patch.object(pi_dash, "_history", hc):
+            # Without ?range -> exact legacy keys {"step", "points"}
+            h_leg = self._make_get_handler("/api/history")
+            h_leg.do_GET()
+            d_leg = json.loads(h_leg.wfile.getvalue().decode("utf-8"))
+            self.assertEqual(set(d_leg.keys()), {"step", "points"})
+            self.assertEqual(d_leg["step"], 30)
+            self.assertEqual(len(d_leg["points"]), 120)
+
+            for req_r, exp_r, exp_step, exp_len in (
+                ("15m", "15m", 30, 30),
+                ("1h", "1h", 30, 120),
+                ("6h", "6h", 300, 72),
+                ("24h", "24h", 300, 80),
+                ("bogus", "1h", 30, 120),
+            ):
+                hr = self._make_get_handler(f"/api/history?range={req_r}")
+                hr.do_GET()
+                dr = json.loads(hr.wfile.getvalue().decode("utf-8"))
+                self.assertEqual(dr["range"], exp_r, msg=req_r)
+                self.assertEqual(dr["step_sec"], exp_step, msg=req_r)
+                self.assertEqual(dr["step"], exp_step, msg=req_r)
+                self.assertEqual(len(dr["points"]), exp_len, msg=req_r)
 
 
 if __name__ == "__main__":
