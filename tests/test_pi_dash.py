@@ -310,7 +310,7 @@ class TestPiDashEndpoints(unittest.TestCase):
     def _make_get_handler(self, path):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.100", 55555)
+        h.client_address = ("192.168.0.160", 55555)
         h.headers = {"Host": "192.168.0.2:8888"}
         h.wfile = io.BytesIO()
         h._status = None
@@ -320,7 +320,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         h.end_headers = lambda: None
         return h
 
-    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.100"):
+    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.160"):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = (ip, 55556)
@@ -363,7 +363,7 @@ class TestPiDashEndpoints(unittest.TestCase):
 
         neigh_rows = [
             {"ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "state": "REACHABLE"},
-            {"ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
+            {"ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
             {"ip": "192.168.0.161", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
         ]
         vc_mock = mock.Mock(stdout="throttled=0x0\n")
@@ -429,7 +429,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(data["pgw"], 1.1)
         self.assertEqual(data["pext"], 44.5)
         self.assertEqual(len(data["devices"]), 3)
-        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
+        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
         self.assertEqual(data["devices"][1], {"name": "Роутер", "ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "online": True, "bypass": False, "is_gw": True})
         self.assertEqual(data["devices"][2]["mac"], "aa:bb:cc:dd:ee:02")
         self.assertTrue(data["devices"][2]["bypass"])
@@ -713,18 +713,21 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(h._status, 200)
         self.assertEqual(h._resp_headers.get("x-frame-options"), "DENY")
         for token in (
-            "/api/history", "/bypass", "/xray_all", "/change_pin", "pinmodal", "submitPin",
-            "Сменить PIN", "Выйти", "xallbtn", "xall-off", "xall-on",
-            "Состояние шлюза", "Нагрузка, RAM и температура (1 ч)", "RAM (%, 0–100)",
-            "RAM пик:", "hrdot", "schart", "pchart", "hchart", "devlist", "modepill",
+            "/api/history", "/bypass", "/xray_all", "/change_pin", "/ag_pause", "/probe",
+            "pinmodal", "submitPin", "Сменить PIN", "Выйти", "xallbtn", "xall-off", "xall-on",
+            "Состояние шлюза", "Нагрузка, RAM и температура", "RAM (%)", "RAM пик:",
+            "hrdot", "schart", "pchart", "hchart", "devlist", "modepill",
             "ZRAM / Swap", "memrb", "memsb", "Шлюз", "Xray-All АВТО",
+            "pane-overview", "pane-telemetry", "pane-devices", "pane-system",
+            "Ctrl+K", "Shift+T", "data-theme", "tabular-nums", "15м", "1ч",
+            "100% потерь", "execCommand", "AbortController", "isAsciiPin",
         ):
             self.assertIn(token, html)
-        self.assertNotIn("<pre id=mem>", html)
-        self.assertNotIn("/switch_wg", html)
-        self.assertNotIn("swbtn", html)
-        self.assertNotIn("https://", html)
+        for forbidden in ("<pre id=mem>", "/switch_wg", "swbtn", "https://", "innerHTML", "outerHTML", "document.write", "innerText"):
+            self.assertNotIn(forbidden, html)
         self.assertNotIn("http://", html.replace("http://www.w3.org/2000/svg", ""))
+        emojis = [ch for ch in html if ord(ch) > 0x2600 or (0x1F000 <= ord(ch) <= 0x1FAFF)]
+        self.assertEqual(emojis, [])
 
         hp = self._make_post_handler("/restart", pin="wrong", ip="192.168.0.161")
         hp.do_POST()
@@ -898,6 +901,315 @@ class TestPiDashEndpoints(unittest.TestCase):
             h400 = self._make_post_handler("/bypass", pin=pin, body=json.dumps({"mac": bad, "enable": True}).encode("utf-8"))
             h400.do_POST()
             self.assertEqual(h400._status, 400, msg=bad)
+
+    def test_bypass_gateway_mac_blocks_enable_allows_disable(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        pin = os.environ["DASH_PIN"]
+        gw_mac = "04:ba:d6:00:00:01"
+        with mock.patch.object(pi_dash, "_get_gateway_mac", return_value=gw_mac), \
+             mock.patch.object(bot_ext, "set_bypass_mac", return_value=(True, False, "Через VPN")) as m_set:
+            h_on = self._make_post_handler("/bypass", pin=pin, body=json.dumps({"mac": gw_mac, "enable": True}).encode("utf-8"))
+            h_on.do_POST()
+            self.assertEqual(h_on._status, 400)
+            m_set.assert_not_called()
+
+            h_off = self._make_post_handler("/bypass", pin=pin, body=json.dumps({"mac": gw_mac, "enable": False}).encode("utf-8"))
+            h_off.do_POST()
+            self.assertEqual(h_off._status, 200)
+            m_set.assert_called_once_with(gw_mac, False)
+            body = json.loads(h_off.wfile.getvalue().decode("utf-8"))
+            self.assertEqual(body, {"ok": True, "mac": gw_mac, "bypass": False, "info": "Через VPN"})
+
+    def test_ping_loop_fixed_interval_schedule(self):
+        mono_vals = iter([100.0, 104.0, 130.0, 165.0])
+        sleeps = []
+
+        def fake_mono():
+            return next(mono_vals)
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 1:
+                raise StopIteration()
+
+        with mock.patch.object(pi_dash.time, "monotonic", side_effect=fake_mono), \
+             mock.patch.object(pi_dash, "probe_pings", return_value=(1.0, 20.0)), \
+             mock.patch.object(pi_dash.time, "sleep", side_effect=fake_sleep):
+            with self.assertRaises(StopIteration):
+                pi_dash.ping_loop()
+        self.assertEqual(sleeps, [26.0])
+
+        # Slow probe (> 30 s) must NOT sleep negatively or burst
+        mono_slow = iter([200.0, 235.0, 235.0])
+        sleeps_slow = []
+
+        def fake_probe_slow():
+            if len(sleeps_slow) == 0 and fake_probe_slow.calls >= 1:
+                raise StopIteration()
+            fake_probe_slow.calls += 1
+            return (1.0, 20.0)
+
+        fake_probe_slow.calls = 0
+        with mock.patch.object(pi_dash.time, "monotonic", side_effect=lambda: next(mono_slow)), \
+             mock.patch.object(pi_dash, "probe_pings", side_effect=fake_probe_slow), \
+             mock.patch.object(pi_dash.time, "sleep", side_effect=lambda s: sleeps_slow.append(s)):
+            with self.assertRaises(StopIteration):
+                pi_dash.ping_loop()
+        self.assertEqual(sleeps_slow, [])
+
+    def test_parse_wg_summary_multi_peer_aggregates_and_picks_freshest_hs(self):
+        sample = (
+            "interface: wg0\n"
+            "  public key: PUB_IF\n"
+            "  private key: PRIV_IF\n\n"
+            "peer: PEER_1\n"
+            "  endpoint: 198.51.100.1:51820\n"
+            "  latest handshake: 5 minutes, 10 seconds ago\n"
+            "  transfer: 1.50 GiB received, 100.00 MiB sent\n\n"
+            "peer: PEER_2\n"
+            "  endpoint: 198.51.100.2:51820\n"
+            "  latest handshake: 25 seconds ago\n"
+            "  transfer: 512.00 MiB received, 25.00 MiB sent\n\n"
+            "peer: PEER_3\n"
+            "  latest handshake: (none)\n"
+        )
+        res = pi_dash.parse_wg_summary(sample)
+        self.assertEqual(
+            res,
+            {
+                "active": True,
+                "handshake": "25 seconds ago",
+                "rx_total": "2.00 GiB",
+                "tx_total": "125.00 MiB",
+            },
+        )
+        s = json.dumps(res)
+        for leak in ("PUB_IF", "PRIV_IF", "PEER_1", "PEER_2", "PEER_3", "198.51.100.1", "198.51.100.2"):
+            self.assertNotIn(leak, s)
+
+    def test_adguard_status_on_iptables_timeout_and_pause_file(self):
+        with pi_dash._cache_lock:
+            saved = pi_dash._clone_cache_snap(pi_dash._cache)
+        try:
+            def _run_refresh(nat_out, svc_out):
+                with mock.patch.object(bot_ext, "_run_out", side_effect=lambda cmd, timeout=5: (
+                    nat_out if (cmd[0] == "iptables") else (svc_out if cmd[:2] == ["systemctl", "is-active"] else "")
+                )), \
+                     mock.patch.object(pi_dash.sp, "run", return_value=mock.Mock(stdout="throttled=0x0\n")), \
+                     mock.patch.object(pi_dash, "_collect_ai_tg_status", return_value={"ai": {"mode": "best", "node": "", "limited": False}, "tg": {"mode": "xray", "nodes": [], "limited": False}, "fast": None, "xray_all": False, "xray_all_auto": False}), \
+                     mock.patch.object(pi_dash, "_collect_devices", return_value=([], [])):
+                    pi_dash._invalidate_cache()
+                    pi_dash.refresh_cache()
+                    with pi_dash._cache_lock:
+                        return pi_dash._cache["ag"]
+
+            # Active AdGuard + empty iptables (timeout) -> must NOT claim "Активен"
+            self.assertEqual(_run_refresh("", "active\nactive\nactive\nactive\nactive\nactive\n"), "Неизвестно")
+            # Stopped AdGuard -> "Остановлен"
+            self.assertEqual(_run_refresh("-P PREROUTING ACCEPT\n", "active\ninactive\nactive\nactive\nactive\nactive\n"), "Остановлен")
+            # Paused DNAT rule -> "Пауза"
+            self.assertEqual(_run_refresh("-A PREROUTING -i eth0 -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53\n", "active\nactive\nactive\nactive\nactive\nactive\n"), "Пауза")
+            # Healthy active -> "Активен"
+            self.assertEqual(_run_refresh("-P PREROUTING ACCEPT\n", "active\nactive\nactive\nactive\nactive\nactive\n"), "Активен")
+
+            # _read_ag_pause_until
+            with tempfile.TemporaryDirectory() as tmpdir:
+                pfile = os.path.join(tmpdir, "ag-pause.ts")
+                self.assertEqual(pi_dash._read_ag_pause_until(pfile), 0)
+                with open(pfile, "w", encoding="utf-8") as f:
+                    f.write("100\n")
+                self.assertEqual(pi_dash._read_ag_pause_until(pfile), 0)
+                future_ts = int(pi_dash.time.time()) + 600
+                with open(pfile, "w", encoding="utf-8") as f:
+                    f.write(f"{future_ts}\n")
+                self.assertEqual(pi_dash._read_ag_pause_until(pfile), future_ts)
+        finally:
+            with pi_dash._cache_lock:
+                pi_dash._cache.update(saved)
+
+    def test_server_header_hides_python_version(self):
+        h = pi_dash.H.__new__(pi_dash.H)
+        self.assertEqual(h.version_string(), "pi-dash")
+        self.assertNotIn("Python", h.version_string())
+        self.assertNotIn("BaseHTTP", h.version_string())
+
+    def test_placeholder_pin_rejected_at_startup_and_validation(self):
+        import subprocess
+        env = dict(os.environ)
+        env["DASH_PIN"] = "your_pin_here"
+        proc = subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.path.insert(0, {OPT_DIR!r}); import importlib.util; s=importlib.util.spec_from_file_location('pd_bad', {os.path.join(OPT_DIR, 'pi-dash.py')!r}); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DASH_PIN", proc.stderr)
+        ok, _ = pi_dash._validate_new_pin("your_pin_here")
+        self.assertFalse(ok)
+        ok2, _ = pi_dash._validate_new_pin("YOUR_PIN_HERE")
+        self.assertFalse(ok2)
+
+    def test_pin_fails_ttl_decay_for_unblocked_attempts(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        ip = "192.168.0.222"
+        with mock.patch.object(pi_dash.time, "monotonic", return_value=100.0):
+            for _ in range(4):
+                pi_dash._record_pin_failure(ip)
+        with pi_dash._pin_fail_lock:
+            self.assertEqual(pi_dash._pin_fails[ip]["count"], 4)
+        # After > 300 s without new errors, _record_pin_failure resets count to 0 before incrementing -> 1 (not 429!)
+        with mock.patch.object(pi_dash.time, "monotonic", return_value=450.0):
+            pi_dash._record_pin_failure(ip)
+            self.assertEqual(pi_dash._pin_retry_after(ip), 0)
+        with pi_dash._pin_fail_lock:
+            self.assertEqual(pi_dash._pin_fails[ip]["count"], 1)
+        # _pin_retry_after cleans up stale unblocked entry after > 300 s
+        with mock.patch.object(pi_dash.time, "monotonic", return_value=800.0):
+            self.assertEqual(pi_dash._pin_retry_after(ip), 0)
+        with pi_dash._pin_fail_lock:
+            self.assertNotIn(ip, pi_dash._pin_fails)
+
+    def test_post_ag_pause_auth_validation_lock_ipc_and_errors(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        pin = os.environ["DASH_PIN"]
+
+        # 401 without PIN
+        h401 = self._make_post_handler("/ag_pause", pin=None, body=b'{"minutes":15}')
+        h401.do_POST()
+        self.assertEqual(h401._status, 401)
+
+        # 400 on bad payloads
+        for bad in (b"not-json", b"{}", b'{"minutes":10}', b'{"minutes":true}', b'{"minutes":"15"}', b'{"minutes":-1}'):
+            h400 = self._make_post_handler("/ag_pause", pin=pin, body=bad)
+            h400.do_POST()
+            self.assertEqual(h400._status, 400, msg=bad)
+
+        # 409 when busy
+        pi_dash._ag_pause_lock.acquire()
+        try:
+            h409 = self._make_post_handler("/ag_pause", pin=pin, body=b'{"minutes":15}')
+            h409.do_POST()
+            self.assertEqual(h409._status, 409)
+        finally:
+            pi_dash._ag_pause_lock.release()
+
+        # 200 forwarding to ctl_request
+        with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "ag_pause_until": 1800000900, "info": "AdGuard на паузе (15 мин)."})) as m_ctl:
+            h200 = self._make_post_handler("/ag_pause", pin=pin, body=b'{"minutes":15}')
+            h200.do_POST()
+        self.assertEqual(h200._status, 200)
+        m_ctl.assert_called_once_with({"action": "ag_pause", "minutes": 15}, timeout=20.0)
+        self.assertEqual(json.loads(h200.wfile.getvalue().decode("utf-8"))["ag_pause_until"], 1800000900)
+
+        # 503 when tg-bot socket missing, 504 on timeout, 502 on unexpected error
+        with mock.patch.object(bot_ext, "ctl_request", side_effect=FileNotFoundError):
+            h503 = self._make_post_handler("/ag_pause", pin=pin, body=b'{"minutes":0}')
+            h503.do_POST()
+        self.assertEqual(h503._status, 503)
+
+        with mock.patch.object(bot_ext, "ctl_request", side_effect=TimeoutError):
+            h504 = self._make_post_handler("/ag_pause", pin=pin, body=b'{"minutes":30}')
+            h504.do_POST()
+        self.assertEqual(h504._status, 504)
+
+        with mock.patch.object(bot_ext, "ctl_request", side_effect=OSError("boom")):
+            h502 = self._make_post_handler("/ag_pause", pin=pin, body=b'{"minutes":60}')
+            h502.do_POST()
+        self.assertEqual(h502._status, 502)
+
+    def test_post_probe_auth_lock_and_five_circuits(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        pin = os.environ["DASH_PIN"]
+
+        h401 = self._make_post_handler("/probe", pin=None)
+        h401.do_POST()
+        self.assertEqual(h401._status, 401)
+
+        pi_dash._probe_lock.acquire()
+        try:
+            h409 = self._make_post_handler("/probe", pin=pin)
+            h409.do_POST()
+            self.assertEqual(h409._status, 409)
+        finally:
+            pi_dash._probe_lock.release()
+
+        def _fake_socks(port, timeout=2.5):
+            if port == 10808:
+                return (True, 145.0, "HTTP OK")
+            return (False, None, "порт закрыт")
+
+        with mock.patch.object(pi_dash, "_probe_dns_udp", return_value=(True, 1.2, "OK")), \
+             mock.patch.object(pi_dash, "_probe_wg0_circuit", return_value=(True, 22.5, "handshake 10 seconds ago")), \
+             mock.patch.object(pi_dash, "_probe_socks_slot", side_effect=_fake_socks), \
+             mock.patch.object(pi_dash, "_probe_http_connect_rtt_ms", return_value=(True, 98.4, "HTTP 200")):
+            h200 = self._make_post_handler("/probe", pin=pin)
+            h200.do_POST()
+        self.assertEqual(h200._status, 200)
+        body = json.loads(h200.wfile.getvalue().decode("utf-8"))
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["all_ok"])
+        self.assertEqual([r["id"] for r in body["results"]], ["dns", "wg0", "best", "fast", "tg"])
+        by_id = {r["id"]: r for r in body["results"]}
+        self.assertTrue(by_id["best"]["ok"])
+        self.assertFalse(by_id["fast"]["ok"])
+        for row in body["results"]:
+            for key in ("id", "label", "ok", "ms", "detail"):
+                self.assertIn(key, row)
+
+    def test_probe_dns_udp_and_http_connect_loopback(self):
+        import socket
+        import threading
+
+        # UDP DNS fake server
+        us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        us.bind(("127.0.0.1", 0))
+        uport = us.getsockname()[1]
+
+        def _serve_dns():
+            data, addr = us.recvfrom(512)
+            # Reply with same txid, QR=1, RCODE=0
+            resp = data[:2] + b"\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00" + data[12:]
+            us.sendto(resp, addr)
+
+        td = threading.Thread(target=_serve_dns, daemon=True)
+        td.start()
+        try:
+            ok_d, ms_d, det_d = pi_dash._probe_dns_udp("127.0.0.1", uport, timeout=2.0)
+        finally:
+            us.close()
+            td.join(timeout=2)
+        self.assertTrue(ok_d)
+        self.assertIsNotNone(ms_d)
+        self.assertEqual(det_d, "OK")
+
+        # HTTP CONNECT fake server
+        ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ts.bind(("127.0.0.1", 0))
+        tport = ts.getsockname()[1]
+        ts.listen(1)
+
+        def _serve_conn():
+            conn, _ = ts.accept()
+            with conn:
+                conn.recv(256)
+                conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+
+        tc = threading.Thread(target=_serve_conn, daemon=True)
+        tc.start()
+        try:
+            ok_c, ms_c, det_c = pi_dash._probe_http_connect_rtt_ms("api.telegram.org", 443, proxy_port=tport, timeout=2.0)
+        finally:
+            ts.close()
+            tc.join(timeout=2)
+        self.assertTrue(ok_c)
+        self.assertIsNotNone(ms_c)
+        self.assertEqual(det_c, "HTTP 200")
 
 
 if __name__ == "__main__":

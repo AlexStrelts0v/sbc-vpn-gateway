@@ -36,12 +36,17 @@ _routes_lock = threading.Lock()
 _xray_all_lock = threading.Lock()
 _dns_lock = threading.Lock()
 _bypass_lock = threading.Lock()
+_ag_pause_lock = threading.Lock()
+_probe_lock = threading.Lock()
 _pin_lock = threading.Lock()
 _dash_pin_lock = threading.Lock()
 _PIN_MAX_FAILS = 5
 _PIN_BLOCK_SEC = 300.0
 _PIN_FORBIDDEN_CHARS = frozenset("'\"$`\\")
+_INVALID_DASH_PINS = frozenset(("", "your_pin_here"))
 DASH_ENV_FILE = "/etc/default/pi-dash"
+AG_PAUSE_FILE = "/run/ag-pause.ts"
+_ALLOWED_AG_PAUSE_MINUTES = frozenset((0, 15, 30, 60))
 _pin_fail_lock = threading.Lock()
 _pin_fails = {}
 
@@ -396,8 +401,9 @@ def probe_pings():
 
 
 def ping_loop():
-    """Отдельный поток замера пингов раз в 30 с — не блокирует mon() и HTTP."""
+    """Отдельный поток замера пингов с фиксированным шагом 30 с — не блокирует mon() и HTTP."""
     while True:
+        next_tick = time.monotonic() + _PING_INTERVAL_SEC
         try:
             pgw, pext = probe_pings()
             with _st_lock:
@@ -405,7 +411,9 @@ def ping_loop():
                 st["pext"] = pext
         except Exception:
             pass
-        time.sleep(_PING_INTERVAL_SEC)
+        delay = next_tick - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
 
 
 def compute_net_rates(n1, n2, dt_sec, lan_if="eth0", max_mbps=_MAX_VALID_MBPS):
@@ -568,8 +576,65 @@ def get_conntrack():
         return "0"
 
 
+_WG_SIZE_UNITS = {
+    "b": 1.0,
+    "kib": 1024.0,
+    "mib": 1024.0 ** 2,
+    "gib": 1024.0 ** 3,
+    "tib": 1024.0 ** 4,
+    "pib": 1024.0 ** 5,
+    "kb": 1000.0,
+    "mb": 1000.0 ** 2,
+    "gb": 1000.0 ** 3,
+    "tb": 1000.0 ** 4,
+}
+_WG_AGE_RE = re.compile(r"(\d+)\s*(day|hour|minute|second)s?", re.I)
+_WG_AGE_UNITS = {"day": 86400, "hour": 3600, "minute": 60, "second": 1}
+_WG_SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)$")
+
+
+def _parse_wg_bytes(val):
+    m = _WG_SIZE_RE.match((val or "").strip())
+    if not m:
+        return None
+    mult = _WG_SIZE_UNITS.get(m.group(2).lower())
+    if mult is None:
+        return None
+    try:
+        return float(m.group(1)) * mult
+    except ValueError:
+        return None
+
+
+def _fmt_wg_bytes(total):
+    if total <= 0:
+        return "0 B"
+    val = float(total)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if val < 1024.0 or unit == "PiB":
+            if unit == "B":
+                return f"{int(round(val))} B"
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{int(round(total))} B"
+
+
+def _parse_wg_handshake_age(val):
+    low = (val or "").strip().lower()
+    if not low or low in ("(none)", "none"):
+        return None
+    if low == "now":
+        return 0
+    total = 0
+    matched = False
+    for num_s, unit_s in _WG_AGE_RE.findall(low):
+        total += int(num_s) * _WG_AGE_UNITS[unit_s.lower()]
+        matched = True
+    return total if matched else None
+
+
 def parse_wg_summary(wg_out):
-    """Извлекает из `wg show` только статус активности, давность handshake и объём трафика (без ключей и IP)."""
+    """Извлекает из `wg show` статус активности, самый свежий handshake и суммарный трафик (без ключей и IP)."""
     summary = {"active": False, "handshake": "нет", "rx_total": "0 B", "tx_total": "0 B"}
     if not wg_out:
         return summary
@@ -577,19 +642,216 @@ def parse_wg_summary(wg_out):
     if not any(line.strip().lower().startswith("interface:") for line in lines):
         return summary
     summary["active"] = True
+    best_hs_age = None
+    best_hs_raw = ""
+    fallback_hs_raw = ""
+    transfers = []
     for raw in lines:
         line = raw.strip()
         low = line.lower()
         if low.startswith("latest handshake:"):
             val = line.split(":", 1)[1].strip()
             if val and val.lower() not in ("(none)", "none"):
-                summary["handshake"] = val
+                age = _parse_wg_handshake_age(val)
+                if age is not None:
+                    if best_hs_age is None or age < best_hs_age:
+                        best_hs_age = age
+                        best_hs_raw = val
+                elif not fallback_hs_raw:
+                    fallback_hs_raw = val
         elif low.startswith("transfer:"):
             m = re.match(r"transfer:\s*(.+?)\s+received,\s*(.+?)\s+sent\s*$", line, re.I)
             if m:
-                summary["rx_total"] = m.group(1).strip()
-                summary["tx_total"] = m.group(2).strip()
+                transfers.append((m.group(1).strip(), m.group(2).strip()))
+    if best_hs_raw:
+        summary["handshake"] = best_hs_raw
+    elif fallback_hs_raw:
+        summary["handshake"] = fallback_hs_raw
+    if len(transfers) == 1:
+        summary["rx_total"], summary["tx_total"] = transfers[0]
+    elif len(transfers) > 1:
+        rx_sum = 0.0
+        tx_sum = 0.0
+        for rx_s, tx_s in transfers:
+            rb = _parse_wg_bytes(rx_s)
+            tb = _parse_wg_bytes(tx_s)
+            if rb is not None:
+                rx_sum += rb
+            if tb is not None:
+                tx_sum += tb
+        summary["rx_total"] = _fmt_wg_bytes(rx_sum)
+        summary["tx_total"] = _fmt_wg_bytes(tx_sum)
     return summary
+
+
+def _read_ag_pause_until(path=None):
+    """Читает unix timestamp окончания паузы AdGuard из /run/ag-pause.ts (0 если паузы нет или истекла)."""
+    target = AG_PAUSE_FILE if path is None else path
+    try:
+        with open(target, encoding="utf-8") as f:
+            raw = f.read(64).strip()
+        if not raw:
+            return 0
+        until = int(float(raw))
+    except Exception:
+        return 0
+    if until <= int(time.time()):
+        return 0
+    return until
+
+
+def _probe_dns_udp(host="127.0.0.1", port=53, timeout=2.0):
+    t0 = time.monotonic()
+    sock = None
+    try:
+        txid = b"\x4a\x2b"
+        query = (
+            txid
+            + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+            + b"\x07example\x03com\x00"
+            + b"\x00\x01\x00\x01"
+        )
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(query, (host, int(port)))
+        resp, _ = sock.recvfrom(512)
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if len(resp) >= 12 and resp[:2] == txid and (resp[2] & 0x80):
+            rcode = resp[3] & 0x0F
+            if rcode in (0, 3):
+                return True, ms, "OK" if rcode == 0 else "NXDOMAIN"
+            return False, ms, f"RCODE {rcode}"
+        return False, ms, "некорректный ответ"
+    except TimeoutError:
+        return False, None, "таймаут"
+    except Exception:
+        return False, None, "недоступен"
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _probe_http_connect_rtt_ms(target_host="api.telegram.org", target_port=443, proxy_host="127.0.0.1", proxy_port=10809, timeout=2.5):
+    t0 = time.monotonic()
+    sock = None
+    try:
+        deadline = t0 + max(0.2, float(timeout))
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(max(0.05, deadline - time.monotonic()))
+        try:
+            sock.connect((proxy_host, int(proxy_port)))
+        except ConnectionRefusedError:
+            return False, None, "порт закрыт"
+        req = f"CONNECT {target_host}:{int(target_port)} HTTP/1.1\r\nHost: {target_host}:{int(target_port)}\r\n\r\n"
+        sock.sendall(req.encode("ascii"))
+        buf = bytearray()
+        while b"\r\n" not in buf and len(buf) < 256:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False, None, "таймаут"
+            sock.settimeout(max(0.05, rem))
+            chunk = sock.recv(128)
+            if not chunk:
+                return False, None, "соединение закрыто"
+            buf.extend(chunk)
+        line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace").strip()
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
+        parts = line.split(" ", 2)
+        if len(parts) >= 2 and parts[1] == "200":
+            return True, ms, "HTTP 200"
+        return False, ms, line[:40] or "ошибка прокси"
+    except TimeoutError:
+        return False, None, "таймаут"
+    except Exception:
+        return False, None, "ошибка соединения"
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _probe_socks_slot(proxy_port, timeout=2.5):
+    try:
+        rtt = _socks5_tcp_rtt_ms("1.1.1.1", 80, proxy_port=proxy_port, timeout=timeout, raise_on_refused=True)
+    except ConnectionRefusedError:
+        return False, None, "порт закрыт"
+    if rtt is not None:
+        return True, rtt, "HTTP OK"
+    return False, None, "таймаут / сбой"
+
+
+def _probe_wg0_circuit():
+    wg_out = bot_ext._run_out(["wg", "show", "wg0"], timeout=2)
+    info = parse_wg_summary(wg_out)
+    if not info.get("active"):
+        return False, None, "интерфейс не активен"
+    hs = info.get("handshake") or "нет"
+    if hs == "нет":
+        return False, None, "нет handshake"
+    age = _parse_wg_handshake_age(hs)
+    rtt = _tcp_rtt_ms("1.1.1.1", 443, timeout=2.0, iface="wg0")
+    if rtt is not None:
+        return True, rtt, f"handshake {hs}"
+    if age is not None and age <= 180:
+        return True, None, f"handshake {hs} (TCP н/д)"
+    return False, None, f"устаревший handshake ({hs})"
+
+
+def run_smoke_probe():
+    """Параллельная быстрая проверка 5 контуров (без секретов и тяжёлых процессов, <= 3 с)."""
+    fast_port = int(getattr(bot_ext, "FAST_SOCKS_PORT", 10810))
+    specs = (
+        ("dns", "DNS (AdGuard :53)", lambda: _probe_dns_udp("127.0.0.1", 53, timeout=2.0)),
+        ("wg0", "WireGuard (wg0)", _probe_wg0_circuit),
+        ("best", "AI best (:10808)", lambda: _probe_socks_slot(10808, timeout=2.5)),
+        ("fast", f"Слот fast (:{fast_port})", lambda: _probe_socks_slot(fast_port, timeout=2.5)),
+        ("tg", "Telegram (:10809)", lambda: _probe_http_connect_rtt_ms("api.telegram.org", 443, proxy_port=10809, timeout=2.5)),
+    )
+    out = {}
+    out_lock = threading.Lock()
+    threads = []
+
+    def _run_one(cid, fn):
+        try:
+            ok, ms, detail = fn()
+        except Exception:
+            ok, ms, detail = False, None, "ошибка"
+        with out_lock:
+            out[cid] = (bool(ok), ms, str(detail or ""))
+
+    for cid, _lbl, fn in specs:
+        t = threading.Thread(target=_run_one, args=(cid, fn), daemon=True)
+        t.start()
+        threads.append(t)
+
+    deadline = time.monotonic() + 3.0
+    for t in threads:
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            t.join(timeout=rem)
+
+    results = []
+    for cid, lbl, _fn in specs:
+        with out_lock:
+            ok, ms, detail = out.get(cid, (False, None, "таймаут"))
+        results.append({
+            "id": cid,
+            "label": lbl,
+            "ok": bool(ok),
+            "ms": ms,
+            "detail": detail,
+        })
+    return {
+        "ok": True,
+        "ts": int(time.time()),
+        "all_ok": all(r["ok"] for r in results),
+        "results": results,
+    }
 
 
 def _collect_fast_meta():
@@ -813,9 +1075,17 @@ def refresh_cache():
         snap["services"] = services
 
         nat_out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=5)
-        if nat_out or has_svc_out:
-            ag_active = services.get("AdGuardHome", False)
-            snap["ag"] = "Пауза" if ("8.8.8.8:53" in nat_out or not ag_active) else "Активен"
+        ag_active = services.get("AdGuardHome", False) if has_svc_out else None
+        if ag_active is False:
+            snap["ag"] = "Остановлен"
+        elif not nat_out:
+            snap["ag"] = "Неизвестно"
+        elif "8.8.8.8:53" in nat_out:
+            snap["ag"] = "Пауза"
+        elif ag_active is True:
+            snap["ag"] = "Активен"
+        else:
+            snap["ag"] = "Неизвестно"
 
         try:
             devices, dl = _collect_devices()
@@ -887,6 +1157,7 @@ def dat():
         "xray_all_auto": bool(c.get("xray_all_auto")),
         "net_mode": "Xray-All" if c.get("xray_all") else "WG",
         "ru": c["ru"], "cn": cn, "pw": c["pw"], "ag": c["ag"],
+        "ag_pause_until": _read_ag_pause_until(),
         "dl": c["dl"], "devices": c["devices"],
         **cur_st,
     }
@@ -898,8 +1169,8 @@ if not DASH_PIN:
         DASH_PIN = bot_ext.load_env_file(DASH_ENV_FILE).get("DASH_PIN", "").strip()
     except Exception as e:
         sys.stderr.write(f"[init] Ошибка чтения {DASH_ENV_FILE}: {e}\n")
-if not DASH_PIN:
-    sys.stderr.write("[init] Критическая ошибка: не задан непустой DASH_PIN\n")
+if DASH_PIN.lower() in _INVALID_DASH_PINS:
+    sys.stderr.write("[init] Критическая ошибка: не задан допустимый DASH_PIN (пустой или плейсхолдер запрещены)\n")
     sys.exit(1)
 
 
@@ -922,6 +1193,8 @@ def _validate_new_pin(pin):
         return False, "Новый PIN должен быть строкой."
     if not (4 <= len(pin) <= 32):
         return False, "Длина нового PIN должна быть от 4 до 32 символов."
+    if pin.lower() in _INVALID_DASH_PINS:
+        return False, "Этот PIN является плейсхолдером и запрещён."
     for ch in pin:
         code = ord(ch)
         if code < 0x21 or code > 0x7E or ch in _PIN_FORBIDDEN_CHARS:
@@ -951,303 +1224,1254 @@ def _update_dash_env_pin(env_path, new_pin):
         new_lines.append(f"DASH_PIN={new_pin}")
     bot_ext._atomic_write(env_path, "\n".join(new_lines) + "\n", mode=0o600, root_own=True)
 
-P = """<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Pi Zero 2W Pro</title><style>
+P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>vpnpi · Pi Zero 2W</title><script>(function(){try{var t=localStorage.getItem("dash_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t)}else{document.documentElement.setAttribute("data-theme","dark")}}catch(_){document.documentElement.setAttribute("data-theme","dark")}})()</script><style>
+:root,[data-theme="dark"]{
+  --bg:#0b0e14;
+  --bg-hdr:rgba(11,14,20,.88);
+  --card:#131822;
+  --card-sub:#0e121a;
+  --card-hover:#181f2c;
+  --border:#222a38;
+  --border-strong:#313d52;
+  --text:#eef2f7;
+  --text-muted:#9aa6b8;
+  --text-dim:#6f7d92;
+  --accent:#38bdf8;
+  --accent-btn:#1d4ed8;
+  --accent-btn-hover:#2563eb;
+  --accent-soft:rgba(56,189,248,.12);
+  --ok:#34d399;
+  --ok-bg:rgba(16,185,129,.12);
+  --ok-bd:rgba(52,211,153,.35);
+  --warn:#fbbf24;
+  --warn-bg:rgba(245,158,11,.13);
+  --warn-bd:rgba(251,191,36,.4);
+  --err:#f87171;
+  --err-bg:rgba(239,68,68,.13);
+  --err-bd:rgba(248,113,113,.38);
+  --purple:#c084fc;
+  --orange:#fb923c;
+  --green-line:#4ade80;
+  --grid-line:#1f2735;
+  --axis-txt:#8996ab;
+  --crosshair:rgba(255,255,255,.35);
+  --shadow:0 8px 24px rgba(0,0,0,.32);
+  --modal-bg:rgba(5,7,11,.72);
+  --track:#212938;
+  --ctrl-bg:#1a2230;
+  --ctrl-text:#dce4f0;
+  --xall-on:#b91c1c;
+  --xall-on-bd:rgba(248,113,113,.45);
+}
+[data-theme="light"]{
+  --bg:#f2f5f9;
+  --bg-hdr:rgba(242,245,249,.9);
+  --card:#ffffff;
+  --card-sub:#f6f8fb;
+  --card-hover:#eef2f7;
+  --border:#dde3ec;
+  --border-strong:#c4cddb;
+  --text:#0f172a;
+  --text-muted:#475569;
+  --text-dim:#64748b;
+  --accent:#0284c7;
+  --accent-btn:#1d4ed8;
+  --accent-btn-hover:#1e40af;
+  --accent-soft:rgba(2,132,199,.1);
+  --ok:#059669;
+  --ok-bg:rgba(5,150,105,.1);
+  --ok-bd:rgba(5,150,105,.32);
+  --warn:#b45309;
+  --warn-bg:rgba(217,119,6,.1);
+  --warn-bd:rgba(217,119,6,.35);
+  --err:#dc2626;
+  --err-bg:rgba(220,38,38,.09);
+  --err-bd:rgba(220,38,38,.32);
+  --purple:#7e22ce;
+  --orange:#ea580c;
+  --green-line:#16a34a;
+  --grid-line:#e2e8f0;
+  --axis-txt:#64748b;
+  --crosshair:rgba(15,23,42,.35);
+  --shadow:0 4px 16px rgba(15,23,42,.06);
+  --modal-bg:rgba(15,23,42,.42);
+  --track:#e2e8f0;
+  --ctrl-bg:#eef2f7;
+  --ctrl-text:#1e293b;
+  --xall-on:#dc2626;
+  --xall-on-bd:rgba(220,38,38,.4);
+}
 *{box-sizing:border-box}
-html,body{margin:0;padding:0;overflow-x:hidden;background:#0e1014;color:#edf0f4;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-body{max-width:720px;margin:0 auto;padding:12px 10px 28px}
-.hdr{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;padding:0 2px}
-.hdr h1{margin:0;font-size:18px;color:#90caf9;display:flex;align-items:center;gap:6px}
-.mode-pill{font-size:11px;font-weight:700;letter-spacing:.4px;padding:4px 10px;border-radius:999px;border:1px solid #2e7d3266;background:#102514;color:#81c784;white-space:nowrap}
-.mode-pill.xall{border-color:#ff980088;background:#2f1900;color:#ffb74d}
-.card{background:#181c22;border:1px solid #252b35;border-radius:14px;padding:13px;margin-bottom:12px;box-shadow:0 4px 14px #0005}
-h2{margin:0 0 10px;font-size:15px;font-weight:600;color:#90caf9}
-.btn-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px}
-button.actbtn{background:#1976d2;color:#fff;border:none;min-height:44px;padding:9px 8px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;line-height:1.2;width:100%}
-button.actbtn.wide{grid-column:1/-1}
-button.actbtn.xall-off{background:#232934;color:#d8dee9;border:1px solid #3c4657}
-button.actbtn.xall-on{background:#b71c1c;color:#fff;border:1px solid #ef535066}
-button.actbtn:active{filter:brightness(1.12)}
-button.actbtn:disabled{cursor:not-allowed;opacity:.45}
-.bar{background:#2a303a;border-radius:6px;height:8px;overflow:hidden;margin-top:6px}
-.fill{background:#29b6f6;height:100%;transition:width .4s}
-.fill.swap{background:#ab47bc}
-.mem-rows{display:flex;flex-direction:column;gap:8px}
-.mem-item{background:#111419;border:1px solid #222731;border-radius:10px;padding:9px 10px}
-.mem-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px;color:#edf0f4}
-.mem-top span{font-size:12px;color:#b0bac9;white-space:nowrap}
-.mem-sub{font-size:11px;color:#8e98a8;margin-top:5px}
-.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.grid-gw{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.box{background:#111419;border:1px solid #222731;padding:10px;border-radius:10px;font-size:13px;min-width:0;overflow-wrap:anywhere}
-.box-lbl{font-size:11px;color:#8e98a8;margin-bottom:3px}
-.sub{font-size:12px;color:#a6b0bf;margin-top:3px;line-height:1.38}
-.badge{display:inline-block;background:#3a2800;color:#ffb74d;border:1px solid #ff980055;border-radius:6px;padding:1px 6px;font-size:10px;margin-left:4px;vertical-align:middle}
-.badge.ok{background:#102514;color:#81c784;border-color:#4caf5055}
-.badge.gw{background:#1b2029;color:#98a4b5;border-color:#323b4a;margin-left:0;font-size:11px;padding:3px 9px;border-radius:999px;flex-shrink:0}
-.svcs{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-.svc{background:#111419;border:1px solid #262d38;border-radius:999px;padding:4px 9px;font-size:11px;display:inline-flex;align-items:center;gap:5px;color:#d6dce6}
-.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
-.dot.on{background:#4caf50;box-shadow:0 0 6px #4caf5088}
-.dot.off{background:#f44336;box-shadow:0 0 6px #f4433688}
-.dot.stale{background:#6d7685}
-.chart-wrap{background:#111419;border:1px solid #222731;border-radius:10px;padding:8px 6px 6px;margin-top:8px}
+html,body{margin:0;padding:0;overflow-x:hidden;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;font-size:14px;-webkit-font-smoothing:antialiased}
+body{min-height:100vh}
+.num{font-variant-numeric:tabular-nums}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;font-variant-numeric:tabular-nums}
+.ico{width:16px;height:16px;display:inline-block;flex-shrink:0;vertical-align:middle}
+.ico-sm{width:14px;height:14px}
+.ico-lg{width:18px;height:18px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.spin{animation:spin .8s linear infinite}
+
+.topbar{position:sticky;top:0;z-index:30;background:var(--bg-hdr);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+.topbar-in{max-width:1040px;margin:0 auto;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.brand{display:flex;align-items:center;gap:9px;min-width:0}
+.brand-mark{width:28px;height:28px;border-radius:8px;background:var(--accent-soft);border:1px solid var(--border-strong);color:var(--accent);display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.brand-name{font-size:16px;font-weight:700;letter-spacing:-.02em;color:var(--text);white-space:nowrap}
+.mode-pill{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:.03em;padding:4px 10px;border-radius:999px;border:1px solid var(--ok-bd);background:var(--ok-bg);color:var(--ok);white-space:nowrap;cursor:pointer;font-family:inherit;transition:filter .15s}
+.mode-pill:hover{filter:brightness(1.08)}
+.mode-pill.xall{border-color:var(--warn-bd);background:var(--warn-bg);color:var(--warn)}
+.mode-pill:disabled{opacity:.6;cursor:not-allowed}
+
+.hdr-right{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.hdr-stat{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--text-muted);padding:5px 8px;border-radius:8px;border:1px solid var(--border);background:var(--card-sub);white-space:nowrap}
+.hdr-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-width:32px;height:32px;padding:0 8px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);cursor:pointer;font-size:12px;font-weight:600;font-family:inherit;transition:background .15s,color .15s,border-color .15s}
+.hdr-btn:hover{background:var(--card-hover);color:var(--text);border-color:var(--border-strong)}
+.hdr-btn.authed{color:var(--ok);border-color:var(--ok-bd);background:var(--ok-bg)}
+.kbd{font-size:10px;padding:1px 5px;border-radius:5px;border:1px solid var(--border-strong);background:var(--card-sub);color:var(--text-dim);font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+
+.wrap{max-width:1040px;margin:0 auto;padding:14px 14px 36px}
+.offline-bar{display:none;align-items:center;gap:8px;margin-bottom:12px;padding:9px 12px;border-radius:10px;border:1px solid var(--err-bd);background:var(--err-bg);color:var(--err);font-size:12px;font-weight:600}
+.offline-bar.show{display:flex}
+
+.tabs{display:flex;gap:4px;padding:4px;border-radius:12px;background:var(--card);border:1px solid var(--border);margin-bottom:14px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.tab{flex:1;min-width:fit-content;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 12px;border-radius:8px;border:none;background:transparent;color:var(--text-muted);font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;white-space:nowrap;transition:background .15s,color .15s}
+.tab:hover{color:var(--text);background:var(--card-sub)}
+.tab[aria-selected="true"]{background:var(--accent-soft);color:var(--accent)}
+
+.pane{display:none}
+.pane.active{display:block}
+
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:var(--shadow)}
+.card-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.card-title{margin:0;font-size:14px;font-weight:700;color:var(--text);display:flex;align-items:center;gap:7px}
+.card-title .ico{color:var(--accent)}
+
+.kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.kpi-card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px;min-width:0;box-shadow:var(--shadow)}
+.kpi-lbl{font-size:11px;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:.03em;margin-bottom:5px;display:flex;align-items:center;justify-content:space-between;gap:4px}
+.kpi-val{font-size:19px;font-weight:700;color:var(--text);line-height:1.2;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kpi-sub{font-size:11px;color:var(--text-dim);margin-top:5px;line-height:1.35;font-variant-numeric:tabular-nums}
+.bar{background:var(--track);border-radius:999px;height:6px;overflow:hidden;margin-top:8px}
+.fill{background:var(--accent);height:100%;border-radius:999px;transition:width .35s ease}
+.fill.swap{background:var(--purple)}
+.fill.ok{background:var(--ok)}
+.fill.warn{background:var(--warn)}
+.fill.err{background:var(--err)}
+
+.seg{display:inline-flex;background:var(--card-sub);border:1px solid var(--border);border-radius:8px;padding:2px;gap:2px}
+.seg button{border:none;background:transparent;color:var(--text-muted);font-size:11px;font-weight:600;padding:4px 9px;border-radius:6px;cursor:pointer;font-family:inherit;white-space:nowrap;transition:background .15s,color .15s}
+.seg button:hover{color:var(--text)}
+.seg button.active{background:var(--card-hover);color:var(--accent);box-shadow:0 1px 2px rgba(0,0,0,.15)}
+
+.chart-meta{font-size:12px;color:var(--text-muted);margin-bottom:6px;font-variant-numeric:tabular-nums}
+.chart-wrap{background:var(--card-sub);border:1px solid var(--border);border-radius:10px;padding:8px 6px 6px}
 .chart-wrap svg{width:100%;height:auto;display:block;touch-action:pan-y;cursor:crosshair}
-.chart-leg{display:flex;flex-direction:column;gap:4px;font-size:11px;color:#b0bac9;margin-top:6px;padding:0 4px}
-.leg-row{display:flex;flex-wrap:wrap;gap:4px 10px}
-.chart-tip{font-size:12px;color:#90caf9;min-height:16px}
-.live-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:4px}
-.kpi{background:#111419;border:1px solid #222731;border-radius:9px;padding:7px 8px;font-size:11px;color:#96a0b0;min-width:0}
-.kpi b{font-size:13px;color:#edf0f4;white-space:nowrap}
+.chart-leg{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px 12px;font-size:11px;color:var(--text-muted);margin-top:8px;padding:0 4px}
+.leg-row{display:flex;flex-wrap:wrap;gap:6px}
+.leg-btn{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600;cursor:pointer;font-family:inherit;transition:opacity .15s,border-color .15s}
+.leg-btn:hover{border-color:var(--border-strong);color:var(--text)}
+.leg-btn.off{opacity:.38;text-decoration:line-through}
+.leg-sw{width:10px;height:3px;border-radius:2px;display:inline-block}
+.leg-sw.dash{background:transparent;border-top:2px dashed currentColor;height:0}
+.chart-tip{font-size:11px;color:var(--accent);font-variant-numeric:tabular-nums;min-height:16px}
+
+.live-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:10px}
+.live-box{background:var(--card-sub);border:1px solid var(--border);border-radius:10px;padding:9px 11px;font-size:11px;color:var(--text-muted)}
+.live-box strong{display:block;font-size:14px;color:var(--text);margin-top:3px;font-variant-numeric:tabular-nums}
+
+.gw-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.box{background:var(--card-sub);border:1px solid var(--border);padding:11px 12px;border-radius:10px;min-width:0;overflow-wrap:anywhere}
+.box-hd{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;font-size:13px;font-weight:700;color:var(--text)}
+.sub{font-size:12px;color:var(--text-muted);margin-top:3px;line-height:1.4;font-variant-numeric:tabular-nums}
+.badge{display:inline-flex;align-items:center;gap:3px;background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-bd);border-radius:6px;padding:1px 6px;font-size:10px;font-weight:700;margin-left:5px;vertical-align:middle;white-space:nowrap}
+.badge.ok{background:var(--ok-bg);color:var(--ok);border-color:var(--ok-bd)}
+.badge.err{background:var(--err-bg);color:var(--err);border-color:var(--err-bd)}
+.badge.gw{background:var(--ctrl-bg);color:var(--text-muted);border-color:var(--border-strong);margin-left:0;font-size:10px;padding:2px 8px;border-radius:999px;flex-shrink:0}
+
+.svcs{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.svc{background:var(--card-sub);border:1px solid var(--border);border-radius:999px;padding:4px 10px;font-size:11px;font-weight:600;display:inline-flex;align-items:center;gap:6px;color:var(--text-muted)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
+.dot.on{background:var(--ok);box-shadow:0 0 0 2px var(--ok-bg)}
+.dot.off{background:var(--err);box-shadow:0 0 0 2px var(--err-bg)}
+.dot.warn{background:var(--warn);box-shadow:0 0 0 2px var(--warn-bg)}
+.dot.stale{background:var(--text-dim)}
+
+.btn-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:12px}
+button.actbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--ctrl-bg);color:var(--ctrl-text);border:1px solid var(--border-strong);min-height:40px;padding:8px 10px;border-radius:10px;font-size:12px;font-weight:600;cursor:pointer;line-height:1.2;width:100%;font-family:inherit;transition:filter .15s,background .15s,border-color .15s}
+button.actbtn:hover{filter:brightness(1.07)}
+button.actbtn:active{filter:brightness(1.13)}
+button.actbtn:disabled{cursor:not-allowed;opacity:.55}
+button.actbtn.wide{grid-column:1/-1;min-height:42px;font-size:13px}
+button.actbtn.xall-off{background:var(--ctrl-bg);color:var(--ctrl-text);border-color:var(--border-strong)}
+button.actbtn.xall-on{background:var(--xall-on);color:#fff;border-color:var(--xall-on-bd)}
+button.actbtn.prim{background:var(--accent-btn);color:#fff;border-color:transparent}
+button.actbtn.ok-tint{border-color:var(--ok-bd);color:var(--ok);background:var(--ok-bg)}
+button.actbtn.warn-tint{border-color:var(--warn-bd);color:var(--warn);background:var(--warn-bg)}
+
+.ag-pause-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--card-sub);border:1px solid var(--border)}
+.ag-pause-info{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted);font-weight:600}
+.ag-timer{color:var(--warn);font-variant-numeric:tabular-nums;font-weight:700}
+.ag-btns{display:flex;flex-wrap:wrap;gap:6px}
+.mini-btn{display:inline-flex;align-items:center;gap:4px;padding:5px 10px;min-height:30px;border-radius:8px;border:1px solid var(--border-strong);background:var(--card);color:var(--text-muted);font-size:11px;font-weight:600;cursor:pointer;font-family:inherit;transition:background .15s,color .15s,border-color .15s}
+.mini-btn:hover{background:var(--card-hover);color:var(--text)}
+.mini-btn:disabled{opacity:.5;cursor:not-allowed}
+.mini-btn.active{border-color:var(--warn-bd);background:var(--warn-bg);color:var(--warn)}
+.mini-btn.resume{border-color:var(--ok-bd);background:var(--ok-bg);color:var(--ok)}
+
+.act-msg{margin-top:9px;font-size:12px;color:var(--accent);min-height:16px}
+.act-msg.ok{color:var(--ok)}
+.act-msg.err{color:var(--err)}
+
+.probe-list{display:flex;flex-direction:column;gap:8px}
+.probe-row{display:grid;grid-template-columns:minmax(140px,1.2fr) 74px minmax(100px,1.5fr) 100px;align-items:center;gap:10px;padding:9px 12px;border-radius:10px;background:var(--card-sub);border:1px solid var(--border)}
+.probe-lbl{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--text)}
+.probe-ms{font-size:12px;font-weight:700;text-align:right;font-variant-numeric:tabular-nums}
+.probe-detail{font-size:11px;color:var(--text-muted);overflow-wrap:anywhere}
+.probe-bar{height:5px;border-radius:999px;background:var(--track);overflow:hidden}
+.probe-bar>div{height:100%;border-radius:999px}
+
+.dev-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}
+.search-box{position:relative;flex:1;min-width:190px}
+.search-box .ico{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--text-dim);pointer-events:none}
+.search-inp{width:100%;height:36px;padding:0 10px 0 32px;border-radius:9px;border:1px solid var(--border-strong);background:var(--card-sub);color:var(--text);font-size:13px;font-family:inherit;outline:none}
+.search-inp:focus{border-color:var(--accent)}
+
 .dev-list{display:flex;flex-direction:column;gap:7px}
-.dev-row{background:#111419;border:1px solid #222731;border-radius:10px;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:50px}
-.dev-main{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.dev-row{background:var(--card-sub);border:1px solid var(--border);border-radius:10px;padding:9px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:54px}
+.dev-main{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
 .dev-txt{min-width:0;flex:1}
-.dev-name{font-size:13px;font-weight:600;color:#edf0f4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dev-meta{font-size:11px;color:#8993a4;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;margin-top:2px}
-.sw-wrap{display:flex;flex-direction:column;align-items:flex-end;gap:2px;flex-shrink:0}
-.sw-lbl{font-size:10px;color:#8e98a8;white-space:nowrap}
-.sw{position:relative;display:inline-flex;align-items:center;width:46px;height:28px;border-radius:999px;border:1px solid #394252;background:#262d38;cursor:pointer;padding:2px;transition:background .2s,border-color .2s}
-.sw::after{content:"";width:22px;height:22px;border-radius:50%;background:#cfd6e0;transition:transform .2s,background .2s}
-.sw[aria-checked="true"]{background:#b85a00;border-color:#ff9800}
+.dev-name{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dev-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
+.copy-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:6px;border:1px solid var(--border);background:var(--card);color:var(--text-muted);font-size:11px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;cursor:pointer;transition:border-color .15s,color .15s}
+.copy-chip:hover{border-color:var(--accent);color:var(--accent)}
+.sw-wrap{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.sw-lbl{font-size:11px;color:var(--text-muted);white-space:nowrap}
+.sw{position:relative;display:inline-flex;align-items:center;width:42px;height:24px;border-radius:999px;border:1px solid var(--border-strong);background:var(--track);cursor:pointer;padding:2px;transition:background .2s,border-color .2s;flex-shrink:0}
+.sw::after{content:"";width:18px;height:18px;border-radius:50%;background:var(--text-muted);transition:transform .2s,background .2s}
+.sw[aria-checked="true"]{background:var(--warn);border-color:var(--warn)}
 .sw[aria-checked="true"]::after{transform:translateX(18px);background:#fff}
-.sw:disabled{opacity:.5;cursor:not-allowed}
-.pin-actions{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-top:8px}
-.pin-link{background:none;border:none;padding:6px 0;min-height:36px;cursor:pointer;color:#8e98a8;font-size:12px;font-family:inherit;display:inline-flex;align-items:center;gap:4px}
-.pin-link:hover,.pin-link:active{color:#90caf9}
-.modal-bg{position:fixed;inset:0;background:#000a;display:none;align-items:center;justify-content:center;padding:12px;z-index:50}
+.sw:disabled{opacity:.45;cursor:not-allowed}
+
+.mem-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.mem-item{background:var(--card-sub);border:1px solid var(--border);border-radius:10px;padding:11px 12px}
+.mem-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px;color:var(--text)}
+.mem-top span{font-size:12px;color:var(--text-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.mem-sub{font-size:11px;color:var(--text-dim);margin-top:6px;font-variant-numeric:tabular-nums}
+.sys-kv{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px}
+.kv-box{background:var(--card-sub);border:1px solid var(--border);border-radius:9px;padding:8px 10px}
+.kv-k{font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.03em;color:var(--text-dim)}
+.kv-v{font-size:13px;font-weight:700;color:var(--text);margin-top:2px;font-variant-numeric:tabular-nums}
+
+.log-box{background:var(--card-sub);border:1px solid var(--border);border-radius:10px;max-height:240px;overflow-y:auto;padding:4px 0;font-size:12px}
+.log-row{display:flex;gap:8px;padding:5px 11px;border-bottom:1px solid var(--border);align-items:baseline}
+.log-row:last-child{border-bottom:none}
+.log-ts{font-size:11px;color:var(--text-dim);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;flex-shrink:0}
+.log-lv{font-size:10px;font-weight:700;padding:1px 5px;border-radius:4px;flex-shrink:0;text-transform:uppercase}
+.log-lv.info{background:var(--accent-soft);color:var(--accent)}
+.log-lv.ok{background:var(--ok-bg);color:var(--ok)}
+.log-lv.warn{background:var(--warn-bg);color:var(--warn)}
+.log-lv.err{background:var(--err-bg);color:var(--err)}
+.log-txt{color:var(--text);overflow-wrap:anywhere}
+
+.pin-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+
+.modal-bg{position:fixed;inset:0;background:var(--modal-bg);display:none;align-items:center;justify-content:center;padding:14px;z-index:60}
 .modal-bg.open{display:flex}
-.modal{background:#181c22;border:1px solid #303846;border-radius:14px;padding:16px;width:100%;max-width:380px;box-shadow:0 12px 32px #000b}
-.modal h3{margin:0 0 12px;font-size:15px;color:#90caf9}
+.modal{background:var(--card);border:1px solid var(--border-strong);border-radius:14px;padding:16px;width:100%;max-width:390px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
+.modal h3{margin:0 0 12px;font-size:15px;color:var(--text);display:flex;align-items:center;gap:7px}
 .mfld{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}
-.mfld label{font-size:12px;color:#b0bac9}
-.mfld input{background:#111419;color:#edf0f4;border:1px solid #303846;border-radius:9px;padding:10px 11px;font-size:14px;min-height:42px;width:100%;outline:none}
-.mfld input:focus{border-color:#29b6f6}
-.merr{font-size:12px;color:#ef5350;min-height:16px;margin:2px 0 8px}
+.mfld label{font-size:12px;color:var(--text-muted);font-weight:600}
+.mfld input{background:var(--card-sub);color:var(--text);border:1px solid var(--border-strong);border-radius:9px;padding:10px 11px;font-size:14px;min-height:40px;width:100%;outline:none;font-family:inherit}
+.mfld input:focus{border-color:var(--accent)}
+.merr{font-size:12px;color:var(--err);min-height:16px;margin:2px 0 8px}
 .mbtns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.mbtn{border:none;border-radius:10px;min-height:42px;font-size:13px;font-weight:600;cursor:pointer;color:#fff;background:#1976d2}
-.mbtn.sec{background:#232934;color:#d8dee9;border:1px solid #3c4657}
+.mbtn{border:1px solid transparent;border-radius:9px;min-height:38px;font-size:13px;font-weight:600;cursor:pointer;color:#fff;background:var(--accent-btn);font-family:inherit}
+.mbtn.sec{background:var(--ctrl-bg);color:var(--ctrl-text);border-color:var(--border-strong)}
 .mbtn:disabled{opacity:.5;cursor:not-allowed}
-@media (min-width:560px){
-  body{padding:16px 14px 32px}
-  .grid2{grid-template-columns:repeat(4,minmax(0,1fr))}
-  .grid-gw{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .chart-leg{flex-direction:row;justify-content:space-between;align-items:center}
+
+.cmd-modal{max-width:480px;padding:0;overflow:hidden}
+.cmd-inp-wrap{display:flex;align-items:center;gap:8px;padding:11px 14px;border-bottom:1px solid var(--border)}
+.cmd-inp{flex:1;background:transparent;border:none;color:var(--text);font-size:14px;font-family:inherit;outline:none}
+.cmd-list{max-height:320px;overflow-y:auto;padding:6px}
+.cmd-item{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:9px 10px;border:none;border-radius:8px;background:transparent;color:var(--text);font-size:13px;font-weight:500;cursor:pointer;font-family:inherit;text-align:left}
+.cmd-item:hover,.cmd-item.sel{background:var(--accent-soft);color:var(--accent)}
+.cmd-item-l{display:flex;align-items:center;gap:8px}
+.cmd-grp{font-size:11px;color:var(--text-dim)}
+
+.toasts{position:fixed;right:14px;bottom:14px;z-index:80;display:flex;flex-direction:column;gap:7px;max-width:320px;pointer-events:none}
+.toast{pointer-events:auto;background:var(--card);border:1px solid var(--border-strong);border-radius:10px;padding:9px 12px;font-size:12px;font-weight:600;color:var(--text);box-shadow:var(--shadow);display:flex;align-items:center;gap:7px}
+.toast.ok{border-color:var(--ok-bd)}
+.toast.err{border-color:var(--err-bd);color:var(--err)}
+.toast.warn{border-color:var(--warn-bd)}
+
+@media (max-width:780px){
+  .kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .btn-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .probe-row{grid-template-columns:1fr auto;gap:4px 10px}
+  .probe-bar{grid-column:1/-1}
+  .probe-detail{grid-column:1/-1}
+  .sys-kv{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:580px){
+  .hdr-stat{display:none}
+  .cmd-kbd-lbl{display:none}
+  .gw-grid{grid-template-columns:1fr}
+  .mem-grid{grid-template-columns:1fr}
+  .live-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .sw-lbl{display:none}
+  .topbar-in{padding:9px 10px}
+  .wrap{padding:10px 10px 28px}
 }
 @media (max-width:420px){
-  .btn-grid{gap:6px}
-  button.actbtn{padding:8px 4px;font-size:12px}
-}
-@media (max-width:390px){
-  .live-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .tab{padding:8px 8px;font-size:12px;gap:4px}
+  .tab .ico{width:14px;height:14px}
 }
 </style></head><body>
-<div class=hdr>
-<h1>&#x1f353; Pi Zero 2W Pro</h1>
-<span id=modepill class=mode-pill>WG</span>
+
+<header class=topbar>
+  <div class=topbar-in>
+    <div class=brand>
+      <div class=brand-mark aria-hidden=true>
+        <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+      </div>
+      <span class=brand-name>vpnpi</span>
+      <button id=modepill type=button class=mode-pill title="Переключить режим маршрутизации">WG · Штатный</button>
+    </div>
+    <div class=hdr-right>
+      <span class=hdr-stat title="Аптайм системы">
+        <span id=conndot class="dot stale"></span>
+        <span id=uphdr class=num>--</span>
+      </span>
+      <button id=cmdbtn type=button class=hdr-btn title="Палитра команд (Ctrl+K)" aria-label="Палитра команд">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <span class="kbd cmd-kbd-lbl">Ctrl+K</span>
+      </button>
+      <button id=themebtn type=button class=hdr-btn title="Переключить тему (Shift+T)" aria-label="Переключить тему"></button>
+      <button id=authbtn type=button class=hdr-btn title="Авторизация PIN" aria-label="Авторизация PIN"></button>
+    </div>
+  </div>
+</header>
+
+<main class=wrap>
+  <div id=offlinebar class=offline-bar role=alert>
+    <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+    <span id=offlinetxt>Нет связи с сервером pi-dash. Повторная попытка...</span>
+  </div>
+
+  <nav class=tabs role=tablist aria-label="Разделы панели">
+    <button type=button class=tab role=tab data-tab=overview aria-selected=true>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+      <span>Обзор</span>
+    </button>
+    <button type=button class=tab role=tab data-tab=telemetry aria-selected=false>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      <span>Телеметрия</span>
+    </button>
+    <button type=button class=tab role=tab data-tab=devices aria-selected=false>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+      <span>Устройства</span>
+    </button>
+    <button type=button class=tab role=tab data-tab=system aria-selected=false>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Система</span>
+    </button>
+  </nav>
+
+  <!-- TAB 1: OVERVIEW -->
+  <section id=pane-overview class="pane active" role=tabpanel>
+    <div class=kpi-grid>
+      <div class=kpi-card>
+        <div class=kpi-lbl><span>CPU / Темп.</span><span id=t class=num>-- °C</span></div>
+        <div class=kpi-val><span id=cpu>0</span>%</div>
+        <div class=bar><div id=cb class=fill style="width:0%"></div></div>
+      </div>
+      <div class=kpi-card>
+        <div class=kpi-lbl><span>RAM / ZRAM</span><span id=mp class=num>0%</span></div>
+        <div class=kpi-val><span id=mu>0</span> / <span id=mt>0</span> МБ</div>
+        <div class=bar><div id=mb class=fill style="width:0%"></div></div>
+      </div>
+      <div class=kpi-card>
+        <div class=kpi-lbl><span>AdGuard</span><span id=agbadge></span></div>
+        <div id=ag class=kpi-val>--</div>
+        <div class=kpi-sub>Питание: <b id=pw>--</b></div>
+      </div>
+      <div class=kpi-card>
+        <div class=kpi-lbl><span>NAT / База РФ</span></div>
+        <div class=kpi-val><span id=cn>0</span> <span style="font-size:13px;font-weight:500;color:var(--text-muted)">сессий</span></div>
+        <div class=kpi-sub>Подсети РФ: <b id=ru>0</b></div>
+      </div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M3 3v18h18"/><path d="M18.7 8l-5.1 5.2-2.8-2.7L7 14.3"/></svg>
+          <span>Нагрузка, RAM и температура</span>
+        </h2>
+        <div class=seg data-win=h role=group aria-label="Окно графика нагрузки">
+          <button type=button data-m=15>15м</button>
+          <button type=button data-m=60 class=active>1ч</button>
+        </div>
+      </div>
+      <div id=hs class=chart-meta>Загрузка истории...</div>
+      <div class=chart-wrap>
+        <svg id=hchart viewBox="0 0 600 185"></svg>
+        <div class=chart-leg>
+          <div class=leg-row id=hleg>
+            <button type=button class=leg-btn data-chart=h data-key=temp><span class=leg-sw style="background:var(--orange)"></span>Temp (°C)</button>
+            <button type=button class=leg-btn data-chart=h data-key=cpu><span class=leg-sw style="background:var(--accent)"></span>CPU (%)</button>
+            <button type=button class=leg-btn data-chart=h data-key=ram><span class=leg-sw style="background:var(--purple)"></span>RAM (%)</button>
+            <span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--warn)"><span class="leg-sw dash"></span>60°C</span>
+          </div>
+          <div id=htip class=chart-tip>Нажмите на график</div>
+        </div>
+      </div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>Состояние шлюза и управление</span>
+        </h2>
+        <span id=netmode class="badge ok" style="margin-left:0">WG · Штатный</span>
+      </div>
+      <div class=gw-grid>
+        <div class=box>
+          <div class=box-hd><span>WireGuard (wg0)</span><span id=wgdot class="dot stale"></span></div>
+          <div id=wgs class=sub>--</div>
+          <div id=wgh class=sub></div>
+          <div id=wgt class=sub></div>
+        </div>
+        <div class=box>
+          <div class=box-hd><span>ИИ-шлюз (best)</span><span id=aidot class="dot stale"></span></div>
+          <div id=aim class=sub>--</div>
+          <div id=ain class=sub></div>
+        </div>
+        <div class=box>
+          <div class=box-hd><span>Слот fast</span><span id=fastdot class="dot stale"></span></div>
+          <div id=fastn class=sub>--</div>
+          <div id=fasts class=sub></div>
+        </div>
+        <div class=box>
+          <div class=box-hd><span>Telegram</span><span id=tgdot class="dot stale"></span></div>
+          <div id=tgm class=sub>--</div>
+          <div id=tgn class=sub></div>
+        </div>
+      </div>
+
+      <div id=svcs class=svcs></div>
+
+      <div class=btn-grid>
+        <button id=xallbtn type=button class="actbtn wide xall-off" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">Всё через Xray: ВЫКЛ</button>
+        <button id=rstbtn type=button class="actbtn prim">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          <span>Рестарт VPN</span>
+        </button>
+        <button id=dnsbtn type=button class="actbtn ok-tint">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg>
+          <span>Сброс DNS</span>
+        </button>
+        <button id=rtbtn type=button class="actbtn warn-tint">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
+          <span>Маршруты</span>
+        </button>
+        <button id=prbbtn type=button class=actbtn>
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Проверить тракт</span>
+        </button>
+      </div>
+
+      <div class=ag-pause-bar>
+        <div class=ag-pause-info>
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+          <span>Пауза AdGuard</span>
+          <span id=agtimer class=ag-timer></span>
+        </div>
+        <div class=ag-btns>
+          <button type=button class=mini-btn data-agp=15>15м</button>
+          <button type=button class=mini-btn data-agp=30>30м</button>
+          <button type=button class=mini-btn data-agp=60>1ч</button>
+          <button type=button id=agresbtn class="mini-btn resume" data-agp=0>Возобновить</button>
+        </div>
+      </div>
+
+      <div id=actmsg class=act-msg></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: TELEMETRY -->
+  <section id=pane-telemetry class="pane" role=tabpanel>
+    <div class=live-strip>
+      <div class=live-box>VPN wg0<strong class=num><span id=vrx style="color:var(--green-line)">0</span>↓ · <span id=vtx style="color:var(--warn)">0</span>↑ Мбит/с</strong></div>
+      <div class=live-box>Кабель LAN<strong class=num><span id=rx style="color:var(--green-line)">0</span>↓ · <span id=tx style="color:var(--accent)">0</span>↑ Мбит/с</strong></div>
+      <div class=live-box>Пинг (live)<strong class=num><span id=pgwl>--</span> / <span id=pextl>--</span> мс</strong></div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4"/></svg>
+          <span>Скорость (Мбит/с)</span>
+        </h2>
+        <div class=seg data-win=s role=group aria-label="Окно графика скорости">
+          <button type=button data-m=15>15м</button>
+          <button type=button data-m=60 class=active>1ч</button>
+        </div>
+      </div>
+      <div class=chart-wrap>
+        <svg id=schart viewBox="0 0 600 185"></svg>
+        <div class=chart-leg>
+          <div class=leg-row>
+            <button type=button class=leg-btn data-chart=s data-key=rx><span class=leg-sw style="background:var(--green-line)"></span>LAN ↓</button>
+            <button type=button class=leg-btn data-chart=s data-key=tx><span class=leg-sw style="background:var(--accent)"></span>LAN ↑</button>
+            <button type=button class=leg-btn data-chart=s data-key=vrx><span class="leg-sw dash" style="color:var(--ok)"></span>WG ↓</button>
+            <button type=button class=leg-btn data-chart=s data-key=vtx><span class="leg-sw dash" style="color:var(--warn)"></span>WG ↑</button>
+          </div>
+          <div id=stip class=chart-tip>Нажмите на график</div>
+        </div>
+      </div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+          <span>Пинг (мс)</span>
+        </h2>
+        <div class=seg data-win=p role=group aria-label="Окно графика пинга">
+          <button type=button data-m=15>15м</button>
+          <button type=button data-m=60 class=active>1ч</button>
+        </div>
+      </div>
+      <div id=ps class=chart-meta>Ожидание замеров...</div>
+      <div class=chart-wrap>
+        <svg id=pchart viewBox="0 0 600 185"></svg>
+        <div class=chart-leg>
+          <div class=leg-row>
+            <button type=button class=leg-btn data-chart=p data-key=pgw><span class=leg-sw style="background:var(--green-line)"></span>Шлюз</button>
+            <button type=button class=leg-btn data-chart=p data-key=pext><span class=leg-sw style="background:var(--purple)"></span>Внешний / Туннель</button>
+          </div>
+          <div id=ptip class=chart-tip>Нажмите на график</div>
+        </div>
+      </div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          <span>Карта контуров и задержек</span>
+        </h2>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span id=probets class=sub style="margin:0">Не запускалась</span>
+          <button type=button id=prbbtn2 class="mini-btn">Запустить проверку</button>
+        </div>
+      </div>
+      <div id=probemap class=probe-list>
+        <div class=sub>Нажмите «Запустить проверку», чтобы измерить задержки DNS, wg0, AI best (:10808), fast (:10810) и Telegram (:10809).</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: DEVICES -->
+  <section id=pane-devices class="pane" role=tabpanel>
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>Устройства в сети</span>
+        </h2>
+        <span id=devcnt class=sub style="margin:0">0</span>
+      </div>
+      <div class=dev-toolbar>
+        <div class=search-box>
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id=devsearch class=search-inp type=search placeholder="Поиск по имени, IP или MAC..." autocomplete=off>
+        </div>
+        <div class=seg id=devflt role=group aria-label="Фильтр устройств">
+          <button type=button data-flt=all class=active>Все</button>
+          <button type=button data-flt=online>Онлайн</button>
+          <button type=button data-flt=bypass>Мимо VPN</button>
+        </div>
+      </div>
+      <div id=devmsg class=sub style="margin:0 0 8px;color:var(--accent)"></div>
+      <div id=devlist class=dev-list><div class=sub>Загрузка...</div></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: SYSTEM -->
+  <section id=pane-system class="pane" role=tabpanel>
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/></svg>
+          <span>Память и параметры системы</span>
+        </h2>
+      </div>
+      <div class=mem-grid>
+        <div class=mem-item>
+          <div class=mem-top><b>RAM</b><span id=memr>-- / -- МБ</span></div>
+          <div class=bar><div id=memrb class=fill style="width:0%"></div></div>
+          <div class=mem-sub id=memrs>Доступно: -- МБ</div>
+        </div>
+        <div class=mem-item>
+          <div class=mem-top><b>ZRAM / Swap</b><span id=mems>-- / -- МБ</span></div>
+          <div class=bar><div id=memsb class="fill swap" style="width:0%"></div></div>
+          <div class=mem-sub id=memss>Использовано: --%</div>
+        </div>
+      </div>
+      <div class=sys-kv>
+        <div class=kv-box><div class=kv-k>Аптайм</div><div id=up class=kv-v>--</div></div>
+        <div class=kv-box><div class=kv-k>Режим</div><div id=sysmode class=kv-v>--</div></div>
+        <div class=kv-box><div class=kv-k>Питание</div><div id=syspw class=kv-v>--</div></div>
+        <div class=kv-box><div class=kv-k>База РФ</div><div id=sysru class=kv-v>0</div></div>
+        <div class=kv-box><div class=kv-k>NAT сессии</div><div id=syscn class=kv-v>0</div></div>
+        <div class=kv-box><div class=kv-k>Обновление</div><div id=lastsync class=kv-v>--</div></div>
+      </div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          <span>Журнал сессии</span>
+        </h2>
+        <div style="display:flex;flex-wrap:wrap;gap:6px">
+          <button type=button id=expbtn class=mini-btn>Экспорт снимка JSON</button>
+          <button type=button id=clrlogbtn class=mini-btn>Очистить</button>
+        </div>
+      </div>
+      <div id=evlog class=log-box><div class=log-row><span class=log-txt style="color:var(--text-dim)">События текущей сессии появятся здесь.</span></div></div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Управление доступом</span>
+        </h2>
+        <span id=pinstate class="badge gw">PIN не сохранён</span>
+      </div>
+      <div class=sub style="margin:0 0 12px">PIN хранится только в вашем браузере и отправляется в заголовке X-Auth-Token для управляющих действий.</div>
+      <div class=pin-actions>
+        <button type=button id=openpinbtn class="actbtn" style="width:auto;padding:0 14px">Сменить PIN</button>
+        <button type=button id=logoutbtn class="actbtn" style="width:auto;padding:0 14px">Выйти</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Change PIN Modal -->
+<div id=pinmodal class=modal-bg role=dialog aria-modal=true aria-labelledby=pintitle>
+  <form id=pinform class=modal>
+    <h3 id=pintitle>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      <span>Смена PIN</span>
+    </h3>
+    <div class=mfld><label for=pincur>Текущий PIN</label><input id=pincur type=password autocomplete=current-password required></div>
+    <div class=mfld><label for=pinnew>Новый PIN (4–32 символа)</label><input id=pinnew type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
+    <div class=mfld><label for=pinrep>Повтори новый PIN</label><input id=pinrep type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
+    <div id=pinerr class=merr></div>
+    <div class=mbtns>
+      <button id=pinsave type=submit class=mbtn>Сохранить</button>
+      <button id=pincancel type=button class="mbtn sec">Отмена</button>
+    </div>
+  </form>
 </div>
 
-<div class=card>
-<h2>&#x1f321; Система и Контуры</h2>
-<div class=grid2>
-<div class=box><div class=box-lbl>CPU</div><b id=t>--</b> °C · <b id=cpu>0</b>%<div class=bar><div id=cb class=fill></div></div></div>
-<div class=box><div class=box-lbl>RAM</div><b id=mu>0</b>/<b id=mt>0</b> МБ (<b id=mp>0</b>%)<div class=bar><div id=mb class=fill></div></div></div>
-<div class=box><div class=box-lbl>AdGuard / Питание</div><b id=ag>--</b><div class=sub>Питание: <b id=pw>--</b></div></div>
-<div class=box><div class=box-lbl>NAT / База РФ</div><b id=cn>0</b> сессий<div class=sub>РФ: <b id=ru>0</b></div></div>
-</div>
-<div class=sub style="margin-top:8px">&#x23f1; В работе: <span id=up>--</span></div>
-</div>
-
-<div class=card>
-<h2>&#x1f680; Скорость (1 ч, Мбит/с)</h2>
-<div class=live-strip>
-<div class=kpi>VPN wg0<br><b id=vrx style=color:#4caf50>0</b>↓ <b id=vtx style=color:#ffb74d>0</b>↑</div>
-<div class=kpi>Кабель LAN<br><b id=rx style=color:#4caf50>0</b>↓ <b id=tx style=color:#29b6f6>0</b>↑</div>
-<div class=kpi>Пинг (live)<br><b id=pgwl>--</b> / <b id=pextl>--</b> мс</div>
-</div>
-<div class=chart-wrap>
-<svg id=schart viewBox="0 0 600 180"></svg>
-<div class=chart-leg>
-<div class=leg-row><span style="color:#4caf50">&#9679; LAN ↓</span><span style="color:#29b6f6">&#9679; LAN ↑</span><span style="color:#81c784">- - WG ↓</span><span style="color:#ffb74d">- - WG ↑</span></div>
-<div id=stip class=chart-tip>Нажмите на график</div>
-</div>
-</div>
+<!-- Enter PIN Modal -->
+<div id=authmodal class=modal-bg role=dialog aria-modal=true aria-labelledby=authtitle>
+  <form id=authform class=modal>
+    <h3 id=authtitle>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+      <span>Введите PIN</span>
+    </h3>
+    <div class=mfld><label for=authinp>PIN доступа (только ASCII)</label><input id=authinp type=password autocomplete=current-password required></div>
+    <div id=autherr class=merr></div>
+    <div class=mbtns>
+      <button type=submit class=mbtn>Продолжить</button>
+      <button id=authcancel type=button class="mbtn sec">Отмена</button>
+    </div>
+  </form>
 </div>
 
-<div class=card>
-<h2>&#x1f4e1; Пинг (1 ч, мс)</h2>
-<div id=ps class=sub style="margin-top:0">Ожидание замеров...</div>
-<div class=chart-wrap>
-<svg id=pchart viewBox="0 0 600 180"></svg>
-<div class=chart-leg>
-<div class=leg-row><span style="color:#4caf50">&#9679; Шлюз</span><span style="color:#ab47bc">&#9679; Туннель / Внешний</span></div>
-<div id=ptip class=chart-tip>Нажмите на график</div>
-</div>
-</div>
-</div>
-
-<div class=card>
-<h2>&#x1f4c8; Нагрузка, RAM и температура (1 ч)</h2>
-<div id=hs class=sub style="margin-top:0">Загрузка истории...</div>
-<div class=chart-wrap>
-<svg id=hchart viewBox="0 0 600 180"></svg>
-<div class=chart-leg>
-<div class=leg-row><span style="color:#ff7043">&#9679; Temp (°C, 30–80)</span><span style="color:#29b6f6">&#9679; CPU (%, 0–100)</span><span style="color:#c084fc">&#9679; RAM (%, 0–100)</span><span style="color:#ff9800">- - 60 °C</span></div>
-<div id=htip class=chart-tip>Нажмите на график</div>
-</div>
-</div>
+<!-- Command Palette -->
+<div id=cmdmodal class=modal-bg role=dialog aria-modal=true aria-label="Палитра команд">
+  <div class="modal cmd-modal">
+    <div class=cmd-inp-wrap>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id=cmdinp class=cmd-inp type=text placeholder="Введите команду или раздел..." autocomplete=off>
+      <span class=kbd>Esc</span>
+    </div>
+    <div id=cmdlist class=cmd-list></div>
+  </div>
 </div>
 
-<div class=card>
-<h2>&#x1f6e1; Состояние шлюза и управление</h2>
-<div class=grid-gw>
-<div class=box><b>WireGuard (wg0)</b><div id=wgs class=sub>--</div><div id=wgh class=sub></div><div id=wgt class=sub></div><div id=netmode class=sub style="margin-top:4px;font-weight:700"></div></div>
-<div class=box><b>ИИ-шлюз (best)</b><div id=aim class=sub>--</div><div id=ain class=sub></div></div>
-<div class=box><b>Слот fast (Xray-All)</b><div id=fastn class=sub>--</div><div id=fasts class=sub></div></div>
-<div class=box><b>Telegram</b><div id=tgm class=sub>--</div><div id=tgn class=sub></div></div>
-</div>
-<div id=svcs class=svcs></div>
-<div class=btn-grid>
-<button id=xallbtn class="actbtn wide xall-off" onclick=act("/xray_all",this) title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">&#x1f6a8; Всё через Xray: ВЫКЛ</button>
-<button class=actbtn onclick=act("/restart",this)>&#x1f504; Рестарт VPN</button>
-<button class=actbtn onclick=act("/dns",this) style="background:#388e3c">&#x1f9f9; Сброс DNS</button>
-<button class=actbtn onclick=act("/routes",this) style="background:#e65100">&#x26a1; Маршруты</button>
-</div>
-<div id=actmsg style="margin-top:8px;font-size:13px;color:#90caf9"></div>
-<div class=pin-actions>
-<button type=button class=pin-link onclick=openPinModal()>&#x1f511; Сменить PIN</button>
-<button type=button class=pin-link onclick=logoutPin()>&#x1f6aa; Выйти</button>
-</div>
-</div>
-
-<div class=card>
-<h2>&#x1f575; Устройства в сети</h2>
-<div id=devmsg class=sub style="margin:0 0 6px;color:#90caf9"></div>
-<div id=devlist class=dev-list><div class=sub>Загрузка...</div></div>
-</div>
-
-<div class=card>
-<h2>&#x1f9e0; Память (RAM + ZRAM)</h2>
-<div class=mem-rows>
-<div class=mem-item>
-<div class=mem-top><b>RAM</b><span id=memr>-- / -- МБ</span></div>
-<div class=bar><div id=memrb class=fill></div></div>
-<div class=mem-sub id=memrs>Доступно: -- МБ</div>
-</div>
-<div class=mem-item>
-<div class=mem-top><b>ZRAM / Swap</b><span id=mems>-- / -- МБ</span></div>
-<div class=bar><div id=memsb class="fill swap"></div></div>
-<div class=mem-sub id=memss>Использовано: --%</div>
-</div>
-</div>
-</div>
-
-<div id=pinmodal class=modal-bg role=dialog aria-modal=true aria-labelledby=pintitle onclick="if(event.target===this)closePinModal()">
-<form class=modal onsubmit="submitPin(event)">
-<h3 id=pintitle>&#x1f511; Смена PIN</h3>
-<div class=mfld><label for=pincur>Текущий PIN</label><input id=pincur type=password autocomplete=current-password required></div>
-<div class=mfld><label for=pinnew>Новый PIN (4–32 символа)</label><input id=pinnew type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
-<div class=mfld><label for=pinrep>Повтори новый PIN</label><input id=pinrep type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
-<div id=pinerr class=merr></div>
-<div class=mbtns>
-<button id=pinsave type=submit class=mbtn>Сохранить</button>
-<button type=button class="mbtn sec" onclick=closePinModal()>Отмена</button>
-</div>
-</form>
-</div>
+<div id=toasts class=toasts aria-live=polite></div>
 
 <script>
+const NS="http://www.w3.org/2000/svg";
+function svgEl(tag,attrs,text){
+  const el=document.createElementNS(NS,tag);
+  if(attrs)for(const k in attrs)el.setAttribute(k,attrs[k]);
+  if(text!==undefined)el.textContent=text;
+  return el;
+}
+function mkEl(tag,cls,text){
+  const el=document.createElement(tag);
+  if(cls)el.className=cls;
+  if(text!==undefined)el.textContent=text;
+  return el;
+}
+function makeSpinnerSvg(){
+  const s=svgEl("svg",{class:"ico ico-sm spin",viewBox:"0 0 24 24",fill:"none",stroke:"currentColor","stroke-width":"2.5"});
+  s.appendChild(svgEl("circle",{cx:"12",cy:"12",r:"9",opacity:"0.25"}));
+  s.appendChild(svgEl("path",{d:"M21 12a9 9 0 0 0-9-9","stroke-linecap":"round"}));
+  return s;
+}
+function makeIcon(paths,cls){
+  const s=svgEl("svg",{class:cls||"ico ico-sm",viewBox:"0 0 24 24",fill:"none",stroke:"currentColor","stroke-width":"2","stroke-linecap":"round","stroke-linejoin":"round"});
+  for(const p of paths){
+    if(p[0]==="circle")s.appendChild(svgEl("circle",p[1]));
+    else if(p[0]==="line")s.appendChild(svgEl("line",p[1]));
+    else if(p[0]==="rect")s.appendChild(svgEl("rect",p[1]));
+    else if(p[0]==="polyline")s.appendChild(svgEl("polyline",p[1]));
+    else s.appendChild(svgEl("path",p[1]));
+  }
+  return s;
+}
+function cssVar(name){
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim()||"#888";
+}
+
+function isAsciiPin(v){
+  return typeof v==="string"&&v.length>0&&/^[\x21-\x7e]+$/.test(v);
+}
+function sanitizeStoredPin(){
+  try{
+    const p=localStorage.getItem("dash_pin");
+    if(p!==null&&!isAsciiPin(p)){
+      localStorage.removeItem("dash_pin");
+      addLog("warn","Некорректный (не-ASCII) PIN автоматически удалён из браузера");
+    }
+  }catch(_){}
+}
+function readStoredPin(){
+  try{
+    const p=localStorage.getItem("dash_pin");
+    if(!p)return "";
+    if(!isAsciiPin(p)){
+      localStorage.removeItem("dash_pin");
+      addLog("warn","Некорректный (не-ASCII) PIN удалён из localStorage");
+      return "";
+    }
+    return p;
+  }catch(_){return ""}
+}
+function saveStoredPin(p){
+  try{localStorage.setItem("dash_pin",p)}catch(_){}
+  updateAuthUi();
+}
+function clearStoredPin(){
+  try{localStorage.removeItem("dash_pin")}catch(_){}
+  updateAuthUi();
+}
+function updateAuthUi(){
+  const has=!!readStoredPin();
+  const ab=document.getElementById("authbtn");
+  if(ab){
+    ab.textContent="";
+    ab.className="hdr-btn"+(has?" authed":"");
+    ab.title=has?"PIN сохранён (нажмите для выхода)":"Ввести PIN доступа";
+    if(has){
+      ab.appendChild(makeIcon([["rect",{x:"3",y:"11",width:"18",height:"11",rx:"2"}],["path",{d:"M7 11V7a5 5 0 0 1 9.9-1"}]],"ico ico-sm"));
+    }else{
+      ab.appendChild(makeIcon([["rect",{x:"3",y:"11",width:"18",height:"11",rx:"2"}],["path",{d:"M7 11V7a5 5 0 0 1 10 0v4"}]],"ico ico-sm"));
+    }
+  }
+  const ps=document.getElementById("pinstate");
+  if(ps){
+    ps.textContent=has?"PIN сохранён":"PIN не сохранён";
+    ps.className="badge "+(has?"ok":"gw");
+  }
+}
+
+let sessionLog=[];
+function fmtTimeSec(d){
+  return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")+":"+String(d.getSeconds()).padStart(2,"0");
+}
+function addLog(level,text){
+  const entry={ts:Math.floor(Date.now()/1000),time:fmtTimeSec(new Date()),level:level||"info",text:String(text||"")};
+  sessionLog.unshift(entry);
+  if(sessionLog.length>80)sessionLog.length=80;
+  renderLog();
+}
+function renderLog(){
+  const box=document.getElementById("evlog");
+  if(!box)return;
+  box.textContent="";
+  if(!sessionLog.length){
+    const r=mkEl("div","log-row");
+    const t=mkEl("span","log-txt","События текущей сессии появятся здесь.");
+    t.style.color="var(--text-dim)";
+    r.appendChild(t);
+    box.appendChild(r);
+    return;
+  }
+  for(const e of sessionLog){
+    const r=mkEl("div","log-row");
+    r.appendChild(mkEl("span","log-ts",e.time));
+    r.appendChild(mkEl("span","log-lv "+e.level,e.level));
+    r.appendChild(mkEl("span","log-txt",e.text));
+    box.appendChild(r);
+  }
+}
+
+function toast(text,kind){
+  const box=document.getElementById("toasts");
+  if(!box)return;
+  while(box.children.length>=3)box.removeChild(box.firstChild);
+  const el=mkEl("div","toast "+(kind||""));
+  const dot=mkEl("span","dot "+(kind==="ok"?"on":(kind==="err"?"off":(kind==="warn"?"warn":"stale"))));
+  el.appendChild(dot);
+  el.appendChild(mkEl("span","",text));
+  box.appendChild(el);
+  setTimeout(()=>{if(el.parentNode)el.parentNode.removeChild(el)},2800);
+}
+
+function copyText(val,label){
+  const done=()=>{toast("Скопировано: "+(label||val),"ok")};
+  const fallback=()=>{
+    try{
+      const ta=document.createElement("textarea");
+      ta.value=val;
+      ta.setAttribute("readonly","");
+      ta.style.position="fixed";
+      ta.style.left="-9999px";
+      ta.style.opacity="0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok=document.execCommand("copy");
+      document.body.removeChild(ta);
+      if(ok)done();
+      else toast("Не удалось скопировать","err");
+    }catch(_){toast("Не удалось скопировать","err")}
+  };
+  if(navigator.clipboard&&window.isSecureContext){
+    navigator.clipboard.writeText(val).then(done).catch(fallback);
+  }else{
+    fallback();
+  }
+}
+
+function applyTheme(t){
+  const next=t==="light"?"light":"dark";
+  document.documentElement.setAttribute("data-theme",next);
+  try{localStorage.setItem("dash_theme",next)}catch(_){}
+  const btn=document.getElementById("themebtn");
+  if(btn){
+    btn.textContent="";
+    if(next==="dark"){
+      btn.appendChild(makeIcon([["circle",{cx:"12",cy:"12",r:"5"}],["line",{x1:"12",y1:"1",x2:"12",y2:"3"}],["line",{x1:"12",y1:"21",x2:"12",y2:"23"}],["line",{x1:"4.22",y1:"4.22",x2:"5.64",y2:"5.64"}],["line",{x1:"18.36",y1:"18.36",x2:"19.78",y2:"19.78"}],["line",{x1:"1",y1:"12",x2:"3",y2:"12"}],["line",{x1:"21",y1:"12",x2:"23",y2:"12"}],["line",{x1:"4.22",y1:"19.78",x2:"5.64",y2:"18.36"}],["line",{x1:"18.36",y1:"5.64",x2:"19.78",y2:"4.22"}]],"ico ico-sm"));
+    }else{
+      btn.appendChild(makeIcon([["path",{d:"M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"}]],"ico ico-sm"));
+    }
+  }
+  renderAllCharts();
+}
+function toggleTheme(){
+  const cur=document.documentElement.getAttribute("data-theme")==="light"?"light":"dark";
+  const next=cur==="light"?"dark":"light";
+  applyTheme(next);
+  addLog("info","Тема изменена: "+(next==="dark"?"тёмная":"светлая"));
+}
+
+let activeTab="overview";
+function setTab(name){
+  const valid=["overview","telemetry","devices","system"];
+  if(!valid.includes(name))return;
+  activeTab=name;
+  for(const b of document.querySelectorAll(".tab")){
+    b.setAttribute("aria-selected",b.dataset.tab===name?"true":"false");
+  }
+  for(const p of document.querySelectorAll(".pane")){
+    p.classList.toggle("active",p.id==="pane-"+name);
+  }
+  if(name==="telemetry"||name==="overview")renderAllCharts();
+}
+
+let authResolver=null;
+function openAuthModal(){
+  return new Promise(resolve=>{
+    authResolver=resolve;
+    const m=document.getElementById("authmodal");
+    const inp=document.getElementById("authinp");
+    const err=document.getElementById("autherr");
+    if(err)err.textContent="";
+    if(inp)inp.value="";
+    if(m)m.classList.add("open");
+    setTimeout(()=>{if(inp)inp.focus()},30);
+  });
+}
+function closeAuthModal(val){
+  const m=document.getElementById("authmodal");
+  const inp=document.getElementById("authinp");
+  if(m)m.classList.remove("open");
+  if(inp)inp.value="";
+  if(authResolver){const r=authResolver;authResolver=null;r(val||null)}
+}
+async function getPin(){
+  const p=readStoredPin();
+  if(p)return p;
+  return await openAuthModal();
+}
+
 function logoutPin(){
-  localStorage.removeItem("dash_pin");
-  let m=document.getElementById("actmsg");
-  if(m){m.style.color="#90caf9";m.innerText="PIN удалён из браузера";setTimeout(()=>{if(m.innerText==="PIN удалён из браузера")m.innerText=""},3500)}
+  clearStoredPin();
+  setActMsg("PIN удалён из браузера","ok");
+  addLog("info","Выход: PIN удалён из браузера");
+  toast("PIN удалён","ok");
 }
 function openPinModal(){
-  let el=document.getElementById("pinmodal"),err=document.getElementById("pinerr");
+  const el=document.getElementById("pinmodal"),err=document.getElementById("pinerr");
   if(!el)return;
   if(err)err.textContent="";
-  document.getElementById("pincur").value="";
-  document.getElementById("pinnew").value="";
-  document.getElementById("pinrep").value="";
+  for(const id of ["pincur","pinnew","pinrep"]){const x=document.getElementById(id);if(x)x.value=""}
   el.classList.add("open");
-  setTimeout(()=>{let c=document.getElementById("pincur");if(c)c.focus()},30);
+  setTimeout(()=>{const c=document.getElementById("pincur");if(c)c.focus()},30);
 }
 function closePinModal(){
-  let el=document.getElementById("pinmodal");
+  const el=document.getElementById("pinmodal");
   if(el)el.classList.remove("open");
-  for(let id of ["pincur","pinnew","pinrep"]){let x=document.getElementById(id);if(x)x.value=""}
-  let err=document.getElementById("pinerr");if(err)err.textContent="";
+  for(const id of ["pincur","pinnew","pinrep"]){const x=document.getElementById(id);if(x)x.value=""}
+  const err=document.getElementById("pinerr");if(err)err.textContent="";
 }
 function validatePinClient(v){
   if(typeof v!=="string"||v.length<4||v.length>32)return "Длина нового PIN должна быть от 4 до 32 символов.";
-  if(!/^[\\x21-\\x7e]{4,32}$/.test(v)||/['"$`\\\\]/.test(v))return "Допустимы только печатные ASCII без пробелов, переносов, кавычек, $, ` и \\\\.";
+  if(!/^[\x21-\x7e]{4,32}$/.test(v)||/['"$`\\]/.test(v))return "Допустимы только печатные ASCII без пробелов, переносов, кавычек, $, ` и \\.";
+  if(v.toLowerCase()==="your_pin_here")return "Этот PIN является плейсхолдером и запрещён.";
   return "";
 }
 function submitPin(ev){
   ev.preventDefault();
-  let cur=document.getElementById("pincur").value;
-  let nw=document.getElementById("pinnew").value;
-  let rep=document.getElementById("pinrep").value;
-  let err=document.getElementById("pinerr"),btn=document.getElementById("pinsave"),m=document.getElementById("actmsg");
-  if(!cur){err.textContent="Введи текущий PIN.";return}
-  let vErr=validatePinClient(nw);
+  const cur=document.getElementById("pincur").value;
+  const nw=document.getElementById("pinnew").value;
+  const rep=document.getElementById("pinrep").value;
+  const err=document.getElementById("pinerr"),btn=document.getElementById("pinsave");
+  if(!isAsciiPin(cur)){err.textContent="Текущий PIN должен содержать только печатные ASCII символы.";return}
+  const vErr=validatePinClient(nw);
   if(vErr){err.textContent=vErr;return}
   if(nw!==rep){err.textContent="Новые PIN не совпадают.";return}
   err.textContent="";btn.disabled=true;btn.textContent="Сохранение...";
-  fetch("/change_pin",{
+  fetchWithTimeout("/change_pin",{
     method:"POST",
     headers:{"X-Auth-Token":cur,"Content-Type":"application/json"},
     body:JSON.stringify({current_pin:cur,new_pin:nw})
-  }).then(async r=>{
+  },10000).then(async r=>{
     let d=null;try{d=await r.json()}catch(_){}
     if(r.ok&&d&&d.ok){
-      localStorage.setItem("dash_pin",nw);
+      saveStoredPin(nw);
       closePinModal();
-      if(m){m.style.color="#81c784";m.innerText="PIN обновлён";setTimeout(()=>{if(m.innerText==="PIN обновлён"){m.innerText="";m.style.color="#90caf9"}},4000)}
+      setActMsg("PIN обновлён","ok");
+      addLog("ok","PIN дашборда успешно изменён");
+      toast("PIN обновлён","ok");
     }else{
       err.textContent=(d&&d.info)?d.info:(r.status===401?"Неверный текущий PIN.":"Ошибка смены PIN ("+r.status+")");
+      addLog("err","Сбой смены PIN: HTTP "+r.status);
     }
-  }).catch(()=>{err.textContent="Сбой сети"}).finally(()=>{btn.disabled=false;btn.textContent="Сохранить"});
+  }).catch(()=>{err.textContent="Сбой сети";addLog("err","Сбой сети при смене PIN")}).finally(()=>{btn.disabled=false;btn.textContent="Сохранить"});
 }
-document.addEventListener("keydown",e=>{if(e.key==="Escape")closePinModal()});
 
-function getPin(){
-  let p=localStorage.getItem("dash_pin");
-  if(!p){p=prompt("Введите PIN для управления:");if(!p)return null;localStorage.setItem("dash_pin",p)}
-  return p;
+async function fetchWithTimeout(url,opts,timeoutMs){
+  const ctrl=new AbortController();
+  const t=setTimeout(()=>ctrl.abort(),timeoutMs||10000);
+  try{
+    return await fetch(url,Object.assign({},opts||{},{signal:ctrl.signal}));
+  }finally{
+    clearTimeout(t);
+  }
 }
-function act(u_url,b){
-  let p=getPin();if(!p)return;
-  let o=b.innerText,m=document.getElementById("actmsg");
-  b.innerText="...";if(m)m.innerText="";
-  fetch(u_url,{method:"POST",headers:{"X-Auth-Token":p}}).then(async r=>{
-    if(r.status===401){localStorage.removeItem("dash_pin");alert("Неверный PIN!");b.innerText=o;return}
+
+function setActMsg(txt,kind){
+  const m=document.getElementById("actmsg");
+  if(!m)return;
+  m.textContent=txt||"";
+  m.className="act-msg"+(kind?" "+kind:"");
+}
+
+function cloneChildren(el){
+  const arr=[];
+  for(const c of el.childNodes)arr.push(c.cloneNode(true));
+  return arr;
+}
+function restoreChildren(el,nodes){
+  el.textContent="";
+  for(const c of nodes)el.appendChild(c);
+}
+
+async function act(url,btn,opts){
+  const cfg=opts||{};
+  if(btn&&btn.disabled)return;
+  const p=await getPin();
+  if(!p)return;
+  const savedNodes=btn?cloneChildren(btn):null;
+  if(btn){
+    btn.disabled=true;
+    btn.textContent="";
+    btn.appendChild(makeSpinnerSvg());
+    btn.appendChild(mkEl("span","","..."));
+  }
+  if(!cfg.silentMsg)setActMsg("","");
+  const hdrs={"X-Auth-Token":p};
+  const fetchOpts={method:"POST",headers:hdrs};
+  if(cfg.body!==undefined){
+    hdrs["Content-Type"]="application/json";
+    fetchOpts.body=JSON.stringify(cfg.body);
+  }
+  try{
+    const r=await fetchWithTimeout(url,fetchOpts,cfg.timeout||70000);
+    if(r.status===401){
+      clearStoredPin();
+      setActMsg("Неверный PIN","err");
+      addLog("warn","401 на "+url+" — PIN сброшен");
+      toast("Неверный PIN","err");
+      return null;
+    }
     let d=null;try{d=await r.json()}catch(_){}
-    let keep=(b.id==="xallbtn"&&r.ok);
-    if(r.ok){if(!keep)b.innerText="OK!";if(m&&d&&d.info)m.innerText=d.info;u()}
-    else{b.innerText="Сбой!";if(m&&d&&d.info)m.innerText=d.info}
-    if(!keep)setTimeout(()=>b.innerText=o,1500);
-  }).catch(()=>{b.innerText="Сбой!";setTimeout(()=>b.innerText=o,1500)});
+    if(r.ok){
+      const msgTxt=(d&&d.info)?d.info:(cfg.okText||"Готово");
+      if(!cfg.silentMsg)setActMsg(msgTxt,"ok");
+      addLog("ok",(cfg.label||url)+": "+msgTxt);
+      toast(msgTxt,"ok");
+      if(cfg.onOk)cfg.onOk(d);
+      u();
+      return d||{ok:true};
+    }else{
+      const errTxt=(d&&d.info)?d.info:("Ошибка HTTP "+r.status);
+      if(!cfg.silentMsg)setActMsg(errTxt,"err");
+      addLog(r.status===409?"warn":"err",(cfg.label||url)+": "+errTxt);
+      toast(errTxt,r.status===409?"warn":"err");
+      return null;
+    }
+  }catch(e){
+    const isAbort=e&&e.name==="AbortError";
+    const errTxt=isAbort?"Таймаут запроса":"Сбой сети";
+    if(!cfg.silentMsg)setActMsg(errTxt,"err");
+    addLog("err",(cfg.label||url)+": "+errTxt);
+    toast(errTxt,"err");
+    return null;
+  }finally{
+    if(btn){
+      btn.disabled=false;
+      if(btn.id!=="xallbtn"&&savedNodes)restoreChildren(btn,savedNodes);
+      else if(btn.id==="xallbtn"&&lastApiData)renderGateway(lastApiData);
+    }
+  }
 }
 
-function toggleBypass(mac,btn,nextVal){
-  let p=getPin();if(!p)return;
-  let dm=document.getElementById("devmsg");
-  btn.disabled=true;if(dm)dm.textContent="";
-  fetch("/bypass",{
-    method:"POST",
-    headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
-    body:JSON.stringify({mac:mac,enable:nextVal})
-  }).then(async r=>{
-    if(r.status===401){localStorage.removeItem("dash_pin");alert("Неверный PIN!");return}
+async function runProbe(triggerBtn){
+  const b1=document.getElementById("prbbtn"),b2=document.getElementById("prbbtn2");
+  const btn=triggerBtn||b1;
+  const d=await act("/probe",btn,{label:"Smoke Probe",okText:"Проверка контуров завершена",timeout:12000,silentMsg:false,onOk:res=>{
+    lastProbe=res;
+    renderProbeMap();
+    if(activeTab!=="telemetry"){
+      const okCnt=(res.results||[]).filter(x=>x.ok).length;
+      const tot=(res.results||[]).length;
+      setActMsg("Smoke Probe: "+okCnt+"/"+tot+" контуров ОК (см. Телеметрия)",res.all_ok?"ok":"err");
+    }
+  }});
+  if(b1&&b1!==btn)b1.disabled=false;
+  if(b2&&b2!==btn)b2.disabled=false;
+  return d;
+}
+
+let lastProbe=null;
+function renderProbeMap(){
+  const box=document.getElementById("probemap"),tsEl=document.getElementById("probets");
+  if(!box)return;
+  if(!lastProbe||!Array.isArray(lastProbe.results)){
+    if(tsEl)tsEl.textContent="Не запускалась";
+    return;
+  }
+  if(tsEl)tsEl.textContent="Проверено в "+fmtTimeSec(new Date((lastProbe.ts||Math.floor(Date.now()/1000))*1000));
+  box.textContent="";
+  let maxMs=50;
+  for(const r of lastProbe.results){if(isNumVal(r.ms)&&Number(r.ms)>maxMs)maxMs=Number(r.ms)}
+  for(const r of lastProbe.results){
+    const row=mkEl("div","probe-row");
+    const lbl=mkEl("div","probe-lbl");
+    lbl.appendChild(mkEl("span","dot "+(r.ok?"on":"off")));
+    lbl.appendChild(mkEl("span","",r.label||r.id));
+    const ms=mkEl("div","probe-ms",isNumVal(r.ms)?Number(r.ms).toFixed(1)+" мс":"—");
+    ms.style.color=r.ok?(Number(r.ms||0)<120?"var(--ok)":"var(--warn)"):"var(--err)";
+    const det=mkEl("div","probe-detail",r.detail||(r.ok?"OK":"Сбой"));
+    const bar=mkEl("div","probe-bar");
+    const bf=mkEl("div","");
+    const pct=r.ok&&isNumVal(r.ms)?Math.max(8,Math.min(100,(Number(r.ms)/maxMs)*100)):(r.ok?100:100);
+    bf.style.width=pct.toFixed(1)+"%";
+    bf.style.background=r.ok?(Number(r.ms||0)<120?"var(--ok)":"var(--warn)"):"var(--err)";
+    bar.appendChild(bf);
+    row.appendChild(lbl);
+    row.appendChild(ms);
+    row.appendChild(det);
+    row.appendChild(bar);
+    box.appendChild(row);
+  }
+}
+
+let agPauseUntil=0,agTimerIv=null;
+function fmtCountdown(sec){
+  const s=Math.max(0,Math.floor(sec));
+  const m=Math.floor(s/60),r=s%60;
+  return String(m).padStart(2,"0")+":"+String(r).padStart(2,"0");
+}
+function updateAgTimerUi(){
+  const el=document.getElementById("agtimer");
+  const resBtn=document.getElementById("agresbtn");
+  const badge=document.getElementById("agbadge");
+  const now=Date.now()/1000;
+  const rem=agPauseUntil-now;
+  if(rem>0){
+    const txt="осталось "+fmtCountdown(rem);
+    if(el)el.textContent=txt;
+    if(resBtn)resBtn.disabled=false;
+    if(badge){badge.className="badge";badge.textContent=fmtCountdown(rem)}
+  }else{
+    if(el)el.textContent="";
+    if(agPauseUntil>0){
+      agPauseUntil=0;
+      u();
+    }
+    if(resBtn)resBtn.disabled=true;
+    if(badge){badge.className="";badge.textContent=""}
+  }
+}
+function ensureAgTimerLoop(){
+  updateAgTimerUi();
+  if(agPauseUntil>Date.now()/1000){
+    if(!agTimerIv)agTimerIv=setInterval(updateAgTimerUi,1000);
+  }else if(agTimerIv){
+    clearInterval(agTimerIv);
+    agTimerIv=null;
+  }
+}
+
+let allDevices=[],devFilter="all",devQuery="";
+function renderDevices(devs){
+  if(Array.isArray(devs))allDevices=devs;
+  const box=document.getElementById("devlist"),cnt=document.getElementById("devcnt");
+  if(!box)return;
+  const q=devQuery.trim().toLowerCase();
+  const filtered=allDevices.filter(d=>{
+    if(devFilter==="online"&&!d.online)return false;
+    if(devFilter==="bypass"&&!d.bypass)return false;
+    if(q){
+      const hay=((d.name||"")+" "+(d.ip||"")+" "+(d.mac||"")).toLowerCase();
+      if(!hay.includes(q))return false;
+    }
+    return true;
+  });
+  if(cnt)cnt.textContent=filtered.length+" / "+allDevices.length;
+  box.textContent="";
+  if(!filtered.length){
+    box.appendChild(mkEl("div","sub",allDevices.length?"По фильтру ничего не найдено":"Устройств нет"));
+    return;
+  }
+  for(const d of filtered){
+    const row=mkEl("div","dev-row");
+    const main=mkEl("div","dev-main");
+    main.appendChild(mkEl("span","dot "+(d.online?"on":"stale")));
+    const txt=mkEl("div","dev-txt");
+    const nm=mkEl("div","dev-name");
+    nm.appendChild(mkEl("span","",d.name||"Устройство"));
+    if(d.is_gw){
+      nm.appendChild(mkEl("span","badge gw","Шлюз"));
+    }
+    if(d.bypass){
+      nm.appendChild(mkEl("span","badge","Мимо VPN"));
+    }
+    const chips=mkEl("div","dev-chips");
+    if(d.ip){
+      const ic=mkEl("button","copy-chip",d.ip);
+      ic.type="button";
+      ic.title="Нажмите, чтобы скопировать IP";
+      ic.onclick=()=>copyText(d.ip,d.ip);
+      chips.appendChild(ic);
+    }
+    if(d.mac){
+      const mc=mkEl("button","copy-chip",d.mac);
+      mc.type="button";
+      mc.title="Нажмите, чтобы скопировать MAC";
+      mc.onclick=()=>copyText(d.mac,d.mac);
+      chips.appendChild(mc);
+    }
+    txt.appendChild(nm);
+    txt.appendChild(chips);
+    main.appendChild(txt);
+    row.appendChild(main);
+
+    if(d.mac){
+      const swWrap=mkEl("div","sw-wrap");
+      const canDisableOnly=(d.is_gw&&!d.bypass);
+      swWrap.appendChild(mkEl("span","sw-lbl",d.is_gw&&d.bypass?"Снять":"Мимо VPN"));
+      const sw=mkEl("button","sw");
+      sw.type="button";
+      sw.setAttribute("role","switch");
+      sw.setAttribute("aria-checked",d.bypass?"true":"false");
+      sw.setAttribute("aria-label","Мимо VPN для "+(d.name||d.mac));
+      if(canDisableOnly){
+        sw.disabled=true;
+        sw.title="Шлюз по умолчанию защищён от обхода VPN";
+      }else{
+        sw.onclick=()=>toggleBypass(d.mac,sw,sw.getAttribute("aria-checked")!=="true",!!d.is_gw);
+      }
+      swWrap.appendChild(sw);
+      row.appendChild(swWrap);
+    }
+    box.appendChild(row);
+  }
+}
+
+async function toggleBypass(mac,btn,nextVal,isGw){
+  if(isGw&&nextVal){
+    toast("Нельзя включить обход для шлюза","err");
+    return;
+  }
+  const p=await getPin();
+  if(!p)return;
+  const dm=document.getElementById("devmsg");
+  btn.disabled=true;
+  if(dm)dm.textContent="";
+  try{
+    const r=await fetchWithTimeout("/bypass",{
+      method:"POST",
+      headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
+      body:JSON.stringify({mac:mac,enable:nextVal})
+    },12000);
+    if(r.status===401){clearStoredPin();toast("Неверный PIN","err");addLog("warn","401 на /bypass");return}
     let d=null;try{d=await r.json()}catch(_){}
     if(r.ok&&d){
       btn.setAttribute("aria-checked",d.bypass?"true":"false");
-      if(dm)dm.textContent=(d.bypass?"Мимо VPN: ":"Через VPN: ")+mac;
+      const txt=(d.bypass?"Мимо VPN: ":"Через VPN: ")+mac;
+      if(dm)dm.textContent=txt;
+      addLog("ok",txt);
+      toast(txt,"ok");
       u();
     }else{
-      if(dm)dm.textContent=(d&&d.info)?d.info:"Ошибка переключения";
+      const err=(d&&d.info)?d.info:"Ошибка переключения";
+      if(dm)dm.textContent=err;
+      addLog("err","/bypass: "+err);
+      toast(err,"err");
     }
-  }).catch(()=>{if(dm)dm.textContent="Сбой сети"}).finally(()=>{btn.disabled=false});
+  }catch(_){
+    if(dm)dm.textContent="Сбой сети";
+    addLog("err","Сбой сети на /bypass");
+    toast("Сбой сети","err");
+  }finally{
+    btn.disabled=false;
+  }
 }
 
 const SVC_LIST=[
@@ -1263,90 +2487,56 @@ function setLimBadge(el,txt,limited,okTxt){
   el.textContent="";
   el.appendChild(document.createTextNode(txt));
   if(limited){
-    let b=document.createElement("span");
-    b.className="badge";
-    b.textContent="⚠ лимит";
-    el.appendChild(b);
+    el.appendChild(mkEl("span","badge","лимит"));
   }else if(okTxt){
-    let b=document.createElement("span");
-    b.className="badge ok";
-    b.textContent=okTxt;
-    el.appendChild(b);
-  }
-}
-
-function renderDevices(devs){
-  let box=document.getElementById("devlist");
-  if(!box)return;
-  box.textContent="";
-  if(!Array.isArray(devs)||!devs.length){
-    let empty=document.createElement("div");empty.className="sub";empty.textContent="Устройств нет";
-    box.appendChild(empty);return;
-  }
-  for(let d of devs){
-    let row=document.createElement("div");row.className="dev-row";
-    let main=document.createElement("div");main.className="dev-main";
-    let dot=document.createElement("span");dot.className="dot "+(d.online?"on":"stale");
-    let txt=document.createElement("div");txt.className="dev-txt";
-    let nm=document.createElement("div");nm.className="dev-name";nm.textContent=d.name||"Устройство";
-    let meta=document.createElement("div");meta.className="dev-meta";
-    meta.textContent=(d.ip||"—")+(d.mac?(" · "+d.mac):"");
-    txt.appendChild(nm);txt.appendChild(meta);
-    main.appendChild(dot);main.appendChild(txt);
-    row.appendChild(main);
-    if(d.is_gw){
-      let gwB=document.createElement("span");gwB.className="badge gw";gwB.textContent="Шлюз";
-      row.appendChild(gwB);
-    }else if(d.mac){
-      let swWrap=document.createElement("div");swWrap.className="sw-wrap";
-      let lbl=document.createElement("span");lbl.className="sw-lbl";lbl.textContent="Мимо VPN";
-      let sw=document.createElement("button");
-      sw.type="button";sw.className="sw";sw.setAttribute("role","switch");
-      sw.setAttribute("aria-checked",d.bypass?"true":"false");
-      sw.setAttribute("aria-label","Мимо VPN для "+(d.name||d.mac));
-      sw.onclick=()=>toggleBypass(d.mac,sw,sw.getAttribute("aria-checked")!=="true");
-      swWrap.appendChild(lbl);swWrap.appendChild(sw);
-      row.appendChild(swWrap);
-    }
-    box.appendChild(row);
+    el.appendChild(mkEl("span","badge ok",okTxt));
   }
 }
 
 function renderGateway(d){
-  let wg=d.wg_info||{};
-  let wgs=document.getElementById("wgs");
-  wgs.textContent=wg.active?"🟢 Активен":"🔴 Остановлен";
-  wgs.style.color=wg.active?"#81c784":"#e57373";
+  const wg=d.wg_info||{};
+  const wgs=document.getElementById("wgs");
+  wgs.textContent=wg.active?"Активен":"Остановлен";
+  wgs.style.color=wg.active?"var(--ok)":"var(--err)";
+  const wgdot=document.getElementById("wgdot");
+  if(wgdot)wgdot.className="dot "+(wg.active?"on":"off");
   document.getElementById("wgh").textContent="Handshake: "+(wg.handshake||"нет");
   document.getElementById("wgt").textContent="↓ "+(wg.rx_total||"0 B")+" · ↑ "+(wg.tx_total||"0 B");
-  let xall=!!d.xray_all,xauto=!!d.xray_all_auto;
-  let pill=document.getElementById("modepill");
+
+  const xall=!!d.xray_all,xauto=!!d.xray_all_auto;
+  const pill=document.getElementById("modepill");
   if(pill){
-    pill.textContent=xall?(xauto?"XRAY-ALL · АВТО":"XRAY-ALL"):"WG";
+    pill.textContent=xall?(xauto?"XRAY-ALL · АВТО":"XRAY-ALL"):"WG · Штатный";
     pill.className="mode-pill"+(xall?" xall":"");
   }
-  let nm=document.getElementById("netmode");
+  const nm=document.getElementById("netmode");
   if(nm){
-    nm.textContent=xall?(xauto?"Режим: Xray-All (АВТО)":"Режим: Xray-All (вручную)"):"Режим: WG (штатный)";
-    nm.style.color=xall?"#ffb74d":"#81c784";
+    nm.textContent=xall?(xauto?"Xray-All АВТО":"Xray-All (вручную)"):"WG (штатный)";
+    nm.className="badge "+(xall?"":"ok");
+    nm.style.marginLeft="0";
   }
-  let xb=document.getElementById("xallbtn");
+  const sysm=document.getElementById("sysmode");
+  if(sysm)sysm.textContent=xall?(xauto?"Xray-All АВТО":"Xray-All"):"WG";
+  const xb=document.getElementById("xallbtn");
   if(xb){
     xb.className="actbtn wide "+(xall?"xall-on":"xall-off");
-    xb.textContent=xall?(xauto?"🛡 Вернуть штатный WG (Xray-All АВТО)":"🛡 Вернуть штатный WG (Xray-All ВКЛ)"):"🚨 Всё через Xray: ВЫКЛ";
+    xb.textContent=xall?(xauto?"Вернуть штатный WG (Xray-All АВТО)":"Вернуть штатный WG (Xray-All ВКЛ)"):"Всё через Xray: ВЫКЛ";
   }
 
-  let ai=d.ai||{};
-  let aiModeTxt=ai.mode==="best"?"⚡ Найденный":(ai.mode||"—");
+  const ai=d.ai||{};
+  const aidot=document.getElementById("aidot");
+  if(aidot)aidot.className="dot "+(ai.node?"on":"stale");
+  const aiModeTxt=ai.mode==="best"?"Найденный":(ai.mode||"—");
   document.getElementById("aim").textContent="Режим: "+aiModeTxt;
-  let ain=document.getElementById("ain");
-  setLimBadge(ain,"Узел: "+(ai.node||"—"),!!ai.limited);
+  setLimBadge(document.getElementById("ain"),"Узел: "+(ai.node||"—"),!!ai.limited);
 
-  let fast=d.fast;
-  let fastn=document.getElementById("fastn"),fasts=document.getElementById("fasts");
+  const fast=d.fast;
+  const fastdot=document.getElementById("fastdot");
+  if(fastdot)fastdot.className="dot "+((fast&&fast.remark)?"on":"stale");
+  const fastn=document.getElementById("fastn"),fasts=document.getElementById("fasts");
   if(fast&&fast.remark){
     setLimBadge(fastn,fast.remark,!!fast.limited,fast.no_yt_ads?"без рекл. YT":"");
-    let parts=[];
+    const parts=[];
     if(isNumVal(fast.mbps))parts.push(Number(fast.mbps).toFixed(1)+" Мбит/с");
     if(isNumVal(fast.ms))parts.push(Math.round(Number(fast.ms))+" мс");
     fasts.textContent=parts.length?parts.join(" · "):"—";
@@ -1355,69 +2545,79 @@ function renderGateway(d){
     fasts.textContent="—";
   }
 
-  let tg=d.tg||{};
-  let tgModeTxt=tg.mode==="wg0"?"🛡 Напрямую (wg0)":"✈️ Xray";
-  document.getElementById("tgm").textContent="Режим: "+tgModeTxt;
-  let tgn=document.getElementById("tgn");
-  let tgList=(tg.nodes&&tg.nodes.length)?tg.nodes.join(", "):"—";
-  if(tg.mode==="wg0"){
-    setLimBadge(tgn,"Канал: wg0 напрямую",false);
-  }else{
-    setLimBadge(tgn,"Узлы: "+tgList,!!tg.limited);
-  }
+  const tg=d.tg||{};
+  const tgdot=document.getElementById("tgdot");
+  if(tgdot)tgdot.className="dot "+((tg.mode==="wg0"||(tg.nodes&&tg.nodes.length))?"on":"stale");
+  document.getElementById("tgm").textContent="Режим: "+(tg.mode==="wg0"?"Напрямую (wg0)":"Xray");
+  const tgn=document.getElementById("tgn");
+  const tgList=(tg.nodes&&tg.nodes.length)?tg.nodes.join(", "):"—";
+  if(tg.mode==="wg0")setLimBadge(tgn,"Канал: wg0 напрямую",false);
+  else setLimBadge(tgn,"Узлы: "+tgList,!!tg.limited);
 
-  let svcs=d.services||{};
-  let sc=document.getElementById("svcs");
+  const svcs=d.services||{};
+  const sc=document.getElementById("svcs");
   sc.textContent="";
-  for(let [unit,lbl] of SVC_LIST){
-    let item=document.createElement("span");item.className="svc";
-    let dot=document.createElement("span");dot.className="dot "+(svcs[unit]?"on":"off");
-    item.appendChild(dot);item.appendChild(document.createTextNode(lbl));
+  for(const [unit,lbl] of SVC_LIST){
+    const item=mkEl("span","svc");
+    item.appendChild(mkEl("span","dot "+(svcs[unit]?"on":"off")));
+    item.appendChild(document.createTextNode(lbl));
     sc.appendChild(item);
   }
 }
 
-let histPts=[],histStep=30,selIdx={h:-1,s:-1,p:-1};
-const NS="http://www.w3.org/2000/svg";
-function svgEl(tag,attrs,text){
-  let el=document.createElementNS(NS,tag);
-  if(attrs)for(let k in attrs)el.setAttribute(k,attrs[k]);
-  if(text!==undefined)el.textContent=text;
-  return el;
+let histPts=[],histStep=30;
+let winMin={h:60,s:60,p:60};
+let hiddenSeries={h:{},s:{},p:{}};
+let selIdx={h:-1,s:-1,p:-1};
+
+function slicedPts(key){
+  const mins=winMin[key]||60;
+  const maxN=Math.max(2,Math.round((mins*60)/(histStep||30)));
+  if(histPts.length<=maxN)return histPts;
+  return histPts.slice(histPts.length-maxN);
 }
 function fmtTs(ts){
-  let d=new Date(ts*1000);
+  const d=new Date(ts*1000);
   return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0");
 }
 function isNumVal(v){
   return v!==null&&v!==undefined&&v!==""&&typeof v!=="boolean"&&Number.isFinite(Number(v));
 }
 function drawSegs(svg,segs,color,w,dash){
-  for(let seg of segs){
+  for(const seg of segs){
     if(seg.length>=2){
-      let attrs={points:seg.join(" "),fill:"none",stroke:color,"stroke-width":w,"stroke-linejoin":"round","stroke-linecap":"round"};
+      const attrs={points:seg.join(" "),fill:"none",stroke:color,"stroke-width":w,"stroke-linejoin":"round","stroke-linecap":"round"};
       if(dash)attrs["stroke-dasharray"]=dash;
       svg.appendChild(svgEl("polyline",attrs));
     }else if(seg.length===1){
-      let [cx,cy]=seg[0].split(",");
-      svg.appendChild(svgEl("circle",{cx:cx,cy:cy,r:2.4,fill:color}));
+      const [cx,cy]=seg[0].split(",");
+      svg.appendChild(svgEl("circle",{cx:cx,cy:cy,r:2.6,fill:color}));
     }
   }
 }
-function addTimeLabels(svg,xs,n){
+function addTimeLabels(svg,pts,xs){
+  const n=pts.length;
+  if(n<2)return;
+  const y=176,fill=cssVar("--axis-txt");
+  if(n===2){
+    svg.appendChild(svgEl("text",{x:xs[0],y:y,"text-anchor":"start",fill:fill,"font-size":10},fmtTs(pts[0].ts)));
+    svg.appendChild(svgEl("text",{x:xs[1],y:y,"text-anchor":"end",fill:fill,"font-size":10},fmtTs(pts[1].ts)));
+    return;
+  }
   const idxs=[0,Math.floor((n-1)/2),n-1],anchors=["start","middle","end"];
   for(let k=0;k<3;k++){
-    let idx=idxs[k];
-    svg.appendChild(svgEl("text",{x:xs[idx],y:172,"text-anchor":anchors[k],fill:"#888","font-size":10},fmtTs(histPts[idx].ts)));
+    const idx=idxs[k];
+    svg.appendChild(svgEl("text",{x:xs[idx],y:y,"text-anchor":anchors[k],fill:fill,"font-size":10},fmtTs(pts[idx].ts)));
   }
 }
-function buildSeries(n,L,W,T,H,key,yMin,yMax){
-  let arr=[],segs=[],cur=[],span=Math.max(1e-6,yMax-yMin);
+function buildSeries(pts,L,W,T,H,key,yMin,yMax){
+  const n=pts.length,arr=[],segs=[],span=Math.max(1e-6,yMax-yMin);
+  let cur=[];
   for(let i=0;i<n;i++){
-    let x=L+(W*i)/(n-1),v=histPts[i][key];
+    const x=L+(W*i)/(n-1),v=pts[i][key];
     if(isNumVal(v)){
-      let clamped=Math.min(yMax,Math.max(yMin,Number(v)));
-      let y=T+H*(1-(clamped-yMin)/span);
+      const clamped=Math.min(yMax,Math.max(yMin,Number(v)));
+      const y=T+H*(1-(clamped-yMin)/span);
       arr.push(y);cur.push(x.toFixed(1)+","+y.toFixed(1));
     }else{
       arr.push(null);if(cur.length){segs.push(cur);cur=[]}
@@ -1428,223 +2628,310 @@ function buildSeries(n,L,W,T,H,key,yMin,yMax){
 }
 
 function updateChartTip(idx){
-  let tip=document.getElementById("htip"),cur=document.getElementById("hcur");
-  if(!histPts.length){tip.textContent="Нет данных";return}
-  if(idx<0||idx>=histPts.length)idx=histPts.length-1;
+  const tip=document.getElementById("htip"),cur=document.getElementById("hcur");
+  const pts=slicedPts("h");
+  if(!pts.length){tip.textContent="Нет данных";return}
+  if(idx<0||idx>=pts.length)idx=pts.length-1;
   selIdx.h=idx;
-  let p=histPts[idx];
+  const p=pts[idx];
   tip.textContent=fmtTs(p.ts)+" · T: "+(isNumVal(p.temp)?Number(p.temp).toFixed(1)+"°C":"н/д")+" · CPU: "+(isNumVal(p.cpu)?Number(p.cpu).toFixed(1)+"%":"н/д")+" · RAM: "+(isNumVal(p.ram)?Number(p.ram).toFixed(1)+"%":"н/д");
-  if(cur&&histPts.length>=2){
-    let x=cur._xs[idx];cur.setAttribute("visibility","visible");
-    cur.querySelector("line").setAttribute("x1",x);cur.querySelector("line").setAttribute("x2",x);
-    for(let [id,arr] of [["hcdot",cur._yCpu],["hrdot",cur._yRam],["htdot",cur._yTmp]]){
-      let dot=cur.querySelector("#"+id);
-      if(dot&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
+  if(cur&&pts.length>=2){
+    const x=cur._xs[idx];cur.setAttribute("visibility","visible");
+    const ln=cur.querySelector("line");ln.setAttribute("x1",x);ln.setAttribute("x2",x);
+    for(const [id,arr,k] of [["hcdot",cur._yCpu,"cpu"],["hrdot",cur._yRam,"ram"],["htdot",cur._yTmp,"temp"]]){
+      const dot=cur.querySelector("#"+id);
+      if(dot&&!hiddenSeries.h[k]&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
       else if(dot){dot.setAttribute("visibility","hidden")}
     }
   }
 }
 
 function renderHistory(){
-  let svg=document.getElementById("hchart"),hs=document.getElementById("hs");
+  const svg=document.getElementById("hchart"),hs=document.getElementById("hs");
+  if(!svg||!hs)return;
   svg.textContent="";
-  let n=histPts.length,mins=Math.max(1,Math.round((n*histStep)/60));
+  const pts=slicedPts("h");
+  const n=pts.length,mins=Math.max(1,Math.round((n*histStep)/60));
   if(n===0){hs.textContent="Собираем историю... (точек: 0)"}
   else{
-    let cpuPk=Math.max(...histPts.map(p=>Number(p.cpu)||0));
-    let rams=histPts.map(p=>p.ram).filter(isNumVal).map(Number);
-    let temps=histPts.map(p=>p.temp).filter(isNumVal).map(Number);
+    const cpuPk=Math.max(...pts.map(p=>Number(p.cpu)||0));
+    const rams=pts.map(p=>p.ram).filter(isNumVal).map(Number);
+    const temps=pts.map(p=>p.temp).filter(isNumVal).map(Number);
     hs.textContent=(n<2?"Собираем... · ":"")+"CPU пик: "+cpuPk.toFixed(0)+"% · RAM пик: "+(rams.length?Math.max(...rams).toFixed(1)+"%":"--")+" · Temp пик: "+(temps.length?Math.max(...temps).toFixed(1)+" °C":"--")+" · "+n+" ("+mins+" мин)";
   }
-  const L=34,R=566,T=12,B=154,W=R-L,H=B-T;
-  let tempsAll=histPts.map(p=>p.temp).filter(isNumVal).map(Number);
-  let tMin=tempsAll.length?Math.min(30,Math.floor(Math.min(...tempsAll)/5)*5):30;
+  const L=36,R=564,T=12,B=158,W=R-L,H=B-T;
+  const tempsAll=pts.map(p=>p.temp).filter(isNumVal).map(Number);
+  const tMin=tempsAll.length?Math.min(30,Math.floor(Math.min(...tempsAll)/5)*5):30;
   let tMax=tempsAll.length?Math.max(80,Math.ceil(Math.max(...tempsAll)/5)*5):80;
   if(tMax<=tMin)tMax=tMin+50;
+  const gCol=cssVar("--grid-line"),axCol=cssVar("--axis-txt"),cTemp=cssVar("--orange"),cCpu=cssVar("--accent"),cRam=cssVar("--purple"),cWarn=cssVar("--warn");
   for(let i=0;i<=4;i++){
-    let y=T+H*i/4;
-    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:"#252b35","stroke-width":1}));
-    svg.appendChild(svgEl("text",{x:L-4,y:y+4,"text-anchor":"end",fill:"#ff8a65","font-size":10},Math.round(tMax-(tMax-tMin)*i/4)+"°"));
-    svg.appendChild(svgEl("text",{x:R+4,y:y+4,"text-anchor":"start",fill:"#b0bec5","font-size":10},Math.round(100-i*25)+"%"));
+    const y=T+H*i/4;
+    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:gCol,"stroke-width":1}));
+    svg.appendChild(svgEl("text",{x:L-5,y:y+4,"text-anchor":"end",fill:cTemp,"font-size":10},Math.round(tMax-(tMax-tMin)*i/4)+"°"));
+    svg.appendChild(svgEl("text",{x:R+5,y:y+4,"text-anchor":"start",fill:axCol,"font-size":10},Math.round(100-i*25)+"%"));
   }
-  let y60=T+H*(1-(60-tMin)/(tMax-tMin));
+  const y60=T+H*(1-(60-tMin)/(tMax-tMin));
   if(y60>=T&&y60<=B){
-    svg.appendChild(svgEl("line",{x1:L,y1:y60,x2:R,y2:y60,stroke:"#ff9800","stroke-width":1,"stroke-dasharray":"4 3",opacity:0.65}));
-    svg.appendChild(svgEl("text",{x:L+4,y:Math.max(T+10,y60-3),fill:"#ffb74d","font-size":10},"60°C"));
+    svg.appendChild(svgEl("line",{x1:L,y1:y60,x2:R,y2:y60,stroke:cWarn,"stroke-width":1,"stroke-dasharray":"4 3",opacity:0.75}));
+    svg.appendChild(svgEl("text",{x:L+4,y:Math.max(T+10,y60-3),fill:cWarn,"font-size":10},"60°C"));
   }
-  if(n<2){svg.appendChild(svgEl("text",{x:300,y:86,"text-anchor":"middle",fill:"#888","font-size":13},"Собираем историю..."));if(n===1)updateChartTip(0);return}
-  let xs=histPts.map((_,i)=>L+(W*i)/(n-1));
-  let sCpu=buildSeries(n,L,W,T,H,"cpu",0,100);
-  let sRam=buildSeries(n,L,W,T,H,"ram",0,100);
-  let sTmp=buildSeries(n,L,W,T,H,"temp",tMin,tMax);
-  if(sCpu.segs.length&&sCpu.segs[0].length>=2){
-    svg.appendChild(svgEl("polygon",{points:L+","+B+" "+sCpu.segs[0].join(" ")+" "+R+","+B,fill:"#29b6f6",opacity:0.12}));
+  if(n<2){
+    svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},"Собираем историю..."));
+    if(n===1)updateChartTip(0);
+    return;
   }
-  drawSegs(svg,sCpu.segs,"#29b6f6",2);
-  drawSegs(svg,sRam.segs,"#c084fc",2);
-  drawSegs(svg,sTmp.segs,"#ff7043",2.2);
-  addTimeLabels(svg,xs,n);
-  let g=svgEl("g",{id:"hcur",visibility:"hidden"});
-  g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:"#ffffff55","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"hcdot",cx:0,cy:0,r:3.5,fill:"#29b6f6",stroke:"#111","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"hrdot",cx:0,cy:0,r:3.6,fill:"#c084fc",stroke:"#111","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"htdot",cx:0,cy:0,r:3.8,fill:"#ff7043",stroke:"#111","stroke-width":1}));
+  const xs=pts.map((_,i)=>L+(W*i)/(n-1));
+  const sCpu=buildSeries(pts,L,W,T,H,"cpu",0,100);
+  const sRam=buildSeries(pts,L,W,T,H,"ram",0,100);
+  const sTmp=buildSeries(pts,L,W,T,H,"temp",tMin,tMax);
+  if(!hiddenSeries.h.cpu){
+    if(sCpu.segs.length&&sCpu.segs[0].length>=2){
+      svg.appendChild(svgEl("polygon",{points:L+","+B+" "+sCpu.segs[0].join(" ")+" "+R+","+B,fill:cCpu,opacity:0.1}));
+    }
+    drawSegs(svg,sCpu.segs,cCpu,2);
+  }
+  if(!hiddenSeries.h.ram)drawSegs(svg,sRam.segs,cRam,2);
+  if(!hiddenSeries.h.temp)drawSegs(svg,sTmp.segs,cTemp,2.2);
+  addTimeLabels(svg,pts,xs);
+  const g=svgEl("g",{id:"hcur",visibility:"hidden"});
+  g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:cssVar("--crosshair"),"stroke-width":1}));
+  const strokeDot=cssVar("--card-sub");
+  g.appendChild(svgEl("circle",{id:"hcdot",cx:0,cy:0,r:3.6,fill:cCpu,stroke:strokeDot,"stroke-width":1.2}));
+  g.appendChild(svgEl("circle",{id:"hrdot",cx:0,cy:0,r:3.6,fill:cRam,stroke:strokeDot,"stroke-width":1.2}));
+  g.appendChild(svgEl("circle",{id:"htdot",cx:0,cy:0,r:3.8,fill:cTemp,stroke:strokeDot,"stroke-width":1.2}));
   g._xs=xs;g._yCpu=sCpu.ys;g._yRam=sRam.ys;g._yTmp=sTmp.ys;
   svg.appendChild(g);
   updateChartTip(selIdx.h>=0&&selIdx.h<n?selIdx.h:n-1);
 }
 
 function updateSpeedTip(idx){
-  let tip=document.getElementById("stip"),cur=document.getElementById("scur");
-  if(!histPts.length){tip.textContent="Нет данных";return}
-  if(idx<0||idx>=histPts.length)idx=histPts.length-1;
+  const tip=document.getElementById("stip"),cur=document.getElementById("scur");
+  const pts=slicedPts("s");
+  if(!pts.length){tip.textContent="Нет данных";return}
+  if(idx<0||idx>=pts.length)idx=pts.length-1;
   selIdx.s=idx;
-  let p=histPts[idx];
-  let fv=v=>isNumVal(v)?Number(v).toFixed(2):"н/д";
+  const p=pts[idx],fv=v=>isNumVal(v)?Number(v).toFixed(2):"н/д";
   tip.textContent=fmtTs(p.ts)+" · LAN "+fv(p.rx)+"↓/"+fv(p.tx)+"↑ · WG "+fv(p.vrx)+"↓/"+fv(p.vtx)+"↑";
-  if(cur&&histPts.length>=2){
-    let x=cur._xs[idx];cur.setAttribute("visibility","visible");
-    cur.querySelector("line").setAttribute("x1",x);cur.querySelector("line").setAttribute("x2",x);
-    for(let [id,arr] of [["srd",cur._rx],["std",cur._tx],["svrd",cur._vrx],["svtd",cur._vtx]]){
-      let dot=cur.querySelector("#"+id);
-      if(dot&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
+  if(cur&&pts.length>=2){
+    const x=cur._xs[idx];cur.setAttribute("visibility","visible");
+    const ln=cur.querySelector("line");ln.setAttribute("x1",x);ln.setAttribute("x2",x);
+    for(const [id,arr,k] of [["srd",cur._rx,"rx"],["std",cur._tx,"tx"],["svrd",cur._vrx,"vrx"],["svtd",cur._vtx,"vtx"]]){
+      const dot=cur.querySelector("#"+id);
+      if(dot&&!hiddenSeries.s[k]&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
       else if(dot){dot.setAttribute("visibility","hidden")}
     }
   }
 }
 
 function renderSpeedChart(){
-  let svg=document.getElementById("schart");svg.textContent="";
-  const L=40,R=586,T=12,B=154,W=R-L,H=B-T;
-  let all=[];
-  for(let p of histPts)for(let k of ["rx","tx","vrx","vtx"])if(isNumVal(p[k]))all.push(Number(p[k]));
-  let rawMax=all.length?Math.max(...all):1;
-  let yMax=Math.max(1,rawMax<=5?Math.ceil(rawMax):Math.ceil(rawMax/5)*5);
+  const svg=document.getElementById("schart");
+  if(!svg)return;
+  svg.textContent="";
+  const pts=slicedPts("s");
+  const L=42,R=584,T=12,B=158,W=R-L,H=B-T;
+  const all=[];
+  for(const p of pts)for(const k of ["rx","tx","vrx","vtx"])if(!hiddenSeries.s[k]&&isNumVal(p[k]))all.push(Number(p[k]));
+  const rawMax=all.length?Math.max(...all):1;
+  const yMax=Math.max(1,rawMax<=5?Math.ceil(rawMax):Math.ceil(rawMax/5)*5);
+  const gCol=cssVar("--grid-line"),axCol=cssVar("--axis-txt");
   for(let i=0;i<=4;i++){
-    let y=T+H*i/4,val=yMax*(1-i/4);
-    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:"#252b35","stroke-width":1}));
-    svg.appendChild(svgEl("text",{x:L-4,y:y+4,"text-anchor":"end",fill:"#96a0b0","font-size":10},val>=10?Math.round(val):val.toFixed(1)));
+    const y=T+H*i/4,val=yMax*(1-i/4);
+    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:gCol,"stroke-width":1}));
+    svg.appendChild(svgEl("text",{x:L-5,y:y+4,"text-anchor":"end",fill:axCol,"font-size":10},val>=10?Math.round(val):val.toFixed(1)));
   }
-  let n=histPts.length;
-  if(n<2){svg.appendChild(svgEl("text",{x:300,y:86,"text-anchor":"middle",fill:"#888","font-size":13},"Собираем скорость..."));if(n===1)updateSpeedTip(0);return}
-  let xs=histPts.map((_,i)=>L+(W*i)/(n-1));
-  let sRx=buildSeries(n,L,W,T,H,"rx",0,yMax);
-  let sTx=buildSeries(n,L,W,T,H,"tx",0,yMax);
-  let sVrx=buildSeries(n,L,W,T,H,"vrx",0,yMax);
-  let sVtx=buildSeries(n,L,W,T,H,"vtx",0,yMax);
-  drawSegs(svg,sRx.segs,"#4caf50",2);
-  drawSegs(svg,sTx.segs,"#29b6f6",1.8);
-  drawSegs(svg,sVrx.segs,"#81c784",1.8,"5 3");
-  drawSegs(svg,sVtx.segs,"#ffb74d",1.8,"5 3");
-  addTimeLabels(svg,xs,n);
-  let g=svgEl("g",{id:"scur",visibility:"hidden"});
-  g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:"#ffffff55","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"srd",cx:0,cy:0,r:3.4,fill:"#4caf50",stroke:"#111","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"std",cx:0,cy:0,r:3.2,fill:"#29b6f6",stroke:"#111","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"svrd",cx:0,cy:0,r:3.2,fill:"#81c784",stroke:"#111","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"svtd",cx:0,cy:0,r:3.2,fill:"#ffb74d",stroke:"#111","stroke-width":1}));
+  const n=pts.length;
+  if(n<2){svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},"Собираем скорость..."));if(n===1)updateSpeedTip(0);return}
+  const xs=pts.map((_,i)=>L+(W*i)/(n-1));
+  const cRx=cssVar("--green-line"),cTx=cssVar("--accent"),cVrx=cssVar("--ok"),cVtx=cssVar("--warn");
+  const sRx=buildSeries(pts,L,W,T,H,"rx",0,yMax);
+  const sTx=buildSeries(pts,L,W,T,H,"tx",0,yMax);
+  const sVrx=buildSeries(pts,L,W,T,H,"vrx",0,yMax);
+  const sVtx=buildSeries(pts,L,W,T,H,"vtx",0,yMax);
+  if(!hiddenSeries.s.rx)drawSegs(svg,sRx.segs,cRx,2);
+  if(!hiddenSeries.s.tx)drawSegs(svg,sTx.segs,cTx,1.8);
+  if(!hiddenSeries.s.vrx)drawSegs(svg,sVrx.segs,cVrx,1.8,"5 3");
+  if(!hiddenSeries.s.vtx)drawSegs(svg,sVtx.segs,cVtx,1.8,"5 3");
+  addTimeLabels(svg,pts,xs);
+  const g=svgEl("g",{id:"scur",visibility:"hidden"});
+  g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:cssVar("--crosshair"),"stroke-width":1}));
+  const strokeDot=cssVar("--card-sub");
+  g.appendChild(svgEl("circle",{id:"srd",cx:0,cy:0,r:3.4,fill:cRx,stroke:strokeDot,"stroke-width":1.2}));
+  g.appendChild(svgEl("circle",{id:"std",cx:0,cy:0,r:3.2,fill:cTx,stroke:strokeDot,"stroke-width":1.2}));
+  g.appendChild(svgEl("circle",{id:"svrd",cx:0,cy:0,r:3.2,fill:cVrx,stroke:strokeDot,"stroke-width":1.2}));
+  g.appendChild(svgEl("circle",{id:"svtd",cx:0,cy:0,r:3.2,fill:cVtx,stroke:strokeDot,"stroke-width":1.2}));
   g._xs=xs;g._rx=sRx.ys;g._tx=sTx.ys;g._vrx=sVrx.ys;g._vtx=sVtx.ys;
   svg.appendChild(g);
   updateSpeedTip(selIdx.s>=0&&selIdx.s<n?selIdx.s:n-1);
 }
 
 function updatePingTip(idx){
-  let tip=document.getElementById("ptip"),cur=document.getElementById("pcur");
-  if(!histPts.length){tip.textContent="Нет данных";return}
-  if(idx<0||idx>=histPts.length)idx=histPts.length-1;
+  const tip=document.getElementById("ptip"),cur=document.getElementById("pcur");
+  const pts=slicedPts("p");
+  if(!pts.length){tip.textContent="Нет данных";return}
+  if(idx<0||idx>=pts.length)idx=pts.length-1;
   selIdx.p=idx;
-  let p=histPts[idx];
+  const p=pts[idx];
   tip.textContent=fmtTs(p.ts)+" · Шлюз: "+(isNumVal(p.pgw)?Number(p.pgw).toFixed(1)+" мс":"потеря")+" · Внешний: "+(isNumVal(p.pext)?Number(p.pext).toFixed(1)+" мс":"потеря");
-  if(cur&&histPts.length>=2){
-    let x=cur._xs[idx];cur.setAttribute("visibility","visible");
-    cur.querySelector("line").setAttribute("x1",x);cur.querySelector("line").setAttribute("x2",x);
-    for(let [id,arr] of [["pgdot",cur._gw],["pedot",cur._ext]]){
-      let dot=cur.querySelector("#"+id);
-      if(dot&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
+  if(cur&&pts.length>=2){
+    const x=cur._xs[idx];cur.setAttribute("visibility","visible");
+    const ln=cur.querySelector("line");ln.setAttribute("x1",x);ln.setAttribute("x2",x);
+    for(const [id,arr,k] of [["pgdot",cur._gw,"pgw"],["pedot",cur._ext,"pext"]]){
+      const dot=cur.querySelector("#"+id);
+      if(dot&&!hiddenSeries.p[k]&&arr&&arr[idx]!==null&&arr[idx]!==undefined){dot.setAttribute("visibility","visible");dot.setAttribute("cx",x);dot.setAttribute("cy",arr[idx])}
       else if(dot){dot.setAttribute("visibility","hidden")}
     }
   }
 }
 
 function renderPingChart(){
-  let svg=document.getElementById("pchart"),ps=document.getElementById("ps");
+  const svg=document.getElementById("pchart"),ps=document.getElementById("ps");
+  if(!svg||!ps)return;
   svg.textContent="";
-  let gws=histPts.map(p=>p.pgw).filter(isNumVal).map(Number);
-  let exts=histPts.map(p=>p.pext).filter(isNumVal).map(Number);
-  if(!histPts.length){ps.textContent="Ожидание замеров..."}
+  const pts=slicedPts("p");
+  const gws=pts.map(p=>p.pgw).filter(isNumVal).map(Number);
+  const exts=pts.map(p=>p.pext).filter(isNumVal).map(Number);
+  if(!pts.length){ps.textContent="Ожидание замеров..."}
   else{
-    let avg=a=>a.length?(a.reduce((x,y)=>x+y,0)/a.length).toFixed(1)+" мс":"--";
-    ps.textContent="Среднее: Шлюз "+avg(gws)+" · Внешний "+avg(exts)+" (макс "+((exts.length?Math.max(...exts):0).toFixed(0))+" мс)";
+    const avg=a=>(a.reduce((x,y)=>x+y,0)/a.length).toFixed(1)+" мс";
+    const gwTxt=gws.length?avg(gws):"100% потерь";
+    const extTxt=exts.length?(avg(exts)+" (макс "+Math.max(...exts).toFixed(0)+" мс)"):"100% потерь / —";
+    ps.textContent="Среднее: Шлюз "+gwTxt+" · Внешний "+extTxt;
   }
-  const L=40,R=586,T=12,B=154,W=R-L,H=B-T;
-  let all=gws.concat(exts);
-  let rawMax=all.length?Math.max(...all):20;
-  let yMax=Math.max(10,Math.ceil(rawMax/10)*10);
+  const L=42,R=584,T=12,B=158,W=R-L,H=B-T;
+  const all=(hiddenSeries.p.pgw?[]:gws).concat(hiddenSeries.p.pext?[]:exts);
+  const rawMax=all.length?Math.max(...all):20;
+  const yMax=Math.max(10,Math.ceil(rawMax/10)*10);
+  const gCol=cssVar("--grid-line"),axCol=cssVar("--axis-txt");
   for(let i=0;i<=4;i++){
-    let y=T+H*i/4;
-    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:"#252b35","stroke-width":1}));
-    svg.appendChild(svgEl("text",{x:L-4,y:y+4,"text-anchor":"end",fill:"#96a0b0","font-size":10},Math.round(yMax*(1-i/4))));
+    const y=T+H*i/4;
+    svg.appendChild(svgEl("line",{x1:L,y1:y,x2:R,y2:y,stroke:gCol,"stroke-width":1}));
+    svg.appendChild(svgEl("text",{x:L-5,y:y+4,"text-anchor":"end",fill:axCol,"font-size":10},Math.round(yMax*(1-i/4))));
   }
-  let n=histPts.length;
-  if(n<2){svg.appendChild(svgEl("text",{x:300,y:86,"text-anchor":"middle",fill:"#888","font-size":13},"Собираем пинг..."));if(n===1)updatePingTip(0);return}
-  let xs=histPts.map((_,i)=>L+(W*i)/(n-1));
-  let sGw=buildSeries(n,L,W,T,H,"pgw",0,yMax);
-  let sExt=buildSeries(n,L,W,T,H,"pext",0,yMax);
-  drawSegs(svg,sGw.segs,"#4caf50",2);
-  drawSegs(svg,sExt.segs,"#ab47bc",2.2);
-  addTimeLabels(svg,xs,n);
-  let g=svgEl("g",{id:"pcur",visibility:"hidden"});
-  g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:"#ffffff55","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"pgdot",cx:0,cy:0,r:3.5,fill:"#4caf50",stroke:"#111","stroke-width":1}));
-  g.appendChild(svgEl("circle",{id:"pedot",cx:0,cy:0,r:3.6,fill:"#ab47bc",stroke:"#111","stroke-width":1}));
+  const n=pts.length;
+  if(n<2){svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},"Собираем пинг..."));if(n===1)updatePingTip(0);return}
+  const xs=pts.map((_,i)=>L+(W*i)/(n-1));
+  const cGw=cssVar("--green-line"),cExt=cssVar("--purple");
+  const sGw=buildSeries(pts,L,W,T,H,"pgw",0,yMax);
+  const sExt=buildSeries(pts,L,W,T,H,"pext",0,yMax);
+  if(!hiddenSeries.p.pgw)drawSegs(svg,sGw.segs,cGw,2);
+  if(!hiddenSeries.p.pext)drawSegs(svg,sExt.segs,cExt,2.2);
+  addTimeLabels(svg,pts,xs);
+  const g=svgEl("g",{id:"pcur",visibility:"hidden"});
+  g.appendChild(svgEl("line",{x1:L,y1:T,x2:L,y2:B,stroke:cssVar("--crosshair"),"stroke-width":1}));
+  const strokeDot=cssVar("--card-sub");
+  g.appendChild(svgEl("circle",{id:"pgdot",cx:0,cy:0,r:3.5,fill:cGw,stroke:strokeDot,"stroke-width":1.2}));
+  g.appendChild(svgEl("circle",{id:"pedot",cx:0,cy:0,r:3.6,fill:cExt,stroke:strokeDot,"stroke-width":1.2}));
   g._xs=xs;g._gw=sGw.ys;g._ext=sExt.ys;
   svg.appendChild(g);
   updatePingTip(selIdx.p>=0&&selIdx.p<n?selIdx.p:n-1);
 }
 
-function bindChart(id,L,R,cb){
-  let svg=document.getElementById(id);if(!svg)return;
+function renderAllCharts(){
+  renderHistory();
+  renderSpeedChart();
+  renderPingChart();
+}
+
+function bindChart(id,chartKey,L,R,cb){
+  const svg=document.getElementById(id);if(!svg)return;
   function pick(clientX){
-    if(histPts.length<2)return;
-    let rect=svg.getBoundingClientRect();if(!rect.width)return;
-    let vx=((clientX-rect.left)/rect.width)*600;
-    let frac=Math.min(1,Math.max(0,(vx-L)/(R-L)));
-    cb(Math.round(frac*(histPts.length-1)));
+    const pts=slicedPts(chartKey);
+    if(pts.length<2)return;
+    const rect=svg.getBoundingClientRect();if(!rect.width)return;
+    const vx=((clientX-rect.left)/rect.width)*600;
+    const frac=Math.min(1,Math.max(0,(vx-L)/(R-L)));
+    cb(Math.round(frac*(pts.length-1)));
   }
   svg.addEventListener("mousemove",e=>pick(e.clientX));
   svg.addEventListener("click",e=>pick(e.clientX));
   svg.addEventListener("touchstart",e=>{if(e.touches&&e.touches[0])pick(e.touches[0].clientX)},{passive:true});
 }
-bindChart("hchart",34,566,updateChartTip);
-bindChart("schart",40,586,updateSpeedTip);
-bindChart("pchart",40,586,updatePingTip);
 
-let tm=null,htm=null;
+let lastApiData=null,offlineStreak=0,tm=null,htm=null;
+function setConnState(online,errDetail){
+  const dot=document.getElementById("conndot"),bar=document.getElementById("offlinebar"),txt=document.getElementById("offlinetxt");
+  if(online){
+    if(offlineStreak>0)addLog("ok","Связь с pi-dash восстановлена");
+    offlineStreak=0;
+    if(dot)dot.className="dot on";
+    if(bar)bar.classList.remove("show");
+  }else{
+    offlineStreak++;
+    if(offlineStreak===1)addLog("err","Ошибка опроса /api: "+(errDetail||"нет связи"));
+    if(dot)dot.className="dot off";
+    if(bar)bar.classList.add("show");
+    if(txt)txt.textContent="Нет связи с сервером pi-dash ("+(errDetail||"сетевая ошибка")+"). Повтор...";
+  }
+}
+
 async function u(){
   if(tm){clearTimeout(tm);tm=null}
   if(document.hidden===true)return;
   try{
-    let d=await(await fetch("/api")).json();
-    for(let k of["t","cpu","mu","mt","mp","ag","pw","cn","ru","up","vrx","vtx","rx","tx"]){
-      let el=document.getElementById(k);if(el)el.innerText=d[k];
+    const resp=await fetchWithTimeout("/api",{},8000);
+    if(!resp.ok)throw new Error("HTTP "+resp.status);
+    const d=await resp.json();
+    lastApiData=d;
+    setConnState(true);
+    for(const k of ["cpu","mu","mt","ag","pw","cn","ru","up","vrx","vtx","rx","tx"]){
+      const el=document.getElementById(k);if(el)el.textContent=d[k];
     }
-    let mr=document.getElementById("memr"),mrb=document.getElementById("memrb"),mrs=document.getElementById("memrs");
+    const tEl=document.getElementById("t");
+    if(tEl){
+      const tv=Number(d.t);
+      tEl.textContent=isNumVal(d.t)?tv.toFixed(1)+" °C":"--";
+      tEl.style.color=tv<60?"var(--ok)":(tv<72?"var(--warn)":"var(--err)");
+    }
+    const mpEl=document.getElementById("mp");
+    if(mpEl)mpEl.textContent=Number(d.mp||0).toFixed(1)+"%";
+    const upHdr=document.getElementById("uphdr");if(upHdr)upHdr.textContent=d.up||"--";
+    const syspw=document.getElementById("syspw");if(syspw)syspw.textContent=d.pw||"--";
+    const sysru=document.getElementById("sysru");if(sysru)sysru.textContent=d.ru||"0";
+    const syscn=document.getElementById("syscn");if(syscn)syscn.textContent=d.cn||"0";
+    const ls=document.getElementById("lastsync");if(ls)ls.textContent=fmtTimeSec(new Date());
+
+    const cb=document.getElementById("cb");
+    if(cb){
+      const cv=Math.min(100,Math.max(0,Number(d.cpu)||0));
+      cb.style.width=cv+"%";
+      cb.className="fill"+(cv>85?" err":(cv>65?" warn":""));
+    }
+    const mb=document.getElementById("mb");
+    if(mb){
+      const mv=Math.min(100,Math.max(0,Number(d.mp)||0));
+      mb.style.width=mv+"%";
+      mb.className="fill"+(mv>85?" err":(mv>70?" warn":""));
+    }
+    const mr=document.getElementById("memr"),mrb=document.getElementById("memrb"),mrs=document.getElementById("memrs");
     if(mr)mr.textContent=d.mu+" / "+d.mt+" МБ ("+Number(d.mp||0).toFixed(1)+"%)";
     if(mrb)mrb.style.width=Math.min(100,Math.max(0,Number(d.mp)||0))+"%";
     if(mrs)mrs.textContent="Доступно: "+(isNumVal(d.ma)?d.ma:"--")+" МБ";
-    let ms=document.getElementById("mems"),msb=document.getElementById("memsb"),mss=document.getElementById("memss");
+    const ms=document.getElementById("mems"),msb=document.getElementById("memsb"),mss=document.getElementById("memss");
     if(ms)ms.textContent=(isNumVal(d.su)?d.su:"--")+" / "+(isNumVal(d.st)?d.st:"--")+" МБ";
     if(msb)msb.style.width=Math.min(100,Math.max(0,Number(d.sp)||0))+"%";
     if(mss)mss.textContent="Использовано: "+(isNumVal(d.sp)?Number(d.sp).toFixed(1):"--")+"%";
-    let pg=document.getElementById("pgwl"),pe=document.getElementById("pextl");
-    if(pg)pg.innerText=isNumVal(d.pgw)?Number(d.pgw).toFixed(0):"--";
-    if(pe)pe.innerText=isNumVal(d.pext)?Number(d.pext).toFixed(0):"--";
-    document.getElementById("cb").style.width=d.cpu+"%";
-    document.getElementById("mb").style.width=d.mp+"%";
-    document.getElementById("t").style.color=d.t<60?"#4caf50":(d.t<72?"#ff9800":"#f44336");
+
+    const pg=document.getElementById("pgwl"),pe=document.getElementById("pextl");
+    if(pg)pg.textContent=isNumVal(d.pgw)?Number(d.pgw).toFixed(0):"--";
+    if(pe)pe.textContent=isNumVal(d.pext)?Number(d.pext).toFixed(0):"--";
+
+    const nextPause=Number(d.ag_pause_until)||0;
+    agPauseUntil=(nextPause>Date.now()/1000)?nextPause:0;
+    ensureAgTimerLoop();
+
+    const agEl=document.getElementById("ag");
+    if(agEl){
+      if(agPauseUntil>Date.now()/1000)agEl.textContent="Пауза";
+      agEl.style.color=(agEl.textContent==="Активен")?"var(--ok)":((agEl.textContent==="Пауза"||agEl.textContent==="Неизвестно")?"var(--warn)":"var(--err)");
+    }
+
     renderGateway(d);
     renderDevices(d.devices||[]);
-  }catch(e){}
+  }catch(e){
+    const msg=(e&&e.name==="AbortError")?"таймаут":(e&&e.message?e.message:"сбой сети");
+    setConnState(false,msg);
+  }
   if(document.hidden!==true)tm=setTimeout(u,4000);
 }
 
@@ -1652,17 +2939,213 @@ async function uh(){
   if(htm){clearTimeout(htm);htm=null}
   if(document.hidden===true)return;
   try{
-    let r=await(await fetch("/api/history")).json();
+    const resp=await fetchWithTimeout("/api/history",{},10000);
+    if(!resp.ok)throw new Error("HTTP "+resp.status);
+    const r=await resp.json();
     if(Array.isArray(r.points)){
       histStep=Number(r.step)||30;
       histPts=r.points;
-      renderHistory();
-      renderSpeedChart();
-      renderPingChart();
+      renderAllCharts();
     }
-  }catch(e){}
+  }catch(e){
+    const msg=(e&&e.name==="AbortError")?"таймаут":(e&&e.message?e.message:"сбой сети");
+    addLog("warn","Ошибка опроса /api/history: "+msg);
+  }
   if(document.hidden!==true)htm=setTimeout(uh,30000);
 }
+
+function exportSnapshot(){
+  const snap={
+    exported_at:new Date().toISOString(),
+    api:lastApiData||null,
+    history:{step:histStep,points:histPts},
+    probe:lastProbe||null,
+    session_log:sessionLog.slice()
+  };
+  try{
+    const blob=new Blob([JSON.stringify(snap,null,2)],{type:"application/json;charset=utf-8"});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement("a");
+    a.href=url;
+    a.download="vpnpi-snapshot-"+Math.floor(Date.now()/1000)+".json";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    addLog("ok","Экспортирован снимок JSON");
+    toast("Снимок JSON скачан","ok");
+  }catch(_){
+    toast("Не удалось экспортировать JSON","err");
+  }
+}
+
+/* Command Palette */
+const CMD_ITEMS=[
+  {id:"t-ov",label:"Перейти: Обзор",grp:"Раздел",run:()=>setTab("overview")},
+  {id:"t-tl",label:"Перейти: Телеметрия",grp:"Раздел",run:()=>setTab("telemetry")},
+  {id:"t-dv",label:"Перейти: Устройства",grp:"Раздел",run:()=>setTab("devices")},
+  {id:"t-sy",label:"Перейти: Система",grp:"Раздел",run:()=>setTab("system")},
+  {id:"theme",label:"Переключить тему (тёмная / светлая)",grp:"Вид",run:toggleTheme},
+  {id:"probe",label:"Запустить проверку тракта (Smoke Probe)",grp:"Диагностика",run:()=>runProbe(document.getElementById("prbbtn2"))},
+  {id:"xall",label:"Переключить режим Всё через Xray",grp:"Управление",run:()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"})},
+  {id:"rst",label:"Рестарт VPN (wg0)",grp:"Управление",run:()=>act("/restart",document.getElementById("rstbtn"),{label:"Рестарт VPN",okText:"VPN перезапускается..."})},
+  {id:"dns",label:"Сброс DNS (AdGuardHome)",grp:"Управление",run:()=>act("/dns",document.getElementById("dnsbtn"),{label:"Сброс DNS",okText:"AdGuard перезапускается..."})},
+  {id:"rt",label:"Обновить маршруты (vpn-route.sh)",grp:"Управление",run:()=>act("/routes",document.getElementById("rtbtn"),{label:"Маршруты",okText:"Маршруты обновляются..."})},
+  {id:"ag15",label:"Пауза AdGuard на 15 мин",grp:"AdGuard",run:()=>pauseAg(15)},
+  {id:"ag30",label:"Пауза AdGuard на 30 мин",grp:"AdGuard",run:()=>pauseAg(30)},
+  {id:"ag60",label:"Пауза AdGuard на 1 час",grp:"AdGuard",run:()=>pauseAg(60)},
+  {id:"ag0",label:"Возобновить защиту AdGuard",grp:"AdGuard",run:()=>pauseAg(0)},
+  {id:"exp",label:"Экспорт снимка JSON",grp:"Система",run:exportSnapshot},
+  {id:"pin",label:"Сменить PIN",grp:"Доступ",run:openPinModal},
+  {id:"out",label:"Выйти (удалить PIN из браузера)",grp:"Доступ",run:logoutPin}
+];
+let cmdOpen=false,cmdFiltered=[],cmdSel=0;
+function openCmd(){
+  const m=document.getElementById("cmdmodal"),inp=document.getElementById("cmdinp");
+  if(!m||!inp)return;
+  cmdOpen=true;
+  inp.value="";
+  m.classList.add("open");
+  renderCmd("");
+  setTimeout(()=>inp.focus(),20);
+}
+function closeCmd(){
+  const m=document.getElementById("cmdmodal");
+  if(m)m.classList.remove("open");
+  cmdOpen=false;
+}
+function renderCmd(q){
+  const box=document.getElementById("cmdlist");if(!box)return;
+  const s=(q||"").trim().toLowerCase();
+  cmdFiltered=CMD_ITEMS.filter(it=>!s||it.label.toLowerCase().includes(s)||it.grp.toLowerCase().includes(s));
+  if(cmdSel>=cmdFiltered.length)cmdSel=0;
+  box.textContent="";
+  if(!cmdFiltered.length){
+    box.appendChild(mkEl("div","sub","Команды не найдены"));
+    return;
+  }
+  cmdFiltered.forEach((it,idx)=>{
+    const b=mkEl("button","cmd-item"+(idx===cmdSel?" sel":""));
+    b.type="button";
+    b.appendChild(mkEl("span","cmd-item-l",it.label));
+    b.appendChild(mkEl("span","cmd-grp",it.grp));
+    b.onclick=()=>{closeCmd();it.run()};
+    box.appendChild(b);
+  });
+}
+
+async function pauseAg(minutes,btn){
+  const d=await act("/ag_pause",btn,{
+    label:"Пауза AdGuard",
+    body:{minutes:minutes},
+    timeout:25000,
+    onOk:res=>{
+      const u_ts=Number(res&&res.ag_pause_until)||0;
+      agPauseUntil=(u_ts>Date.now()/1000)?u_ts:0;
+      ensureAgTimerLoop();
+    }
+  });
+  return d;
+}
+
+/* Wire events */
+document.querySelectorAll(".tab").forEach(b=>b.addEventListener("click",()=>setTab(b.dataset.tab)));
+document.querySelectorAll("[data-win] button").forEach(b=>{
+  b.addEventListener("click",()=>{
+    const wrap=b.closest("[data-win]");
+    const k=wrap.dataset.win;
+    wrap.querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));
+    winMin[k]=Number(b.dataset.m)||60;
+    selIdx[k]=-1;
+    if(k==="h")renderHistory();
+    else if(k==="s")renderSpeedChart();
+    else if(k==="p")renderPingChart();
+  });
+});
+document.querySelectorAll(".leg-btn[data-chart]").forEach(b=>{
+  b.addEventListener("click",()=>{
+    const ck=b.dataset.chart,sk=b.dataset.key;
+    hiddenSeries[ck][sk]=!hiddenSeries[ck][sk];
+    b.classList.toggle("off",!!hiddenSeries[ck][sk]);
+    if(ck==="h")renderHistory();
+    else if(ck==="s")renderSpeedChart();
+    else if(ck==="p")renderPingChart();
+  });
+});
+document.querySelectorAll("[data-agp]").forEach(b=>{
+  b.addEventListener("click",()=>pauseAg(Number(b.dataset.agp),b));
+});
+document.getElementById("modepill").addEventListener("click",()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"}));
+document.getElementById("xallbtn").addEventListener("click",function(){act("/xray_all",this,{label:"Xray-All"})});
+document.getElementById("rstbtn").addEventListener("click",function(){act("/restart",this,{label:"Рестарт VPN",okText:"VPN перезапускается..."})});
+document.getElementById("dnsbtn").addEventListener("click",function(){act("/dns",this,{label:"Сброс DNS",okText:"AdGuard перезапускается..."})});
+document.getElementById("rtbtn").addEventListener("click",function(){act("/routes",this,{label:"Маршруты",okText:"Маршруты обновляются..."})});
+document.getElementById("prbbtn").addEventListener("click",function(){runProbe(this)});
+document.getElementById("prbbtn2").addEventListener("click",function(){runProbe(this)});
+document.getElementById("themebtn").addEventListener("click",toggleTheme);
+document.getElementById("cmdbtn").addEventListener("click",openCmd);
+document.getElementById("authbtn").addEventListener("click",()=>{if(readStoredPin())logoutPin();else openAuthModal()});
+document.getElementById("openpinbtn").addEventListener("click",openPinModal);
+document.getElementById("logoutbtn").addEventListener("click",logoutPin);
+document.getElementById("expbtn").addEventListener("click",exportSnapshot);
+document.getElementById("clrlogbtn").addEventListener("click",()=>{sessionLog=[];renderLog()});
+document.getElementById("pinform").addEventListener("submit",submitPin);
+document.getElementById("pincancel").addEventListener("click",closePinModal);
+document.getElementById("pinmodal").addEventListener("click",e=>{if(e.target===e.currentTarget)closePinModal()});
+document.getElementById("authform").addEventListener("submit",e=>{
+  e.preventDefault();
+  const inp=document.getElementById("authinp"),err=document.getElementById("autherr");
+  const val=inp.value;
+  if(!isAsciiPin(val)){err.textContent="PIN должен содержать только печатные ASCII символы.";return}
+  saveStoredPin(val);
+  closeAuthModal(val);
+});
+document.getElementById("authcancel").addEventListener("click",()=>closeAuthModal(null));
+document.getElementById("authmodal").addEventListener("click",e=>{if(e.target===e.currentTarget)closeAuthModal(null)});
+document.getElementById("cmdmodal").addEventListener("click",e=>{if(e.target===e.currentTarget)closeCmd()});
+document.getElementById("cmdinp").addEventListener("input",e=>{cmdSel=0;renderCmd(e.target.value)});
+document.getElementById("cmdinp").addEventListener("keydown",e=>{
+  if(e.key==="ArrowDown"){e.preventDefault();cmdSel=(cmdSel+1)%Math.max(1,cmdFiltered.length);renderCmd(e.target.value)}
+  else if(e.key==="ArrowUp"){e.preventDefault();cmdSel=(cmdSel-1+Math.max(1,cmdFiltered.length))%Math.max(1,cmdFiltered.length);renderCmd(e.target.value)}
+  else if(e.key==="Enter"){e.preventDefault();if(cmdFiltered[cmdSel]){const fn=cmdFiltered[cmdSel].run;closeCmd();fn()}}
+});
+document.getElementById("devsearch").addEventListener("input",e=>{devQuery=e.target.value;renderDevices()});
+document.querySelectorAll("#devflt button").forEach(b=>{
+  b.addEventListener("click",()=>{
+    document.querySelectorAll("#devflt button").forEach(x=>x.classList.toggle("active",x===b));
+    devFilter=b.dataset.flt||"all";
+    renderDevices();
+  });
+});
+
+document.addEventListener("keydown",e=>{
+  const tag=(e.target&&e.target.tagName)||"";
+  const typing=(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT");
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){
+    e.preventDefault();
+    if(cmdOpen)closeCmd();else openCmd();
+    return;
+  }
+  if(e.key==="Escape"){
+    if(cmdOpen)closeCmd();
+    closePinModal();
+    closeAuthModal(null);
+    return;
+  }
+  if(!typing&&e.shiftKey&&e.key.toLowerCase()==="t"){
+    e.preventDefault();
+    toggleTheme();
+  }
+});
+
+bindChart("hchart","h",36,564,updateChartTip);
+bindChart("schart","s",42,584,updateSpeedTip);
+bindChart("pchart","p",42,584,updatePingTip);
+
+sanitizeStoredPin();
+updateAuthUi();
+applyTheme(document.documentElement.getAttribute("data-theme")||"dark");
+addLog("info","Дашборд загружен");
 
 document.addEventListener("visibilitychange",()=>{
   if(document.hidden===true){
@@ -1686,6 +3169,8 @@ def _pin_retry_after(client_ip):
         if rem > 0:
             return max(1, int(rem + 0.999))
         if rec.get("blocked_until", 0.0) > 0.0:
+            _pin_fails.pop(client_ip, None)
+        elif now - rec.get("last_ts", 0.0) > _PIN_BLOCK_SEC:
             _pin_fails.pop(client_ip, None)
         return 0
 
@@ -1714,6 +3199,8 @@ def _record_pin_failure(client_ip):
         if rec["blocked_until"] and rec["blocked_until"] <= now:
             rec["count"] = 0
             rec["blocked_until"] = 0.0
+        elif not rec["blocked_until"] and now - rec.get("last_ts", 0.0) > _PIN_BLOCK_SEC:
+            rec["count"] = 0
         rec["last_ts"] = now
         rec["count"] += 1
         if rec["count"] >= _PIN_MAX_FAILS:
@@ -1935,6 +3422,9 @@ def _read_request_head(sock, rfile, deadline, max_lines=_HDR_MAX_LINES, max_byte
 
 
 class H(http.server.BaseHTTPRequestHandler):
+    def version_string(s):
+        return "pi-dash"
+
     def setup(s):
         super().setup()
         s.request.settimeout(5.0)
@@ -2179,7 +3669,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается bool)."}, status=400)
                 return
             gw_mac = _get_gateway_mac()
-            if gw_mac and raw_mac == gw_mac:
+            if enable and gw_mac and raw_mac == gw_mac:
                 s._send_json({"ok": False, "info": "Нельзя включить обход для шлюза по умолчанию."}, status=400)
                 return
             if not _bypass_lock.acquire(blocking=False):
@@ -2194,6 +3684,71 @@ class H(http.server.BaseHTTPRequestHandler):
                 )
             finally:
                 _bypass_lock.release()
+            return
+        if path == "/ag_pause":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            body_obj = s._read_json_body()
+            if body_obj is None:
+                s._send_json({"ok": False, "info": "Некорректный JSON (ожидается minutes: 0, 15, 30 или 60)."}, status=400)
+                return
+            minutes = body_obj.get("minutes")
+            if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes not in _ALLOWED_AG_PAUSE_MINUTES:
+                s._send_json({"ok": False, "info": "Некорректное поле minutes (ожидается 0, 15, 30 или 60)."}, status=400)
+                return
+            if not _ag_pause_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Обновление паузы AdGuard уже выполняется..."}, status=409)
+                return
+            try:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(25.0)
+                    except Exception:
+                        pass
+                try:
+                    st_c, body_c = bot_ext.ctl_request({"action": "ag_pause", "minutes": minutes}, timeout=20.0)
+                    _invalidate_cache()
+                    s._send_json(body_c, status=st_c)
+                    return
+                except TimeoutError:
+                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (ag_pause)."}, status=504)
+                    return
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна для управления паузой AdGuard."}, status=503)
+                    return
+                except Exception as e:
+                    sys.stderr.write(f"[dash] ctl_sock ag_pause error ({type(e).__name__}: {e})\n")
+                    s._send_json({"ok": False, "info": f"Ошибка IPC при ag_pause ({type(e).__name__})."}, status=502)
+                    return
+            finally:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(5.0)
+                    except Exception:
+                        pass
+                _ag_pause_lock.release()
+            return
+        if path == "/probe":
+            if not _probe_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Проверка контуров уже выполняется..."}, status=409)
+                return
+            try:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(10.0)
+                    except Exception:
+                        pass
+                res = run_smoke_probe()
+                s._send_json(res, status=200)
+            finally:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(5.0)
+                    except Exception:
+                        pass
+                _probe_lock.release()
             return
         if path == "/restart":
             if not _restart_wg_lock.acquire(blocking=False):

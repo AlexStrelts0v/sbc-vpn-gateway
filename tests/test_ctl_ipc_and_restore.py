@@ -91,6 +91,38 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             self.assertEqual(tg_bot._handle_ctl_payload({"action": "restart"})[0], 200)
         m_rst2.assert_called_once()
 
+        # ag_pause validation, lock 409, success 0 & 15, failure 500 (no Telegram spam)
+        for bad_min in (None, True, "15", 5, -1, 120):
+            st_m, _ = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": bad_min})
+            self.assertEqual(st_m, 400, msg=f"bad_min={bad_min!r}")
+
+        tg_bot._ctl_ag_pause_lock.acquire()
+        try:
+            self.assertEqual(tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 15})[0], 409)
+        finally:
+            tg_bot._ctl_ag_pause_lock.release()
+
+        with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(True, "", 1800000900)) as m_pc, \
+             mock.patch.object(tg_bot, "edit_msg") as m_em, \
+             mock.patch.object(tg_bot, "msg") as m_msg:
+            st_p, body_p = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 15})
+        self.assertEqual(st_p, 200)
+        self.assertEqual(body_p["ag_pause_until"], 1800000900)
+        m_pc.assert_called_once_with(sec=900)
+        m_em.assert_not_called()
+        m_msg.assert_not_called()
+
+        with mock.patch.object(tg_bot, "resume_ag") as m_res:
+            st_r, body_r = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 0})
+        self.assertEqual(st_r, 200)
+        self.assertEqual(body_r["ag_pause_until"], 0)
+        m_res.assert_called_once_with(notify=False)
+
+        with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(False, "BYPASS_MAC_DNS missing", 0)):
+            st_e, body_e = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 30})
+        self.assertEqual(st_e, 500)
+        self.assertIn("BYPASS_MAC_DNS", body_e["info"])
+
     @unittest.skipIf(not hasattr(socket, "AF_UNIX"), "AF_UNIX not available")
     def test_ctl_unix_socket_roundtrip_and_size_limit(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -1975,26 +1975,35 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
             send_alert(chr(0x1f6e1) + " Защита AdGuard снова включена!")
 
 
-def pause_ag(sec=300, mid=None):
-    """Временно переводит DNS-трафик в обход AdGuard Home на sec секунд с автовозвратом."""
+def _pause_ag_core(sec=300):
+    """Ставит AdGuard на паузу на sec секунд; возвращает (ok, err_msg, until_ts)."""
     global ag_pause_until, ag_pause_gen
     with bot_ext.vpn_route_file_lock():
         ok_ipt, err_ipt = _ensure_ag_pause_iptables()
         if not ok_ipt:
-            edit_msg(mid, f"❌ {err_ipt}")
-            return False
+            return False, err_ipt, 0
         with _ag_pause_cv:
             ag_pause_until = time.time() + sec
             ag_pause_gen += 1
             gen = ag_pause_gen
+            until_ts = int(ag_pause_until)
             _ag_pause_cv.notify_all()
         try:
-            bot_ext._atomic_write(AG_PAUSE_FILE, f"{int(ag_pause_until)}{N}", mode=0o644)
+            bot_ext._atomic_write(AG_PAUSE_FILE, f"{until_ts}{N}", mode=0o644)
         except Exception as e:
             sys.stderr.write(f"[pause_ag] Ошибка записи {AG_PAUSE_FILE}: {e}\n")
+    _spawn_ag_resume_timer(sec, gen)
+    return True, "", until_ts
+
+
+def pause_ag(sec=300, mid=None):
+    """Временно переводит DNS-трафик в обход AdGuard Home на sec секунд с автовозвратом."""
+    ok, err_ipt, _ = _pause_ag_core(sec=sec)
+    if not ok:
+        edit_msg(mid, f"❌ {err_ipt}")
+        return False
     lbl = "1 час" if sec == 3600 else f"{sec // 60} мин"
     edit_msg(mid, f"{chr(0x23f8)} AdGuard на паузе ({lbl})!", inline_kb=[[{"text": "▶️ Включить защиту сейчас", "callback_data": "ag:resume"}]])
-    _spawn_ag_resume_timer(sec, gen)
     return True
 
 
@@ -2874,6 +2883,7 @@ _ctl_xray_all_lock = threading.Lock()
 _ctl_dns_lock = threading.Lock()
 _ctl_routes_lock = threading.Lock()
 _ctl_restart_lock = threading.Lock()
+_ctl_ag_pause_lock = threading.Lock()
 _ctl_sem = threading.BoundedSemaphore(4)
 _ctl_sock_lock = threading.Lock()
 _ctl_sock_server = None
@@ -2975,6 +2985,30 @@ def _handle_ctl_payload(req):
             return 500, {"ok": False, "info": _ctl_clip_utf8(e, 500)}
         finally:
             _ctl_restart_lock.release()
+
+    if action == "ag_pause":
+        minutes = req.get("minutes")
+        if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes not in (0, 15, 30, 60):
+            return 400, {"ok": False, "info": "Некорректное поле minutes (ожидается 0, 15, 30 или 60)."}
+        if not _ctl_ag_pause_lock.acquire(blocking=False):
+            return 409, {"ok": False, "info": "Обновление паузы AdGuard уже выполняется..."}
+        try:
+            if minutes == 0:
+                resume_ag(notify=False)
+                return 200, {"ok": True, "ag_pause_until": 0, "info": "Защита AdGuard включена."}
+            ok_p, err_p, until_ts = _pause_ag_core(sec=minutes * 60)
+            if not ok_p:
+                return 500, {
+                    "ok": False,
+                    "ag_pause_until": 0,
+                    "info": _ctl_clip_utf8(err_p or "Не удалось поставить AdGuard на паузу.", 1600),
+                }
+            lbl = "1 час" if minutes == 60 else f"{minutes} мин"
+            return 200, {"ok": True, "ag_pause_until": int(until_ts), "info": f"AdGuard на паузе ({lbl})."}
+        except Exception as e:
+            return 500, {"ok": False, "ag_pause_until": 0, "info": _ctl_clip_utf8(e, 500)}
+        finally:
+            _ctl_ag_pause_lock.release()
 
     return 400, {"ok": False, "info": f"Неизвестное действие IPC: {_ctl_clip_utf8(action or '-', 120)}"}
 
