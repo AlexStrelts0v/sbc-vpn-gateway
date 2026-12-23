@@ -63,6 +63,41 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
         self.assertIn("/etc/ssl/vpnpi", tar_args)
         self.assertNotIn("/etc/ssh/sshd_config.d/99-no-password.conf", tar_args)
 
+    def test_backup_picks_up_arbitrary_nmconnection_via_glob(self):
+        custom_nm = "/etc/NetworkManager/system-connections/lan-static.nmconnection"
+        tar_calls = []
+
+        def fake_glob(pattern):
+            if pattern == "/etc/NetworkManager/system-connections/*.nmconnection":
+                return [custom_nm]
+            return []
+
+        def fake_sp_run(cmd, **kwargs):
+            if cmd[:2] == ["crontab", "-l"]:
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            if cmd[0] == "tar":
+                tar_calls.append(cmd)
+                with open(cmd[2], "wb") as f:
+                    f.write(b"fake-tar")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        fake_conn = mock.Mock()
+        fake_conn.sock = mock.Mock()
+        fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda *a: b'{"ok":true}')
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             mock.patch("tempfile.TemporaryDirectory", return_value=mock.MagicMock(__enter__=lambda s: tmpdir, __exit__=lambda s, *a: False)), \
+             mock.patch("os.path.exists", side_effect=lambda p: p == custom_nm), \
+             mock.patch("glob.glob", side_effect=fake_glob), \
+             mock.patch.object(bot_ext.sp, "run", side_effect=fake_sp_run), \
+             mock.patch.object(bot_ext, "tg_get_mode", return_value="wg0"), \
+             mock.patch.object(bot_ext, "IPv4HTTPSConnection", return_value=fake_conn):
+            bot_ext.backup(tok="123:ABC", adm="999")
+
+        self.assertEqual(len(tar_calls), 1)
+        self.assertIn(custom_nm, tar_calls[0])
+
     def test_restore_sh_and_agh_yaml_sync(self):
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
             rsh = f.read()

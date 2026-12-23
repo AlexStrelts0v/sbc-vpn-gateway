@@ -1028,6 +1028,10 @@ def _collect_devices():
         gw_ip = str(gw_ip or "").strip()
     except Exception:
         lan_if, gw_ip = "eth0", ""
+    try:
+        leases = bot_ext._read_agh_leases(include_gateway=False) or {}
+    except Exception:
+        leases = {}
     devices = []
     dl = []
     seen_macs = set()
@@ -1039,7 +1043,8 @@ def _collect_devices():
     ):
         mac = bot_ext.norm_mac(n.get("mac") or "")
         ip = str(n.get("ip") or "").strip()
-        name = bot_ext.get_device_display_name(dv, mac=mac, ip=ip, default="Устройство")
+        lease_host = (leases.get(mac) or {}).get("hostname", "") if mac else ""
+        name = bot_ext.get_device_display_name(dv, mac=mac, ip=ip, hostname=lease_host, default="Устройство")
         online = (n.get("state") == "REACHABLE")
         icon = chr(0x1f7e2) if online else chr(0x26aa)
         dl.append(f"{icon} {name} ({ip})")
@@ -1053,7 +1058,26 @@ def _collect_devices():
             "bypass": bool(mac and mac in bypass_macs),
             "is_gw": bool(gw_ip and ip == gw_ip),
         })
-    # Устройства из bypass-macs.txt, временно отсутствующие в neigh, оставляем видимыми для снятия обхода
+    # Устройства с активной DHCP-арендой, у которых ARP-запись временно отсутствует/протухла
+    for mac, lease in leases.items():
+        norm = bot_ext.norm_mac(mac)
+        if not norm or norm in seen_macs:
+            continue
+        ip = str(lease.get("ip") or "").strip()
+        hostname = str(lease.get("hostname") or "").strip()
+        name = bot_ext.get_device_display_name(dv, mac=norm, ip=ip, hostname=hostname, default="Устройство")
+        seen_macs.add(norm)
+        if ip:
+            dl.append(f"{chr(0x26aa)} {name} ({ip})")
+        devices.append({
+            "name": name,
+            "ip": ip,
+            "mac": norm,
+            "online": False,
+            "bypass": bool(norm in bypass_macs),
+            "is_gw": bool(gw_ip and ip == gw_ip),
+        })
+    # Устройства из bypass-macs.txt, временно отсутствующие в neigh и leases, оставляем видимыми для снятия обхода
     for mac in sorted(bypass_macs):
         if mac in seen_macs:
             continue
@@ -3466,7 +3490,7 @@ _PWA_MANIFEST_BYTES = json.dumps({
 _SW_JS_BYTES = (
     b'self.addEventListener("install",()=>self.skipWaiting());\n'
     b'self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));\n'
-    b'self.addEventListener("fetch",e=>{e.respondWith(fetch(e.request));});\n'
+    b'self.addEventListener("fetch",e=>{if(e.request.method!=="GET")return;if(new URL(e.request.url).pathname.startsWith("/api"))return;e.respondWith(fetch(e.request));});\n'
 )
 
 _ICON_192_PNG = base64.b64decode(
@@ -4105,6 +4129,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 _ag_pause_lock.release()
             return
         if path == "/probe":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
             if not _probe_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Проверка контуров уже выполняется..."}, status=409)
                 return
@@ -4125,6 +4153,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 _probe_lock.release()
             return
         if path == "/restart":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
             if not _restart_wg_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Перезапуск VPN уже выполняется..."}, status=409)
                 return
@@ -4147,6 +4179,10 @@ class H(http.server.BaseHTTPRequestHandler):
             finally:
                 _restart_wg_lock.release()
         elif path == "/routes":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
             if not _routes_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Обновление маршрутов уже выполняется..."}, status=409)
                 return
@@ -4218,6 +4254,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 _xray_all_lock.release()
             return
         elif path == "/dns":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
             if not _dns_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}, status=409)
                 return

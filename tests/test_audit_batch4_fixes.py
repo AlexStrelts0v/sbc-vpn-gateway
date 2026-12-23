@@ -417,6 +417,48 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
         self.assertEqual(body_hr, "vless://ok")
         self.assertEqual(len(hop_calls), 2)
 
+        # _fetch_sub_text strips extra_headers (e.g. x-hwid) when redirecting to another host or port
+        for loc in ("https://other.example.org/b", "https://sub.example.org:8443/b"):
+            seen_stdin = []
+
+            def fake_cross_host_redir(cmd, cfg_stdin, **kw):
+                seen_stdin.append(cfg_stdin)
+                if len(seen_stdin) == 1:
+                    return 0, f"HTTP/1.1 302 Found\r\nLocation: {loc}\r\n\r\n", ""
+                return 0, "HTTP/1.1 200 OK\r\n\r\nvless://ok", ""
+
+            with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "93.184.216.34", "")), \
+                 mock.patch.object(bot_ext, "_run_curl_sub_bounded", side_effect=fake_cross_host_redir):
+                ok_xh, body_xh = bot_ext._fetch_sub_text(
+                    "https://sub.example.org/a",
+                    extra_headers={"x-hwid": "SECRET-HWID-123"},
+                )
+            self.assertTrue(ok_xh, msg=loc)
+            self.assertEqual(body_xh, "vless://ok", msg=loc)
+            self.assertEqual(len(seen_stdin), 2, msg=loc)
+            self.assertIn("SECRET-HWID-123", seen_stdin[0], msg=loc)
+            self.assertNotIn("SECRET-HWID-123", seen_stdin[1], msg=loc)
+            self.assertNotIn("x-hwid", seen_stdin[1].lower(), msg=loc)
+
+        # Same host+port redirect keeps extra_headers
+        same_stdin = []
+
+        def fake_same_host_redir(cmd, cfg_stdin, **kw):
+            same_stdin.append(cfg_stdin)
+            if len(same_stdin) == 1:
+                return 0, "HTTP/1.1 302 Found\r\nLocation: https://SUB.EXAMPLE.ORG/b\r\n\r\n", ""
+            return 0, "HTTP/1.1 200 OK\r\n\r\nvless://ok", ""
+
+        with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "93.184.216.34", "")), \
+             mock.patch.object(bot_ext, "_run_curl_sub_bounded", side_effect=fake_same_host_redir):
+            ok_sh, _ = bot_ext._fetch_sub_text(
+                "https://sub.example.org/a",
+                extra_headers={"x-hwid": "SECRET-HWID-123"},
+            )
+        self.assertTrue(ok_sh)
+        self.assertIn("SECRET-HWID-123", same_stdin[0])
+        self.assertIn("SECRET-HWID-123", same_stdin[1])
+
         # _run_curl_sub_bounded kills process on > 2 MiB stdout
         big_proc = mock.Mock()
         big_proc.stdin = io.BytesIO()

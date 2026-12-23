@@ -1558,7 +1558,7 @@ def backup(tok=None, adm=None):
         "/etc/default/tg-bot",
         "/etc/default/pi-dash",
         "/etc/default/ai-sub",
-        "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection",
+        *glob.glob("/etc/NetworkManager/system-connections/*.nmconnection"),
         "/etc/devices.json",
         "/etc/bot-links.txt",
         *glob.glob("/etc/bot-*.txt"),
@@ -4210,9 +4210,10 @@ def _fetch_sub_text(url, user_agent="v2rayN/6.45", extra_headers=None):
         return False, str(e)
     for iface_args in ([], ["--interface", "wg0"]):
         cur_url = url
+        cur_hdr_cfg = hdr_cfg
         for _hop in range(4):
             try:
-                cfg_stdin = _build_curl_stdin_config(cur_url) + hdr_cfg
+                cfg_stdin = _build_curl_stdin_config(cur_url) + cur_hdr_cfg
             except ValueError as e:
                 return False, str(e)
             ok_h, valid_ip, err_h = _check_sub_dns_not_private(cur_url)
@@ -4241,14 +4242,17 @@ def _fetch_sub_text(url, user_agent="v2rayN/6.45", extra_headers=None):
                     if not loc:
                         return False, f"редирект HTTP {code} без Location"
                     next_url = urllib.parse.urljoin(cur_url, loc)
-                    if cur_scheme == "https" and (urllib.parse.urlparse(next_url.strip()).scheme or "").lower() != "https":
+                    next_parsed = urllib.parse.urlparse(next_url.strip())
+                    next_scheme = (next_parsed.scheme or "").lower()
+                    if cur_scheme == "https" and next_scheme != "https":
                         return False, "Запрещён downgrade HTTPS -> HTTP при редиректе подписки"
+                    next_host = (next_parsed.hostname or "").strip().strip("[]").rstrip(".")
+                    next_port = next_parsed.port or (443 if next_scheme == "https" else 80)
+                    if next_host.lower() != host.lower() or next_port != port:
+                        cur_hdr_cfg = ""
                     cur_url = next_url
                     last_err = "слишком много редиректов подписки"
                     continue
-                if code >= 400:
-                    last_err = f"HTTP {code}"
-                    break
                 if body:
                     return True, body
                 last_err = f"пустой ответ подписки (HTTP {code})"

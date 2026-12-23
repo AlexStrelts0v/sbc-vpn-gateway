@@ -1300,6 +1300,45 @@ class TestPiDashEndpoints(unittest.TestCase):
                 self.assertEqual(dr["step"], exp_step, msg=req_r)
                 self.assertEqual(len(dr["points"]), exp_len, msg=req_r)
 
+    def test_collect_devices_includes_active_dhcp_lease_without_arp(self):
+        leases = {
+            "aa:bb:cc:dd:ee:11": {
+                "mac": "aa:bb:cc:dd:ee:11",
+                "ip": "192.168.0.55",
+                "hostname": "bedroom-tv",
+                "static": False,
+            },
+            "aa:bb:cc:dd:ee:22": {
+                "mac": "aa:bb:cc:dd:ee:22",
+                "ip": "192.168.0.60",
+                "hostname": "phone-lease",
+                "static": False,
+            },
+        }
+        neigh = [
+            {"ip": "192.168.0.60", "mac": "aa:bb:cc:dd:ee:22", "state": "REACHABLE", "online": True},
+        ]
+        with mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:11": {"name": "Спальня ТВ"}}), \
+             mock.patch.object(bot_ext, "get_bypass_macs", return_value={"aa:bb:cc:dd:ee:11"}), \
+             mock.patch.object(bot_ext, "_lan_default_route", return_value=("eth0", "192.168.0.1")), \
+             mock.patch.object(bot_ext, "_read_agh_leases", return_value=leases), \
+             mock.patch.object(bot_ext, "read_ip_neigh", return_value=neigh):
+            devices, dl = pi_dash._collect_devices()
+
+        by_mac = {d["mac"]: d for d in devices}
+        self.assertIn("aa:bb:cc:dd:ee:11", by_mac)
+        self.assertIn("aa:bb:cc:dd:ee:22", by_mac)
+        tv = by_mac["aa:bb:cc:dd:ee:11"]
+        self.assertEqual(tv["ip"], "192.168.0.55")
+        self.assertEqual(tv["name"], "Спальня ТВ")
+        self.assertFalse(tv["online"])
+        self.assertTrue(tv["bypass"])
+        self.assertFalse(tv["is_gw"])
+        phone = by_mac["aa:bb:cc:dd:ee:22"]
+        self.assertTrue(phone["online"])
+        self.assertEqual(phone["name"], "phone-lease")
+        self.assertTrue(any("192.168.0.55" in line for line in dl))
+
 
 if __name__ == "__main__":
     unittest.main()

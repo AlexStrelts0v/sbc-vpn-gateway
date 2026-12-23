@@ -351,6 +351,8 @@ class TestPiDashAuditRound2(unittest.TestCase):
         self.assertIn("skipWaiting", sw)
         self.assertIn("clients.claim", sw)
         self.assertNotIn("caches.open", sw)
+        self.assertIn('e.request.method!=="GET"', sw)
+        self.assertIn('pathname.startsWith("/api")', sw)
 
         # HTML meta, theme-color dynamic update, SW registration, mobile tab fix, safe-area
         for needle in (
@@ -604,6 +606,58 @@ class TestPiDashAuditRound2(unittest.TestCase):
             pi_dash._clear_pin_failures("192.168.0.199")
         finally:
             pi_dash._tls_active = orig_active
+
+    def test_post_endpoints_reject_chunked_and_duplicate_content_length(self):
+        from email.message import Message
+        pin = pi_dash._get_dash_pin()
+        orig_active = pi_dash._tls_active
+        pi_dash._tls_active = False
+        try:
+            for endpoint in ("/probe", "/restart", "/routes", "/dns"):
+                # Transfer-Encoding: chunked -> 400
+                msg_te = Message()
+                msg_te.add_header("Host", "192.168.0.2:8888")
+                msg_te.add_header("X-Auth-Token", pin)
+                msg_te.add_header("Transfer-Encoding", "chunked")
+                h_te = self._mk_handler("POST", endpoint, headers={})
+                h_te.headers = msg_te
+                h_te.client_address = ("192.168.0.200", 51000)
+                with mock.patch.object(pi_dash, "run_smoke_probe") as m_probe, \
+                     mock.patch.object(bot_ext, "ctl_request") as m_ctl:
+                    h_te.do_POST()
+                    self.assertEqual(h_te._status, 400, msg=f"{endpoint} chunked")
+                    m_probe.assert_not_called()
+                    m_ctl.assert_not_called()
+
+                # Duplicate Content-Length -> 400
+                msg_cl = Message()
+                msg_cl.add_header("Host", "192.168.0.2:8888")
+                msg_cl.add_header("X-Auth-Token", pin)
+                msg_cl.add_header("Content-Length", "2")
+                msg_cl.add_header("Content-Length", "2")
+                h_cl = self._mk_handler("POST", endpoint, headers={})
+                h_cl.headers = msg_cl
+                h_cl.client_address = ("192.168.0.200", 51001)
+                with mock.patch.object(pi_dash, "run_smoke_probe") as m_probe, \
+                     mock.patch.object(bot_ext, "ctl_request") as m_ctl:
+                    h_cl.do_POST()
+                    self.assertEqual(h_cl._status, 400, msg=f"{endpoint} dup CL")
+                    m_probe.assert_not_called()
+                    m_ctl.assert_not_called()
+        finally:
+            pi_dash._tls_active = orig_active
+
+    def test_bot_links_have_no_http_8888(self):
+        checked = 0
+        for rel in ("bot-links.txt", "bot-links.example.txt"):
+            p = os.path.join(REPO_ROOT, "etc", rel)
+            if os.path.exists(p):
+                checked += 1
+                with open(p, encoding="utf-8") as f:
+                    txt = f.read()
+                self.assertNotIn(":8888", txt, msg=rel)
+                self.assertNotIn("\r\n", txt, msg=rel)
+        self.assertGreaterEqual(checked, 1)
 
 
 if __name__ == "__main__":
