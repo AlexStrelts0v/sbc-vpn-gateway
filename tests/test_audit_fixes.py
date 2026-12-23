@@ -137,11 +137,11 @@ class TestBotExtAuditFixes(unittest.TestCase):
     def test_sanitize_allow_insecure_case_insensitive(self):
         raw_ob = {
             "protocol": "vless",
-            "settings": {"vnext": [{"address": "203.0.113.10", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
+            "settings": {"vnext": [{"address": "8.8.8.8", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
             "streamsettings": {
                 "network": "tcp",
                 "security": "tls",
-                "tlssettings": {"serverName": "vpn.example.com", "allowinsecure": True, "AllowInsecure": True},
+                "tlssettings": {"serverName": "vpn.example.com", "allowinsecure": True},
                 "SockOpt": {"mark": 0},
             },
         }
@@ -158,14 +158,36 @@ class TestBotExtAuditFixes(unittest.TestCase):
         self.assertFalse(any(k.lower() == "allowinsecure" for k in ex_ss["tlsSettings"]))
         self.assertEqual(ex_ss["sockopt"], {"mark": 255})
 
+        # Case-insensitive duplicate keys must be rejected
+        dup_ob = {
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "8.8.8.8", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"allowinsecure": True, "AllowInsecure": True}},
+        }
+        with self.assertRaises(ValueError):
+            bot_ext._sanitize_outbound(dup_ob, tag="best")
+        self.assertEqual(bot_ext._extract_xray_json_nodes(json.dumps({"remarks": "Dup", "outbounds": [dup_ob]})), [])
+
     def test_curl_limits_and_backup_streaming_multipart(self):
+        import io
         seen_cmds = []
+
+        def fake_popen(cmd, **kw):
+            seen_cmds.append(cmd)
+            p = mock.Mock()
+            p.stdin = io.BytesIO()
+            p.stdout = io.BytesIO(b"HTTP/1.1 200 OK\r\n\r\nok")
+            p.stderr = io.BytesIO(b"")
+            p.wait.return_value = 0
+            return p
 
         def fake_curl(cmd, **kw):
             seen_cmds.append(cmd)
             return mock.Mock(returncode=0, stdout="HTTP/1.1 200 OK\r\n\r\nok", stderr="")
 
-        with mock.patch.object(bot_ext.sp, "run", side_effect=fake_curl):
+        with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "93.184.216.34", "")), \
+             mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_popen), \
+             mock.patch.object(bot_ext.sp, "run", side_effect=fake_curl):
             bot_ext._fetch_sub_text("https://sub.example.org/list")
             bot_ext._probe_chatgpt(timeout=5)
 
@@ -177,6 +199,7 @@ class TestBotExtAuditFixes(unittest.TestCase):
             self.assertIn("--proto-redir", cmd)
             self.assertIn("--max-filesize", cmd)
             self.assertIn(max_sz, cmd)
+        self.assertIn("--resolve", seen_cmds[0])
 
         # Backup streams multipart via file handle (not bytes)
         captured_bodies = []
@@ -189,7 +212,7 @@ class TestBotExtAuditFixes(unittest.TestCase):
 
         fake_conn = mock.Mock()
         fake_conn.request.side_effect = fake_request
-        fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda: b'{"ok":true}')
+        fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda *a: b'{"ok":true}')
 
         def fake_tar(cmd, **kw):
             if cmd[:2] == ["crontab", "-l"]:
@@ -210,7 +233,7 @@ class TestBotExtAuditFixes(unittest.TestCase):
              mock.patch.object(bot_ext, "_open_tg_https_conn", return_value=fake_conn) as m_open:
             self.assertTrue(bot_ext.backup(tok="123:ABC", adm="999"))
         self.assertEqual(len(captured_bodies), 1)
-        m_open.assert_called_once_with(use_proxy=True, timeout=30.0)
+        m_open.assert_called_once_with(use_proxy=True, timeout=30.0, allow_direct=False)
 
     def test_temp_xray_cleanup_and_probe_lock(self):
         proc = mock.Mock()
@@ -258,13 +281,13 @@ class TestBotExtAuditFixes(unittest.TestCase):
             with mock.patch.object(bot_ext, "AG_IPSET_FILE", ag_path), \
                  mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
                  mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "_resolve_ipv4s", return_value=["198.51.100.5"]), \
+                 mock.patch.object(bot_ext, "_resolve_ipv4s", return_value=["93.184.216.34"]), \
                  mock.patch.object(bot_ext, "_sync_agh_after_ag_ipset_change_unlocked", return_value=(False, "fail")), \
                  mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
                 self.assertFalse(bot_ext.del_rule("shared.example.org"))
-            self.assertNotIn(["ipset", "del", "ai_ips", "198.51.100.5"], cmds)
-            self.assertIn(["ipset", "add", "vpn_ips", "198.51.100.5", "-exist"], cmds)
-            self.assertIn(["ipset", "add", "ai_ips", "198.51.100.5", "-exist"], cmds)
+            self.assertNotIn(["ipset", "del", "ai_ips", "93.184.216.34"], cmds)
+            self.assertIn(["ipset", "add", "vpn_ips", "93.184.216.34", "-exist"], cmds)
+            self.assertIn(["ipset", "add", "ai_ips", "93.184.216.34", "-exist"], cmds)
 
     def test_candidate_ready_sub_tick_and_tg_health_reread(self):
         with mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
@@ -520,26 +543,27 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
         js_node = json.dumps({
             "outbounds": [{
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": "203.0.113.55", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
+                "settings": {"vnext": [{"address": "8.8.8.8", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
                 "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "vpn.example.com"}},
             }]
         })
         nodes = bot_ext._extract_xray_json_nodes(js_node)
         self.assertEqual(len(nodes), 1)
         self.assertEqual(nodes[0]["remark"], "VLESS node")
-        self.assertNotIn("203.0.113.55", nodes[0]["remark"])
+        self.assertNotIn("8.8.8.8", nodes[0]["remark"])
 
-        # 3) security=none and RFC1918/loopback/CGNAT/link-local filtered
+        # 3) security=none and RFC1918/loopback/CGNAT/link-local/TEST-NET filtered
         bad_uris = (
-            "vless://11111111-2222-3333-4444-555555555555@203.0.113.55:443?type=tcp&security=none#NoTls",
+            "vless://11111111-2222-3333-4444-555555555555@8.8.8.8:443?type=tcp&security=none#NoTls",
             "vless://11111111-2222-3333-4444-555555555555@192.168.1.10:443?type=tcp&security=tls#Lan",
             "vless://11111111-2222-3333-4444-555555555555@100.64.0.5:443?type=tcp&security=tls#Cgnat",
             "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:443?type=tcp&security=tls#Loopback",
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.55:443?type=tcp&security=tls#TestNet",
         )
         for u in bad_uris:
             self.assertIsNone(bot_ext._parse_vless_uri(u), f"must reject {u}")
         self.assertIsNotNone(bot_ext._parse_vless_uri(
-            "vless://11111111-2222-3333-4444-555555555555@203.0.113.55:443?type=tcp&security=tls#Ok"
+            "vless://11111111-2222-3333-4444-555555555555@8.8.8.8:443?type=tcp&security=tls#Ok"
         ))
 
         # 4) Control chars rejected in _build_curl_stdin_config and stripped in _sanitize_ctrl

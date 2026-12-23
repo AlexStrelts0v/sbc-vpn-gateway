@@ -65,9 +65,10 @@ class TestBatch2TelegramPool(unittest.TestCase):
     def test_direct_pool_enabled_in_tg_via_wg_mode(self):
         opened = []
 
-        def fake_open(handshake_timeout=10.0, use_proxy=True):
+        def fake_open(handshake_timeout=10.0, use_proxy=True, allow_direct=True):
             self.assertEqual(handshake_timeout, 10.0)
             self.assertFalse(use_proxy)
+            self.assertTrue(allow_direct)
             c = _FakeConn(via_proxy=False)
             opened.append(c)
             return c
@@ -85,7 +86,7 @@ class TestBatch2TelegramPool(unittest.TestCase):
     def test_proxy_fallback_does_not_poison_pool(self):
         opened = []
 
-        def fake_open(handshake_timeout=10.0, use_proxy=True):
+        def fake_open(handshake_timeout=10.0, use_proxy=True, allow_direct=True):
             if use_proxy and len(opened) == 0:
                 # First call proxy fails -> fallback to direct
                 c = _FakeConn(via_proxy=False)
@@ -129,23 +130,38 @@ class TestBatch2TelegramPool(unittest.TestCase):
 
 class TestBatch2SecurityAndParsers(unittest.TestCase):
     def test_fetch_sub_text_uses_stdin_config_not_argv(self):
-        secret_url = 'https://sub.example.org/token/"a\\b"?x=1'
+        import io
+        secret_url = 'https://sub.example.org/token/"ab"?x=1'
         seen = {}
 
-        def fake_run(cmd, **kwargs):
+        def fake_popen(cmd, **kwargs):
             seen["cmd"] = cmd
-            seen["input"] = kwargs.get("input", "")
-            return mock.Mock(returncode=0, stdout="vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443#Node\n", stderr="")
+            p = mock.Mock()
+            stdin_buf = io.BytesIO()
+            real_close = stdin_buf.close
+            def _cap_close():
+                seen["input"] = stdin_buf.getvalue().decode("utf-8")
+                real_close()
+            stdin_buf.close = _cap_close
+            p.stdin = stdin_buf
+            p.stdout = io.BytesIO(b"vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443#Node\n")
+            p.stderr = io.BytesIO(b"")
+            p.wait.return_value = 0
+            return p
 
-        with mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
+        with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "93.184.216.34", "")), \
+             mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_popen):
             ok, out = bot_ext._fetch_sub_text(secret_url)
 
         self.assertTrue(ok)
         self.assertIn("vless://", out)
         self.assertNotIn(secret_url, " ".join(seen["cmd"]))
         self.assertIn("-K", seen["cmd"])
-        self.assertEqual(seen["input"], 'url = "https://sub.example.org/token/\\"a\\\\b\\"?x=1"\n')
+        self.assertIn("--resolve", seen["cmd"])
+        self.assertEqual(seen["input"], 'url = "https://sub.example.org/token/\\"ab\\"?x=1"\n')
 
+        with self.assertRaises(ValueError):
+            bot_ext._build_curl_stdin_config("https://evil.example/a\\b")
         with self.assertRaises(ValueError):
             bot_ext._build_curl_stdin_config("https://evil.example/a\n--output /tmp/x")
 

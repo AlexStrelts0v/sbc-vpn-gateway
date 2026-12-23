@@ -127,13 +127,13 @@ class TestBatch3BotExtDurabilityAndRouting(unittest.TestCase):
             return mock.Mock(returncode=0, stdout="", stderr="")
 
         with mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
-            bot_ext._apply_ip_route("203.0.113.5", "впн")
-            bot_ext._apply_ip_route("203.0.113.5", "мимо")
-            bot_ext._apply_ip_route("203.0.113.5", "del")
+            bot_ext._apply_ip_route("93.184.216.34", "впн")
+            bot_ext._apply_ip_route("93.184.216.34", "мимо")
+            bot_ext._apply_ip_route("93.184.216.34", "del")
 
         self.assertFalse(any(c[:2] == ["ip", "route"] for c in cmds))
-        self.assertIn(["ipset", "add", "vpn_ips", "203.0.113.5", "-exist"], cmds)
-        self.assertIn(["ipset", "add", "ru_ips", "203.0.113.5", "-exist"], cmds)
+        self.assertIn(["ipset", "add", "vpn_ips", "93.184.216.34", "-exist"], cmds)
+        self.assertIn(["ipset", "add", "ru_ips", "93.184.216.34", "-exist"], cmds)
 
     def test_route_cmd_rollback_preserves_existing_ipset_and_diag_missing_vcgencmd(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -144,7 +144,7 @@ class TestBatch3BotExtDurabilityAndRouting(unittest.TestCase):
 
             def fake_sp(cmd, **_kw):
                 cmds.append(cmd)
-                if cmd[:3] == ["ipset", "test", "ru_ips"] and cmd[3] == "198.51.100.10":
+                if cmd[:3] == ["ipset", "test", "ru_ips"] and cmd[3] == "104.18.10.20":
                     return mock.Mock(returncode=0, stdout="", stderr="")
                 if cmd[:2] == ["ipset", "test"]:
                     return mock.Mock(returncode=1, stdout="", stderr="")
@@ -157,14 +157,14 @@ class TestBatch3BotExtDurabilityAndRouting(unittest.TestCase):
             with mock.patch.object(bot_ext, "AG_IPSET_FILE", ag_path), \
                  mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
                  mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "_resolve_ipv4s", return_value=["198.51.100.10"]), \
+                 mock.patch.object(bot_ext, "_resolve_ipv4s", return_value=["104.18.10.20"]), \
                  mock.patch.object(bot_ext, "_sync_agh_after_ag_ipset_change_unlocked", return_value=(False, "agh fail")), \
                  mock.patch.object(bot_ext, "_atomic_write", side_effect=_write_ag), \
                  mock.patch.object(bot_ext.sp, "run", side_effect=fake_sp):
                 bot_ext.route_cmd("впн example.org", lambda *_a, **_kw: None)
 
-            self.assertIn(["ipset", "del", "vpn_ips", "198.51.100.10"], cmds)
-            self.assertIn(["ipset", "add", "ru_ips", "198.51.100.10", "-exist"], cmds)
+            self.assertIn(["ipset", "del", "vpn_ips", "104.18.10.20"], cmds)
+            self.assertIn(["ipset", "add", "ru_ips", "104.18.10.20", "-exist"], cmds)
 
         sent = []
         with mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
@@ -277,7 +277,7 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
         tg_bot._POLL_CONN = _FakeConn(via_proxy=True, fail_on_post=True)
         open_calls = []
 
-        def fake_open(handshake_timeout=10.0, use_proxy=True):
+        def fake_open(handshake_timeout=10.0, use_proxy=True, allow_direct=True):
             open_calls.append(use_proxy)
             return _FakeConn(via_proxy=use_proxy, fail_on_post=False, resp_body='{"ok":true,"result":[{"update_id":1}]}')
 

@@ -9,6 +9,7 @@ import queue
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -169,7 +170,7 @@ def _open_direct_tg_conn(handshake_timeout=10.0):
     return conn
 
 
-def _open_tg_conn(handshake_timeout=10.0, use_proxy=True):
+def _open_tg_conn(handshake_timeout=10.0, use_proxy=True, allow_direct=True):
     if use_proxy and TG_PROXY_HOST and TG_PROXY_PORT:
         pconn = None
         try:
@@ -182,6 +183,10 @@ def _open_tg_conn(handshake_timeout=10.0, use_proxy=True):
             return pconn
         except Exception:
             _close_conn(pconn)
+            if not allow_direct:
+                raise
+    if not allow_direct:
+        raise RuntimeError("Прямое соединение запрещено в режиме Xray-All")
     return _open_direct_tg_conn(handshake_timeout=handshake_timeout)
 
 
@@ -194,8 +199,12 @@ def _do_tg_post(conn, path, body_bytes, read_timeout):
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     conn.request("POST", path, body=body_bytes, headers=headers)
     resp = conn.getresponse()
-    raw = resp.read().decode("utf-8", errors="replace")
-    return resp.status, bool(resp.will_close), raw
+    data = resp.read(1048577)
+    truncated = len(data) > 1048576
+    if truncated:
+        data = data[:1048576]
+    raw = data.decode("utf-8", errors="replace")
+    return resp.status, (bool(resp.will_close) or truncated), raw
 
 
 def _mask_tok(text):
@@ -208,7 +217,9 @@ def api(m, d=None):
     path = f"/bot{TOK}/{m}"
     body = urllib.parse.urlencode(d).encode() if d else b""
     is_poll = (m == "getUpdates")
-    want_proxy = (bot_ext.tg_get_mode() != "wg0" or bot_ext.xray_all_get_mode())
+    xall = bot_ext.xray_all_get_mode()
+    want_proxy = (bot_ext.tg_get_mode() != "wg0" or xall)
+    allow_direct = not xall
 
     if is_poll:
         global _POLL_CONN
@@ -227,7 +238,7 @@ def api(m, d=None):
             try:
                 if conn is None or conn.sock is None:
                     _close_conn(conn)
-                    conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=try_proxy)
+                    conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=try_proxy, allow_direct=allow_direct)
                 else:
                     from_pool = True
                 status, will_close, raw = _do_tg_post(conn, path, body, read_to)
@@ -241,7 +252,7 @@ def api(m, d=None):
                     _close_conn(conn)
                 return _parse_api_response(m, status, raw)
             except Exception as e:
-                if getattr(conn, "_via_proxy", False) and not from_pool:
+                if getattr(conn, "_via_proxy", False) and not from_pool and allow_direct:
                     try_proxy = False
                 _close_conn(conn)
                 last_err = e
@@ -270,23 +281,22 @@ def api(m, d=None):
                     break
                 _close_conn(cand)
             if conn is None:
-                conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=try_proxy)
+                conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=try_proxy, allow_direct=allow_direct)
             status, will_close, raw = _do_tg_post(conn, path, body, read_to)
             keep = False
             if not will_close and getattr(conn, "_via_proxy", None) == want_proxy:
                 with _POLL_LOCK:
-                    same_epoch = (_API_EPOCH == api_epoch)
-                if same_epoch:
-                    try:
-                        _API_POOL.put_nowait(conn)
-                        keep = True
-                    except queue.Full:
-                        pass
+                    if _API_EPOCH == api_epoch:
+                        try:
+                            _API_POOL.put_nowait(conn)
+                            keep = True
+                        except queue.Full:
+                            pass
             if not keep:
                 _close_conn(conn)
             return _parse_api_response(m, status, raw)
         except Exception as e:
-            if getattr(conn, "_via_proxy", False) and not from_pool:
+            if getattr(conn, "_via_proxy", False) and not from_pool and allow_direct:
                 try_proxy = False
             _close_conn(conn)
             last_err = e
@@ -321,13 +331,64 @@ def _parse_api_response(m, status, raw):
         if isinstance(parsed, dict):
             desc = str(parsed.get("description", ""))
             if not _is_benign_api_400(m, status, desc):
-                err = _mask_tok(f"HTTP {status}: {desc or raw}")
+                err = _mask_tok(f"HTTP {status}: {desc or raw[:512]}")
                 sys.stderr.write(f"[api] Метод {m} завершился с ошибкой: {err}\n")
             return parsed
-        err = _mask_tok(f"HTTP {status}: {raw}")
+        err = _mask_tok(f"HTTP {status}: {str(raw)[:512]}")
         sys.stderr.write(f"[api] Метод {m} завершился с ошибкой: {err}\n")
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+HUB_MID_FILE = "/run/tg-hub.mid"
+_hub_lock = threading.Lock()
+_hub_mid = None
+
+
+def _get_hub_mid():
+    """Возвращает сохранённый message_id постоянного хаба «Статус» (из памяти или /run/tg-hub.mid)."""
+    global _hub_mid
+    with _hub_lock:
+        if _hub_mid is not None and _hub_mid > 0:
+            return _hub_mid
+        if os.path.exists(HUB_MID_FILE):
+            try:
+                with open(HUB_MID_FILE, encoding="utf-8") as f:
+                    val = int(f.read().strip())
+                if val > 0:
+                    _hub_mid = val
+                    return val
+            except Exception:
+                pass
+        return None
+
+
+def _set_hub_mid(mid):
+    """Сохраняет message_id постоянного хаба «Статус» в память и /run/tg-hub.mid (0600)."""
+    global _hub_mid
+    try:
+        mid_int = int(mid) if mid else 0
+    except (TypeError, ValueError):
+        mid_int = 0
+    val = mid_int if mid_int > 0 else None
+    with _hub_lock:
+        _hub_mid = val
+        try:
+            if val is not None:
+                bot_ext._atomic_write(HUB_MID_FILE, f"{val}{N}", mode=0o600, root_own=True)
+            elif os.path.exists(HUB_MID_FILE):
+                os.unlink(HUB_MID_FILE)
+        except Exception:
+            pass
+
+
+def _is_hub_mid(mid):
+    try:
+        mid_int = int(mid)
+    except (TypeError, ValueError):
+        return False
+    hub = _get_hub_mid()
+    return hub is not None and mid_int == hub
 
 
 # Единый фоновый поток для отложенного удаления сообщений через min-heap
@@ -427,6 +488,9 @@ def dl(mid, delay=300, tries=0, sent_ts=None):
     except (TypeError, ValueError):
         return
     if mid_int <= 0:
+        return
+    hub = _get_hub_mid()
+    if hub is not None and mid_int == hub:
         return
     delay_sec = max(0.0, float(delay))
     delete_at = time.monotonic() + delay_sec
@@ -530,6 +594,27 @@ def _init_alerts_tracker():
         dl(item["mid"], delay=delay, sent_ts=item["sent_ts"])
 
 
+def _send_tail_chunks(chunks, inline_kb=None, parse_mode="HTML", auto_dl=True):
+    """Отправляет дополнительные чанки уже разбитого сообщения, ставя inline_kb строго на финальный чанк."""
+    last_mid = None
+    sent_ts = int(time.time())
+    for idx, ch in enumerate(chunks):
+        is_last = idx == len(chunks) - 1
+        d = {"chat_id": ADM, "text": ch}
+        if parse_mode:
+            d["parse_mode"] = parse_mode
+        if is_last and inline_kb is not None:
+            d["reply_markup"] = json.dumps({"inline_keyboard": inline_kb})
+        r = api("sendMessage", d)
+        res_obj = r.get("result") if isinstance(r, dict) else None
+        mid = res_obj.get("message_id") if (isinstance(r, dict) and r.get("ok") and isinstance(res_obj, dict)) else None
+        if mid:
+            if auto_dl or not is_last:
+                dl(mid, sent_ts=sent_ts)
+            last_mid = mid
+    return last_mid
+
+
 def msg(t, k=False, inline_kb=None, silent=False, alert=None, remove_kb=False):
     """Отправляет HTML-сообщение администратору с безопасной разбивкой чанков, трекером алертов и автоудалением."""
     try:
@@ -539,7 +624,7 @@ def msg(t, k=False, inline_kb=None, silent=False, alert=None, remove_kb=False):
         sent_ts = int(time.time())
         for idx, chunk in enumerate(chunks):
             is_last = idx == len(chunks) - 1
-            d = {"chat_id": ADM, "text": chunk[:4096], "parse_mode": "HTML"}
+            d = {"chat_id": ADM, "text": chunk, "parse_mode": "HTML"}
             if is_last and is_alert:
                 d["reply_markup"] = json.dumps({"inline_keyboard": bot_ext.build_alert_inline_kb(inline_kb)})
             elif is_last and inline_kb:
@@ -570,13 +655,14 @@ def send_alert(t, k=True, inline_kb=None, silent=False, is_html=False):
 
 
 def edit_msg(mid, t, inline_kb=None, is_html=True):
-    """Редактирует HTML-сообщение mid, продлевает автоудаление и отправляет новое лишь при явной ошибке API."""
+    """Редактирует HTML-сообщение mid, хранит вечный хаб, делает plain fallback при 400 parse error и не плодит дубли."""
     body = t if is_html else esc(t)
     if not mid:
         return msg(body, inline_kb=inline_kb)
+    is_hub = _is_hub_mid(mid)
     try:
         chunks = bot_ext._split_tg_chunks(body)
-        first = chunks[0][:4096]
+        first = chunks[0]
         d = {"chat_id": ADM, "message_id": mid, "text": first, "parse_mode": "HTML"}
         if inline_kb is not None and len(chunks) == 1:
             d["reply_markup"] = json.dumps({"inline_keyboard": inline_kb})
@@ -585,16 +671,48 @@ def edit_msg(mid, t, inline_kb=None, is_html=True):
         desc = str(r_dict.get("description") or "").lower()
         if r_dict.get("ok") or "not modified" in desc:
             bot_ext.ack_tg_alerts(mids=[mid])
-            dl(mid)
+            if is_hub:
+                cancel_dl(mid)
+            else:
+                dl(mid)
             if len(chunks) > 1:
-                tail = N.join(chunks[1:])
-                msg(tail, inline_kb=inline_kb)
+                _send_tail_chunks(chunks[1:], inline_kb=inline_kb, parse_mode="HTML")
+            return
+        if r_dict.get("error_code") == 400 and "can't parse entities" in desc:
+            d_plain = {"chat_id": ADM, "message_id": mid, "text": first}
+            if inline_kb is not None and len(chunks) == 1:
+                d_plain["reply_markup"] = json.dumps({"inline_keyboard": inline_kb})
+            r_plain = api("editMessageText", d_plain)
+            rp_dict = r_plain if isinstance(r_plain, dict) else {}
+            rp_desc = str(rp_dict.get("description") or "").lower()
+            if rp_dict.get("ok") or "not modified" in rp_desc:
+                bot_ext.ack_tg_alerts(mids=[mid])
+                if is_hub:
+                    cancel_dl(mid)
+                else:
+                    dl(mid)
+                if len(chunks) > 1:
+                    _send_tail_chunks(chunks[1:], inline_kb=inline_kb, parse_mode=None)
+                return
+            if rp_dict and rp_dict.get("error_code") != 429:
+                cancel_dl(mid)
+                bot_ext.remove_tg_alerts([mid])
+                new_mid = _send_tail_chunks(chunks, inline_kb=inline_kb, parse_mode=None, auto_dl=not is_hub)
+                if is_hub and new_mid:
+                    cancel_dl(new_mid)
+                    _set_hub_mid(new_mid)
             return
         # При сетевом сбое/таймауте api() возвращает {} и при 429 не плодим дубликаты в чат
         if r_dict and r_dict.get("error_code") != 429:
             cancel_dl(mid)
             bot_ext.remove_tg_alerts([mid])
-            msg(body, inline_kb=inline_kb)
+            if is_hub:
+                new_mid = msg(body, k=True, inline_kb=inline_kb, alert=False)
+                if new_mid:
+                    cancel_dl(new_mid)
+                    _set_hub_mid(new_mid)
+            else:
+                msg(body, inline_kb=inline_kb)
     except Exception as e:
         sys.stderr.write(f"[edit_msg] Ошибка редактирования сообщения: {_mask_tok(e)}\n")
 
@@ -609,16 +727,33 @@ def _safe_edit(mid, t, *args, **kwargs):
     return edit_msg(mid, esc(t), *args, **kwargs)
 
 
+def _send_or_replace_status_hub(remove_kb=False):
+    """Удаляет старый хаб «Статус» (если есть), отправляет новый без постановки в dl() и сохраняет hub_mid."""
+    old_mid = _get_hub_mid()
+    if old_mid:
+        cancel_dl(old_mid)
+        try:
+            api("deleteMessage", {"chat_id": ADM, "message_id": old_mid})
+        except Exception:
+            pass
+    if remove_kb:
+        rm_mid = msg(
+            esc("✅ Пульт Малинки обновлён. Нижняя клавиатура отключена — всё управление в меню ниже."),
+            k=False,
+            remove_kb=True,
+        )
+        if rm_mid:
+            dl(rm_mid, delay=15)
+    new_mid = msg(get_status_text(), k=True, inline_kb=status_kb(), alert=False)
+    if new_mid:
+        _set_hub_mid(new_mid)
+        cancel_dl(new_mid)
+    return new_mid
+
+
 def _send_start_hub():
     """Снимает устаревшую нижнюю клавиатуру и выводит постоянный HTML-хаб «Статус»."""
-    rm_mid = msg(
-        esc("✅ Пульт Малинки обновлён. Нижняя клавиатура отключена — всё управление в меню ниже."),
-        k=False,
-        remove_kb=True,
-    )
-    if rm_mid:
-        dl(rm_mid, delay=15)
-    return msg(get_status_text(), k=True, inline_kb=status_kb(), alert=False)
+    return _send_or_replace_status_hub(remove_kb=True)
 
 
 def status_kb():
@@ -634,9 +769,15 @@ def status_kb():
     ]
 
 
+def _ag_pause_remaining_sec():
+    if ag_pause_until > 0 and ag_pause_until_mono > 0:
+        return int(ag_pause_until_mono - time.monotonic())
+    return int(ag_pause_until - time.time())
+
+
 def manage_menu_data():
     """Формирует HTML-текст и клавиатуру меню «Управление»."""
-    rem = int(ag_pause_until - time.time())
+    rem = _ag_pause_remaining_sec()
     if rem > 0:
         mins = max(1, (rem + 59) // 60)
         ag_line = f"{chr(0x1f6e1)} AdGuard: {chr(0x23f8)} На паузе (<code>~{mins} мин</code>)"
@@ -700,10 +841,13 @@ def logs_menu_data():
         kept.append(ln)
         used += enc_len
     kept.reverse()
-    body = esc(N.join(kept))
-    if len(body) > budget:
-        body = body[-budget:]
+    tail_raw = N.join(kept)
+    if len(esc(tail_raw)) > budget:
         truncated = True
+        while tail_raw and len(esc(tail_raw)) > budget:
+            drop = max(1, (len(esc(tail_raw)) - budget + 1) // 2)
+            tail_raw = tail_raw[drop:]
+    body = esc(tail_raw)
     prefix = "<i>(показаны самые свежие строки)</i>" + N if truncated else ""
     return f"{header}{prefix}<blockquote expandable><code>{body}</code></blockquote>", btns
 
@@ -1445,7 +1589,7 @@ def _run_ai_sub_retry(cq_mid):
 
 def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None, now_m=None):
     """Проверяет новые устройства в LAN и отправляет карточки (кроме случайных MAC и при mute)."""
-    notify_fn = notify_fn or msg
+    notify_fn = notify_fn or send_alert
     dv = load_devices()
     leases = bot_ext._read_agh_leases(include_gateway=False)
     live = {}
@@ -1535,24 +1679,30 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
         for mac, _ in new_alerts:
             last_alert_mem[mac] = now_m
         if len(new_alerts) >= 3:
-            lines = [f"{chr(0x1f195)} Новых устройств в сети: {len(new_alerts)}", ""]
+            lines = [f"<b>{chr(0x1f195)} Новых устройств в сети: {len(new_alerts)}</b>"]
+            items = []
             for mac, info in new_alerts[:15]:
                 lbl = info.get("auto_name") or info["hostname"] or info["ip"] or mac
                 meta = bot_ext.describe_mac(mac)
-                extra = f", {meta}" if meta else ""
-                lines.append(f"• {lbl} — {info['ip'] or 'без IP'} ({mac}{extra})")
+                extra = f", {esc(meta)}" if meta else ""
+                ip_disp = esc(info["ip"] or "без IP")
+                items.append(f"• <b>{esc(lbl)}</b> — <code>{ip_disp}</code> (<code>{esc(mac)}</code>{extra})")
             if len(new_alerts) > 15:
-                lines.append(f"(и ещё {len(new_alerts) - 15})")
+                items.append(f"<i>(и ещё {len(new_alerts) - 15})</i>")
+            lines.append(f"<blockquote>{N.join(items)}</blockquote>")
             btns = [[{"text": f"{chr(0x1f4f1)} Открыть Устройства", "callback_data": "devmac:refresh"}]]
-            notify_fn(N.join(lines), k=True, inline_kb=btns)
+            if notify_fn is msg:
+                notify_fn(N.join(lines), k=True, inline_kb=btns, alert=True)
+            else:
+                notify_fn(N.join(lines), k=True, inline_kb=btns, is_html=True)
         else:
             bypass_macs = bot_ext.get_bypass_macs()
             for mac, info in new_alerts:
-                notify_fn(
-                    _format_new_dev_card(mac, info, bypass=mac in bypass_macs, saved_name=info.get("auto_name", "")),
-                    k=True,
-                    inline_kb=_new_dev_kb(mac),
-                )
+                card_html = _format_new_dev_card(mac, info, bypass=mac in bypass_macs, saved_name=info.get("auto_name", ""))
+                if notify_fn is msg:
+                    notify_fn(card_html, k=True, inline_kb=_new_dev_kb(mac), alert=True)
+                else:
+                    notify_fn(card_html, k=True, inline_kb=_new_dev_kb(mac), is_html=True)
     return new_alerts
 
 
@@ -1898,7 +2048,7 @@ def _run_tg_health_check():
                 [{"text": "✈️ Найти узлы TG", "callback_data": "ai:scan:tgfast"}],
                 [{"text": "✈️ Telegram → wg0", "callback_data": "tg:mode:wg0"}],
             ]
-            msg(f"{chr(0x26a0)} Автолечение каналов Telegram не удалось.{N}{info}", k=True, inline_kb=kb)
+            msg(f"{chr(0x26a0)} Автолечение каналов Telegram не удалось.{N}{esc(info)}", k=True, inline_kb=kb)
     return status, info
 
 
@@ -1978,7 +2128,8 @@ def speed(mid=None):
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=7
         )
         raw_info = res_ip.stdout.strip()
-        info = json.loads(raw_info) if raw_info else {}
+        parsed_info = json.loads(raw_info) if raw_info else {}
+        info = parsed_info if isinstance(parsed_info, dict) else {}
     except Exception as e:
         sys.stderr.write(f"[speed] Ошибка ip-api: {e}\n")
 
@@ -2005,9 +2156,9 @@ def speed(mid=None):
         parts_dl = (res.stdout or "").strip().split()
         code_dl = parts_dl[0] if len(parts_dl) >= 2 else ""
         bps_raw = parts_dl[1] if len(parts_dl) >= 2 else (parts_dl[0] if parts_dl else "0")
-        if res.returncode == 0 and (code_dl in ("200", "206") or (len(parts_dl) == 1 and code_dl == "")):
+        if res.returncode in (0, 28) and code_dl in ("200", "206"):
             bps = float(bps_raw.replace(",", "."))
-            mbps = round(bps * 8 / 1_000_000, 1)
+            mbps = round(bps * 8 / 1_000_000, 1) if bps > 0 else 0.0
         else:
             mbps = 0.0
     except Exception:
@@ -2029,6 +2180,7 @@ def speed(mid=None):
 
 AG_PAUSE_FILE = "/run/ag-pause.ts"
 ag_pause_until = 0
+ag_pause_until_mono = 0.0
 ag_pause_gen = 0
 _ag_pause_cv = threading.Condition()
 _ag_pause_timer_alive = False
@@ -2098,9 +2250,12 @@ def _ag_resume_timer_worker():
     try:
         while True:
             with _ag_pause_cv:
-                if ag_pause_until <= 0:
+                if ag_pause_until <= 0 and ag_pause_until_mono <= 0:
                     return
-                rem = ag_pause_until - time.time()
+                if ag_pause_until > 0 and ag_pause_until_mono > 0:
+                    rem = ag_pause_until_mono - time.monotonic()
+                else:
+                    rem = ag_pause_until - time.time()
                 gen = ag_pause_gen
                 if rem > 0:
                     _ag_pause_cv.wait(timeout=min(rem, 3600.0))
@@ -2128,7 +2283,7 @@ def _spawn_ag_resume_timer(delay=0.0, gen=None):
 
 def ag_menu(mid=None):
     """Показывает меню паузы (15м / 30м / 1ч) или статуса блокировщика AdGuard Home."""
-    rem = int(ag_pause_until - time.time())
+    rem = _ag_pause_remaining_sec()
     if rem > 0:
         mins = max(1, (rem + 59) // 60)
         txt = f"<b>{chr(0x23f8)} Пауза AdGuard</b>{N}<blockquote>Защита приостановлена (осталось <code>~{mins} мин</code>).</blockquote>"
@@ -2154,13 +2309,14 @@ def ag_menu(mid=None):
 
 def resume_ag(notify=True, mid=None, expected_gen=None):
     """Снимает временное перенаправление DNS на 8.8.8.8 и включает защиту AdGuard Home."""
-    global ag_pause_until, ag_pause_gen
+    global ag_pause_until, ag_pause_until_mono, ag_pause_gen
     lan_if = bot_ext._lan_if_name()
     with bot_ext.vpn_route_file_lock():
         if expected_gen is not None and ag_pause_gen != expected_gen:
             return
         with _ag_pause_cv:
             ag_pause_until = 0
+            ag_pause_until_mono = 0.0
             ag_pause_gen += 1
             _ag_pause_cv.notify_all()
         for iface_args in (["-i", lan_if], []):
@@ -2184,13 +2340,14 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
 
 def _pause_ag_core(sec=300):
     """Ставит AdGuard на паузу на sec секунд; возвращает (ok, err_msg, until_ts)."""
-    global ag_pause_until, ag_pause_gen
+    global ag_pause_until, ag_pause_until_mono, ag_pause_gen
     with bot_ext.vpn_route_file_lock():
         ok_ipt, err_ipt = _ensure_ag_pause_iptables()
         if not ok_ipt:
             return False, err_ipt, 0
         with _ag_pause_cv:
             ag_pause_until = time.time() + sec
+            ag_pause_until_mono = time.monotonic() + sec
             ag_pause_gen += 1
             gen = ag_pause_gen
             until_ts = int(ag_pause_until)
@@ -2207,7 +2364,7 @@ def pause_ag(sec=300, mid=None):
     """Временно переводит DNS-трафик в обход AdGuard Home на sec секунд с автовозвратом."""
     ok, err_ipt, _ = _pause_ag_core(sec=sec)
     if not ok:
-        edit_msg(mid, f"❌ {err_ipt}")
+        edit_msg(mid, f"❌ {esc(err_ipt)}")
         return False
     lbl = "1 час" if sec == 3600 else f"{sec // 60} мин"
     edit_msg(mid, f"{chr(0x23f8)} AdGuard на паузе ({lbl})!", inline_kb=[[{"text": "▶️ Включить защиту сейчас", "callback_data": "ag:resume"}]])
@@ -2215,7 +2372,7 @@ def pause_ag(sec=300, mid=None):
 
 
 def _init_ag_pause():
-    global ag_pause_until, ag_pause_gen
+    global ag_pause_until, ag_pause_until_mono, ag_pause_gen
     until = 0.0
     if os.path.exists(AG_PAUSE_FILE):
         try:
@@ -2232,6 +2389,7 @@ def _init_ag_pause():
                 return
             with _ag_pause_cv:
                 ag_pause_until = until
+                ag_pause_until_mono = time.monotonic() + rem
                 ag_pause_gen += 1
                 gen = ag_pause_gen
                 _ag_pause_cv.notify_all()
@@ -2257,11 +2415,14 @@ def handle_document(doc, caption=""):
         msg("❌ Не удалось получить файл от Telegram.")
         return
     last_err = None
-    want_proxy = (bot_ext.tg_get_mode() != "wg0" or bot_ext.xray_all_get_mode())
+    xall = bot_ext.xray_all_get_mode()
+    want_proxy = (bot_ext.tg_get_mode() != "wg0" or xall)
+    allow_direct = not xall
     for attempt in range(2):
         conn = None
         try:
-            conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=(want_proxy and attempt == 0))
+            cur_proxy = want_proxy if (attempt == 0 or xall) else False
+            conn = _open_tg_conn(handshake_timeout=10.0, use_proxy=cur_proxy, allow_direct=allow_direct)
             conn.timeout = 15.0
             if conn.sock is not None:
                 conn.sock.settimeout(15.0)
@@ -2343,6 +2504,10 @@ def handle_callback(cq):
     if from_id != ADM:
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Доступ запрещен"})
         return
+    if cq_msg and isinstance(cq_msg.get("chat"), dict) and cq_msg["chat"].get("id") is not None:
+        if str(cq_msg["chat"].get("id")) != ADM:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Доступ запрещен"})
+            return
     data = cq.get("data") if isinstance(cq.get("data"), str) else ""
     if data == bot_ext.TG_ALERT_ACK_CB:
         _ack_single_alert(cq_id, cq_mid, cq_msg)
@@ -2427,6 +2592,7 @@ def handle_callback(cq):
                 err_s = (res.stderr or "").strip() or f"код {res.returncode}"
                 edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(err_s)}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
                 return
+            reset_tg_conn_pool()
             time.sleep(3)
             txt, kb = manage_menu_data()
             edit_msg(cq_mid, f"{chr(0x2705)} VPN перезапущен!{N}<blockquote>{esc(get_wg())}</blockquote>{N}{txt}", inline_kb=kb)
@@ -2446,11 +2612,11 @@ def handle_callback(cq):
                     ok, info = bot_ext.xray_all_set_mode(target)
                     if ok:
                         reset_tg_conn_pool()
-                    txt, kb = manage_menu_data()
-                    prefix = esc(info) if ok else f"❌ {esc(info)}"
-                    edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
                 finally:
                     _ctl_xray_all_lock.release()
+                txt, kb = manage_menu_data()
+                prefix = esc(info) if ok else f"❌ {esc(info)}"
+                edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
             _heavy(_xall_cb)
         except Exception:
@@ -2487,11 +2653,11 @@ def handle_callback(cq):
                     ok_s, info_s = bot_ext.restart_service(svc)
                     if ok_s and svc == "xray-ai":
                         reset_tg_conn_pool()
-                    txt, kb = manage_menu_data()
-                    prefix = f"{chr(0x2705)} {esc(info_s)}" if ok_s else f"❌ {esc(info_s)}"
-                    edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
                 finally:
                     _ctl_svc_lock.release()
+                txt, kb = manage_menu_data()
+                prefix = f"{chr(0x2705)} {esc(info_s)}" if ok_s else f"❌ {esc(info_s)}"
+                edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
             _heavy(_svc_r)
         except Exception:
@@ -2540,11 +2706,11 @@ def handle_callback(cq):
                         ok_rb, info_rb = bot_ext.rollback_xray()
                     if ok_rb:
                         reset_tg_conn_pool()
-                    txt, kb = rollback_menu_data()
-                    prefix = f"{chr(0x2705)} {esc(info_rb)}" if ok_rb else f"❌ {esc(info_rb)}"
-                    edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
                 finally:
                     _ctl_rollback_lock.release()
+                txt, kb = rollback_menu_data()
+                prefix = f"{chr(0x2705)} {esc(info_rb)}" if ok_rb else f"❌ {esc(info_rb)}"
+                edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
             _heavy(_rb_do)
         except Exception:
@@ -2685,10 +2851,10 @@ def handle_callback(cq):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректный интервал"})
             return
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю паузу..."})
-        _ui(pause_ag, sec, cq_mid)
+        _heavy(pause_ag, sec, cq_mid)
     elif data == "ag:resume":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю защиту..."})
-        _ui(resume_ag, True, cq_mid)
+        _heavy(resume_ag, True, cq_mid)
     elif data == "ag:resume:mgr":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю защиту..."})
 
@@ -2697,7 +2863,7 @@ def handle_callback(cq):
             txt, kb = manage_menu_data()
             edit_msg(cq_mid, f"{chr(0x1f6e1)} Защита AdGuard снова включена!{N}{N}{txt}", inline_kb=kb)
 
-        _ui(_ag_res_mgr)
+        _heavy(_ag_res_mgr)
     elif data == "who:refresh":
         def _who_r():
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Обновляю список..."})
@@ -2793,13 +2959,13 @@ def handle_callback(cq):
         def _ai_sw():
             _switch_ai_mode_and_reply(cq_mid, target)
 
-        _ui(_ai_sw)
+        _heavy(_ai_sw)
     elif data in ("tg:mode:xray", "tg:mode:wg0"):
         target = data.split(":", 2)[2]
         lbl = "Xray (bal-tg)" if target == "xray" else "wg0 напрямую"
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Переключаю Telegram -> {lbl}..."})
         edit_msg(cq_mid, f"⏳ Переключаю канал Telegram на {lbl}...")
-        _ui(_switch_tg_mode_and_reply, cq_mid, target)
+        _heavy(_switch_tg_mode_and_reply, cq_mid, target)
     elif data == "ai:scan":
         if bot_ext._ai_scan_lock.locked():
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Сканирование уже выполняется..."})
@@ -3058,7 +3224,7 @@ def handle_text(t, mid=None):
                 warn_note = f"{N}⚠️ {esc(err_d)}" if err_d else ""
                 msg(f"{chr(0x2705)} Удалено устройство: <b>{esc(nm)}</b> (<code>{esc(mac_d)}</code>){byp_note}{warn_note}")
 
-            _ui(_del_dev)
+            _heavy(_del_dev)
     elif t_low in ("диагностика", "🩺 диагностика", "/diag"):
         _heavy(bot_ext.diag, _safe_msg, _safe_edit, None, True)
     elif t_low in ("бэкап в чат", "💾 бэкап в чат"):
@@ -3133,10 +3299,7 @@ def handle_text(t, mid=None):
     elif t == "/start":
         _ui(_send_start_hub)
     elif t == BTN_STATUS or t_low in ("статус", "/status"):
-        def _st_txt():
-            msg(get_status_text(), inline_kb=status_kb())
-
-        _ui(_st_txt)
+        _ui(_send_or_replace_status_hub, False)
     elif t == BTN_DEVICES or t_low in ("кто в сети", "🕵️ кто в сети", "устройства", "/devices"):
         def _d_txt():
             txt, kb = devices_menu_data(page=1)
@@ -3150,12 +3313,12 @@ def handle_text(t, mid=None):
         def _sw_ai_txt():
             _switch_ai_mode_and_reply(sw_mid, target)
 
-        _ui(_sw_ai_txt)
+        _heavy(_sw_ai_txt)
     elif t_low in ("тг xray", "тг x-ray", "тг прокси", "тг wg0", "тг впн", "/tgxray", "/tgwg0"):
         target = "wg0" if t_low in ("тг wg0", "тг впн", "/tgwg0") else "xray"
         lbl = "Xray (bal-tg)" if target == "xray" else "wg0 напрямую"
         sw_mid = msg(f"⏳ Переключаю канал Telegram на {lbl}...")
-        _ui(_switch_tg_mode_and_reply, sw_mid, target)
+        _heavy(_switch_tg_mode_and_reply, sw_mid, target)
     elif t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall", "штатный режим", "вернуть wg", "выкл xray-all", "/wgmode"):
         if not _ctl_xray_all_lock.acquire(blocking=False):
             msg("⏳ Переключение режима уже выполняется, подожди...")
@@ -3169,11 +3332,11 @@ def handle_text(t, mid=None):
                         ok, info = bot_ext.xray_all_set_mode(target)
                         if ok:
                             reset_tg_conn_pool()
-                        txt, kb = manage_menu_data()
-                        prefix = esc(info) if ok else f"❌ {esc(info)}"
-                        edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
                     finally:
                         _ctl_xray_all_lock.release()
+                    txt, kb = manage_menu_data()
+                    prefix = esc(info) if ok else f"❌ {esc(info)}"
+                    edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
                 _heavy(_xall_txt)
             except Exception:
@@ -3216,7 +3379,7 @@ def handle_text(t, mid=None):
             edit_msg(s_mid, f"{txt}{N}{N}{icon} {esc(info)}", inline_kb=kb)
 
         _heavy(_ai_s_txt)
-    elif t_low.startswith(("подписка ", "/sub ", "подписка\n", "/sub\n")):
+    elif re.match(r"^(?:подписка|/sub(?:@[a-z0-9_]+)?)(?:$|\s)", t_low):
         sub_parts = t.split(None, 1)
         rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
         # Удаляем сообщение с секретным URL немедленно (не ожидая свободного воркера _HEAVY_POOL)
@@ -3224,6 +3387,9 @@ def handle_text(t, mid=None):
             r_del = api("deleteMessage", {"chat_id": ADM, "message_id": mid})
             if not (isinstance(r_del, dict) and (r_del.get("ok") or r_del.get("error_code") == 400)):
                 dl(mid, delay=15)
+        if not rest:
+            msg("❌ Формат: <code>подписка https://...</code> или <code>подписка доп https://...</code>")
+            return True
 
         def _ai_set_sub():
             parts = rest.split(None, 1)
@@ -3453,6 +3619,16 @@ def _ctl_send_reply(conn, status, body):
 
 def _serve_ctl_conn(conn):
     try:
+        if hasattr(socket, "SO_PEERCRED"):
+            try:
+                creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                _pid, peer_uid, _gid = struct.unpack("3i", creds)
+                if hasattr(os, "geteuid") and peer_uid != os.geteuid():
+                    _ctl_send_reply(conn, 403, {"ok": False, "info": "Доступ IPC запрещён (чужой UID)."})
+                    return
+            except OSError:
+                _ctl_send_reply(conn, 403, {"ok": False, "info": "Не удалось проверить UID клиента IPC."})
+                return
         deadline = time.monotonic() + 5.0
         buf = bytearray()
         too_big = False
@@ -3539,7 +3715,11 @@ def start_ctl_server(sock_path=None):
             sys.stderr.write(f"[ctl] Не удалось удалить старый сокет {target}: {e}\n")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        srv.bind(target)
+        prev_umask = os.umask(0o177)
+        try:
+            srv.bind(target)
+        finally:
+            os.umask(prev_umask)
         os.chmod(target, 0o600)
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             os.chown(target, 0, 0)
@@ -3627,8 +3807,15 @@ def run_bot():
         try:
             resp = api("getUpdates", {"offset": off, "timeout": 25})
             if not isinstance(resp, dict) or not resp.get("ok"):
-                time.sleep(err_delay)
-                err_delay = min(err_delay * 2, 30)
+                if isinstance(resp, dict) and resp.get("error_code") == 429:
+                    try:
+                        ra = int((resp.get("parameters") or {}).get("retry_after") or err_delay)
+                    except (TypeError, ValueError):
+                        ra = err_delay
+                    time.sleep(max(1, min(60, ra)))
+                else:
+                    time.sleep(err_delay)
+                    err_delay = min(err_delay * 2, 30)
                 continue
             err_delay = 3
             updates = resp.get("result")
@@ -3661,7 +3848,9 @@ def run_bot():
                 if isinstance(doc, dict):
                     _ui(_ack_alerts_on_interaction)
                     if in_mid:
-                        dl(in_mid)
+                        r_del = api("deleteMessage", {"chat_id": ADM, "message_id": in_mid})
+                        if not (isinstance(r_del, dict) and (r_del.get("ok") or r_del.get("error_code") == 400)):
+                            dl(in_mid, delay=15)
                     raw_cap = m.get("caption")
                     _heavy(handle_document, doc, raw_cap if isinstance(raw_cap, str) else "")
                 elif t:

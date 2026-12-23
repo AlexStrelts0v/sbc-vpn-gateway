@@ -46,17 +46,27 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         rules = cfg["routing"]["rules"]
         ssrf_idx = next(
             i for i, r in enumerate(rules)
-            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"socks-in", "tg-http-in", "socks-fast-in"}
+            if r.get("outboundTag") == "block" and r.get("ip") and set(r.get("inboundTag") or []) == {"redir-in", "socks-in", "tg-http-in", "socks-fast-in"}
         )
         ssrf_rule = rules[ssrf_idx]
         for cidr in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"):
             self.assertIn(cidr, ssrf_rule["ip"])
-        self.assertNotIn("redir-in", ssrf_rule["inboundTag"])
+        self.assertIn("redir-in", ssrf_rule["inboundTag"])
+        loc_dom_idx = next(
+            i for i, r in enumerate(rules)
+            if r.get("outboundTag") == "block" and r.get("domain") and set(r.get("inboundTag") or []) == {"redir-in", "socks-in", "tg-http-in", "socks-fast-in"}
+        )
+        self.assertIn("domain:local", rules[loc_dom_idx]["domain"])
+        self.assertIn("domain:internal", rules[loc_dom_idx]["domain"])
+        self.assertIn("domain:lan", rules[loc_dom_idx]["domain"])
         yt_idx = next(i for i, r in enumerate(rules) if r.get("outboundTag") == "wg-direct")
         tg_http_idx = next(i for i, r in enumerate(rules) if r.get("inboundTag") == ["tg-http-in"])
         tg_ip_idx = next(i for i, r in enumerate(rules) if r.get("balancerTag") == "bal-tg" and "redir-in" in r.get("inboundTag", []))
         fast_socks_idx = next(i for i, r in enumerate(rules) if r.get("inboundTag") == ["socks-fast-in"])
-        main_idx = next(i for i, r in enumerate(rules) if "redir-in" in r.get("inboundTag", []) and "socks-in" in r.get("inboundTag", []))
+        main_idx = next(
+            i for i, r in enumerate(rules)
+            if r.get("outboundTag") != "block" and "redir-in" in r.get("inboundTag", []) and "socks-in" in r.get("inboundTag", [])
+        )
         self.assertLess(ssrf_idx, yt_idx)
         self.assertLess(ssrf_idx, tg_http_idx)
         self.assertLess(ssrf_idx, fast_socks_idx)
@@ -97,9 +107,12 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         self.assertFalse(changed_again)
         fast_in = next(inb for inb in cfg["inbounds"] if inb.get("tag") == "socks-fast-in")
         self.assertEqual(fast_in["port"], 10810)
-        ssrf_rules = [r for r in cfg["routing"]["rules"] if r.get("outboundTag") == "block" and "socks-in" in (r.get("inboundTag") or [])]
+        ssrf_rules = [r for r in cfg["routing"]["rules"] if r.get("outboundTag") == "block" and r.get("ip") and "socks-in" in (r.get("inboundTag") or [])]
         self.assertEqual(len(ssrf_rules), 1)
-        self.assertEqual(set(ssrf_rules[0]["inboundTag"]), {"socks-in", "tg-http-in", "socks-fast-in"})
+        self.assertEqual(set(ssrf_rules[0]["inboundTag"]), {"redir-in", "socks-in", "tg-http-in", "socks-fast-in"})
+        dom_rules = [r for r in cfg["routing"]["rules"] if r.get("outboundTag") == "block" and r.get("domain") and "socks-in" in (r.get("inboundTag") or [])]
+        self.assertEqual(len(dom_rules), 1)
+        self.assertEqual(set(dom_rules[0]["inboundTag"]), {"redir-in", "socks-in", "tg-http-in", "socks-fast-in"})
         fast_rule = next(r for r in cfg["routing"]["rules"] if r.get("inboundTag") == ["socks-fast-in"])
         self.assertEqual(fast_rule["outboundTag"], "best")
 

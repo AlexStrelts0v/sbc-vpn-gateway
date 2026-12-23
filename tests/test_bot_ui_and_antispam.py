@@ -45,8 +45,8 @@ class TestNewDeviceAntispamAndCard(unittest.TestCase):
         ]
         sent = []
 
-        def fake_notify(text, k=False, inline_kb=None, silent=False):
-            sent.append({"text": text, "k": k, "inline_kb": inline_kb})
+        def fake_notify(text, k=False, inline_kb=None, silent=False, is_html=False):
+            sent.append({"text": text, "k": k, "inline_kb": inline_kb, "is_html": is_html})
 
         with tempfile.TemporaryDirectory() as tmpdir:
             flag_path = os.path.join(tmpdir, "mute-new-devices")

@@ -127,21 +127,26 @@ rm -f "${RU_TMP:-}" "${RU_CLEAN:-}"
 RU_TMP=""
 RU_CLEAN=""
 
-ipset destroy ru_ips_new 2>/dev/null || true
-ipset create ru_ips_new hash:net maxelem 100000
-{
-    echo "add ru_ips_new 10.0.0.0/8 -exist"
-    echo "add ru_ips_new 100.64.0.0/10 -exist"
-    echo "add ru_ips_new 172.16.0.0/12 -exist"
-    echo "add ru_ips_new 192.168.0.0/16 -exist"
-    echo "add ru_ips_new 169.254.0.0/16 -exist"
-    echo "add ru_ips_new 127.0.0.0/8 -exist"
-    if [ -s /etc/wireguard/ru.zone ]; then
-        filter_valid_cidrs < /etc/wireguard/ru.zone | sed 's/^/add ru_ips_new /; s/$/ -exist/'
-    fi
-} | ipset restore
-ipset swap ru_ips_new ru_ips
-ipset destroy ru_ips_new
+ru_entries=$(ipset -t list ru_ips 2>/dev/null | awk -F': ' '/^Number of entries:/ {print $2+0; exit}' || true)
+if [ ! -s "$RU_ZONE_FILE" ] && [ "${ru_entries:-0}" -gt 6 ]; then
+    log_ru_zone "WARN: ru.zone отсутствует/пуст, сохраняем текущий непустой ipset ru_ips (${ru_entries} записей)"
+else
+    ipset destroy ru_ips_new 2>/dev/null || true
+    ipset create ru_ips_new hash:net maxelem 100000
+    {
+        echo "add ru_ips_new 10.0.0.0/8 -exist"
+        echo "add ru_ips_new 100.64.0.0/10 -exist"
+        echo "add ru_ips_new 172.16.0.0/12 -exist"
+        echo "add ru_ips_new 192.168.0.0/16 -exist"
+        echo "add ru_ips_new 169.254.0.0/16 -exist"
+        echo "add ru_ips_new 127.0.0.0/8 -exist"
+        if [ -s /etc/wireguard/ru.zone ]; then
+            filter_valid_cidrs < /etc/wireguard/ru.zone | sed 's/^/add ru_ips_new /; s/$/ -exist/'
+        fi
+    } | ipset restore
+    ipset swap ru_ips_new ru_ips
+    ipset destroy ru_ips_new
+fi
 
 ipset destroy tg_ips_new 2>/dev/null || true
 ipset create tg_ips_new hash:net maxelem 1024
@@ -155,7 +160,7 @@ ipset destroy tg_ips_new
 
 BYPASS_MACS=""
 if [ -s /etc/wireguard/bypass-macs.txt ]; then
-    BYPASS_MACS=$(awk '{sub(/#.*/, ""); gsub(/[[:space:]]/, ""); m=tolower($0); if (m ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && !seen[m]++) print m}' /etc/wireguard/bypass-macs.txt || true)
+    BYPASS_MACS=$(awk '{sub(/#.*/, ""); gsub(/[[:space:]]/, ""); m=tolower($0); if (m ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && m != "00:00:00:00:00:00" && m != "ff:ff:ff:ff:ff:ff" && substr(m, 2, 1) ~ /[02468ace]/ && !seen[m]++) print m}' /etc/wireguard/bypass-macs.txt || true)
 fi
 
 AG_PAUSE_ACTIVE=0

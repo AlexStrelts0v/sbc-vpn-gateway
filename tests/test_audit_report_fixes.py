@@ -186,14 +186,25 @@ class TestBotExtAuditReportFixes(unittest.TestCase):
                 bot_ext._build_curl_stdin_config(bad_url)
 
         # Redirect to loopback blocked before second curl call
+        import io
         calls = []
 
         def fake_redir(cmd, **kw):
-            calls.append(kw.get("input", ""))
-            return mock.Mock(returncode=0, stdout="HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:8888/api\r\n\r\n", stderr="")
+            p = mock.Mock()
+            stdin_buf = io.BytesIO()
+            real_close = stdin_buf.close
+            def _cap_close():
+                calls.append(stdin_buf.getvalue().decode("utf-8"))
+                real_close()
+            stdin_buf.close = _cap_close
+            p.stdin = stdin_buf
+            p.stdout = io.BytesIO(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:8888/api\r\n\r\n")
+            p.stderr = io.BytesIO(b"")
+            p.wait.return_value = 0
+            return p
 
-        with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "")), \
-             mock.patch.object(bot_ext.sp, "run", side_effect=fake_redir):
+        with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "93.184.216.34", "")), \
+             mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_redir):
             ok, err = bot_ext._fetch_sub_text("https://sub.public.test/list")
         self.assertFalse(ok)
         self.assertIn("Запрещённый", err)

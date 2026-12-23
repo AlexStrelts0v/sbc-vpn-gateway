@@ -41,7 +41,7 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
 
         fake_conn = mock.Mock()
         fake_conn.sock = mock.Mock()
-        fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda: b'{"ok":true}')
+        fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda *a: b'{"ok":true}')
 
         with tempfile.TemporaryDirectory() as tmpdir, \
              mock.patch("tempfile.TemporaryDirectory", return_value=mock.MagicMock(__enter__=lambda s: tmpdir, __exit__=lambda s, *a: False)), \
