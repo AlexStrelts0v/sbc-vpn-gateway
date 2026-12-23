@@ -38,7 +38,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         h.client_address = ("192.168.0.100", 54321)
         h.headers = {
             "Host": "192.168.0.2:8888",
-            "X-Auth-Token": os.environ["DASH_PIN"],
+            "X-Auth-Token": pi_dash._get_dash_pin(),
             "Content-Length": str(len(body)),
         }
         h.rfile = io.BytesIO(body)

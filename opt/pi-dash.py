@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import hmac
 import http.server
 import io
@@ -6,6 +8,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import struct
 import subprocess as sp
@@ -71,10 +74,8 @@ _icmp_state_lock = threading.Lock()
 _HDR_DEADLINE_SEC = 5.0
 _HDR_MAX_LINES = 64
 _HDR_MAX_BYTES = 8192
-_CSP_HEADER = (
-    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
-)
+_BODY_DEADLINE_SEC = 5.0
+_CSP_HEADER = ""
 _MAX_VALID_MBPS = 1000.0
 _MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 _PING_TIME_RE = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.I)
@@ -174,7 +175,7 @@ class HistoryCollector:
             "ts": int(bucket[-1]["ts"]),
             "cpu": round(sum(cpus) / len(cpus), 1) if cpus else 0.0,
             "temp": round(max(temps), 1) if temps else None,
-            "ram": round(sum(rams) / len(rams), 1) if rams else None,
+            "ram": round(max(rams), 1) if rams else None,
             "rx": round(sum(rxs) / len(rxs), 2) if rxs else None,
             "tx": round(sum(txs) / len(txs), 2) if txs else None,
             "vrx": round(sum(vrxs) / len(vrxs), 2) if vrxs else None,
@@ -290,9 +291,9 @@ class HistoryCollector:
         with self._lock:
             if tier == "raw":
                 return norm, step_sec, list(self._points)[-limit:]
-            if self._long_points:
+            if len(self._long_points) >= 2:
                 return norm, step_sec, list(self._long_points)[-limit:]
-            # Сразу после старта нет завершённых 5-мин бакетов — отдаём накопленные raw-точки
+            # Пока нет минимум 2 завершённых 5-мин бакетов — отдаём накопленные raw-точки (без провала на 5-й минуте)
             return norm, _HIST_STEP_SEC, list(self._points)
 
 
@@ -782,7 +783,7 @@ def _probe_dns_udp(host="127.0.0.1", port=53, timeout=2.0):
     t0 = time.monotonic()
     sock = None
     try:
-        txid = b"\x4a\x2b"
+        txid = os.urandom(2)
         query = (
             txid
             + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
@@ -864,7 +865,8 @@ def _probe_socks_slot(proxy_port, timeout=2.5):
 
 
 def _probe_wg0_circuit():
-    wg_out = bot_ext._run_out(["wg", "show", "wg0"], timeout=2)
+    deadline = time.monotonic() + 2.5
+    wg_out = bot_ext._run_out(["wg", "show", "wg0"], timeout=1)
     info = parse_wg_summary(wg_out)
     if not info.get("active"):
         return False, None, "интерфейс не активен"
@@ -872,7 +874,8 @@ def _probe_wg0_circuit():
     if hs == "нет":
         return False, None, "нет handshake"
     age = _parse_wg_handshake_age(hs)
-    rtt = _tcp_rtt_ms("1.1.1.1", 443, timeout=2.0, iface="wg0")
+    rem = deadline - time.monotonic()
+    rtt = _tcp_rtt_ms("1.1.1.1", 443, timeout=min(2.0, rem), iface="wg0") if rem > 0.05 else None
     if rtt is not None:
         return True, rtt, f"handshake {hs}"
     if age is not None and age <= 180:
@@ -1197,7 +1200,12 @@ def _trigger_cache_refresh_bg():
             with _cache_bg_lock:
                 _cache_bg_running = False
 
-    threading.Thread(target=_worker, name="dash-cache", daemon=True).start()
+    try:
+        threading.Thread(target=_worker, name="dash-cache", daemon=True).start()
+    except Exception:
+        with _cache_bg_lock:
+            _cache_bg_running = False
+        raise
     return True
 
 
@@ -1241,14 +1249,31 @@ def dat():
     }
 
 
-DASH_PIN = os.environ.get("DASH_PIN", "").strip()
+def _validate_new_pin(pin):
+    """Проверяет безопасность и длину нового PIN для EnvironmentFile systemd."""
+    if not isinstance(pin, str):
+        return False, "Новый PIN должен быть строкой."
+    if not (4 <= len(pin) <= 32):
+        return False, "Длина нового PIN должна быть от 4 до 32 символов."
+    if pin.lower() in _INVALID_DASH_PINS:
+        return False, "Этот PIN является плейсхолдером и запрещён."
+    for ch in pin:
+        code = ord(ch)
+        if code < 0x21 or code > 0x7E or ch in _PIN_FORBIDDEN_CHARS:
+            return False, "Допустимы только печатные ASCII без пробелов, переносов, кавычек, $, ` и \\."
+    return True, ""
+
+
+# Извлекаем DASH_PIN через pop(), чтобы секрет не утекал в окружение дочерних процессов
+DASH_PIN = os.environ.pop("DASH_PIN", "").strip()
 if not DASH_PIN:
     try:
         DASH_PIN = bot_ext.load_env_file(DASH_ENV_FILE).get("DASH_PIN", "").strip()
     except Exception as e:
         sys.stderr.write(f"[init] Ошибка чтения {DASH_ENV_FILE}: {e}\n")
-if DASH_PIN.lower() in _INVALID_DASH_PINS:
-    sys.stderr.write("[init] Критическая ошибка: не задан допустимый DASH_PIN (пустой или плейсхолдер запрещены)\n")
+_pin_ok, _pin_err = _validate_new_pin(DASH_PIN)
+if not _pin_ok:
+    sys.stderr.write(f"[init] Критическая ошибка: не задан допустимый DASH_PIN ({_pin_err})\n")
     sys.exit(1)
 
 
@@ -1263,21 +1288,6 @@ def _set_dash_pin(new_pin):
     global DASH_PIN
     with _dash_pin_lock:
         DASH_PIN = new_pin
-
-
-def _validate_new_pin(pin):
-    """Проверяет безопасность и длину нового PIN для EnvironmentFile systemd."""
-    if not isinstance(pin, str):
-        return False, "Новый PIN должен быть строкой."
-    if not (4 <= len(pin) <= 32):
-        return False, "Длина нового PIN должна быть от 4 до 32 символов."
-    if pin.lower() in _INVALID_DASH_PINS:
-        return False, "Этот PIN является плейсхолдером и запрещён."
-    for ch in pin:
-        code = ord(ch)
-        if code < 0x21 or code > 0x7E or ch in _PIN_FORBIDDEN_CHARS:
-            return False, "Допустимы только печатные ASCII без пробелов, переносов, кавычек, $, ` и \\."
-    return True, ""
 
 
 def _update_dash_env_pin(env_path, new_pin):
@@ -1940,7 +1950,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
         </div>
       </div>
       <div id=probemap class=probe-list>
-        <div class=sub>Нажмите «Запустить проверку», чтобы измерить задержки DNS, wg0, AI best (:10808), fast (:10810) и Telegram (:10809).</div>
+        <div class=sub>Нажмите «Проверить тракт», чтобы измерить задержки DNS, wg0, AI best (:10808), fast (:10810) и Telegram (:10809).</div>
       </div>
     </div>
   </section>
@@ -2431,8 +2441,8 @@ async function act(url,btn,opts){
   }finally{
     if(btn){
       btn.disabled=false;
-      if(btn.id!=="xallbtn"&&savedNodes)restoreChildren(btn,savedNodes);
-      else if(btn.id==="xallbtn"&&lastApiData)renderGateway(lastApiData);
+      if(btn.id==="xallbtn"&&lastApiData)renderGateway(lastApiData);
+      else if(savedNodes)restoreChildren(btn,savedNodes);
     }
   }
 }
@@ -2642,9 +2652,7 @@ async function toggleBypass(mac,btn,nextVal,isGw){
   }
   const p=await getPin();
   if(!p)return;
-  const dm=document.getElementById("devmsg");
   btn.disabled=true;
-  if(dm)dm.textContent="";
   try{
     const r=await fetchWithTimeout("/bypass",{
       method:"POST",
@@ -2656,18 +2664,15 @@ async function toggleBypass(mac,btn,nextVal,isGw){
     if(r.ok&&d){
       btn.setAttribute("aria-checked",d.bypass?"true":"false");
       const txt=(d.bypass?"Мимо VPN: ":"Через VPN: ")+mac;
-      if(dm)dm.textContent=txt;
       addLog("ok",txt);
       toast(txt,"ok");
       u();
     }else{
       const err=(d&&d.info)?d.info:"Ошибка переключения";
-      if(dm)dm.textContent=err;
       addLog("err","/bypass: "+err);
       toast(err,"err");
     }
   }catch(_){
-    if(dm)dm.textContent="Сбой сети";
     addLog("err","Сбой сети на /bypass");
     toast("Сбой сети","err");
   }finally{
@@ -3421,6 +3426,22 @@ u();uh();
 </script></body></html>"""
 
 
+def _build_csp_header(html_doc):
+    """Формирует строгий CSP с SHA-256 хэшами всех inline <script>-блоков (без 'unsafe-inline' в script-src)."""
+    hashes = []
+    for body in re.findall(r"<script>(.*?)</script>", html_doc, re.S):
+        digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
+        hashes.append(f"'sha256-{digest}'")
+    script_src = " ".join(hashes) if hashes else "'none'"
+    return (
+        f"default-src 'self'; script-src {script_src}; style-src 'unsafe-inline'; "
+        "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+
+
+_CSP_HEADER = _build_csp_header(P)
+
+
 def _pin_retry_after(client_ip):
     now = time.monotonic()
     with _pin_fail_lock:
@@ -3475,6 +3496,29 @@ def _clear_pin_failures(client_ip):
         _pin_fails.pop(client_ip, None)
 
 
+def _run_popen_group(cmd, timeout=35, env=None):
+    """Запускает процесс в новой сессии и при таймауте гасит всю группу процессов (killpg на POSIX)."""
+    kwargs = {"stdout": sp.DEVNULL, "stderr": sp.DEVNULL, "env": env}
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    proc = sp.Popen(cmd, **kwargs)
+    try:
+        return proc.wait(timeout=timeout)
+    except sp.TimeoutExpired:
+        try:
+            if os.name == "posix" and hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+        raise
+
+
 def _run_bg_action(cmd, use_agh_lock=False, use_wg_lock=False, timeout=35, release_lock=None, extra_env=None, wait_agh_53=False):
     def _worker():
         try:
@@ -3484,15 +3528,15 @@ def _run_bg_action(cmd, use_agh_lock=False, use_wg_lock=False, timeout=35, relea
                 run_env.update(extra_env)
             if use_agh_lock:
                 with bot_ext.agh_file_lock():
-                    res = sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout, env=run_env)
-                    if wait_agh_53 and res.returncode == 0:
+                    rc = _run_popen_group(cmd, timeout=timeout, env=run_env)
+                    if wait_agh_53 and rc == 0:
                         if not bot_ext._wait_agh_port_53(timeout=12.0):
                             sys.stderr.write("[dash] AdGuardHome не поднял порт 53 после перезапуска\n")
             elif use_wg_lock:
                 with bot_ext._wg_file_lock():
-                    sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout, env=run_env)
+                    _run_popen_group(cmd, timeout=timeout, env=run_env)
             else:
-                sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout, env=run_env)
+                _run_popen_group(cmd, timeout=timeout, env=run_env)
         except Exception as e:
             sys.stderr.write(f"[dash] Ошибка команды {cmd[0]}: {e}\n")
         finally:
@@ -3555,22 +3599,28 @@ def _is_allowed_host(host_header):
     return False
 
 
-def _get_gateway_mac():
+def _get_gateway_mac(refresh=False):
     """Определяет MAC-адрес шлюза по умолчанию (для запрета обхода на бэкенде)."""
     try:
         lan_if, gw_ip = bot_ext._lan_default_route()
         gw_ip = str(gw_ip or "").strip()
     except Exception:
         lan_if, gw_ip = "eth0", ""
-    if gw_ip:
-        try:
-            for row in bot_ext.read_ip_neigh(include_gateway=True, lan_if=lan_if, gw_ip=gw_ip):
-                if str(row.get("ip") or "").strip() == gw_ip:
-                    m = bot_ext.norm_mac(row.get("mac") or "")
-                    if m:
-                        return m
-        except Exception:
-            pass
+    for attempt in range(2 if (refresh and gw_ip) else 1):
+        if attempt == 1:
+            try:
+                sp.run(["ping", "-n", "-c", "1", "-W", "1", gw_ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2)
+            except Exception:
+                pass
+        if gw_ip:
+            try:
+                for row in bot_ext.read_ip_neigh(include_gateway=True, lan_if=lan_if, gw_ip=gw_ip):
+                    if str(row.get("ip") or "").strip() == gw_ip:
+                        m = bot_ext.norm_mac(row.get("mac") or "")
+                        if m:
+                            return m
+            except Exception:
+                pass
     with _cache_lock:
         for dev in _cache.get("devices", []):
             if dev.get("is_gw"):
@@ -3734,11 +3784,21 @@ class H(http.server.BaseHTTPRequestHandler):
         return True
 
     def _check_same_origin(s):
-        sfs = (s.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        get_all = getattr(s.headers, "get_all", None)
+        if callable(get_all):
+            sfs_vals = get_all("Sec-Fetch-Site") or []
+            origin_vals = get_all("Origin") or []
+            if len(sfs_vals) > 1 or len(origin_vals) > 1:
+                s._send_json({"error": "Forbidden"}, status=403)
+                return False
+            sfs = (sfs_vals[0] if sfs_vals else "").strip().lower()
+            origin = (origin_vals[0] if origin_vals else "").strip()
+        else:
+            sfs = (s.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            origin = (s.headers.get("Origin") or "").strip()
         if sfs and sfs not in ("same-origin", "none"):
             s._send_json({"error": "Forbidden"}, status=403)
             return False
-        origin = (s.headers.get("Origin") or "").strip()
         if origin:
             try:
                 parsed = urllib.parse.urlparse(origin)
@@ -3803,7 +3863,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
             mname = "do_" + s.command
             if not hasattr(s, mname):
-                s.send_error(501, f"Unsupported method ({s.command!r})")
+                s.send_error(501, "Unsupported method")
                 return
             getattr(s, mname)()
             s.wfile.flush()
@@ -3832,21 +3892,64 @@ class H(http.server.BaseHTTPRequestHandler):
             return None, 413, f"Тело запроса превышает лимит {max_bytes} байт."
         return clen, 200, ""
 
-    def _read_json_body(s, max_bytes=4096):
+    def _read_json_body(s, max_bytes=4096, timeout=_BODY_DEADLINE_SEC):
         clen, _st, _err = s._parse_content_length(max_bytes=max_bytes)
         if clen is None or clen <= 0 or getattr(s, "rfile", None) is None:
             return None
+        sock = getattr(s, "connection", None) or getattr(s, "request", None)
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        buf = bytearray()
+        read_fn = getattr(s.rfile, "read1", None) or s.rfile.read
+        while len(buf) < clen:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                s.close_connection = True
+                raise TimeoutError("Таймаут чтения тела запроса.")
+            if sock is not None and hasattr(sock, "settimeout"):
+                try:
+                    sock.settimeout(max(0.001, rem))
+                except OSError:
+                    pass
+            try:
+                chunk = read_fn(min(1024, clen - len(buf)))
+            except (TimeoutError, socket.timeout):
+                s.close_connection = True
+                raise TimeoutError("Таймаут чтения тела запроса.")
+            if not chunk:
+                return None
+            buf.extend(chunk)
         try:
-            obj = json.loads(s.rfile.read(clen).decode("utf-8"))
+            obj = json.loads(buf.decode("utf-8"))
         except Exception:
             return None
         return obj if isinstance(obj, dict) else None
+
+    def _read_json_body_or_reply(s, bad_msg, max_bytes=4096):
+        try:
+            body_obj = s._read_json_body(max_bytes=max_bytes)
+        except TimeoutError:
+            s.close_connection = True
+            s._send_json({"ok": False, "info": "Таймаут чтения тела запроса."}, status=408)
+            return None, False
+        if body_obj is None:
+            s._send_json({"ok": False, "info": bad_msg}, status=400)
+            return None, False
+        return body_obj, True
 
     def do_POST(s):
         if not s._check_host():
             return
         if not s._check_same_origin():
             return
+        get_all = getattr(s.headers, "get_all", None)
+        if callable(get_all):
+            tok_vals = get_all("X-Auth-Token") or []
+            if len(tok_vals) > 1:
+                s._send_json({"error": "Bad Request", "info": "Дублирующийся заголовок X-Auth-Token."}, status=400)
+                return
+            token = (tok_vals[0] if tok_vals else "").strip()
+        else:
+            token = s.headers.get("X-Auth-Token", "").strip()
         client_ip = s.client_address[0]
         retry_after = _pin_retry_after(client_ip)
         if retry_after > 0:
@@ -3858,7 +3961,6 @@ class H(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        token = s.headers.get("X-Auth-Token", "").strip()
         if not hmac.compare_digest(token.encode("utf-8"), _get_dash_pin().encode("utf-8")):
             _record_pin_failure(client_ip)
             sys.stderr.write(f"[dash] 401 unauthorized PIN from {client_ip}\n")
@@ -3873,9 +3975,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if clen is None:
                 s._send_json({"ok": False, "info": cl_err}, status=cl_st)
                 return
-            body_obj = s._read_json_body()
-            if body_obj is None:
-                s._send_json({"ok": False, "info": "Некорректный JSON (ожидается current_pin и new_pin)."}, status=400)
+            body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается current_pin и new_pin).")
+            if not ok_body:
                 return
             current_pin = body_obj.get("current_pin")
             new_pin = body_obj.get("new_pin")
@@ -3917,9 +4018,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if clen is None:
                 s._send_json({"ok": False, "info": cl_err}, status=cl_st)
                 return
-            body_obj = s._read_json_body()
-            if body_obj is None:
-                s._send_json({"ok": False, "info": "Некорректный JSON (ожидается mac и enable)."}, status=400)
+            body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается mac и enable).")
+            if not ok_body:
                 return
             raw_mac_val = body_obj.get("mac")
             enable = body_obj.get("enable")
@@ -3930,8 +4030,11 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _MAC_RE.match(raw_mac) or not bot_ext.is_valid_unicast_mac(raw_mac):
                 s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается bool)."}, status=400)
                 return
-            gw_mac = _get_gateway_mac()
-            if enable and gw_mac and raw_mac == gw_mac:
+            gw_mac = _get_gateway_mac(refresh=enable)
+            if enable and not gw_mac:
+                s._send_json({"ok": False, "info": "Не удалось определить MAC шлюза — обход временно недоступен."}, status=503)
+                return
+            if enable and raw_mac == gw_mac:
                 s._send_json({"ok": False, "info": "Нельзя включить обход для шлюза по умолчанию."}, status=400)
                 return
             if not _bypass_lock.acquire(blocking=False):
@@ -3952,9 +4055,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if clen is None:
                 s._send_json({"ok": False, "info": cl_err}, status=cl_st)
                 return
-            body_obj = s._read_json_body()
-            if body_obj is None:
-                s._send_json({"ok": False, "info": "Некорректный JSON (ожидается minutes: 0, 15, 30 или 60)."}, status=400)
+            body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается minutes: 0, 15, 30 или 60).")
+            if not ok_body:
                 return
             minutes = body_obj.get("minutes")
             if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes not in _ALLOWED_AG_PAUSE_MINUTES:
@@ -4071,9 +4173,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
             has_body = (clen_val > 0)
             if has_body:
-                body_obj = s._read_json_body()
-                if body_obj is None:
-                    s._send_json({"ok": False, "info": "Некорректный JSON (ожидается enable: bool)."}, status=400)
+                body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается enable: bool).")
+                if not ok_body:
                     return
                 if "enable" in body_obj and not isinstance(body_obj["enable"], bool):
                     s._send_json({"ok": False, "info": "Некорректное поле enable (ожидается bool)."}, status=400)
@@ -4089,9 +4190,10 @@ class H(http.server.BaseHTTPRequestHandler):
                         s.request.settimeout(70.0)
                     except Exception:
                         pass
-                target = body_obj["enable"] if (body_obj is not None and "enable" in body_obj) else (not bot_ext.xray_all_get_mode())
+                has_explicit_enable = (body_obj is not None and "enable" in body_obj)
+                ipc_payload = {"action": "xray_all", "enable": body_obj["enable"]} if has_explicit_enable else {"action": "xray_all"}
                 try:
-                    st_c, body_c = bot_ext.ctl_request({"action": "xray_all", "enable": target}, timeout=65.0)
+                    st_c, body_c = bot_ext.ctl_request(ipc_payload, timeout=65.0)
                     _invalidate_cache()
                     s._send_json(body_c, status=st_c)
                     return
@@ -4104,6 +4206,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     sys.stderr.write(f"[dash] ctl_sock xray_all error ({type(e).__name__}: {e}) — без повтора\n")
                     s._send_json({"ok": False, "info": f"Ошибка IPC при xray_all ({type(e).__name__})."}, status=502)
                     return
+                target = body_obj["enable"] if has_explicit_enable else (not bot_ext.xray_all_get_mode())
                 ok_x, info_x = bot_ext.xray_all_set_mode(target)
                 cur_x = bool(bot_ext.xray_all_get_mode())
                 _invalidate_cache()
@@ -4210,6 +4313,7 @@ class ThreadedDashServer(http.server.ThreadingHTTPServer):
                     b"Referrer-Policy: no-referrer\r\n"
                     + f"Content-Security-Policy: {_CSP_HEADER}\r\n".encode("ascii")
                     + b"Cache-Control: no-store\r\n"
+                    b"Pragma: no-cache\r\n"
                     b"Connection: close\r\n\r\n"
                     b"Server busy"
                 )

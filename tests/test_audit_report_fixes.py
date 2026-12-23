@@ -66,13 +66,16 @@ class TestVpnRouteAndXrayTemplateFixes(unittest.TestCase):
             "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
         }
         rules = cfg["routing"]["rules"]
-        for cidr_list in (rules[0]["ip"], rules[1]["ip"], bot_ext._XRAY_PROXY_SSRF_BLOCK_RULE["ip"]):
+        self.assertIn("redir-in", rules[0]["inboundTag"])
+        for cidr_list in (rules[0]["ip"], bot_ext._XRAY_PROXY_SSRF_BLOCK_RULE["ip"]):
             self.assertTrue(required.issubset(set(cidr_list)))
             self.assertNotIn("::ffff:0:0/96", cidr_list)
             for c in cidr_list:
                 net = ipaddress.ip_network(c, strict=True)
                 if isinstance(net, ipaddress.IPv6Network):
                     self.assertIsNone(net.network_address.ipv4_mapped, f"Xray 26.11.9 rejects IPv4-mapped CIDR {c}")
+        self.assertEqual(rules[1]["outboundTag"], "block")
+        self.assertIn("domain:local", rules[1]["domain"])
 
     def test_validate_xray_cfg_text_strips_banner_and_keeps_error_tail(self):
         noisy_stdout = (
@@ -460,7 +463,7 @@ class TestPiDashAuditReportFixes(unittest.TestCase):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = "/routes"
         h.client_address = ("192.168.0.10", 12345)
-        h.headers = {"Host": "192.168.0.2:8888", "X-Auth-Token": os.environ["DASH_PIN"]}
+        h.headers = {"Host": "192.168.0.2:8888", "X-Auth-Token": pi_dash._get_dash_pin()}
         h.wfile = io.BytesIO()
         h.send_response = lambda code, msg=None: None
         h.send_header = lambda k, v: None

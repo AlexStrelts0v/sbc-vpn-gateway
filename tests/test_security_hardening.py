@@ -400,14 +400,14 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
 
         with mock.patch.object(bot_ext, "xray_all_get_mode", side_effect=lambda: state["xall"]), \
              mock.patch.object(bot_ext, "xray_all_set_mode", side_effect=fake_set):
-            h_ok = self._make_post_handler("/xray_all", pin=os.environ["DASH_PIN"])
+            h_ok = self._make_post_handler("/xray_all", pin=pi_dash._get_dash_pin())
             h_ok.do_POST()
             self.assertEqual(h_ok._status, 200)
             body = json.loads(h_ok.wfile.getvalue().decode("utf-8"))
             self.assertEqual(body, {"ok": True, "xray_all": True, "net_mode": "Xray-All", "info": "ON"})
 
             # Explicit enable=False body
-            h_off = self._make_post_handler("/xray_all", pin=os.environ["DASH_PIN"], body=b'{"enable":false}')
+            h_off = self._make_post_handler("/xray_all", pin=pi_dash._get_dash_pin(), body=b'{"enable":false}')
             h_off.do_POST()
             self.assertEqual(h_off._status, 200)
             body2 = json.loads(h_off.wfile.getvalue().decode("utf-8"))
@@ -416,7 +416,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
         # Locked -> 409
         pi_dash._xray_all_lock.acquire()
         try:
-            h_busy = self._make_post_handler("/xray_all", pin=os.environ["DASH_PIN"])
+            h_busy = self._make_post_handler("/xray_all", pin=pi_dash._get_dash_pin())
             h_busy.do_POST()
             self.assertEqual(h_busy._status, 409)
         finally:

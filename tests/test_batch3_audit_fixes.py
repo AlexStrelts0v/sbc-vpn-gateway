@@ -359,7 +359,7 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
         # /dns lock -> 409; unlocked -> 204 + X-Frame-Options: DENY (use unblocked client IP)
         pi_dash._dns_lock.acquire()
         try:
-            h_busy = _mk_post("/dns", os.environ["DASH_PIN"], ip="192.168.0.101")
+            h_busy = _mk_post("/dns", pi_dash._get_dash_pin(), ip="192.168.0.101")
             h_busy.do_POST()
             self.assertEqual(h_busy._status, 409)
             self.assertEqual(h_busy._hdrs.get("x-frame-options"), "DENY")
@@ -367,7 +367,7 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
             pi_dash._dns_lock.release()
 
         with mock.patch.object(pi_dash, "_run_bg_action") as m_bg:
-            h_ok = _mk_post("/dns", os.environ["DASH_PIN"], ip="192.168.0.101")
+            h_ok = _mk_post("/dns", pi_dash._get_dash_pin(), ip="192.168.0.101")
             h_ok.do_POST()
         self.assertEqual(h_ok._status, 204)
         self.assertEqual(h_ok._hdrs.get("x-frame-options"), "DENY")
@@ -375,7 +375,7 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
 
         # GET / and 404 carry X-Frame-Options: DENY
         for p in ("/", "/nope"):
-            hg = _mk_post(p, os.environ["DASH_PIN"])
+            hg = _mk_post(p, pi_dash._get_dash_pin())
             hg.do_GET()
             self.assertEqual(hg._hdrs.get("x-frame-options"), "DENY")
 

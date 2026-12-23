@@ -85,7 +85,7 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         self.assertFalse(ex_fast_in["settings"]["udp"])
         ex_ssrf = next(
             r for r in ex_cfg["routing"]["rules"]
-            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"socks-in", "tg-http-in", "socks-fast-in"}
+            if r.get("outboundTag") == "block" and set(r.get("inboundTag") or []) == {"redir-in", "socks-in", "tg-http-in", "socks-fast-in"} and "ip" in r
         )
         for cidr in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"):
             self.assertIn(cidr, ex_ssrf["ip"])

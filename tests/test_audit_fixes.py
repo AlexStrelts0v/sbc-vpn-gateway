@@ -464,7 +464,7 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
     def test_bypass_rejects_non_string_and_gateway_mac_and_xray_all_bad_body(self):
         with pi_dash._pin_fail_lock:
             pi_dash._pin_fails.clear()
-        hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": os.environ["DASH_PIN"]}
+        hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": pi_dash._get_dash_pin()}
 
         h_non_str = self._mk_handler("POST", "/bypass", headers=hdr, body=b'{"mac":123,"enable":true}')
         h_non_str.do_POST()
@@ -693,7 +693,7 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
         m_mm.assert_called_once()
 
         # 7) pi-dash POST /routes passes SKIP_RU_DOWNLOAD=1 and POST /dns waits for port 53
-        hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": os.environ["DASH_PIN"]}
+        hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": pi_dash._get_dash_pin()}
         with mock.patch.object(pi_dash, "_run_bg_action") as m_bg:
             hr = self._mk_handler("POST", "/routes", headers=hdr)
             hr.do_POST()

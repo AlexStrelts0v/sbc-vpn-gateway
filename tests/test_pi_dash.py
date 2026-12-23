@@ -466,7 +466,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(h401._status, 401)
         self.assertEqual(h401._resp_headers.get("x-frame-options"), "DENY")
 
-        pin = os.environ["DASH_PIN"]
+        pin = pi_dash._get_dash_pin()
         # 400 on bad MAC or non-bool enable or bad JSON
         for bad_body in (
             b"not-json",
@@ -482,8 +482,9 @@ class TestPiDashEndpoints(unittest.TestCase):
         # 409 when _bypass_lock is held
         pi_dash._bypass_lock.acquire()
         try:
-            h409 = self._make_post_handler("/bypass", pin=pin, body=b'{"mac":"aa:bb:cc:dd:ee:ff","enable":true}')
-            h409.do_POST()
+            with mock.patch.object(pi_dash, "_get_gateway_mac", return_value="04:ba:d6:00:00:01"):
+                h409 = self._make_post_handler("/bypass", pin=pin, body=b'{"mac":"aa:bb:cc:dd:ee:ff","enable":true}')
+                h409.do_POST()
             self.assertEqual(h409._status, 409)
         finally:
             pi_dash._bypass_lock.release()
@@ -491,7 +492,8 @@ class TestPiDashEndpoints(unittest.TestCase):
         # 200 on valid request -> calls bot_ext.set_bypass_mac and invalidates cache
         with pi_dash._cache_lock:
             pi_dash._cache["ts"] = 999999.0
-        with mock.patch.object(bot_ext, "set_bypass_mac", return_value=(True, True, "Напрямую (мимо VPN)")) as m_set:
+        with mock.patch.object(pi_dash, "_get_gateway_mac", return_value="04:ba:d6:00:00:01"), \
+             mock.patch.object(bot_ext, "set_bypass_mac", return_value=(True, True, "Напрямую (мимо VPN)")) as m_set:
             h200 = self._make_post_handler("/bypass", pin=pin, body=b'{"mac":"AA:BB:CC:DD:EE:FF","enable":true}')
             h200.do_POST()
         self.assertEqual(h200._status, 200)
@@ -542,7 +544,7 @@ class TestPiDashEndpoints(unittest.TestCase):
 
         with pi_dash._pin_fail_lock:
             pi_dash._pin_fails.clear()
-        pin = os.environ["DASH_PIN"]
+        pin = pi_dash._get_dash_pin()
 
         # Non-bool enable or bad JSON in POST /xray_all -> 400
         for bad_body in (b'{"enable":"false"}', b'{"enable":1}', b"not-json"):
@@ -747,9 +749,15 @@ class TestPiDashEndpoints(unittest.TestCase):
         import threading
         import time as _time
 
+        import base64
+        import hashlib
+        import re as _re
+        scripts = _re.findall(r"<script>(.*?)</script>", pi_dash.P, _re.S)
+        self.assertEqual(len(scripts), 2)
+        hashes = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(s.encode('utf-8')).digest()).decode('ascii')}'" for s in scripts)
         expected_csp = (
-            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-            "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+            f"default-src 'self'; script-src {hashes}; style-src 'unsafe-inline'; "
+            "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )
         # 1) CSP header present on /, /api, 404, 403
         for p in ("/", "/nope"):
@@ -897,7 +905,7 @@ class TestPiDashEndpoints(unittest.TestCase):
 
         with pi_dash._pin_fail_lock:
             pi_dash._pin_fails.clear()
-        pin = os.environ["DASH_PIN"]
+        pin = pi_dash._get_dash_pin()
         for bad in bad_macs:
             h400 = self._make_post_handler("/bypass", pin=pin, body=json.dumps({"mac": bad, "enable": True}).encode("utf-8"))
             h400.do_POST()
@@ -906,7 +914,7 @@ class TestPiDashEndpoints(unittest.TestCase):
     def test_bypass_gateway_mac_blocks_enable_allows_disable(self):
         with pi_dash._pin_fail_lock:
             pi_dash._pin_fails.clear()
-        pin = os.environ["DASH_PIN"]
+        pin = pi_dash._get_dash_pin()
         gw_mac = "04:ba:d6:00:00:01"
         with mock.patch.object(pi_dash, "_get_gateway_mac", return_value=gw_mac), \
              mock.patch.object(bot_ext, "set_bypass_mac", return_value=(True, False, "Через VPN")) as m_set:
@@ -1077,7 +1085,7 @@ class TestPiDashEndpoints(unittest.TestCase):
     def test_post_ag_pause_auth_validation_lock_ipc_and_errors(self):
         with pi_dash._pin_fail_lock:
             pi_dash._pin_fails.clear()
-        pin = os.environ["DASH_PIN"]
+        pin = pi_dash._get_dash_pin()
 
         # 401 without PIN
         h401 = self._make_post_handler("/ag_pause", pin=None, body=b'{"minutes":15}')
@@ -1126,7 +1134,7 @@ class TestPiDashEndpoints(unittest.TestCase):
     def test_post_probe_auth_lock_and_five_circuits(self):
         with pi_dash._pin_fail_lock:
             pi_dash._pin_fails.clear()
-        pin = os.environ["DASH_PIN"]
+        pin = pi_dash._get_dash_pin()
 
         h401 = self._make_post_handler("/probe", pin=None)
         h401.do_POST()
@@ -1230,11 +1238,18 @@ class TestPiDashEndpoints(unittest.TestCase):
             )
         rng_15m, step_15m, pts_15m = hc.query("15m")
         self.assertEqual((rng_15m, step_15m, len(pts_15m)), ("15m", 30, 10))
+        # With only 1 long bucket (< 2), 6h/24h keep raw points (no cliff at minute 5)
+        self.assertEqual(hc.query("24h")[:2], ("24h", 30))
+        self.assertEqual(len(hc.query("24h")[2]), 10)
+        # Push second bucket so len(_long_points) == 2
+        for i in range(10):
+            hc.push(cpu=20.0, temp=46.0, ram=55.0 + i, ts=1300 + i * 30, rx=1.0, tx=1.0, vrx=0.1, vtx=0.1, pgw=1.0, pext=15.0)
         rng_24h, step_24h, pts_24h = hc.query("24h")
-        self.assertEqual((rng_24h, step_24h, len(pts_24h)), ("24h", 300, 1))
+        self.assertEqual((rng_24h, step_24h, len(pts_24h)), ("24h", 300, 2))
         b = pts_24h[0]
         self.assertEqual(b["ts"], 1270)
         self.assertEqual(b["temp"], 65.0)   # peak preserved
+        self.assertEqual(b["ram"], 59.0)    # peak preserved (max matches raw tier)
         self.assertEqual(b["pext"], 88.5)   # peak preserved
         self.assertEqual(b["cpu"], 14.5)    # average 10..19
         self.assertEqual(b["rx"], 2.0)      # inf ignored

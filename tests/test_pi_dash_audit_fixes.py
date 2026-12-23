@@ -1,0 +1,292 @@
+import base64
+import hashlib
+import http.client
+import importlib.util
+import io
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+OPT_DIR = os.path.join(REPO_ROOT, "opt")
+if OPT_DIR not in sys.path:
+    sys.path.insert(0, OPT_DIR)
+
+os.environ["DASH_PIN"] = "1234"
+import bot_ext  # noqa: E402
+
+
+def _load_pi_dash(name="pi_dash_audit_z2"):
+    os.environ["DASH_PIN"] = "1234"
+    spec = importlib.util.spec_from_file_location(name, os.path.join(OPT_DIR, "pi-dash.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+pi_dash = _load_pi_dash()
+
+
+class _SlowChunkReader:
+    def __init__(self, chunks, clock):
+        self._chunks = list(chunks)
+        self._clock = clock
+
+    def read1(self, n):
+        self._clock["t"] += 3.0
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def read(self, n):
+        return self.read1(n)
+
+
+class TestPiDashAuditRound2(unittest.TestCase):
+    def _mk_handler(self, method, path, headers=None, body=b""):
+        h = pi_dash.H.__new__(pi_dash.H)
+        h.command = method
+        h.path = path
+        h.client_address = ("192.168.0.105", 50123)
+        h.request_version = "HTTP/1.1"
+        h.close_connection = False
+        if isinstance(headers, http.client.HTTPMessage):
+            h.headers = headers
+        else:
+            msg = http.client.HTTPMessage()
+            for k, v in (headers or {"Host": "192.168.0.2:8888"}).items():
+                msg.add_header(k, v)
+            h.headers = msg
+        if body and h.headers.get("Content-Length") is None:
+            h.headers.add_header("Content-Length", str(len(body)))
+        h.rfile = io.BytesIO(body)
+        h.wfile = io.BytesIO()
+        h._status = None
+        h._resp_headers = {}
+        h.send_response = lambda code, msg=None: setattr(h, "_status", code)
+        h.send_header = lambda k, v: h._resp_headers.__setitem__(k.lower(), v)
+        h.end_headers = lambda: None
+        return h
+
+    def test_m1_dash_pin_popped_and_startup_validated(self):
+        # DASH_PIN must not leak to os.environ after module import
+        self.assertNotIn("DASH_PIN", os.environ)
+        self.assertEqual(pi_dash._get_dash_pin(), "1234")
+
+        for bad_pin in ("12", "a'b", "bad pin", "your_pin_here"):
+            ok, _ = pi_dash._validate_new_pin(bad_pin)
+            self.assertFalse(ok, msg=bad_pin)
+            env = dict(os.environ)
+            env["DASH_PIN"] = bad_pin
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        f"import sys, importlib.util; sys.path.insert(0, {OPT_DIR!r}); "
+                        f"s=importlib.util.spec_from_file_location('pd_bad_pin', {os.path.join(OPT_DIR, 'pi-dash.py')!r}); "
+                        "m=importlib.util.module_from_spec(s); s.loader.exec_module(m)"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(proc.returncode, 0, msg=bad_pin)
+            self.assertNotIn(bad_pin, proc.stderr + proc.stdout)
+
+    def test_m2_slow_body_deadline_returns_408_and_closes(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        hdrs = http.client.HTTPMessage()
+        hdrs.add_header("Host", "192.168.0.2:8888")
+        hdrs.add_header("X-Auth-Token", pi_dash._get_dash_pin())
+        hdrs.add_header("Content-Length", "20")
+        h = self._mk_handler("POST", "/xray_all", headers=hdrs)
+        clock = {"t": 100.0}
+        h.rfile = _SlowChunkReader([b'{"en', b'able":', b"true}"], clock)
+        with mock.patch.object(pi_dash.time, "monotonic", side_effect=lambda: clock["t"]):
+            h.do_POST()
+        self.assertEqual(h._status, 408)
+        self.assertTrue(h.close_connection)
+
+    def test_m4_csp_script_sha256_and_no_unsafe_inline_or_inline_handlers(self):
+        csp = pi_dash._CSP_HEADER
+        self.assertIn("base-uri 'none'", csp)
+        self.assertIn("form-action 'self'", csp)
+        script_src = re.search(r"script-src ([^;]+)", csp).group(1)
+        self.assertNotIn("'unsafe-inline'", script_src)
+
+        scripts = re.findall(r"<script>(.*?)</script>", pi_dash.P, re.S)
+        self.assertEqual(len(scripts), 2)
+        for body in scripts:
+            digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
+            self.assertIn(f"'sha256-{digest}'", script_src)
+
+        # Ensure no inline event handlers or dangerous DOM sinks exist
+        html_no_scripts = re.sub(r"<script>.*?</script>", "", pi_dash.P, flags=re.S)
+        self.assertIsNone(re.search(r"\son[a-z]+\s*=", html_no_scripts, re.I))
+        for sink in ("innerHTML", "outerHTML", "document.write"):
+            self.assertNotIn(sink, pi_dash.P)
+        self.assertNotIn('getElementById("devmsg")', pi_dash.P)
+        self.assertIn("«Проверить тракт»", pi_dash.P)
+        self.assertIn("else if(savedNodes)restoreChildren(btn,savedNodes);", pi_dash.P)
+
+    def test_duplicate_origin_sec_fetch_site_and_auth_token_rejected(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+
+        for hdr_name, vals in (
+            ("Origin", ("http://192.168.0.2:8888", "http://evil.example")),
+            ("Sec-Fetch-Site", ("same-origin", "cross-site")),
+        ):
+            msg = http.client.HTTPMessage()
+            msg.add_header("Host", "192.168.0.2:8888")
+            msg.add_header("X-Auth-Token", pi_dash._get_dash_pin())
+            for v in vals:
+                msg.add_header(hdr_name, v)
+            h = self._mk_handler("POST", "/xray_all", headers=msg)
+            h.do_POST()
+            self.assertEqual(h._status, 403, msg=hdr_name)
+
+        msg_tok = http.client.HTTPMessage()
+        msg_tok.add_header("Host", "192.168.0.2:8888")
+        msg_tok.add_header("X-Auth-Token", pi_dash._get_dash_pin())
+        msg_tok.add_header("X-Auth-Token", "9999")
+        h_tok = self._mk_handler("POST", "/xray_all", headers=msg_tok)
+        h_tok.do_POST()
+        self.assertEqual(h_tok._status, 400)
+
+    def test_history_single_long_bucket_fallback_and_ram_max(self):
+        hc = pi_dash.HistoryCollector(window_ticks=1, maxlen=120, long_bucket_size=5, long_maxlen=288)
+        for i in range(5):
+            hc.push(cpu=10.0, temp=45.0, ram=40.0 + i * 3.0, ts=1000 + i * 30)
+        # 1 long bucket -> falls back to raw points (step 30)
+        self.assertEqual(hc.query("6h")[:2], ("6h", 30))
+        self.assertEqual(len(hc.query("6h")[2]), 5)
+        self.assertEqual(hc.query("24h")[:2], ("24h", 30))
+        for i in range(5):
+            hc.push(cpu=12.0, temp=46.0, ram=30.0 + i, ts=1150 + i * 30)
+        # 2 long buckets -> switches to 300s buckets with max(ram)
+        rng, step, pts = hc.query("24h")
+        self.assertEqual((rng, step, len(pts)), ("24h", 300, 2))
+        self.assertEqual(pts[0]["ram"], 52.0)
+        self.assertEqual(pts[1]["ram"], 34.0)
+
+    def test_post_xray_all_without_body_omits_enable_in_ipc(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": pi_dash._get_dash_pin()}
+        with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "xray_all": True})) as m_ctl:
+            h = self._mk_handler("POST", "/xray_all", headers=hdr, body=b"")
+            h.do_POST()
+        self.assertEqual(h._status, 200)
+        m_ctl.assert_called_once_with({"action": "xray_all"}, timeout=65.0)
+
+        with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "xray_all": False})) as m_ctl2:
+            h2 = self._mk_handler("POST", "/xray_all", headers=hdr, body=b'{"enable":false}')
+            h2.do_POST()
+        self.assertEqual(h2._status, 200)
+        m_ctl2.assert_called_once_with({"action": "xray_all", "enable": False}, timeout=65.0)
+
+    def test_503_includes_pragma_no_cache_and_501_no_reflection(self):
+        srv = pi_dash.ThreadedDashServer.__new__(pi_dash.ThreadedDashServer)
+        srv._req_sem = mock.MagicMock()
+        srv._req_sem.acquire.return_value = False
+        sock = mock.MagicMock()
+        srv.process_request(sock, ("192.168.0.50", 1234))
+        sent = b"".join(c.args[0] for c in sock.sendall.call_args_list)
+        self.assertIn(b"503 Service Unavailable", sent)
+        self.assertIn(b"Pragma: no-cache", sent)
+
+        h = self._mk_handler("PROPFIND", "/")
+        h.rfile = io.BytesIO(b"WEIRDCMD / HTTP/1.1\r\nHost: 192.168.0.2:8888\r\n\r\n")
+        captured = []
+        h.send_error = lambda code, msg=None: captured.append((code, msg))
+        h.handle_one_request()
+        self.assertEqual(captured, [(501, "Unsupported method")])
+
+    def test_bypass_enable_fails_closed_when_gateway_mac_empty(self):
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        hdr = {"Host": "192.168.0.2:8888", "X-Auth-Token": pi_dash._get_dash_pin()}
+        with mock.patch.object(pi_dash, "_get_gateway_mac", return_value="") as m_gw, \
+             mock.patch.object(bot_ext, "set_bypass_mac") as m_set:
+            h = self._mk_handler("POST", "/bypass", headers=hdr, body=b'{"mac":"d8:bb:c1:00:00:11","enable":true}')
+            h.do_POST()
+        self.assertEqual(h._status, 503)
+        m_gw.assert_called_once_with(refresh=True)
+        m_set.assert_not_called()
+
+    def test_probe_dns_random_txid_and_wg0_budget(self):
+        sent_txids = []
+
+        class _FakeSock:
+            def __init__(self, *a, **kw):
+                pass
+
+            def settimeout(self, t):
+                pass
+
+            def sendto(self, data, addr):
+                sent_txids.append(data[:2])
+
+            def recvfrom(self, n):
+                tx = sent_txids[-1]
+                return (tx + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00", ("127.0.0.1", 53))
+
+            def close(self):
+                pass
+
+        with mock.patch.object(pi_dash.socket, "socket", _FakeSock), \
+             mock.patch.object(pi_dash.os, "urandom", side_effect=[b"\x12\x34", b"\xab\xcd"]):
+            ok1, _, _ = pi_dash._probe_dns_udp()
+            ok2, _, _ = pi_dash._probe_dns_udp()
+        self.assertTrue(ok1 and ok2)
+        self.assertEqual(sent_txids, [b"\x12\x34", b"\xab\xcd"])
+
+        wg_calls = []
+
+        def fake_wg_out(cmd, timeout=None):
+            wg_calls.append(timeout)
+            return "interface: wg0\n  latest handshake: 10 seconds ago\n"
+
+        with mock.patch.object(pi_dash.bot_ext, "_run_out", side_effect=fake_wg_out), \
+             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=12.0) as m_tcp:
+            ok_w, ms_w, _ = pi_dash._probe_wg0_circuit()
+        self.assertTrue(ok_w)
+        self.assertEqual(ms_w, 12.0)
+        self.assertEqual(wg_calls, [1])
+        self.assertLessEqual(m_tcp.call_args.kwargs.get("timeout", 99), 2.5)
+
+    def test_trigger_cache_refresh_resets_flag_and_popen_group_kills(self):
+        with pi_dash._cache_bg_lock:
+            pi_dash._cache_bg_running = False
+        fake_thread = mock.Mock()
+        fake_thread.start.side_effect = RuntimeError("can't start new thread")
+        with mock.patch.object(pi_dash.threading, "Thread", return_value=fake_thread):
+            with self.assertRaises(RuntimeError):
+                pi_dash._trigger_cache_refresh_bg()
+        with pi_dash._cache_bg_lock:
+            self.assertFalse(pi_dash._cache_bg_running)
+
+        fake_proc = mock.Mock()
+        fake_proc.pid = 4321
+        fake_proc.wait.side_effect = [subprocess.TimeoutExpired(["x"], 1), 0]
+        sigkill = getattr(signal, "SIGKILL", 9)
+        with mock.patch.object(pi_dash.os, "name", "posix"), \
+             mock.patch.object(pi_dash.sp, "Popen", return_value=fake_proc) as m_pop, \
+             mock.patch.object(pi_dash.signal, "SIGKILL", sigkill, create=True), \
+             mock.patch.object(pi_dash.os, "killpg", create=True) as m_killpg:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                pi_dash._run_popen_group(["sleep", "5"], timeout=1)
+        self.assertTrue(m_pop.call_args.kwargs.get("start_new_session"))
+        m_killpg.assert_called_once_with(4321, sigkill)
+
+
+if __name__ == "__main__":
+    unittest.main()
