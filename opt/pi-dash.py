@@ -1899,7 +1899,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
           </h2>
         </div>
         <button id=xallbtn type=button class="actbtn wide xall-off" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">Всё через Xray: ВЫКЛ</button>
-        <button id=p2pbtn type=button class="actbtn wide xall-off" style="margin-top:8px" title="Блокировка торрент-портов (TCP/UDP 6881-6889, 6969, 51413, 1337) на wg0">Блок P2P (wg0): ВЫКЛ</button>
+        <button id=p2pbtn type=button class="actbtn wide xall-off" style="margin-top:8px" title="Блокировка торрентов (TCP/UDP 6881-6889, 6969, 51413, 1337) на wg0">Торренты (wg0): ОК</button>
         <div class=ctl-grid>
           <button id=rstbtn type=button class="actbtn prim">
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
@@ -1933,7 +1933,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
           </div>
         </div>
 
-        <div id=probemin class=probe-mini title="Нажмите для перехода к карте контуров"></div>
+        <div id=probemin class=probe-mini title="Нажмите для перехода к проверке связи"></div>
       </div>
     </div>
   </section>
@@ -2003,7 +2003,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
       <div class=card-hd>
         <h2 class=card-title>
           <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-          <span>Карта контуров и задержек</span>
+          <span>Проверка связи и маршрутов</span>
         </h2>
         <div style="display:flex;align-items:center;gap:8px">
           <span id=probets class=sub style="margin:0">Не запускалась</span>
@@ -2048,7 +2048,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
         </h2>
         <button id=nettopbtn type=button class=mini-btn>Показать топ</button>
       </div>
-      <div id=nettoplist class=nettop-list><div class=sub>Нажмите «Показать топ», чтобы снять срез активных сессий (требуется PIN и HTTPS).</div></div>
+      <div id=nettoplist class=nettop-list><div class=sub>Нажмите «Показать топ», чтобы увидеть самые активные устройства (нужен PIN и HTTPS).</div></div>
     </div>
   </section>
 
@@ -2627,12 +2627,12 @@ async function act(url,btn,opts){
 async function runProbe(triggerBtn){
   const b1=document.getElementById("prbbtn"),b2=document.getElementById("prbbtn2");
   const btn=triggerBtn||b1;
-  const d=await act("/probe",btn,{label:"Smoke Probe",okText:"Проверка контуров завершена",timeout:12000,silentMsg:true,onOk:res=>{
+  const d=await act("/probe",btn,{label:"Проверка",okText:"Проверка завершена",timeout:12000,silentMsg:true,onOk:res=>{
     lastProbe=res;
     renderProbeMap();
     const okCnt=(res.results||[]).filter(x=>x.ok).length;
     const tot=(res.results||[]).length;
-    if(activeTab!=="telemetry")toast("Тракт: "+okCnt+"/"+tot+" контуров ОК",res.all_ok?"ok":"warn");
+    if(activeTab!=="telemetry")toast("Связь: "+okCnt+"/"+tot+" ОК",res.all_ok?"ok":"warn");
   }});
   if(b1&&b1!==btn)b1.disabled=false;
   if(b2&&b2!==btn)b2.disabled=false;
@@ -2965,7 +2965,7 @@ async function loadNetTop(btn){
   if(!p)return;
   if(btn)btn.disabled=true;
   box.textContent="";
-  box.appendChild(mkEl("div","sub","Загружаю срез conntrack..."));
+  box.appendChild(mkEl("div","sub","Загружаю топ..."));
   try{
     const r=await fetchWithTimeout("/api/net_top",{
       method:"POST",
@@ -3029,7 +3029,7 @@ function renderGateway(d){
   if(p2pb){
     const p2pOn=!!d.p2p_block;
     p2pb.className="actbtn wide "+(p2pOn?"xall-on":"xall-off");
-    p2pb.textContent="Блок P2P (wg0): "+(p2pOn?"ВКЛ":"ВЫКЛ");
+    p2pb.textContent="Торренты (wg0): "+(p2pOn?"БЛОК":"ОК");
   }
 
   const xall=!!d.xray_all,xauto=!!d.xray_all_auto;
@@ -3580,9 +3580,9 @@ const CMD_ITEMS=[
   {id:"r-1h",label:"Диапазон графиков: 1ч",grp:"Графики",run:()=>setRange("1h")},
   {id:"r-6h",label:"Диапазон графиков: 6ч",grp:"Графики",run:()=>setRange("6h")},
   {id:"r-24h",label:"Диапазон графиков: 24ч",grp:"Графики",run:()=>setRange("24h")},
-  {id:"probe",label:"Запустить проверку тракта (Smoke Probe)",grp:"Диагностика",run:()=>runProbe(document.getElementById("prbbtn2"))},
-  {id:"xall",label:"Переключить режим Всё через Xray",grp:"Управление",run:()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"})},
-  {id:"p2p",label:"Переключить блок P2P на wg0",grp:"Управление",run:()=>act("/p2p_block",document.getElementById("p2pbtn"),{label:"Блок P2P"})},
+  {id:"probe",label:"Проверить связь и маршруты",grp:"Диагностика",run:()=>runProbe(document.getElementById("prbbtn2"))},
+  {id:"xall",label:"Переключить «Всё через Xray»",grp:"Управление",run:()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"})},
+  {id:"p2p",label:"Блокировка торрентов на wg0",grp:"Управление",run:()=>act("/p2p_block",document.getElementById("p2pbtn"),{label:"Торренты"})},
   {id:"nettop",label:"Показать кто шумит в сети",grp:"Устройства",run:()=>{setTab("devices");loadNetTop(document.getElementById("nettopbtn"))}},
   {id:"rst",label:"Рестарт VPN (wg0)",grp:"Управление",run:()=>act("/restart",document.getElementById("rstbtn"),{label:"Рестарт VPN",okText:"VPN перезапускается..."})},
   {id:"dns",label:"Сброс DNS (AdGuardHome)",grp:"Управление",run:()=>act("/dns",document.getElementById("dnsbtn"),{label:"Сброс DNS",okText:"AdGuard перезапускается..."})},
@@ -4594,7 +4594,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": cl_err}, status=cl_st)
                 return
             if not _probe_lock.acquire(blocking=False):
-                s._send_json({"ok": False, "info": "Проверка контуров уже выполняется..."}, status=409)
+                s._send_json({"ok": False, "info": "Проверка уже выполняется..."}, status=409)
                 return
             try:
                 if getattr(s, "request", None) is not None:

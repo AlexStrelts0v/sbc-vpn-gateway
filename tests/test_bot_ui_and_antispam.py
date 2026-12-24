@@ -174,7 +174,7 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         kb = tg_bot.status_kb()
         self.assertEqual(len(kb), 3)
         self.assertEqual([b["text"] for b in kb[0]], ["⚙️ Управление", "🩺 Диагностика"])
-        self.assertEqual([b["text"] for b in kb[1]], ["🤖 ИИ-режим", "📱 Устройства"])
+        self.assertEqual([b["text"] for b in kb[1]], ["⚡ Узлы Xray", "📱 Устройства"])
         self.assertEqual([b["text"] for b in kb[2]], ["🔄 Обновить", "📜 Правила", "ℹ️ Справка"])
 
     def test_rules_pagination_8_per_page(self):
@@ -247,13 +247,13 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         mgr_flat = [b["text"] for row in mgr_kb for b in row]
         self.assertIn("🔔 Новые устр.: ВЫКЛ", mgr_flat)
         self.assertIn("📋 Логи", mgr_flat)
-        self.assertIn("↩️ Откатить конфиг", mgr_flat)
+        self.assertIn("↩️ Откат конфига", mgr_flat)
         self.assertIn("🔄 xray-ai", mgr_flat)
         self.assertIn("🔄 pi-dash", mgr_flat)
-        self.assertIn("♻️ Перезагрузить Pi", mgr_flat)
-        self.assertIn("⏻ Выключить Pi", mgr_flat)
+        self.assertIn("♻️ Перезагрузить", mgr_flat)
+        self.assertIn("⏻ Выключить", mgr_flat)
         mgr_cb_map = {b["text"]: b.get("callback_data") for row in mgr_kb for b in row}
-        self.assertEqual(mgr_cb_map.get("⏻ Выключить Pi"), "sys:poweroff")
+        self.assertEqual(mgr_cb_map.get("⏻ Выключить"), "sys:poweroff")
         self.assertEqual(mgr_cb_map.get("◀️ Статус"), "st:refresh")
 
         help_txt, help_kb = tg_bot.help_menu_data()
@@ -277,8 +277,9 @@ class TestGuideAndFeaturesDocs(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "etc", "bot-guide.txt"), encoding="utf-8") as f:
             guide = f.read()
-        for btn in ("📊 Статус", "🤖 ИИ-режим", "📱 Устройства", "📜 Правила", "⚙️ Управление", "ℹ️ Справка"):
+        for btn in ("📊 Статус", "⚡ Узлы Xray", "📱 Устройства", "📜 Правила", "⚙️ Управление", "ℹ️ Справка"):
             self.assertIn(btn, guide)
+        self.assertNotIn("Raspberry Pi", guide)
 
 
 class TestAghLeasesExpiration(unittest.TestCase):
@@ -290,11 +291,11 @@ class TestAghLeasesExpiration(unittest.TestCase):
         future_z = (now_utc + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         sample_leases = [
-            {"mac": "aa:bb:cc:00:00:01", "ip": "192.168.0.102", "hostname": "old-phone", "expires": past_offset, "static": False},
+            {"mac": "aa:bb:cc:00:00:01", "ip": "192.168.0.54", "hostname": "old-phone", "expires": past_offset, "static": False},
             {"mac": "aa:bb:cc:00:00:02", "ip": "192.168.0.55", "hostname": "old-z", "expires": past_z},
             {"mac": "aa:bb:cc:00:00:03", "ip": "192.168.0.56", "hostname": "fresh-offset", "expires": future_offset, "static": False},
             {"mac": "aa:bb:cc:00:00:04", "ip": "192.168.0.57", "hostname": "fresh-z", "expires": future_z},
-            {"mac": "aa:bb:cc:00:00:05", "ip": "192.168.0.100", "hostname": "laptop-static-past", "expires": past_offset, "static": True},
+            {"mac": "aa:bb:cc:00:00:05", "ip": "192.168.0.160", "hostname": "laptop-static-past", "expires": past_offset, "static": True},
             {"mac": "aa:bb:cc:00:00:06", "ip": "192.168.0.161", "hostname": "nas-static-empty", "expires": "", "static": True},
             {"mac": "aa:bb:cc:00:00:07", "ip": "192.168.0.58", "hostname": "no-expires"},
             {"mac": "aa:bb:cc:00:00:08", "ip": "192.168.0.59", "hostname": "bad-date", "expires": "not-a-date"},
@@ -311,7 +312,7 @@ class TestAghLeasesExpiration(unittest.TestCase):
         self.assertNotIn("aa:bb:cc:00:00:02", res)
         self.assertEqual(res["aa:bb:cc:00:00:03"]["ip"], "192.168.0.56")
         self.assertEqual(res["aa:bb:cc:00:00:04"]["ip"], "192.168.0.57")
-        self.assertEqual(res["aa:bb:cc:00:00:05"]["ip"], "192.168.0.100")
+        self.assertEqual(res["aa:bb:cc:00:00:05"]["ip"], "192.168.0.160")
         self.assertEqual(res["aa:bb:cc:00:00:06"]["ip"], "192.168.0.161")
         self.assertEqual(res["aa:bb:cc:00:00:07"]["ip"], "192.168.0.58")
         self.assertEqual(res["aa:bb:cc:00:00:08"]["ip"], "192.168.0.59")
@@ -383,7 +384,7 @@ class TestPoweroffFlow(unittest.TestCase):
         self.assertEqual(events[0][0], "edit")
         self.assertEqual(events[0][1], 777)
         self.assertIn("15–20 секунд", events[0][2])
-        self.assertIn("зелёный диод", events[0][2])
+        self.assertIn("индикатор", events[0][2])
         self.assertEqual(events[1], ("popen", ["sh", "-c", "sleep 2 && systemctl poweroff"]))
 
         # Legacy pi:poweroff also works

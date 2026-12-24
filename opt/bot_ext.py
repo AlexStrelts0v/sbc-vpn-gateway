@@ -1337,9 +1337,9 @@ def restart_service(svc_name):
 def diag(msg, edit=None, mid=None, include_probe=False):
     """Проверяет роутер, VPN, ИИ-прокси, nf_conntrack, питание Pi и (опционально) 5-контурный Smoke Probe."""
     if mid and edit:
-        edit(mid, chr(0x23f3) + " Проверяю контуры...")
+        edit(mid, chr(0x23f3) + " Проверяю связь...")
     else:
-        mid = msg(chr(0x23f3) + " Проверяю контуры...")
+        mid = msg(chr(0x23f3) + " Проверяю связь...")
     r1 = "ОК" if gateway_ok() else "СБОЙ"
     r2 = "ОК" if wg_ok() else "СБОЙ"
     mode = ai_get_mode()
@@ -1375,21 +1375,21 @@ def diag(msg, edit=None, mid=None, include_probe=False):
         circuits = [x for x in probe_items if not str(x.get("id", "")).startswith("route_")]
         routes = [x for x in probe_items if str(x.get("id", "")).startswith("route_")]
         lines.append("")
-        lines.append(f"🧪 Smoke Probe ({len(circuits)} контуров):")
+        lines.append(f"🧪 Проверка связи ({len(circuits)}):")
         for item in circuits:
             icon = "🟢" if item["ok"] else "🔴"
             lines.append(f"{icon} {item['name']}: {item['ms']} мс ({item['code']})")
         if routes:
             lines.append("")
-            lines.append("🧭 Маршрутизация:")
+            lines.append("🧭 Маршруты:")
             for item in routes:
                 icon = "🟢" if item["ok"] else "🔴"
                 det = f" ({item['detail']})" if item.get("detail") else ""
                 lines.append(f"{icon} {item['name']}{det}")
     btns = [
-        [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🧪 Smoke Probe", "callback_data": "st:probe"}],
-        [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "🌍 Тест скорости", "callback_data": "st:speed"}],
-        [{"text": "🤖 ИИ-режим", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🧪 Проверка", "callback_data": "st:probe"}],
+        [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
+        [{"text": "⚡ Узлы Xray", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     out = N.join(lines)
     (edit(mid, out, inline_kb=btns) if (edit and mid) else msg(out, inline_kb=btns))
@@ -2277,7 +2277,7 @@ def xray(t, msg, edit=None):
         ms = round((time.monotonic() - t0) * 1000)
         fx = ""
         if not st or " 403" in st or " 451" in st:
-            fx = f"{N}{N}{chr(0x26a0)} Возможна блокировка со стороны сайта или сбой узла ИИ. Найди новый узел в «🤖 ИИ-режим»."
+            fx = f"{N}{N}{chr(0x26a0)} Сайт не открылся или режет узел. Попробуйте другой узел в «⚡ Узлы Xray»."
     elif xall and vp:
         rt = f"{chr(0x1f6a8)} Xray-All (слот fast; тест через best)"
         t0 = time.monotonic()

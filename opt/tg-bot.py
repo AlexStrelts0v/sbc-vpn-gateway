@@ -37,7 +37,7 @@ if not TOK or not ADM:
     sys.exit(1)
 
 BTN_STATUS = f"{chr(0x1f4ca)} Статус"
-BTN_AI = f"{chr(0x1f916)} ИИ-режим"
+BTN_AI = f"{chr(0x26a1)} Узлы Xray"
 BTN_DEVICES = f"{chr(0x1f4f1)} Устройства"
 BTN_RULES = f"{chr(0x1f4dc)} Правила"
 BTN_MANAGE = f"{chr(0x2699)}{chr(0xfe0f)} Управление"
@@ -47,11 +47,11 @@ REMOVE_KB = json.dumps({"remove_keyboard": True})
 
 BOT_COMMANDS = [
     {"command": "status", "description": "Статус шлюза и главное меню"},
-    {"command": "ai", "description": "ИИ-режим и узлы Xray"},
+    {"command": "ai", "description": "Узлы Xray (ИИ, Fast, TG)"},
     {"command": "devices", "description": "Устройства в сети и обход VPN"},
     {"command": "rules", "description": "Правила маршрутизации доменов"},
     {"command": "manage", "description": "Управление, логи и бэкапы"},
-    {"command": "diag", "description": "Диагностика и smoke probe"},
+    {"command": "diag", "description": "Диагностика и проверка связи"},
     {"command": "speed", "description": "IP, задержка и скорость"},
     {"command": "help", "description": "Справка и команды"},
 ]
@@ -783,7 +783,7 @@ def status_kb():
     """Возвращает inline-клавиатуру главного хаба «Статус»."""
     return [
         [{"text": "⚙️ Управление", "callback_data": "sys:manage"}, {"text": "🩺 Диагностика", "callback_data": "st:diag"}],
-        [{"text": "🤖 ИИ-режим", "callback_data": "ai:node:status"}, {"text": "📱 Устройства", "callback_data": "devmac:page:1"}],
+        [{"text": "⚡ Узлы Xray", "callback_data": "ai:node:status"}, {"text": "📱 Устройства", "callback_data": "devmac:page:1"}],
         [
             {"text": "🔄 Обновить", "callback_data": "st:refresh"},
             {"text": "📜 Правила", "callback_data": "rule:list:1"},
@@ -811,19 +811,19 @@ def manage_menu_data():
     xall = bot_ext.xray_all_get_mode()
     xall_auto = bot_ext.xray_all_is_auto() if xall else False
     if xall and xall_auto:
-        xall_line = "🌐 Режим сети: <b>🚨 Всё через Xray (АВТО-failover)</b>"
+        xall_line = "🌐 Сеть: <b>🚨 Всё через Xray (авто)</b>"
     elif xall:
-        xall_line = "🌐 Режим сети: <b>🚨 Всё через Xray (вручную)</b>"
+        xall_line = "🌐 Сеть: <b>🚨 Всё через Xray (вручную)</b>"
     else:
-        xall_line = "🌐 Режим сети: <b>🛡 Штатный (WG + Xray)</b>"
-    fast_line = f"⚡ Слот fast (Xray-All): <code>{esc(bot_ext.ai_fast_summary())}</code>"
-    xall_btn = {"text": "🛡 Вернуть штатный WG" if xall else "🚨 Всё через Xray", "callback_data": "vpn:xall:toggle"}
+        xall_line = "🌐 Сеть: <b>🛡 Обычный (WG + Xray)</b>"
+    fast_line = f"⚡ Fast (Xray-All): <code>{esc(bot_ext.ai_fast_summary())}</code>"
+    xall_btn = {"text": "🛡 Вернуть WG" if xall else "🚨 Всё через Xray", "callback_data": "vpn:xall:toggle"}
     muted = bot_ext.new_devices_muted()
     nd_line = f"🔔 Новые устройства: <code>{'ВЫКЛ' if muted else 'ВКЛ'}</code>"
     nd_btn = {"text": f"🔔 Новые устр.: {'ВЫКЛ' if muted else 'ВКЛ'}", "callback_data": "nd:mute:toggle"}
     p2p_on = bot_ext.p2p_block_enabled()
-    p2p_line = f"🚫 Блок P2P (wg0): <code>{'ВКЛ' if p2p_on else 'ВЫКЛ'}</code>"
-    p2p_btn = {"text": f"🚫 P2P на wg0: {'ВКЛ' if p2p_on else 'ВЫКЛ'}", "callback_data": "p2p:toggle"}
+    p2p_line = f"🚫 Торренты (wg0): <code>{'БЛОК' if p2p_on else 'РАЗРЕШ.'}</code>"
+    p2p_btn = {"text": f"🚫 Торренты: {'БЛОК' if p2p_on else 'ОК'}", "callback_data": "p2p:toggle"}
     txt = (
         f"<b>{esc(BTN_MANAGE)} шлюзом</b>{N}"
         f"<blockquote>{xall_line}{N}{fast_line}{N}{ag_line}{N}{p2p_line}{N}{nd_line}</blockquote>"
@@ -832,11 +832,11 @@ def manage_menu_data():
         [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "🛡 Профили WG", "callback_data": "wg:profiles"}],
         [xall_btn],
         [p2p_btn, {"text": "📋 Логи", "callback_data": "sys:logs"}],
-        [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "↩️ Откатить конфиг", "callback_data": "rb:menu"}],
+        [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "↩️ Откат конфига", "callback_data": "rb:menu"}],
         [{"text": "🔄 xray-ai", "callback_data": "svc:ask:xray-ai"}, {"text": "🔄 pi-dash", "callback_data": "svc:ask:pi-dash"}],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
         [{"text": "💾 Бэкап в чат", "callback_data": "sys:backup"}, nd_btn],
-        [{"text": "♻️ Перезагрузить Pi", "callback_data": "pi:ask"}, {"text": "⏻ Выключить Pi", "callback_data": "sys:poweroff"}],
+        [{"text": "♻️ Перезагрузить", "callback_data": "pi:ask"}, {"text": "⏻ Выключить", "callback_data": "sys:poweroff"}],
         [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     return txt, btns
@@ -850,7 +850,7 @@ def wg_profiles_menu_data():
     if not profiles:
         txt = (
             f"<b>🛡 Профили WireGuard</b>{N}"
-            f"<blockquote>Профили не найдены.{N}Положите файлы <code>*.conf</code> в <code>/etc/wireguard/profiles/</code> (права 700/600).</blockquote>"
+            f"<blockquote>Профилей пока нет.{N}Положите файлы <code>*.conf</code> в <code>/etc/wireguard/profiles/</code>.</blockquote>"
         )
         btns = [
             [{"text": "🔄 Обновить", "callback_data": "wg:profiles"}],
@@ -860,8 +860,8 @@ def wg_profiles_menu_data():
     act_lbl = active or "не выбран"
     txt = (
         f"<b>🛡 Профили WireGuard</b>{N}"
-        f"<blockquote>Активный профиль: <code>{esc(act_lbl)}</code>{N}"
-        f"Нажмите на профиль для переключения (с автооткатом при сбое).</blockquote>"
+        f"<blockquote>Активный: <code>{esc(act_lbl)}</code>{N}"
+        f"Нажмите на профиль, чтобы переключиться. Если не поднимется — вернём прежний.</blockquote>"
     )
     btns = []
     for name in profiles:
@@ -885,7 +885,7 @@ def net_top_data(limit=10):
     if not rows:
         return (
             f"<b>📊 Кто шумит в сети</b>{N}"
-            f"<blockquote>Активных LAN-сессий не обнаружено (или conntrack недоступен).</blockquote>",
+            f"<blockquote>Активных подключений сейчас нет.</blockquote>",
             btns,
         )
     lines = []
@@ -914,10 +914,10 @@ def logs_menu_data():
         [{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     if not ok:
-        return f"<b>📋 Логи служб (warning..emerg)</b>{N}<blockquote>❌ Не удалось прочитать journalctl: <code>{esc(raw)}</code></blockquote>", btns
+        return f"<b>📋 Логи (ошибки и предупреждения)</b>{N}<blockquote>❌ Не удалось прочитать журнал: <code>{esc(raw)}</code></blockquote>", btns
     if not raw:
-        return f"<b>📋 Логи служб (warning..emerg)</b>{N}<blockquote>🟢 Предупреждений и ошибок по 6 службам не найдено.</blockquote>", btns
-    header = f"<b>📋 Логи служб (warning..emerg, последние 20)</b>{N}"
+        return f"<b>📋 Логи (ошибки и предупреждения)</b>{N}<blockquote>🟢 Ошибок и предупреждений нет.</blockquote>", btns
+    header = f"<b>📋 Логи (последние 20)</b>{N}"
     wrapper_overhead = len(header) + len("<blockquote expandable><code></code></blockquote>") + 32
     budget = max(200, 3950 - wrapper_overhead)
     lines = raw.splitlines()
@@ -955,10 +955,10 @@ def rollback_menu_data():
         return f"• {label}: <code>{ts_str}</code> (<code>{kb_sz} КБ</code>)"
 
     txt = (
-        f"<b>↩️ Откат конфигураций</b>{N}"
+        f"<b>↩️ Откат конфигов</b>{N}"
         f"<blockquote>{_fmt_bak(st['wg'], 'wg0.conf.bak')}{N}"
         f"{_fmt_bak(st['xray'], 'config.json.bak')}</blockquote>{N}"
-        "Перед применением конфиг проверяется, а при сбое выполняется автооткат."
+        "Перед запуском конфиг проверяется. При сбое вернём рабочий."
     )
     row = []
     if st["wg"].get("exists"):
@@ -995,11 +995,11 @@ def smoke_probe_data():
         route_lines.append(f"{icon} {esc(item['name'])}{det}")
     ok_total = ok_cnt + r_ok
     txt = (
-        f"<b>🧪 Smoke Probe</b> · <code>{ok_total}/{len(results)}</code>{N}"
+        f"<b>🧪 Проверка связи</b> · <code>{ok_total}/{len(results)}</code>{N}"
         f"<blockquote>{N.join(lines)}</blockquote>"
     )
     if route_lines:
-        txt += f"{N}<b>🧭 Маршрутизация</b> · <code>{r_ok}/{len(routes)}</code>{N}<blockquote>{N.join(route_lines)}</blockquote>"
+        txt += f"{N}<b>🧭 Маршруты</b> · <code>{r_ok}/{len(routes)}</code>{N}<blockquote>{N.join(route_lines)}</blockquote>"
     btns = [
         [{"text": "🔄 Повторить", "callback_data": "st:probe"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
         [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "◀️ Диагностика", "callback_data": "st:diag"}],
@@ -1076,20 +1076,20 @@ def get_status_text():
         wg_block = f"{chr(0x1f6e1)} WireGuard: {chr(0x1f534)} Не активен"
     xall = bot_ext.xray_all_get_mode()
     if xall:
-        kind = "АВТО" if bot_ext.xray_all_is_auto() else "ручной"
+        kind = "авто" if bot_ext.xray_all_is_auto() else "вручную"
         net_line = f"🚨 Всё через Xray (<code>{kind}</code>)"
     else:
-        net_line = "🛡 Штатный (WG)"
+        net_line = "🛡 Обычный (WG)"
     fast_line = f"⚡ Fast (Xray-All): <code>{esc(bot_ext.ai_fast_summary())}</code>{N}" if (xall or bot_ext.ai_fast_exists()) else ""
     svc_active, svc_total, svc_down, _ = bot_ext.get_services_status()
     if svc_down:
         svc_note = f"{chr(0x1f534)} сбой: <code>{esc(', '.join(svc_down))}</code>"
     else:
-        svc_note = f"{chr(0x1f7e2)} все активны"
+        svc_note = f"{chr(0x1f7e2)} все работают"
     block_contours = (
-        f"🌐 Режим сети: {net_line}{N}"
+        f"🌐 Сеть: {net_line}{N}"
         f"{wg_block}{N}"
-        f"🤖 ИИ-шлюз: {esc(_format_ai_status_line())}{N}"
+        f"⚡ ИИ (Xray): {esc(_format_ai_status_line())}{N}"
         f"{fast_line}"
         f"✈️ Telegram: {esc(_format_tg_status_line())}{N}"
         f"🇷🇺 База РФ: <code>{esc(wg['ru'])}</code> сетей (<code>{esc(bot_ext.format_ru_zone_age(wg.get('ru_health')))}</code>)"
@@ -1190,17 +1190,17 @@ def ai_menu_data():
         tg_lbl = "🛡 Напрямую (<code>wg0</code>)"
     xall = bot_ext.xray_all_get_mode()
     if xall:
-        kind = "АВТО-failover" if bot_ext.xray_all_is_auto() else "вручную"
-        xall_note = f"⚠️ Активен режим «Всё через Xray» (<code>{kind}</code>){N}"
+        kind = "авто" if bot_ext.xray_all_is_auto() else "вручную"
+        xall_note = f"⚠️ Сейчас «Всё через Xray» (<code>{kind}</code>){N}"
     else:
         xall_note = ""
-    fast_line = f"Слот fast (Xray-All): <code>{esc(bot_ext.ai_fast_summary())}</code>"
+    fast_line = f"Fast (Xray-All): <code>{esc(bot_ext.ai_fast_summary())}</code>"
     txt = (
-        f"<b>{chr(0x1f916)} ИИ-прокси (Xray)</b>: {st_str}{N}"
+        f"<b>⚡ Узлы Xray</b>: {st_str}{N}"
         f"<blockquote>{xall_note}"
-        f"Активный режим: {esc(mode_lbl)}{N}"
+        f"ИИ (best): {esc(mode_lbl)}{N}"
         f"{fast_line}{N}"
-        f"Канал Telegram: {tg_lbl}{N}"
+        f"Telegram: {tg_lbl}{N}"
         f"Подписка: {sub_line}</blockquote>"
     )
 
@@ -1572,10 +1572,10 @@ def get_wg():
 
 
 def _ask_poweroff(mid=None):
-    """Показывает экран подтверждения безопасного выключения Raspberry Pi."""
+    """Показывает экран подтверждения безопасного выключения шлюза."""
     txt = (
-        f"<b>⏻ Точно выключить Raspberry Pi?</b>{N}"
-        "<blockquote>Домашний DHCP и интернет остановятся, а включить Pi обратно можно только физически передёрнув питание.</blockquote>"
+        f"<b>⏻ Точно выключить шлюз?</b>{N}"
+        "<blockquote>Интернет и домашний DHCP остановятся. Включить обратно можно только по питанию.</blockquote>"
     )
     kb = [[
         {"text": "✅ Да, выключить", "callback_data": "sys:poweroff:confirm"},
@@ -1589,8 +1589,8 @@ def _ask_poweroff(mid=None):
 
 def _heat_kb():
     return [[
-        {"text": "🔄 Перезагрузить Pi", "callback_data": "pi:ask"},
-        {"text": "⏻ Выключить Pi", "callback_data": "pi:off_ask"},
+        {"text": "🔄 Перезагрузить", "callback_data": "pi:ask"},
+        {"text": "⏻ Выключить", "callback_data": "pi:off_ask"},
     ]]
 
 
@@ -2040,8 +2040,8 @@ def _guard_wg_step(state, now_m, notify_fn=None):
                         else f"fallback best: {bot_ext.ai_best_label()}"
                     )
                     notify_fn(
-                        f"{chr(0x1f6a8)} Авто-failover: wg0 недоступен → включён режим «Всё через Xray» ({slot_info}).{N}"
-                        f"Возврат на wg0 произойдёт автоматически после 6 мин стабильной работы."
+                        f"{chr(0x1f6a8)} Автопереход: wg0 не отвечает → включён «Всё через Xray» ({slot_info}).{N}"
+                        f"Вернёмся на wg0 после 6 мин стабильной работы."
                     )
                     return "auto_failover_on"
                 if "включён вручную" in str(info_x):
@@ -2305,7 +2305,7 @@ def speed(mid=None):
         mbps = 0.0
 
     btns = [
-        [{"text": "🔄 Повторить", "callback_data": "st:speed"}, {"text": "🧪 Smoke Probe", "callback_data": "st:probe"}],
+        [{"text": "🔄 Повторить", "callback_data": "st:speed"}, {"text": "🧪 Проверка", "callback_data": "st:probe"}],
         [{"text": "◀️ Диагностика", "callback_data": "st:diag"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     out = (
@@ -2947,24 +2947,24 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         edit_msg(
             cq_mid,
-            f"<b>⚠️ Точно перезагрузить Raspberry Pi?</b>{N}<blockquote>Связь пропадёт на ~30–60 сек.</blockquote>",
+            f"<b>⚠️ Точно перезагрузить шлюз?</b>{N}<blockquote>Связь пропадёт на 30–60 сек.</blockquote>",
             inline_kb=[[
                 {"text": "✅ Да", "callback_data": "pi:reboot"},
                 {"text": "❌ Отмена", "callback_data": "sys:manage"},
             ]],
         )
     elif data == "pi:reboot":
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезагружаю Pi..."})
-        edit_msg(cq_mid, "🔌 Перезагружаю Raspberry Pi...")
+        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезагружаю..."})
+        edit_msg(cq_mid, "🔌 Перезагружаю шлюз...")
         subprocess.Popen(["sh", "-c", "sleep 2 && systemctl reboot"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     elif data in ("sys:poweroff", "pi:off_ask"):
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         _ask_poweroff(mid=cq_mid)
     elif data in ("sys:poweroff:confirm", "pi:poweroff"):
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Выключаю Pi..."})
+        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Выключаю..."})
         edit_msg(
             cq_mid,
-            "⏻ Выключаю Raspberry Pi... Подожди ~15–20 секунд, пока перестанет мигать зелёный диод, прежде чем выдёргивать кабель питания.",
+            "⏻ Выключаю шлюз... Подождите 15–20 секунд, пока погаснет индикатор, прежде чем отключать питание.",
         )
         subprocess.Popen(["sh", "-c", "sleep 2 && systemctl poweroff"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     elif data == "ui:cancel":
@@ -3024,8 +3024,8 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Запускаю диагностику..."})
         _heavy(bot_ext.diag, _safe_msg, _safe_edit, cq_mid, True)
     elif data == "st:probe":
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Запускаю Smoke Probe..."})
-        edit_msg(cq_mid, "⏳ Проверяю 5 контуров и маршрутизацию...")
+        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Проверяю связь..."})
+        edit_msg(cq_mid, "⏳ Проверяю связь и маршруты...")
 
         def _pr_r():
             txt, kb = smoke_probe_data()
@@ -3525,7 +3525,7 @@ def handle_text(t, mid=None):
             msg(txt, inline_kb=kb)
 
         _ui(_r_txt)
-    elif t == BTN_AI or t_low in ("ии-режим", "ии", "/ai"):
+    elif t == BTN_AI or t_low in ("узлы xray", "⚡ узлы xray", "ии-режим", "ии", "/ai"):
         def _a_txt():
             txt, kb = ai_menu_data()
             msg(txt, inline_kb=kb)

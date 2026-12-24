@@ -314,9 +314,9 @@ class TestDocsUpdated(unittest.TestCase):
         for cmd in ("/status", "/ai", "/devices", "/rules", "/manage", "/diag", "/speed", "/help"):
             self.assertIn(cmd, guide)
         feats_low = feats.lower()
-        for token in ("smoke probe", "откат", "лог", "xray-ai", "pi-dash", "15м / 30м / 1ч"):
+        for token in ("проверка связи", "откат", "лог", "xray-ai", "pi-dash", "15м / 30м / 1ч", "кто шумит", "профил", "торрент"):
             self.assertIn(token, feats_low)
-        for jargon in ("xt_mac", "flock", "GOMEMLIMIT", "TCPMSS"):
+        for jargon in ("xt_mac", "flock", "GOMEMLIMIT", "TCPMSS", "iptables", "ipset", "conntrack", "Raspberry Pi"):
             self.assertNotIn(jargon, guide)
             self.assertNotIn(jargon, feats)
 
