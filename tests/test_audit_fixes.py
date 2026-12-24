@@ -524,7 +524,7 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
             rsh = f.read()
-        for tok in ("set -euo pipefail", "tar -tvzf", "--no-same-owner --no-same-permissions", ') || status="not-found"', "chmod 700 /etc/xray"):
+        for tok in ("set -euo pipefail", "tar -tvzf", "--no-same-owner --no-same-permissions", "systemctl show -p LoadState --value", "chmod 700 /etc/xray"):
             self.assertIn(tok, rsh)
 
     def test_p2_privacy_parsers_bak_yaml_and_resilience(self):

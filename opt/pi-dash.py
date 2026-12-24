@@ -1436,7 +1436,7 @@ def dat():
         stale = (now - _cache["ts"] >= 12.0)
     if stale:
         _trigger_cache_refresh_bg()
-    t = get_temp(default=0.0)
+    t = get_temp(default=None)
     up = get_uptime()
     try:
         mt_i, mf_i, ma_i, bc_i, mu_i, st_i, su_i, sf_i, mp = _read_mem_metrics()
@@ -3337,11 +3337,14 @@ function renderGateway(d){
   document.getElementById("aim").textContent="Режим: "+aiModeTxt;
   setLimBadge(document.getElementById("ain"),"Узел: "+(ai.node||"—"),!!ai.limited);
 
+  const svcs=d.services||{};
   const fast=d.fast;
   const fastdot=document.getElementById("fastdot");
-  if(fastdot)fastdot.className="dot "+((fast&&fast.remark)?"on":"stale");
+  const fastReady=!!(fast&&fast.exists===true&&fast.remark);
+  const fastActive=fastReady&&!!svcs["xray-ai"];
+  if(fastdot)fastdot.className="dot "+(fastActive?"on":(fastReady?"off":"stale"));
   const fastn=document.getElementById("fastn"),fasts=document.getElementById("fasts");
-  if(fast&&fast.remark){
+  if(fastReady){
     setLimBadge(fastn,fast.remark,!!fast.limited,fast.no_yt_ads?"без рекл. YT":"");
     const parts=[];
     if(isNumVal(fast.mbps))parts.push(Number(fast.mbps).toFixed(1)+" Мбит/с");
@@ -3361,7 +3364,6 @@ function renderGateway(d){
   if(tg.mode==="wg0")setLimBadge(tgn,"Канал: wg0 напрямую",false);
   else setLimBadge(tgn,"Узлы: "+tgList,!!tg.limited);
 
-  const svcs=d.services||{};
   const sc=document.getElementById("svcs");
   sc.textContent="";
   for(const [unit,lbl] of SVC_LIST){
@@ -3769,9 +3771,14 @@ async function u(){
     }
     const tEl=document.getElementById("t");
     if(tEl){
-      const tv=Number(d.t);
-      tEl.textContent=isNumVal(d.t)?tv.toFixed(1)+" °C":"--";
-      tEl.style.color=tv<60?"var(--ok)":(tv<72?"var(--warn)":"var(--err)");
+      if(isNumVal(d.t)){
+        const tv=Number(d.t);
+        tEl.textContent=tv.toFixed(1)+" °C";
+        tEl.style.color=tv<60?"var(--ok)":(tv<72?"var(--warn)":"var(--err)");
+      }else{
+        tEl.textContent="н/д";
+        tEl.style.color="var(--text-muted)";
+      }
     }
     const mpEl=document.getElementById("mp");
     if(mpEl)mpEl.textContent=Number(d.mp||0).toFixed(1)+"%";

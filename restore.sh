@@ -7,7 +7,7 @@ set -euo pipefail
 # ==============================================================================
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "❌ Ошибка: скрипт должен быть запущен с правами root (sudo ./restore.sh)" >&2
+    echo "[FAIL] Error: this script must be run as root (sudo ./restore.sh)" >&2
     exit 1
 fi
 
@@ -19,16 +19,16 @@ for arg in "$@"; do
             KEEP_NETWORK=1
             ;;
         -h|--help)
-            echo "Использование: sudo ./restore.sh [--keep-network] [путь_к_архиву.tar.gz]"
+            echo "Usage: sudo ./restore.sh [--keep-network] [path_to_archive.tar.gz]"
             exit 0
             ;;
         -*)
-            echo "❌ Неизвестный флаг: $arg" >&2
+            echo "[FAIL] Unknown flag: $arg" >&2
             exit 1
             ;;
         *)
             if [ -n "$ARCHIVE" ]; then
-                echo "❌ Укажите только один путь к архиву!" >&2
+                echo "[FAIL] Specify only one archive path" >&2
                 exit 1
             fi
             ARCHIVE="$arg"
@@ -52,8 +52,8 @@ if [ -z "$ARCHIVE" ]; then
 fi
 
 if [ -z "$ARCHIVE" ] || [ ! -f "$ARCHIVE" ]; then
-    echo "❌ Архив бэкапа не найден!" >&2
-    echo "Укажите путь к архиву: sudo ./restore.sh [--keep-network] /путь/к/vpnpi-backup.tar.gz" >&2
+    echo "[FAIL] Backup archive not found" >&2
+    echo "Specify archive path: sudo ./restore.sh [--keep-network] /path/to/vpnpi-backup.tar.gz" >&2
     exit 1
 fi
 
@@ -65,12 +65,105 @@ ROLLBACK_READY=0
 ROLLBACK_DONE=0
 SERVICES_STOPPED=0
 RESTORE_OK=0
+XRAY_BIN="/usr/local/bin/xray"
+
+_read_env_value() {
+    local file="$1"
+    local target_key="$2"
+    local k="" v="" found=0 result=""
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+        k="${k%$'\r'}"
+        v="${v%$'\r'}"
+        k="${k#"${k%%[![:space:]]*}"}"
+        k="${k%"${k##*[![:space:]]}"}"
+        [ -n "$k" ] || continue
+        case "$k" in
+            \#*) continue ;;
+        esac
+        if [ "$k" = "$target_key" ]; then
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+            if [ "${#v}" -ge 2 ]; then
+                if [ "${v:0:1}" = '"' ] && [ "${v: -1}" = '"' ]; then
+                    v="${v:1:${#v}-2}"
+                elif [ "${v:0:1}" = "'" ] && [ "${v: -1}" = "'" ]; then
+                    v="${v:1:${#v}-2}"
+                fi
+            fi
+            result="$v"
+            found=1
+        fi
+    done < "$file"
+    [ "$found" -eq 1 ] || return 1
+    printf '%s' "$result"
+}
+
+unit_load_state() {
+    local unit="$1" ls=""
+    ls=$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)
+    ls="${ls%$'\r'}"
+    ls="${ls#"${ls%%[![:space:]]*}"}"
+    ls="${ls%"${ls##*[![:space:]]}"}"
+    if [ -z "$ls" ]; then
+        printf 'not-found'
+    else
+        printf '%s' "$ls"
+    fi
+}
+
+wg0_is_configured() {
+    local conf="/etc/wireguard/wg0.conf"
+    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -s "$conf" ] || return 1
+    if grep -Eqi 'YOUR_PRIVATE_KEY|YOUR_PUBLIC_KEY|CHANGE_ME|<[^>]+>' "$conf"; then
+        return 1
+    fi
+    grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*$' "$conf" || return 1
+    grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*[^[:space:]]+' "$conf" || return 1
+    return 0
+}
+
+tg_bot_is_configured() {
+    local envf="/etc/default/tg-bot"
+    local tok="" adm=""
+    [ -f "$envf" ] && [ ! -L "$envf" ] || return 1
+    tok=$(_read_env_value "$envf" "TG_BOT_TOKEN" || true)
+    adm=$(_read_env_value "$envf" "TG_ADMIN_ID" || true)
+    [ -n "$tok" ] && [ -n "$adm" ] || return 1
+    case "$tok" in
+        your_bot_token_here|*CHANGE_ME*|*'<'*|*'>'*) return 1 ;;
+    esac
+    case "$adm" in
+        your_telegram_numeric_id_here|*CHANGE_ME*|*'<'*|*'>'*) return 1 ;;
+    esac
+    [[ "$adm" =~ ^-?[0-9]+$ ]] || return 1
+    return 0
+}
+
+xray_is_configured() {
+    local cfg="/etc/xray/config.json"
+    [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ -s "$cfg" ] || return 1
+    if grep -Eqi 'YOUR_[A-Z0-9_]+|CHANGE_ME|00000000-0000-0000-0000-000000000000|<[^>]+>' "$cfg"; then
+        return 1
+    fi
+    python3 - "$cfg" <<'PY' >/dev/null 2>&1 || return 1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict) or not data.get("inbounds") or not data.get("outbounds"):
+    raise SystemExit(1)
+PY
+    if [ -x "$XRAY_BIN" ]; then
+        "$XRAY_BIN" run -test -c "$cfg" >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
 
 cleanup_tmp() {
     local rc=$?
     if [ "${RESTORE_OK:-0}" -ne 1 ] && [ "${ROLLBACK_READY:-0}" -eq 1 ] && [ "${ROLLBACK_DONE:-0}" -eq 0 ]; then
         ROLLBACK_DONE=1
-        echo "⚠️ Сбой восстановления (код $rc) — выполняется откат файлов..." >&2
+        echo "[WARN] Restore failed (code $rc) - rolling back files..." >&2
         if [ -d "${ROLLBACK_DIR:-}" ]; then
             (
                 cd "$ROLLBACK_DIR" || exit 0
@@ -108,27 +201,27 @@ ROLLBACK_NEW_LIST="$STAGE_DIR/rollback-new.list"
 (umask 077 && cp -- "$ARCHIVE" "$WORK_ARCHIVE")
 chmod 600 "$WORK_ARCHIVE"
 
-echo "📦 Восстановление из архива: $ARCHIVE"
+echo "[INFO] Restoring from archive: $ARCHIVE"
 
-echo "🔍 Проверка целостности и безопасности архива..."
+echo "[INFO] Checking archive integrity and safety..."
 if ! tar_list=$(tar -tzf "$WORK_ARCHIVE" 2>/dev/null); then
-    echo "❌ Ошибка: архив бэкапа повреждён или нечитаем!" >&2
+    echo "[FAIL] Error: backup archive is corrupt or unreadable" >&2
     exit 1
 fi
 if [ -z "$tar_list" ]; then
-    echo "❌ Ошибка: архив бэкапа пуст!" >&2
+    echo "[FAIL] Error: backup archive is empty" >&2
     exit 1
 fi
 if grep -qE '^/|(^|/)\.\.(/|$)' <<< "$tar_list"; then
-    echo "❌ Ошибка: в архиве обнаружены небезопасные пути (абсолютный путь или ..)!" >&2
+    echo "[FAIL] Error: unsafe paths detected in archive (absolute path or ..)" >&2
     exit 1
 fi
 if ! tar_verbose=$(tar -tvzf "$WORK_ARCHIVE" 2>/dev/null); then
-    echo "❌ Ошибка: не удалось проверить типы записей в архиве!" >&2
+    echo "[FAIL] Error: failed to inspect archive entry types" >&2
     exit 1
 fi
 if printf '%s\n' "$tar_verbose" | awk '!/^[-d]/ { bad=1 } END { exit bad ? 0 : 1 }'; then
-    echo "❌ Ошибка: в архиве обнаружены запрещённые типы записей (symlink/hardlink/device/fifo)!" >&2
+    echo "[FAIL] Error: forbidden entry types in archive (symlink/hardlink/device/fifo)" >&2
     exit 1
 fi
 
@@ -250,30 +343,30 @@ def is_allowed_dir(np):
     return False
 
 if len(raw_list) != len(raw_verbose):
-    print("Несоответствие списков tar -tzf и tar -tvzf", file=sys.stderr)
+    print("Mismatch between tar -tzf and tar -tvzf listings", file=sys.stderr)
     sys.exit(1)
 
 for entry, vline in zip(raw_list, raw_verbose):
     is_dir = vline.startswith("d")
     np = norm_path(entry)
     if np is None:
-        print(f"Недопустимый путь в архиве: {entry!r}", file=sys.stderr)
+        print(f"Invalid path in archive: {entry!r}", file=sys.stderr)
         sys.exit(1)
     if is_dir:
         if not is_allowed_dir(np):
-            print(f"Каталог вне allowlist: {entry!r}", file=sys.stderr)
+            print(f"Directory outside allowlist: {entry!r}", file=sys.stderr)
             sys.exit(1)
     else:
         if not is_allowed_file(np):
-            print(f"Файл вне allowlist: {entry!r}", file=sys.stderr)
+            print(f"File outside allowlist: {entry!r}", file=sys.stderr)
             sys.exit(1)
 PY
 then
-    echo "❌ Ошибка: архив содержит пути вне разрешённого списка (allowlist)!" >&2
+    echo "[FAIL] Error: archive contains paths outside allowlist" >&2
     exit 1
 fi
 
-echo "🔍 Предпроверка критичных конфигов в архиве до остановки служб..."
+echo "[INFO] Pre-checking critical configs before stopping services..."
 extract_staged() {
     local target="$1"
     local raw_member
@@ -311,7 +404,7 @@ if missing:
     sys.exit(1)
 PY
     then
-        echo "❌ Ошибка: etc/wireguard/wg0.conf в архиве повреждён или неполон!" >&2
+        echo "[FAIL] Error: etc/wireguard/wg0.conf in archive is corrupt or incomplete" >&2
         exit 1
     fi
 fi
@@ -325,7 +418,7 @@ if not isinstance(cfg, dict) or not cfg.get("outbounds"):
     sys.exit(1)
 PY
     then
-        echo "❌ Ошибка: etc/xray/config.json в архиве не является валидным конфигом Xray!" >&2
+        echo "[FAIL] Error: etc/xray/config.json in archive is not a valid Xray config" >&2
         exit 1
     fi
 fi
@@ -339,7 +432,7 @@ if not txt.strip() or "\t" in txt or "\ndns:" not in ("\n" + txt):
     sys.exit(1)
 PY
     then
-        echo "❌ Ошибка: opt/AdGuardHome/AdGuardHome.yaml в архиве повреждён!" >&2
+        echo "[FAIL] Error: opt/AdGuardHome/AdGuardHome.yaml in archive is corrupt" >&2
         exit 1
     fi
 fi
@@ -359,16 +452,16 @@ if [ "$KEEP_NETWORK" -eq 0 ] && [ -n "$nm_entries" ] && [ -t 0 ]; then
             arch_ip=$(awk -F= '/^address1=/{print $2; exit}' "$STAGE_DIR/$nm_rel" 2>/dev/null || true)
             curr_ip=$(awk -F= '/^address1=/{print $2; exit}' "/$nm_rel" 2>/dev/null || true)
             if [ "$arch_if" != "$curr_if" ] || [ "$arch_ip" != "$curr_ip" ]; then
-                echo "⚠️ Сетевой профиль $nm_rel отличается: текущий (${curr_if:-?}, ${curr_ip:-?}) vs архив (${arch_if:-?}, ${arch_ip:-?})"
+                echo "[WARN] Network profile $nm_rel differs: current (${curr_if:-?}, ${curr_ip:-?}) vs archive (${arch_if:-?}, ${arch_ip:-?})"
                 mismatch=1
             fi
         fi
     done <<< "$nm_entries"
     if [ "$mismatch" -eq 1 ]; then
-        read -r -p "Перезаписать сетевые профили NetworkManager из архива? [y/N]: " ans
+        read -r -p "Overwrite NetworkManager profiles from archive? [y/N]: " ans
         case "${ans:-}" in
             [yY]|[yY][eE][sS]) ;;
-            *) KEEP_NETWORK=1; echo "ℹ️ Текущие сетевые профили NetworkManager сохранены (--keep-network)." ;;
+            *) KEEP_NETWORK=1; echo "[INFO] Keeping current NetworkManager profiles (--keep-network)." ;;
         esac
     fi
 fi
@@ -403,15 +496,15 @@ while IFS= read -r raw_entry; do
 done <<< "$tar_list"
 ROLLBACK_READY=1
 
-echo "⏹ Остановка служб перед распаковкой..."
-echo "⚠️ Внимание: остановка служб включает tailscaled и wg-quick@wg0 — при подключении по Tailscale SSH сессия оборвётся."
+echo "[INFO] Stopping services before extraction..."
+echo "[WARN] Stopping services includes tailscaled and wg-quick@wg0; Tailscale SSH sessions will disconnect."
 SERVICES_STOPPED=1
 systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev/null || true
 
 # Распаковка файлов в корень файловой системы строго под umask 077 (без окна 0644 на секретах)
 TAR_EXCLUDES=()
 if [ "$KEEP_NETWORK" -eq 1 ]; then
-    echo "ℹ️ Флаг --keep-network: пропускаем сетевые конфиги (NM, netplan, systemd-networkd, ifupdown)"
+    echo "[SKIP] --keep-network: skipping network configs (NM, netplan, systemd-networkd, ifupdown)"
     TAR_EXCLUDES+=(
         --exclude='etc/NetworkManager/system-connections/*' --exclude='./etc/NetworkManager/system-connections/*'
         --exclude='etc/netplan/*' --exclude='./etc/netplan/*'
@@ -422,7 +515,7 @@ if [ "$KEEP_NETWORK" -eq 1 ]; then
 fi
 (umask 077 && tar --no-same-owner --no-same-permissions "${TAR_EXCLUDES[@]}" -xzf "$WORK_ARCHIVE" -C /)
 
-echo "🔒 Настройка прав доступа к файлам и секретам..."
+echo "[INFO] Setting permissions on files and secrets..."
 # Секреты и ключи
 [ -d /etc/wireguard ] && chmod 700 /etc/wireguard && chown root:root /etc/wireguard
 [ -f /etc/wireguard/wg0.conf ] && chmod 600 /etc/wireguard/wg0.conf && chown root:root /etc/wireguard/wg0.conf
@@ -442,7 +535,7 @@ fi
 [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/ag-ipset.txt ] && touch /etc/wireguard/ag-ipset.txt
 [ -f /etc/wireguard/ag-ipset.txt ] && chmod 644 /etc/wireguard/ag-ipset.txt && chown root:root /etc/wireguard/ag-ipset.txt
 if [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/bypass-macs.txt ]; then
-    printf '# MAC-адреса устройств (по одному на строку, в нижнем регистре), идущих мимо VPN и Xray\n' > /etc/wireguard/bypass-macs.txt
+    printf '# MAC addresses (one per line, lowercase) bypassing VPN and Xray\n' > /etc/wireguard/bypass-macs.txt
 fi
 [ -f /etc/wireguard/bypass-macs.txt ] && chmod 644 /etc/wireguard/bypass-macs.txt && chown root:root /etc/wireguard/bypass-macs.txt
 [ -f /etc/wireguard/tg-via-wg ] && chmod 644 /etc/wireguard/tg-via-wg && chown root:root /etc/wireguard/tg-via-wg
@@ -538,51 +631,109 @@ BAD_RE = re.compile(r"(\b(curl|wget)\b.*\|\s*(sh|bash)\b|/dev/tcp/|\bnc\s+-|\bba
 with open(sys.argv[1], "rb") as f:
     raw = f.read()
 if b"\x00" in raw or b"\r" in raw:
-    print("crontab содержит недопустимые байты (NUL/CR)", file=sys.stderr)
+    print("crontab contains forbidden bytes (NUL/CR)", file=sys.stderr)
     sys.exit(1)
 for idx, line in enumerate(raw.decode("utf-8").splitlines(), 1):
     s = line.strip()
     if not s or s.startswith("#"):
         continue
     if BAD_RE.search(s):
-        print(f"crontab строка {idx}: подозрительная команда", file=sys.stderr)
+        print(f"crontab line {idx}: suspicious command", file=sys.stderr)
         sys.exit(1)
     if ENV_RE.match(s) or SPECIAL_RE.match(s) or CRON_RE.match(s):
         continue
-    print(f"crontab строка {idx}: неверный синтаксис: {s}", file=sys.stderr)
+    print(f"crontab line {idx}: invalid syntax: {s}", file=sys.stderr)
     sys.exit(1)
 PY
     then
-        crontab /etc/vpnpi-root.crontab || echo "⚠️ Не удалось установить crontab" >&2
+        crontab /etc/vpnpi-root.crontab || echo "[WARN] Failed to install crontab" >&2
     else
-        echo "⚠️ Пропущена установка etc/vpnpi-root.crontab: не прошёл проверку безопасности/синтаксиса" >&2
+        echo "[WARN] Skipped etc/vpnpi-root.crontab: failed safety/syntax validation" >&2
     fi
 fi
 rm -f /etc/vpnpi-root.crontab
 
-echo "⚙️ Применение параметров ядра (sysctl)..."
+echo "[INFO] Applying kernel parameters (sysctl)..."
 modprobe nf_conntrack 2>/dev/null || true
 sysctl --system >/dev/null 2>&1 || true
 
-echo "🔄 Перезапуск служб..."
+echo "[INFO] Restarting services..."
 systemctl daemon-reload
 systemctl restart systemd-journald 2>/dev/null || true
-systemctl enable tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash 2>/dev/null || true
-systemctl restart tailscaled || true
-systemctl restart wg-quick@wg0 || true
-systemctl restart AdGuardHome xray-ai tg-bot pi-dash || true
+
+SKIPPED_SVCS=" "
+RESTART_FAILED_SVCS=" "
+for svc in tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash; do
+    load_state=$(unit_load_state "$svc")
+    if [ "$load_state" = "not-found" ]; then
+        echo "   [SKIP] $svc: not-found"
+        SKIPPED_SVCS="${SKIPPED_SVCS}${svc} "
+        continue
+    fi
+    case "$svc" in
+        wg-quick@wg0)
+            if ! wg0_is_configured; then
+                echo "   [SKIP] $svc: missing or template /etc/wireguard/wg0.conf"
+                SKIPPED_SVCS="${SKIPPED_SVCS}${svc} "
+                continue
+            fi
+            ;;
+        tg-bot)
+            if ! tg_bot_is_configured; then
+                echo "   [SKIP] $svc: missing TG_BOT_TOKEN or TG_ADMIN_ID in /etc/default/tg-bot"
+                SKIPPED_SVCS="${SKIPPED_SVCS}${svc} "
+                continue
+            fi
+            ;;
+        xray-ai)
+            if ! xray_is_configured; then
+                echo "   [SKIP] $svc: template or invalid /etc/xray/config.json"
+                SKIPPED_SVCS="${SKIPPED_SVCS}${svc} "
+                continue
+            fi
+            ;;
+    esac
+    systemctl enable "$svc" 2>/dev/null || true
+    if ! systemctl restart "$svc"; then
+        echo "   [FAIL] $svc: systemctl restart failed" >&2
+        RESTART_FAILED_SVCS="${RESTART_FAILED_SVCS}${svc} "
+    fi
+done
 
 RESTORE_OK=1
 
-echo "✅ Проверка статуса служб:"
+FAIL_COUNT=0
+echo "[INFO] Checking service status:"
 for svc in wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled; do
-    status=$(systemctl is-active "$svc" 2>/dev/null) || status="not-found"
-    if [ "$status" = "active" ]; then
+    load_state=$(unit_load_state "$svc")
+    if [ "$load_state" = "not-found" ]; then
+        echo "   [SKIP] $svc: not-found"
+        continue
+    fi
+    status=$(systemctl is-active "$svc" 2>/dev/null || true)
+    status="${status%$'\r'}"
+    [ -n "$status" ] || status="unknown"
+    case "$SKIPPED_SVCS" in
+        *" ${svc} "*)
+            echo "   [SKIP] $svc: $status (not configured)"
+            continue
+            ;;
+    esac
+    restart_bad=0
+    case "$RESTART_FAILED_SVCS" in
+        *" ${svc} "*) restart_bad=1 ;;
+    esac
+    if [ "$status" = "active" ] && [ "$restart_bad" -eq 0 ]; then
         echo "   [OK] $svc: $status"
     else
-        echo "   [⚠️] $svc: $status"
+        echo "   [FAIL] $svc: $status"
+        FAIL_COUNT=$((FAIL_COUNT + 1))
     fi
 done
 
 echo ""
-echo "🎉 Восстановление vpnpi успешно завершено!"
+if [ "$FAIL_COUNT" -gt 0 ]; then
+    echo "[WARN] Restore finished with ${FAIL_COUNT} failing service(s); check journalctl -u <service>." >&2
+    exit 1
+fi
+echo "[OK] vpnpi restore completed successfully!"

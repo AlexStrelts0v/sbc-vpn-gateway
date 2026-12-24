@@ -17,15 +17,15 @@ ASSUME_YES=0
 
 usage() {
     cat <<'EOF'
-Использование: ./update.sh [опции]
+Usage: ./update.sh [options]
 
-Опции:
-  --from-dir <dir>   Каталог с исходными файлами (по умолчанию: каталог update.sh)
-  --dry-run          Показать план изменений без изменения системы (можно без root)
-  --upgrade-bins     Обновить бинарники AdGuardHome и xray до версий из versions.env
-  --no-restart       Разложить файлы и выполнить daemon-reload, но не рестартить службы
-  --yes, -y          Неинтерактивный режим (без запроса подтверждения)
-  -h, --help         Показать эту справку
+Options:
+  --from-dir <dir>   Source directory (default: directory of update.sh)
+  --dry-run          Show planned changes without modifying the system (root not required)
+  --upgrade-bins     Upgrade AdGuardHome and xray binaries to versions from versions.env
+  --no-restart       Install files and run daemon-reload without restarting services
+  --yes, -y          Non-interactive mode (skip confirmation prompt)
+  -h, --help         Show this help message
 EOF
 }
 
@@ -33,7 +33,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --from-dir)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-                echo "Ошибка: флаг --from-dir требует путь к каталогу" >&2
+                echo "[FAIL] Error: --from-dir requires a directory path" >&2
                 exit 1
             fi
             FROM_DIR="$2"
@@ -42,7 +42,7 @@ while [ "$#" -gt 0 ]; do
         --from-dir=*)
             FROM_DIR="${1#--from-dir=}"
             if [ -z "$FROM_DIR" ]; then
-                echo "Ошибка: флаг --from-dir требует путь к каталогу" >&2
+                echo "[FAIL] Error: --from-dir requires a directory path" >&2
                 exit 1
             fi
             shift
@@ -68,7 +68,7 @@ while [ "$#" -gt 0 ]; do
             exit 0
             ;;
         *)
-            echo "Ошибка: неизвестный флаг: $1" >&2
+            echo "[FAIL] Error: unknown flag: $1" >&2
             usage >&2
             exit 1
             ;;
@@ -78,7 +78,7 @@ done
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd) || exit 1
 if [ -n "$FROM_DIR" ]; then
     if [ ! -d "$FROM_DIR" ]; then
-        echo "Ошибка: каталог источника не найден: $FROM_DIR" >&2
+        echo "[FAIL] Error: source directory not found: $FROM_DIR" >&2
         exit 1
     fi
     SRC_DIR=$(cd "$FROM_DIR" && pwd) || exit 1
@@ -87,7 +87,7 @@ else
 fi
 
 if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
-    echo "Ошибка: требуются права root (или используйте --dry-run)" >&2
+    echo "[FAIL] Error: root privileges required (or use --dry-run)" >&2
     exit 1
 fi
 
@@ -116,12 +116,12 @@ atomic_copy_meta() {
 rollback_changes() {
     ROLLBACK_DONE=1
     set +e
-    echo "ОШИБКА: сбой обновления — выполняется автоматический откат..." >&2
+    echo "[FAIL] Update failed - rolling back changes..." >&2
     if [ -n "$BACKED_UP_LIST" ] && [ -f "$BACKED_UP_LIST" ]; then
         while IFS= read -r rel; do
             [ -n "$rel" ] || continue
             if [ -e "${BACKUP_DIR}/${rel}" ] || [ -L "${BACKUP_DIR}/${rel}" ]; then
-                atomic_copy_meta "${BACKUP_DIR}/${rel}" "/${rel}" || echo "WARN: не удалось откатить /${rel}" >&2
+                atomic_copy_meta "${BACKUP_DIR}/${rel}" "/${rel}" || echo "[WARN] Failed to roll back /${rel}" >&2
             fi
         done < "$BACKED_UP_LIST"
     fi
@@ -142,7 +142,7 @@ rollback_changes() {
             systemctl restart "$svc" 2>/dev/null || true
         done
     fi
-    echo "Откат завершён. Резервная копия сохранена в: ${BACKUP_DIR:-н/д}" >&2
+    echo "[WARN] Rollback finished. Backup saved at: ${BACKUP_DIR:-n/a}" >&2
 }
 
 on_exit() {
@@ -232,7 +232,7 @@ atomic_install_file() {
     src_sha=$(sha256_file "$src")
     dst_sha=$(sha256_file "$dst")
     if [ "$src_sha" != "$dst_sha" ]; then
-        echo "Ошибка: не совпал SHA-256 после установки $dst" >&2
+        echo "[FAIL] Error: SHA-256 mismatch after installing $dst" >&2
         return 1
     fi
 }
@@ -251,14 +251,14 @@ backup_target_if_present() {
 
 require_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
-        echo "Ошибка: не найдена необходимая утилита: $1" >&2
+        echo "[FAIL] Error: required utility not found: $1" >&2
         exit 1
     fi
 }
 
 check_conntrack_warn() {
     if ! command -v conntrack >/dev/null 2>&1; then
-        echo "WARN: утилита conntrack не найдена (установите: apt-get install -y conntrack)" >&2
+        echo "[WARN] conntrack utility not found (install with: apt-get install -y conntrack)" >&2
     fi
 }
 
@@ -273,7 +273,7 @@ if [ "$DRY_RUN" -eq 0 ]; then
     exec 9>/run/vpnpi-update.lock
     umask "$prev_umask"
     if ! flock -n 9; then
-        echo "Ошибка: уже выполняется другой экземпляр update.sh" >&2
+        echo "[FAIL] Error: another instance of update.sh is already running" >&2
         exit 1
     fi
 fi
@@ -317,7 +317,7 @@ for entry in "${MANIFEST[@]}"; do
     rel="${entry%%:*}"
     src="${SRC_DIR}/${rel}"
     if [ ! -f "$src" ] || [ -L "$src" ]; then
-        echo "Ошибка pre-flight: отсутствует файл манифеста (или это симлинк): $src" >&2
+        echo "[FAIL] pre-flight error: missing manifest file (or symlink): $src" >&2
         exit 1
     fi
     case "$rel" in
@@ -359,7 +359,7 @@ NEED_XRAY_UPGRADE=0
 
 if [ "$UPGRADE_BINS" -eq 1 ]; then
     if [ ! -f "$VERSIONS_FILE" ] || [ -L "$VERSIONS_FILE" ]; then
-        echo "Ошибка: не найден файл версий: $VERSIONS_FILE" >&2
+        echo "[FAIL] Error: versions file not found: $VERSIONS_FILE" >&2
         exit 1
     fi
     ADGUARD_VERSION=$(_read_env_value "$VERSIONS_FILE" "ADGUARD_VERSION" || true)
@@ -372,12 +372,12 @@ if [ "$UPGRADE_BINS" -eq 1 ]; then
     ver_re='^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*$'
     sha_re='^[0-9a-f]{64}$'
     if [[ ! "$ADGUARD_VERSION" =~ $ver_re ]] || [[ ! "$XRAY_VERSION" =~ $ver_re ]]; then
-        echo "Ошибка: некорректный формат версий в versions.env" >&2
+        echo "[FAIL] Error: invalid version format in versions.env" >&2
         exit 1
     fi
     for s in "$agh_sha_arm64" "$agh_sha_amd64" "$xray_sha_arm64" "$xray_sha_amd64"; do
         if [[ ! "$s" =~ $sha_re ]]; then
-            echo "Ошибка: некорректный SHA-256 в versions.env" >&2
+            echo "[FAIL] Error: invalid SHA-256 in versions.env" >&2
             exit 1
         fi
     done
@@ -399,7 +399,7 @@ if [ "$UPGRADE_BINS" -eq 1 ]; then
             XRAY_EXPECTED_SHA="$xray_sha_amd64"
             ;;
         *)
-            echo "Ошибка: неподдерживаемая архитектура: $raw_arch (ожидалось aarch64/arm64 или x86_64/amd64)" >&2
+            echo "[FAIL] Error: unsupported architecture: $raw_arch (expected aarch64/arm64 or x86_64/amd64)" >&2
             exit 1
             ;;
     esac
@@ -411,7 +411,7 @@ if [ "$UPGRADE_BINS" -eq 1 ]; then
             NEED_AGH_UPGRADE=1
         fi
     else
-        echo "WARN: $AGH_BIN не найден или не исполняем; пропуск обновления AdGuardHome" >&2
+        echo "[WARN] $AGH_BIN not found or not executable; skipping AdGuardHome upgrade" >&2
     fi
 
     if [ -x "$XRAY_BIN" ]; then
@@ -424,7 +424,7 @@ if [ "$UPGRADE_BINS" -eq 1 ]; then
             NEED_XRAY_UPGRADE=1
         fi
     else
-        echo "WARN: $XRAY_BIN не найден или не исполняем; пропуск обновления xray" >&2
+        echo "[WARN] $XRAY_BIN not found or not executable; skipping xray upgrade" >&2
     fi
 
     if [ "$DRY_RUN" -eq 0 ] && { [ "$NEED_AGH_UPGRADE" -eq 1 ] || [ "$NEED_XRAY_UPGRADE" -eq 1 ]; }; then
@@ -481,15 +481,15 @@ if [ "$NO_RESTART" -eq 0 ] && [ "$TOTAL_CHANGES" -gt 0 ]; then
     fi
 fi
 
-echo "Источник: $SRC_DIR"
-echo "Профиль:  $VPNPI_PROFILE"
+echo "Source:   $SRC_DIR"
+echo "Profile:  $VPNPI_PROFILE"
 if [ "$TOTAL_CHANGES" -eq 0 ]; then
-    echo "Изменений нет — система уже соответствует целевому состоянию."
+    echo "[OK] No changes needed - system is already up to date."
     check_conntrack_warn
     exit 0
 fi
 
-echo "План изменений:"
+echo "Planned changes:"
 for entry in "${CHANGED_ENTRIES[@]}"; do
     rel="${entry%%:*}"
     mode="${entry##*:}"
@@ -500,38 +500,38 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
     fi
 done
 if [ "$REMOVE_LEGACY_98_RPI" -eq 1 ]; then
-    echo "  [REMOVE] /etc/sysctl.d/98-rpi.conf (заменён на 98-low-mem.conf)"
+    echo "  [REMOVE] /etc/sysctl.d/98-rpi.conf (replaced by 98-low-mem.conf)"
 fi
 if [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
-    echo "  [BINARY] AdGuardHome (${ARCH}): ${AGH_CURR_VER:-неизвестно} -> ${ADGUARD_VERSION}"
+    echo "  [BINARY] AdGuardHome (${ARCH}): ${AGH_CURR_VER:-unknown} -> ${ADGUARD_VERSION}"
 fi
 if [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
-    echo "  [BINARY] xray (${ARCH}): ${XRAY_CURR_VER:-неизвестно} -> ${XRAY_VERSION}"
+    echo "  [BINARY] xray (${ARCH}): ${XRAY_CURR_VER:-unknown} -> ${XRAY_VERSION}"
 fi
 if [ "$NO_RESTART" -eq 1 ]; then
-    echo "Рестарт служб: отключён (--no-restart)"
+    echo "Service restart: disabled (--no-restart)"
 else
-    echo "Рестарт служб: ${RESTART_SVCS[*]}"
+    echo "Service restart: ${RESTART_SVCS[*]}"
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    echo "Режим --dry-run: изменения не применены."
+    echo "[OK] --dry-run mode: no changes applied."
     check_conntrack_warn
     exit 0
 fi
 
 if [ "$ASSUME_YES" -eq 0 ]; then
     if [ -t 0 ]; then
-        read -r -p "Применить обновление? [y/N]: " ans
+        read -r -p "Apply update? [y/N]: " ans
         case "${ans:-}" in
             [yY]|[yY][eE][sS]) ;;
             *)
-                echo "Обновление отменено."
+                echo "[SKIP] Update cancelled."
                 exit 0
                 ;;
         esac
     else
-        echo "Ошибка: неинтерактивный режим; передайте --yes для подтверждения" >&2
+        echo "[FAIL] Error: non-interactive mode; pass --yes to confirm" >&2
         exit 1
     fi
 fi
@@ -542,11 +542,11 @@ NEW_XRAY_BIN=""
 if [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
     agh_url="https://github.com/AdguardTeam/AdGuardHome/releases/download/${ADGUARD_VERSION}/${AGH_ASSET}"
     agh_tgz="${TMP_DIR}/${AGH_ASSET}"
-    echo "Загрузка AdGuardHome ${ADGUARD_VERSION} (${ARCH})..."
+    echo "[INSTALL] Downloading AdGuardHome ${ADGUARD_VERSION} (${ARCH})..."
     curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 -o "$agh_tgz" "$agh_url"
     agh_got_sha=$(sha256_file "$agh_tgz")
     if [ "$agh_got_sha" != "$AGH_EXPECTED_SHA" ]; then
-        echo "Ошибка: SHA-256 архива AdGuardHome не совпал (ожидался $AGH_EXPECTED_SHA, получен $agh_got_sha)" >&2
+        echo "[FAIL] Error: AdGuardHome SHA-256 mismatch (expected $AGH_EXPECTED_SHA, got $agh_got_sha)" >&2
         exit 1
     fi
     mkdir -p "${TMP_DIR}/agh"
@@ -555,12 +555,12 @@ if [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
     fi
     NEW_AGH_BIN="${TMP_DIR}/agh/AdGuardHome/AdGuardHome"
     if [ ! -f "$NEW_AGH_BIN" ] || [ -L "$NEW_AGH_BIN" ]; then
-        echo "Ошибка: в архиве AdGuardHome не найден корректный бинарник" >&2
+        echo "[FAIL] Error: valid binary not found in AdGuardHome archive" >&2
         exit 1
     fi
     chmod 755 "$NEW_AGH_BIN"
     if ! "$NEW_AGH_BIN" --version >/dev/null 2>&1; then
-        echo "Ошибка: скачанный бинарник AdGuardHome не прошёл самопроверку --version" >&2
+        echo "[FAIL] Error: downloaded AdGuardHome binary failed --version check" >&2
         exit 1
     fi
 fi
@@ -568,11 +568,11 @@ fi
 if [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
     xray_url="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${XRAY_ASSET}"
     xray_zip="${TMP_DIR}/${XRAY_ASSET}"
-    echo "Загрузка Xray-core ${XRAY_VERSION} (${ARCH})..."
+    echo "[INSTALL] Downloading Xray-core ${XRAY_VERSION} (${ARCH})..."
     curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 -o "$xray_zip" "$xray_url"
     xray_got_sha=$(sha256_file "$xray_zip")
     if [ "$xray_got_sha" != "$XRAY_EXPECTED_SHA" ]; then
-        echo "Ошибка: SHA-256 архива Xray-core не совпал (ожидался $XRAY_EXPECTED_SHA, получен $xray_got_sha)" >&2
+        echo "[FAIL] Error: Xray-core SHA-256 mismatch (expected $XRAY_EXPECTED_SHA, got $xray_got_sha)" >&2
         exit 1
     fi
     mkdir -p "${TMP_DIR}/xray"
@@ -591,10 +591,10 @@ with zipfile.ZipFile(zip_path, "r") as zf:
             member = info
             break
     if member is None:
-        raise SystemExit("В архиве Xray-core отсутствует файл xray")
+        raise SystemExit("File xray not found in Xray-core archive")
     file_mode = member.external_attr >> 16
     if stat.S_ISLNK(file_mode):
-        raise SystemExit("Запрещённая символическая ссылка xray в архиве")
+        raise SystemExit("Forbidden symlink xray in archive")
     with zf.open(member, "r") as src, open(out_path, "wb") as dst:
         while True:
             chunk = src.read(65536)
@@ -602,11 +602,11 @@ with zipfile.ZipFile(zip_path, "r") as zf:
                 break
             dst.write(chunk)
 if os.path.getsize(out_path) == 0:
-    raise SystemExit("Извлечённый файл xray пуст")
+    raise SystemExit("Extracted xray binary is empty")
 PY
     chmod 755 "$NEW_XRAY_BIN"
     if ! "$NEW_XRAY_BIN" version >/dev/null 2>&1; then
-        echo "Ошибка: скачанный бинарник xray не прошёл самопроверку version" >&2
+        echo "[FAIL] Error: downloaded xray binary failed version check" >&2
         exit 1
     fi
 fi
@@ -628,7 +628,7 @@ NEW_FILES_LIST="${BACKUP_DIR}/.new-files"
 : > "$NEW_FILES_LIST"
 umask "$prev_umask"
 
-echo "Резервная копия: $BACKUP_DIR"
+echo "Backup directory: $BACKUP_DIR"
 for entry in "${CHANGED_ENTRIES[@]}"; do
     rel="${entry%%:*}"
     backup_target_if_present "$rel"
@@ -670,7 +670,7 @@ SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh
 
 if [ "$NO_RESTART" -eq 0 ] && [ "${#RESTART_SVCS[@]}" -gt 0 ]; then
     for svc in "${RESTART_SVCS[@]}"; do
-        echo "Перезапуск ${svc}..."
+        echo "Restarting ${svc}..."
         systemctl restart "$svc"
     done
     for svc in "${RESTART_SVCS[@]}"; do
@@ -683,7 +683,7 @@ if [ "$NO_RESTART" -eq 0 ] && [ "${#RESTART_SVCS[@]}" -gt 0 ]; then
             sleep 1
         done
         if [ "$active" -ne 1 ]; then
-            echo "Ошибка: служба $svc не перешла в состояние active после перезапуска" >&2
+            echo "[FAIL] Error: service $svc did not become active after restart" >&2
             systemctl status --no-pager -n 10 "$svc" >&2 || true
             exit 1
         fi
@@ -692,5 +692,5 @@ if [ "$NO_RESTART" -eq 0 ] && [ "${#RESTART_SVCS[@]}" -gt 0 ]; then
 fi
 
 UPDATE_OK=1
-echo "Обновление успешно завершено. Резервная копия: $BACKUP_DIR"
+echo "[OK] Update completed successfully. Backup: $BACKUP_DIR"
 check_conntrack_warn

@@ -5801,8 +5801,49 @@ def ai_fast_meta():
         return {}
 
 
+_XRAY_PLACEHOLDER_RE = re.compile(r"(?:\bYOUR_[A-Z0-9_]*|\bCHANGE_ME|<[^>]+>)", re.IGNORECASE)
+_XRAY_PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
+
+
+def _is_placeholder_xray_addr(addr):
+    s = str(addr or "").strip()
+    if not s or _XRAY_PLACEHOLDER_RE.search(s):
+        return True
+    low = s.lower().strip("[]").rstrip(".")
+    return low in _XRAY_PLACEHOLDER_DOMAINS or any(low.endswith("." + d) for d in _XRAY_PLACEHOLDER_DOMAINS)
+
+
+def _is_placeholder_xray_id(uid):
+    s = str(uid or "").strip()
+    if not s or _XRAY_PLACEHOLDER_RE.search(s):
+        return True
+    return s.lower() == "00000000-0000-0000-0000-000000000000"
+
+
+def _is_xray_outbound_configured(ob):
+    """Возвращает True, если outbound задан и не содержит шаблонных плейсхолдеров."""
+    if not isinstance(ob, dict):
+        return False
+    settings = ob.get("settings")
+    if not isinstance(settings, dict):
+        return False
+    vnext = settings.get("vnext")
+    if isinstance(vnext, list) and vnext:
+        first = vnext[0]
+        if not isinstance(first, dict) or _is_placeholder_xray_addr(first.get("address")):
+            return False
+        users = first.get("users")
+        if not isinstance(users, list) or not users or not isinstance(users[0], dict):
+            return False
+        if _is_placeholder_xray_id(users[0].get("id")):
+            return False
+        return True
+    proto = str(ob.get("protocol") or "").strip().lower()
+    return bool(proto) and proto != "vless"
+
+
 def ai_fast_exists():
-    """Проверяет, есть ли outbound с тегом 'fast' в /etc/xray/config.json (None при ошибке чтения/битом JSON)."""
+    """Проверяет, есть ли настроенный (не шаблонный) outbound с тегом 'fast' в /etc/xray/config.json (None при ошибке чтения/битом JSON)."""
     if not os.path.exists(XRAY_CFG):
         return False
     try:
@@ -5810,7 +5851,13 @@ def ai_fast_exists():
             cfg = json.load(f)
         if not isinstance(cfg, dict):
             return None
-        return any(isinstance(ob, dict) and ob.get("tag") == FAST_NODE_TAG for ob in cfg.get("outbounds", []))
+        outbounds = cfg.get("outbounds", [])
+        if not isinstance(outbounds, list):
+            return None
+        fast_ob = next((ob for ob in outbounds if isinstance(ob, dict) and ob.get("tag") == FAST_NODE_TAG), None)
+        if fast_ob is None:
+            return False
+        return _is_xray_outbound_configured(fast_ob)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     except Exception:
