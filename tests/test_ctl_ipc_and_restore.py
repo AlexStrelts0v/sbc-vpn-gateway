@@ -3,6 +3,7 @@ import io
 import json
 import os
 import socket
+import struct
 import sys
 import tempfile
 import unittest
@@ -442,6 +443,13 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         closed = []
 
         class _SlowConn:
+            def getsockopt(self, level, optname, buflen=0):
+                if level == socket.SOL_SOCKET and optname == getattr(socket, "SO_PEERCRED", None):
+                    uid = os.geteuid() if hasattr(os, "geteuid") else 0
+                    gid = os.getegid() if hasattr(os, "getegid") else 0
+                    return struct.pack("3i", os.getpid(), uid, gid)
+                raise OSError(f"unexpected getsockopt({level}, {optname}, {buflen})")
+
             def settimeout(self, _v):
                 pass
 

@@ -292,12 +292,16 @@ class TestInstallShStaticAndContracts(unittest.TestCase):
             self.assertIn("    - 10.0.5.1\n", agh_txt)
             for net in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"):
                 self.assertIn(f"    - {net}\n", agh_txt)
-            if "CHANGE_ME_BCRYPT_HASH" in open(agh_tmpl, encoding="utf-8").read():
+            with open(agh_tmpl, encoding="utf-8") as f:
+                agh_tmpl_txt = f.read()
+            if "CHANGE_ME_BCRYPT_HASH" in agh_tmpl_txt:
                 self.assertNotIn("CHANGE_ME_BCRYPT_HASH", agh_txt)
                 self.assertIn("$2b$10$abcdefghijklmnopqrstuv1234567890123456789012345678901", agh_txt)
                 self.assertTrue(os.path.isfile(agh_pw))
-                self.assertGreaterEqual(len(open(agh_pw, encoding="utf-8").read().strip()), 12)
-                self.assertEqual(open(agh_user, encoding="utf-8").read().strip(), "admin")
+                with open(agh_pw, encoding="utf-8") as f:
+                    self.assertGreaterEqual(len(f.read().strip()), 12)
+                with open(agh_user, encoding="utf-8") as f:
+                    self.assertEqual(f.read().strip(), "admin")
 
             # Without python3-bcrypt: exits 42 and leaves placeholder intact without crashing
             bc_in = os.path.join(td, "bc.yaml")
@@ -313,7 +317,8 @@ class TestInstallShStaticAndContracts(unittest.TestCase):
                 timeout=15,
             )
             self.assertEqual(no_bc.returncode, 42, no_bc.stderr)
-            self.assertIn("CHANGE_ME_BCRYPT_HASH", open(bc_out, encoding="utf-8").read())
+            with open(bc_out, encoding="utf-8") as f:
+                self.assertIn("CHANGE_ME_BCRYPT_HASH", f.read())
             self.assertFalse(os.path.exists(bc_pw))
 
             # Minimal template without dhcp.enabled or allowed_clients
@@ -400,35 +405,42 @@ class TestInstallShDryRunPosix(unittest.TestCase):
         "POSIX host with bash, sha256sum, apt-get, and systemctl required",
     )
     def test_dry_run_valid_and_invalid_cli_flags(self):
-        proc = subprocess.run(
-            [
-                "bash",
-                INSTALL_SH_PATH,
-                "--dry-run",
-                "--from-dir",
+        with tempfile.TemporaryDirectory() as tmp_parent:
+            tmp_src = os.path.join(tmp_parent, "src")
+            shutil.copytree(
                 REPO_ROOT,
-                "--profile",
-                "standard",
-                "--lan-if",
-                "enp1s0",
-                "--gw-ip",
-                "10.0.5.1",
-                "--lan-ip",
-                "10.0.5.2",
-                "--lan-cidr",
-                "10.0.5.0/24",
-                "--skip-tailscale",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertIn("standard", proc.stdout)
-        self.assertIn("LAN_IF=enp1s0", proc.stdout)
-        self.assertIn("GW_IP=10.0.5.1", proc.stdout)
-        self.assertIn("--dry-run", proc.stdout)
-        self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "opt", "__pycache__")))
+                tmp_src,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".github", "tests"),
+            )
+            proc = subprocess.run(
+                [
+                    "bash",
+                    INSTALL_SH_PATH,
+                    "--dry-run",
+                    "--from-dir",
+                    tmp_src,
+                    "--profile",
+                    "standard",
+                    "--lan-if",
+                    "enp1s0",
+                    "--gw-ip",
+                    "10.0.5.1",
+                    "--lan-ip",
+                    "10.0.5.2",
+                    "--lan-cidr",
+                    "10.0.5.0/24",
+                    "--skip-tailscale",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("standard", proc.stdout)
+            self.assertIn("LAN_IF=enp1s0", proc.stdout)
+            self.assertIn("GW_IP=10.0.5.1", proc.stdout)
+            self.assertIn("--dry-run", proc.stdout)
+            self.assertFalse(os.path.exists(os.path.join(tmp_src, "opt", "__pycache__")))
 
         for bad_args in (
             ["--dry-run", "--profile", "huge"],
