@@ -387,9 +387,9 @@ class TestSmokeProbeRoutes(unittest.TestCase):
                 return "default dev wg0 scope link metric 100\nblackhole default metric 1000"
             if cmd == ["ipset", "-t", "list", "ai_ips"]:
                 return "Name: ai_ips\nNumber of entries: 25"
-            if cmd == ["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"]:
+            if cmd == ["iptables", "-w", "2", "-t", "nat", "-S", "PREROUTING"]:
                 return "-A PREROUTING -i eth0 -p tcp -m mark ! --mark 0xff/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345"
-            if cmd == ["ip6tables", "-w", "5", "-S", "VPN_FORWARD6"]:
+            if cmd == ["ip6tables", "-w", "2", "-S", "VPN_FORWARD6"]:
                 return "-A VPN_FORWARD6 -i eth0 -j REJECT --reject-with icmp6-adm-prohibited"
             return ""
 

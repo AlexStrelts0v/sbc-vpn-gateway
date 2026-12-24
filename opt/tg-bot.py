@@ -1,9 +1,11 @@
 import atexit
 import concurrent.futures
+import errno
 import heapq
 import html
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -365,6 +367,7 @@ def _parse_api_response(m, status, raw):
 
 HUB_MID_FILE = "/run/tg-hub.mid"
 _hub_lock = threading.Lock()
+_hub_send_lock = threading.Lock()
 _hub_mid = None
 
 
@@ -374,15 +377,19 @@ def _get_hub_mid():
     with _hub_lock:
         if _hub_mid is not None and _hub_mid > 0:
             return _hub_mid
-        if os.path.exists(HUB_MID_FILE):
-            try:
-                with open(HUB_MID_FILE, encoding="utf-8") as f:
-                    val = int(f.read().strip())
-                if val > 0:
-                    _hub_mid = val
-                    return val
-            except Exception:
-                pass
+        try:
+            with open(HUB_MID_FILE, encoding="utf-8") as f:
+                val = int(f.read().strip())
+            if val > 0:
+                _hub_mid = val
+                return val
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            if e.errno != errno.ENOENT:
+                sys.stderr.write(f"[hub] Ошибка чтения {HUB_MID_FILE}: {e}\n")
+        except Exception as e:
+            sys.stderr.write(f"[hub] Ошибка разбора {HUB_MID_FILE}: {e}\n")
         return None
 
 
@@ -399,10 +406,16 @@ def _set_hub_mid(mid):
         try:
             if val is not None:
                 bot_ext._atomic_write(HUB_MID_FILE, f"{val}{N}", mode=0o600, root_own=True)
-            elif os.path.exists(HUB_MID_FILE):
-                os.unlink(HUB_MID_FILE)
-        except Exception:
-            pass
+            else:
+                try:
+                    os.unlink(HUB_MID_FILE)
+                except FileNotFoundError:
+                    pass
+        except OSError as e:
+            if e.errno != errno.ENOENT:
+                sys.stderr.write(f"[hub] Ошибка записи {HUB_MID_FILE}: {e}\n")
+        except Exception as e:
+            sys.stderr.write(f"[hub] Ошибка сохранения {HUB_MID_FILE}: {e}\n")
 
 
 def _is_hub_mid(mid):
@@ -535,7 +548,11 @@ def dl(mid, delay=300, tries=0, sent_ts=None):
                 ]
                 heapq.heapify(del_heap)
                 if len(del_heap) >= _DEL_HEAP_MAX:
-                    return
+                    evicted = heapq.heappop(del_heap)
+                    ev_mid = evicted[2]
+                    if del_deadlines.get(ev_mid, (None, None))[1] == evicted[1]:
+                        del_deadlines.pop(ev_mid, None)
+                    sys.stderr.write(f"[dl] Переполнение очереди удаления ({_DEL_HEAP_MAX}), вытеснена запись {ev_mid}\n")
             del_seq += 1
             del_deadlines[mid_int] = (delete_at, del_seq, sent_ts)
             heapq.heappush(del_heap, (delete_at, del_seq, mid_int, tries))
@@ -752,26 +769,27 @@ def _safe_edit(mid, t, *args, **kwargs):
 
 def _send_or_replace_status_hub(remove_kb=False):
     """Удаляет старый хаб «Статус» (если есть), отправляет новый без постановки в dl() и сохраняет hub_mid."""
-    old_mid = _get_hub_mid()
-    if old_mid:
-        cancel_dl(old_mid)
-        try:
-            api("deleteMessage", {"chat_id": ADM, "message_id": old_mid})
-        except Exception:
-            pass
-    if remove_kb:
-        rm_mid = msg(
-            esc("✅ Пульт шлюза обновлён. Нижняя клавиатура отключена — всё управление в меню ниже."),
-            k=False,
-            remove_kb=True,
-        )
-        if rm_mid:
-            dl(rm_mid, delay=15)
-    new_mid = msg(get_status_text(), k=True, inline_kb=status_kb(), alert=False)
-    if new_mid:
-        _set_hub_mid(new_mid)
-        cancel_dl(new_mid)
-    return new_mid
+    with _hub_send_lock:
+        old_mid = _get_hub_mid()
+        if old_mid:
+            cancel_dl(old_mid)
+            try:
+                api("deleteMessage", {"chat_id": ADM, "message_id": old_mid})
+            except Exception:
+                pass
+        if remove_kb:
+            rm_mid = msg(
+                esc("✅ Пульт шлюза обновлён. Нижняя клавиатура отключена — всё управление в меню ниже."),
+                k=False,
+                remove_kb=True,
+            )
+            if rm_mid:
+                dl(rm_mid, delay=15)
+        new_mid = msg(get_status_text(), k=True, inline_kb=status_kb(), alert=False)
+        if new_mid:
+            _set_hub_mid(new_mid)
+            cancel_dl(new_mid)
+        return new_mid
 
 
 def _send_start_hub():
@@ -793,9 +811,12 @@ def status_kb():
 
 
 def _ag_pause_remaining_sec():
-    if ag_pause_until > 0 and ag_pause_until_mono > 0:
-        return int(ag_pause_until_mono - time.monotonic())
-    return int(ag_pause_until - time.time())
+    with _ag_pause_cv:
+        until = ag_pause_until
+        until_mono = ag_pause_until_mono
+    if until > 0 and until_mono > 0:
+        return int(until_mono - time.monotonic())
+    return int(until - time.time())
 
 
 def manage_menu_data():
@@ -1461,6 +1482,9 @@ def _run_fast_scan_and_reply(target_mid):
             edit_msg(target_mid, f"⚡ Подбор fast — этап 2/2 (скорость): <code>{done}/{total}</code> · замерено: <code>{found}</code>")
 
     ok_f, info_f = bot_ext.ai_scan_fast_node(progress_cb=_prog)
+    if not ok_f and isinstance(info_f, dict) and info_f.get("busy"):
+        msg(f"⏳ {esc(info_f.get('err') or 'Сканирование уже выполняется...')}")
+        return
     txt, btns = _format_fast_scan_report(ok_f, info_f)
     edit_msg(target_mid, txt, inline_kb=btns)
 
@@ -1487,9 +1511,11 @@ def _run_tg_fast_scan_and_reply(target_mid):
         txt, kb = ai_menu_data()
         edit_msg(target_mid, f"{N.join(lines)}{N}{N}{txt}", inline_kb=kb)
         return
+    if "уже выполняется" in str(summary):
+        msg(f"⏳ {esc(summary)}")
+        return
     txt, kb = ai_menu_data()
-    prefix = f"⏳ {esc(summary)}" if "уже выполняется" in str(summary) else f"❌ {esc(summary)}"
-    edit_msg(target_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+    edit_msg(target_mid, f"❌ {esc(summary)}{N}{N}{txt}", inline_kb=kb)
 
 
 def _switch_ai_mode_and_reply(mid, target):
@@ -1511,6 +1537,15 @@ def _switch_tg_mode_and_reply(mid, target):
     edit_msg(mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
 
+def _safe_ipv4_int(ip):
+    if not ip:
+        return 0
+    try:
+        return int(ipaddress.IPv4Address(ip))
+    except (ValueError, ipaddress.AddressValueError):
+        return 0
+
+
 def devices_menu_data(page=1):
     """Формирует единый HTML-экран LAN-устройств с сортировкой онлайн сверху и пагинацией."""
     dhcp_on = bot_ext.get_dhcp_enabled()
@@ -1518,7 +1553,7 @@ def devices_menu_data(page=1):
     devs.sort(key=lambda d: (
         0 if d.get("online") else 1,
         0 if d.get("ip") else 1,
-        int(ipaddress.IPv4Address(d["ip"])) if d.get("ip") else 0,
+        _safe_ipv4_int(d.get("ip")),
         d["mac"],
     ))
     dhcp_lbl = f"{chr(0x1f7e2)} Вкл" if dhcp_on else f"{chr(0x26aa)} Выкл"
@@ -1626,10 +1661,10 @@ def _read_wg_and_ru():
     hs, rx, tx = "нет данных", "0 B", "0 B"
     for l in w.splitlines():
         l = l.strip()
-        if l.startswith("latest handshake:"):
-            hs = format_wg_handshake(l.split(": ", 1)[1])
-        elif l.startswith("transfer:"):
-            p = l.split(": ", 1)[1].split(", ")
+        if l.startswith("latest handshake:") and ":" in l:
+            hs = format_wg_handshake(l.split(":", 1)[1].strip())
+        elif l.startswith("transfer:") and ":" in l:
+            p = l.split(":", 1)[1].strip().split(", ")
             if len(p) >= 2:
                 rx = p[0].split(" rec")[0].strip()
                 tx = p[1].split(" sent")[0].strip()
@@ -1945,6 +1980,7 @@ def _restart_wg_with_alert(state, now_m, notify_fn, reason=""):
             ok = False
             err_detail = str(e)[:160]
     if ok:
+        reset_tg_conn_pool()
         print(f"[wg_guard] restart wg-quick@wg0{suffix}", flush=True)
         if now_m - state.get("last_restart_alert", -_WG_RESTART_ALERT_COOLDOWN_SEC) >= _WG_RESTART_ALERT_COOLDOWN_SEC:
             state["last_restart_alert"] = now_m
@@ -2143,12 +2179,16 @@ def wg_watchdog_loop():
     """Отдельный лёгкий поток мониторинга wg0 с тиком 20 секунд."""
     wg_state = _new_wg_guard_state()
     next_tick = time.monotonic() + _WG_GUARD_INTERVAL
+
+    def _notify_async(text):
+        _ui(send_alert, text)
+
     while True:
         rem = next_tick - time.monotonic()
         if rem > 0:
             time.sleep(rem)
         try:
-            _guard_wg_step(wg_state, time.monotonic(), notify_fn=send_alert)
+            _guard_wg_step(wg_state, time.monotonic(), notify_fn=_notify_async)
         except Exception as e:
             sys.stderr.write(f"[wg_guard] Ошибка сторожа wg0: {e}\n")
         next_tick = max(next_tick + _WG_GUARD_INTERVAL, time.monotonic() + 1.0)
@@ -2403,9 +2443,45 @@ _ag_pause_cv = threading.Condition()
 _ag_pause_timer_alive = False
 
 
+_AG_PAUSE_MAX_SEC = 86400.0
+_TG_FILE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+def _read_bot_info_file(path):
+    """Безопасно читает текстовый файл справки /etc/bot-*.txt."""
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        sys.stderr.write(f"[info] Ошибка чтения {path}: {e}\n")
+        return None
+
+
+def _spawn_power_cmd(cmd):
+    """Запускает отложенную команду питания в дочернем процессе и ждёт её в daemon-потоке (без зомби)."""
+    proc = subprocess.Popen(
+        ["sh", "-c", cmd],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+
+    def _reap():
+        try:
+            proc.wait()
+        except Exception:
+            pass
+
+    threading.Thread(target=_reap, name="power-reap", daemon=True).start()
+    return proc
+
+
 def _nat_pause_insert_pos():
     """Возвращает 1-based позицию в nat PREROUTING строго после BYPASS_MAC_DNS или None."""
-    out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=4)
+    out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=8)
     rules = [l.strip() for l in out.splitlines() if l.strip().startswith("-A PREROUTING ")]
     for idx, line in enumerate(rules, 1):
         if "-j BYPASS_MAC_DNS" in line:
@@ -2413,34 +2489,49 @@ def _nat_pause_insert_pos():
     return None
 
 
+def _rollback_ag_pause_rules(inserted):
+    for prev_spec in inserted:
+        try:
+            subprocess.run(
+                ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *prev_spec],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            sys.stderr.write(f"[ag_pause] Ошибка отката правила iptables: {e}\n")
+
+
 def _ensure_ag_pause_iptables(inserted_out=None):
     lan_if = bot_ext._lan_if_name()
     inserted = []
     for p in ("udp", "tcp"):
         rule_spec = ["-i", lan_if, "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"]
-        chk = subprocess.run(
-            ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", *rule_spec],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
-        )
-        if chk.returncode != 0:
-            pos = _nat_pause_insert_pos()
-            if pos is None:
-                for prev_spec in inserted:
-                    subprocess.run(
-                        ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *prev_spec],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
-                    )
-                return False, "Не найдено правило BYPASS_MAC_DNS в nat PREROUTING — пауза не применена."
-            res = subprocess.run(
-                ["iptables", "-w", "5", "-t", "nat", "-I", "PREROUTING", str(pos), *rule_spec],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=8,
+        try:
+            chk = subprocess.run(
+                ["iptables", "-w", "5", "-t", "nat", "-C", "PREROUTING", *rule_spec],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
             )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            _rollback_ag_pause_rules(inserted)
+            return False, f"Ошибка проверки iptables nat ({p}): {e}"
+        if chk.returncode != 0:
+            try:
+                pos = _nat_pause_insert_pos()
+            except (subprocess.TimeoutExpired, OSError) as e:
+                _rollback_ag_pause_rules(inserted)
+                return False, f"Ошибка чтения nat PREROUTING: {e}"
+            if pos is None:
+                _rollback_ag_pause_rules(inserted)
+                return False, "Не найдено правило BYPASS_MAC_DNS в nat PREROUTING — пауза не применена."
+            try:
+                res = subprocess.run(
+                    ["iptables", "-w", "5", "-t", "nat", "-I", "PREROUTING", str(pos), *rule_spec],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=8,
+                )
+            except (subprocess.TimeoutExpired, OSError) as e:
+                _rollback_ag_pause_rules(inserted)
+                return False, f"Ошибка вставки iptables nat ({p}): {e}"
             if res.returncode != 0:
-                for prev_spec in inserted:
-                    subprocess.run(
-                        ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *prev_spec],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
-                    )
+                _rollback_ag_pause_rules(inserted)
                 return False, (res.stderr or "").strip() or f"Ошибка iptables nat ({p})"
             inserted.append(rule_spec)
     if inserted_out is not None:
@@ -2470,6 +2561,7 @@ def _ag_resume_timer_worker():
         while True:
             with _ag_pause_cv:
                 if ag_pause_until <= 0 and ag_pause_until_mono <= 0:
+                    _ag_pause_timer_alive = False
                     return
                 if ag_pause_until > 0 and ag_pause_until_mono > 0:
                     rem = ag_pause_until_mono - time.monotonic()
@@ -2531,15 +2623,26 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
     global ag_pause_until, ag_pause_until_mono, ag_pause_gen
     lan_if = bot_ext._lan_if_name()
     with bot_ext.vpn_route_file_lock():
-        if expected_gen is not None and ag_pause_gen != expected_gen:
-            return False
+        with _ag_pause_cv:
+            if expected_gen is not None and ag_pause_gen != expected_gen:
+                return False
         for iface_args in (["-i", lan_if], []):
             for p in ("udp", "tcp"):
-                while subprocess.run(
-                    ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *iface_args, "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
-                ).returncode == 0:
-                    pass
+                try:
+                    while subprocess.run(
+                        ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *iface_args, "-p", p, "--dport", "53", "-j", "DNAT", "--to-destination", "8.8.8.8:53"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                    ).returncode == 0:
+                        pass
+                except (subprocess.TimeoutExpired, OSError) as e:
+                    sys.stderr.write(f"[resume_ag] Ошибка удаления правила iptables ({p}): {e}\n")
+                    if notify:
+                        err_txt = "⚠️ Не удалось снять правило паузы AdGuard в iptables — защита пока на паузе."
+                        if mid:
+                            edit_msg(mid, err_txt)
+                        else:
+                            send_alert(err_txt)
+                    return False
         if _has_ag_pause_rules():
             sys.stderr.write("[resume_ag] Не удалось удалить правила паузы AdGuard из iptables — сохраняю ag-pause.ts\n")
             if notify:
@@ -2570,6 +2673,7 @@ def resume_ag(notify=True, mid=None, expected_gen=None):
 def _pause_ag_core(sec=300):
     """Ставит AdGuard на паузу на sec секунд; возвращает (ok, err_msg, until_ts)."""
     global ag_pause_until, ag_pause_until_mono, ag_pause_gen
+    sec = max(1, min(int(sec), int(_AG_PAUSE_MAX_SEC)))
     with bot_ext.vpn_route_file_lock():
         inserted = []
         ok_ipt, err_ipt = _ensure_ag_pause_iptables(inserted_out=inserted)
@@ -2580,14 +2684,7 @@ def _pause_ag_core(sec=300):
             bot_ext._atomic_write(AG_PAUSE_FILE, f"{until_ts}{N}", mode=0o644)
         except Exception as e:
             sys.stderr.write(f"[pause_ag] Ошибка записи {AG_PAUSE_FILE}: {e}\n")
-            for prev_spec in inserted:
-                try:
-                    subprocess.run(
-                        ["iptables", "-w", "5", "-t", "nat", "-D", "PREROUTING", *prev_spec],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
-                    )
-                except Exception:
-                    pass
+            _rollback_ag_pause_rules(inserted)
             return False, f"Ошибка записи {AG_PAUSE_FILE}: {e}", 0
         with _ag_pause_cv:
             ag_pause_until = time.time() + sec
@@ -2619,23 +2716,35 @@ def _init_ag_pause():
                 until = float(f.read().strip())
         except Exception:
             until = 0.0
-    rem = until - time.time()
+    if not math.isfinite(until):
+        until = 0.0
+    now_ts = time.time()
+    rem = until - now_ts
+    if rem > _AG_PAUSE_MAX_SEC:
+        rem = _AG_PAUSE_MAX_SEC
+        until = now_ts + rem
     if rem > 1.0:
-        with bot_ext.vpn_route_file_lock():
-            ok_ipt, err_ipt = _ensure_ag_pause_iptables()
-            if not ok_ipt:
-                sys.stderr.write(f"[init_ag_pause] {err_ipt}\n")
-                return
-            with _ag_pause_cv:
-                ag_pause_until = until
-                ag_pause_until_mono = time.monotonic() + rem
-                ag_pause_gen += 1
-                gen = ag_pause_gen
-                _ag_pause_cv.notify_all()
-        _spawn_ag_resume_timer(rem, gen)
+        try:
+            with bot_ext.vpn_route_file_lock():
+                ok_ipt, err_ipt = _ensure_ag_pause_iptables()
+                if not ok_ipt:
+                    sys.stderr.write(f"[init_ag_pause] {err_ipt}\n")
+                    return
+                with _ag_pause_cv:
+                    ag_pause_until = until
+                    ag_pause_until_mono = time.monotonic() + rem
+                    ag_pause_gen += 1
+                    gen = ag_pause_gen
+                    _ag_pause_cv.notify_all()
+            _spawn_ag_resume_timer(rem, gen)
+        except Exception as e:
+            sys.stderr.write(f"[init_ag_pause] Ошибка восстановления паузы AdGuard: {e}\n")
     else:
         if os.path.exists(AG_PAUSE_FILE) or _has_ag_pause_rules():
-            resume_ag(notify=False)
+            try:
+                resume_ag(notify=False)
+            except Exception as e:
+                sys.stderr.write(f"[init_ag_pause] Ошибка снятия просроченной паузы AdGuard: {e}\n")
 
 
 def handle_document(doc, caption=""):
@@ -2655,10 +2764,9 @@ def handle_document(doc, caption=""):
         return
     if (
         not isinstance(fp, str)
+        or not _TG_FILE_PATH_RE.fullmatch(fp)
         or fp.startswith("/")
-        or "\\" in fp
         or ".." in fp.split("/")
-        or any(ord(c) < 0x21 or ord(c) == 0x7F for c in fp)
     ):
         msg("❌ Некорректный путь файла от Telegram.")
         return
@@ -2709,26 +2817,22 @@ def handle_document(doc, caption=""):
             msg("❌ Некорректное имя профиля. Используй: <code>профиль &lt;имя&gt;</code> (латиница, цифры, ._- до 40 символов).")
             return
         save_mid = msg(f"⏳ Проверяю и сохраняю профиль <code>{esc(prof_name)}</code>...")
-
-        def _save_prof():
-            ok_p, info_p = bot_ext.wg_save_profile(prof_name, raw)
-            kb = [[{"text": "🛡 Профили WG", "callback_data": "wg:profiles"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
-            if ok_p:
-                edit_msg(save_mid, f"{chr(0x2705)} {esc(info_p)}{N}Активный <code>wg0.conf</code> не изменён.", inline_kb=kb)
-            else:
-                edit_msg(save_mid, f"❌ {esc(info_p)}", inline_kb=kb)
-
-        _heavy(_save_prof)
+        ok_p, info_p = bot_ext.wg_save_profile(prof_name, raw)
+        kb = [[{"text": "🛡 Профили WG", "callback_data": "wg:profiles"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
+        if ok_p:
+            edit_msg(save_mid, f"{chr(0x2705)} {esc(info_p)}{N}Активный <code>wg0.conf</code> не изменён.", inline_kb=kb)
+        else:
+            edit_msg(save_mid, f"❌ {esc(info_p)}", inline_kb=kb)
         return
     sw_mid = msg(chr(0x23f3) + " Проверяю новый VPN...")
-    _heavy(bot_ext.swap_wg, raw, _safe_msg, get_wg, _safe_edit, sw_mid)
+    bot_ext.swap_wg(raw, _safe_msg, get_wg, _safe_edit, sw_mid)
 
 
-def _restart_agh_and_wait():
+def _restart_agh_and_wait(timeout=35):
     """Перезапускает AdGuardHome под agh.lock, проверяет код возврата и готовность порта 53."""
     with bot_ext.agh_file_lock():
         try:
-            res = subprocess.run(["systemctl", "restart", "AdGuardHome"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=20)
+            res = subprocess.run(["systemctl", "restart", "AdGuardHome"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=timeout)
         except Exception as e:
             return False, str(e)
         if res.returncode != 0:
@@ -2752,7 +2856,11 @@ def _run_backup_bg(notify_busy=None):
             _ctl_backup_lock.release()
 
     try:
-        _heavy(_job)
+        if _heavy(_job) is False:
+            _ctl_backup_lock.release()
+            if notify_busy:
+                notify_busy("⏳ Очередь задач переполнена, повтори чуть позже.")
+            return False
         return True
     except Exception:
         _ctl_backup_lock.release()
@@ -2845,26 +2953,38 @@ def handle_callback(cq):
             ]],
         )
     elif data == "vpn:restart":
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезапускаю VPN..."})
-        edit_msg(cq_mid, "⏳ Перезапускаю VPN...")
+        if not _ctl_restart_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Перезапуск VPN уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезапускаю VPN..."})
+            edit_msg(cq_mid, "⏳ Перезапускаю VPN...")
 
-        def _vpn_r():
-            try:
-                with bot_ext._wg_file_lock():
-                    res = subprocess.run(["systemctl", "restart", "wg-quick@wg0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
-            except Exception as e:
-                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(e)}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
-                return
-            if res.returncode != 0:
-                err_s = (res.stderr or "").strip() or f"код {res.returncode}"
-                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(err_s)}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
-                return
-            reset_tg_conn_pool()
-            time.sleep(3)
-            txt, kb = manage_menu_data()
-            edit_msg(cq_mid, f"{chr(0x2705)} VPN перезапущен!{N}<blockquote>{esc(get_wg())}</blockquote>{N}{txt}", inline_kb=kb)
+            def _vpn_r():
+                try:
+                    with bot_ext._wg_file_lock():
+                        res = subprocess.run(["systemctl", "restart", "wg-quick@wg0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
+                except Exception as e:
+                    _ctl_restart_lock.release()
+                    edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(e)}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
+                    return
+                if res.returncode != 0:
+                    _ctl_restart_lock.release()
+                    err_s = (res.stderr or "").strip() or f"код {res.returncode}"
+                    edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(err_s)}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
+                    return
+                _ctl_restart_lock.release()
+                reset_tg_conn_pool()
+                time.sleep(3)
+                txt, kb = manage_menu_data()
+                edit_msg(cq_mid, f"{chr(0x2705)} VPN перезапущен!{N}<blockquote>{esc(get_wg())}</blockquote>{N}{txt}", inline_kb=kb)
 
-        _heavy(_vpn_r)
+            if _heavy(_vpn_r) is False:
+                _ctl_restart_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
+        except Exception:
+            _ctl_restart_lock.release()
+            raise
     elif data == "wg:profiles":
         def _wgp_m():
             api("answerCallbackQuery", {"callback_query_id": cq_id})
@@ -2895,7 +3015,9 @@ def handle_callback(cq):
                 prefix = f"{chr(0x2705)} {esc(info_p)}" if ok_p else f"❌ {esc(info_p)}"
                 edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-            _heavy(_wgp_sw)
+            if _heavy(_wgp_sw) is False:
+                _ctl_wg_profile_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "wg:profiles"}]])
         except Exception:
             _ctl_wg_profile_lock.release()
             raise
@@ -2922,12 +3044,12 @@ def handle_callback(cq):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Обновление P2P-правила уже выполняется..."})
             return
         try:
-            target_p2p = not bot_ext.p2p_block_enabled()
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Применяю правило P2P..."})
-            edit_msg(cq_mid, f"⏳ {'Включаю' if target_p2p else 'Выключаю'} блокировку P2P на wg0...")
+            edit_msg(cq_mid, "⏳ Обновляю блокировку P2P на wg0...")
 
             def _p2p_cb():
                 try:
+                    target_p2p = not bot_ext.p2p_block_enabled()
                     ok_p2p, info_p2p = bot_ext.p2p_block_set(target_p2p)
                 finally:
                     _ctl_p2p_lock.release()
@@ -2935,7 +3057,9 @@ def handle_callback(cq):
                 prefix = f"{chr(0x2705)} {esc(info_p2p)}" if ok_p2p else f"❌ {esc(info_p2p)}"
                 edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-            _heavy(_p2p_cb)
+            if _heavy(_p2p_cb) is False:
+                _ctl_p2p_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
         except Exception:
             _ctl_p2p_lock.release()
             raise
@@ -2959,7 +3083,9 @@ def handle_callback(cq):
                 prefix = esc(info) if ok else f"❌ {esc(info)}"
                 edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-            _heavy(_xall_cb)
+            if _heavy(_xall_cb) is False:
+                _ctl_xray_all_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
         except Exception:
             _ctl_xray_all_lock.release()
             raise
@@ -3000,7 +3126,9 @@ def handle_callback(cq):
                 prefix = f"{chr(0x2705)} {esc(info_s)}" if ok_s else f"❌ {esc(info_s)}"
                 edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-            _heavy(_svc_r)
+            if _heavy(_svc_r) is False:
+                _ctl_svc_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
         except Exception:
             _ctl_svc_lock.release()
             raise
@@ -3013,7 +3141,7 @@ def handle_callback(cq):
             txt, kb = logs_menu_data(unit=log_unit)
             edit_msg(cq_mid, txt, inline_kb=kb)
 
-        _ui(_logs_r)
+        _heavy(_logs_r)
     elif data == "sys:svcmenu":
         def _svc_m():
             api("answerCallbackQuery", {"callback_query_id": cq_id})
@@ -3063,7 +3191,9 @@ def handle_callback(cq):
                 prefix = f"{chr(0x2705)} {esc(info_rb)}" if ok_rb else f"❌ {esc(info_rb)}"
                 edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-            _heavy(_rb_do)
+            if _heavy(_rb_do) is False:
+                _ctl_rollback_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "rb:menu"}]])
         except Exception:
             _ctl_rollback_lock.release()
             raise
@@ -3080,7 +3210,7 @@ def handle_callback(cq):
     elif data == "pi:reboot":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Перезагружаю..."})
         edit_msg(cq_mid, "🔌 Перезагружаю шлюз...")
-        subprocess.Popen(["sh", "-c", "sleep 2 && systemctl reboot"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        _spawn_power_cmd("sleep 2 && systemctl reboot")
     elif data in ("sys:poweroff", "pi:off_ask"):
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         _ask_poweroff(mid=cq_mid)
@@ -3090,7 +3220,7 @@ def handle_callback(cq):
             cq_mid,
             "⏻ Выключаю шлюз... Подождите 15–20 секунд, пока погаснет индикатор, прежде чем отключать питание.",
         )
-        subprocess.Popen(["sh", "-c", "sleep 2 && systemctl poweroff"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        _spawn_power_cmd("sleep 2 && systemctl poweroff")
     elif data == "ui:cancel":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Отменено"})
         edit_msg(cq_mid, "❌ Отменено.", inline_kb=[[{"text": "◀️ Статус", "callback_data": "st:refresh"}]])
@@ -3120,15 +3250,27 @@ def handle_callback(cq):
         api("answerCallbackQuery", {"callback_query_id": cq_id})
         ag_menu(mid=cq_mid)
     elif data == "ag:flush":
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Сбрасываю кэш DNS..."})
+        if not _ctl_dns_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Перезапуск AdGuard уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Сбрасываю кэш DNS..."})
 
-        def _ag_fl():
-            ok_fl, err_fl = _restart_agh_and_wait()
-            txt, kb = manage_menu_data()
-            prefix = f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {esc(err_fl)}"
-            edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+            def _ag_fl():
+                try:
+                    ok_fl, err_fl = _restart_agh_and_wait()
+                finally:
+                    _ctl_dns_lock.release()
+                txt, kb = manage_menu_data()
+                prefix = f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {esc(err_fl)}"
+                edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-        _heavy(_ag_fl)
+            if _heavy(_ag_fl) is False:
+                _ctl_dns_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
+        except Exception:
+            _ctl_dns_lock.release()
+            raise
     elif data == "nd:mute:toggle":
         def _nd_mute():
             new_muted = bot_ext.set_new_devices_muted(not bot_ext.new_devices_muted())
@@ -3171,9 +3313,9 @@ def handle_callback(cq):
         def _inf_g():
             api("answerCallbackQuery", {"callback_query_id": cq_id})
             kb = [[{"text": "◀️ Назад", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
-            if os.path.exists("/etc/bot-guide.txt"):
-                with open("/etc/bot-guide.txt", encoding="utf-8") as f:
-                    edit_msg(cq_mid, esc(f.read()), inline_kb=kb)
+            content = _read_bot_info_file("/etc/bot-guide.txt")
+            if content is not None:
+                edit_msg(cq_mid, esc(content), inline_kb=kb)
             else:
                 edit_msg(cq_mid, "❌ Файл /etc/bot-guide.txt не найден.", inline_kb=kb)
 
@@ -3182,9 +3324,9 @@ def handle_callback(cq):
         def _inf_f():
             api("answerCallbackQuery", {"callback_query_id": cq_id})
             kb = [[{"text": "◀️ Назад", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
-            if os.path.exists("/etc/bot-features.txt"):
-                with open("/etc/bot-features.txt", encoding="utf-8") as f:
-                    edit_msg(cq_mid, esc(f.read()), inline_kb=kb)
+            content = _read_bot_info_file("/etc/bot-features.txt")
+            if content is not None:
+                edit_msg(cq_mid, esc(content), inline_kb=kb)
             else:
                 edit_msg(cq_mid, "❌ Файл /etc/bot-features.txt не найден.", inline_kb=kb)
 
@@ -3193,9 +3335,9 @@ def handle_callback(cq):
         def _inf_l():
             api("answerCallbackQuery", {"callback_query_id": cq_id})
             kb = [[{"text": "◀️ Назад", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
-            if os.path.exists("/etc/bot-links.txt"):
-                with open("/etc/bot-links.txt", encoding="utf-8") as f:
-                    edit_msg(cq_mid, esc(f.read()), inline_kb=kb)
+            content = _read_bot_info_file("/etc/bot-links.txt")
+            if content is not None:
+                edit_msg(cq_mid, esc(content), inline_kb=kb)
             else:
                 edit_msg(cq_mid, "❌ Файл /etc/bot-links.txt не найден.", inline_kb=kb)
 
@@ -3209,20 +3351,70 @@ def handle_callback(cq):
         if sec <= 0 or sec > 86400:
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректный интервал"})
             return
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю паузу..."})
-        _heavy(pause_ag, sec, cq_mid)
+        if not _ctl_ag_pause_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Обновление паузы AdGuard уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю паузу..."})
+
+            def _ag_p():
+                try:
+                    pause_ag(sec, cq_mid)
+                finally:
+                    _ctl_ag_pause_lock.release()
+
+            if _heavy(_ag_p) is False:
+                _ctl_ag_pause_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
+        except Exception:
+            _ctl_ag_pause_lock.release()
+            raise
     elif data == "ag:resume":
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю защиту..."})
-        _heavy(resume_ag, True, cq_mid)
+        if not _ctl_ag_pause_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Обновление паузы AdGuard уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю защиту..."})
+
+            def _ag_res():
+                try:
+                    ok_r = resume_ag(True, cq_mid)
+                    if not ok_r:
+                        edit_msg(cq_mid, "⚠️ Не удалось снять паузу AdGuard в iptables — защита пока на паузе.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
+                finally:
+                    _ctl_ag_pause_lock.release()
+
+            if _heavy(_ag_res) is False:
+                _ctl_ag_pause_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
+        except Exception:
+            _ctl_ag_pause_lock.release()
+            raise
     elif data == "ag:resume:mgr":
-        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю защиту..."})
+        if not _ctl_ag_pause_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Обновление паузы AdGuard уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Включаю защиту..."})
 
-        def _ag_res_mgr():
-            resume_ag(notify=False)
-            txt, kb = manage_menu_data()
-            edit_msg(cq_mid, f"{chr(0x1f6e1)} Защита AdGuard снова включена!{N}{N}{txt}", inline_kb=kb)
+            def _ag_res_mgr():
+                try:
+                    ok_r = resume_ag(notify=False)
+                finally:
+                    _ctl_ag_pause_lock.release()
+                txt, kb = manage_menu_data()
+                if ok_r:
+                    prefix = f"{chr(0x1f6e1)} Защита AdGuard снова включена!"
+                else:
+                    prefix = "⚠️ Не удалось снять правило паузы AdGuard в iptables — защита пока на паузе."
+                edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-        _heavy(_ag_res_mgr)
+            if _heavy(_ag_res_mgr) is False:
+                _ctl_ag_pause_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Назад", "callback_data": "sys:manage"}]])
+        except Exception:
+            _ctl_ag_pause_lock.release()
+            raise
     elif data == "who:refresh":
         def _who_r():
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Обновляю список..."})
@@ -3605,24 +3797,24 @@ def handle_text(t, mid=None):
         _heavy(bot_ext.route_cmd, t, _safe_msg)
     elif t_low in ("инструкция", "/guide"):
         def _g_txt():
-            if os.path.exists("/etc/bot-guide.txt"):
-                with open("/etc/bot-guide.txt", encoding="utf-8") as f:
-                    msg(esc(f.read()), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]])
+            content = _read_bot_info_file("/etc/bot-guide.txt")
+            if content is not None:
+                msg(esc(content), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]])
 
         _ui(_g_txt)
     elif t_low in ("фичи", "/features"):
         def _f_txt():
-            if os.path.exists("/etc/bot-features.txt"):
-                with open("/etc/bot-features.txt", encoding="utf-8") as f:
-                    msg(esc(f.read()), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]])
+            content = _read_bot_info_file("/etc/bot-features.txt")
+            if content is not None:
+                msg(esc(content), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]])
 
         _ui(_f_txt)
     elif t_low in ("ссылки", "полезные ссылки", "🔗 полезные ссылки", "/links"):
         def _l_txt():
             kb = [[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
-            if os.path.exists("/etc/bot-links.txt"):
-                with open("/etc/bot-links.txt", encoding="utf-8") as f:
-                    msg(esc(f.read()), inline_kb=kb)
+            content = _read_bot_info_file("/etc/bot-links.txt")
+            if content is not None:
+                msg(esc(content), inline_kb=kb)
             else:
                 msg("❌ Файл /etc/bot-links.txt не найден.", inline_kb=kb)
 
@@ -3663,11 +3855,23 @@ def handle_text(t, mid=None):
     elif t_low in ("выключить", "выключить pi", "⏻ выключить pi", "/poweroff"):
         _ask_poweroff()
     elif t_low in ("сброс dns", "🧹 сброс dns"):
-        def _flush():
-            ok_fl, err_fl = _restart_agh_and_wait()
-            msg(f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {esc(err_fl)}")
+        if not _ctl_dns_lock.acquire(blocking=False):
+            msg("⏳ Перезапуск AdGuard уже выполняется, подожди...")
+        else:
+            def _flush():
+                try:
+                    ok_fl, err_fl = _restart_agh_and_wait()
+                finally:
+                    _ctl_dns_lock.release()
+                msg(f"{chr(0x2705)} Кэш AdGuard очищен!" if ok_fl else f"❌ Ошибка перезапуска AdGuard: {esc(err_fl)}")
 
-        _heavy(_flush)
+            try:
+                if _heavy(_flush) is False:
+                    _ctl_dns_lock.release()
+                    msg("⏳ Очередь задач переполнена, повтори чуть позже.")
+            except Exception:
+                _ctl_dns_lock.release()
+                raise
     elif t == "/start":
         _ui(_send_start_hub)
     elif t == BTN_STATUS or t_low in ("статус", "/status"):
@@ -3710,7 +3914,9 @@ def handle_text(t, mid=None):
                     prefix = esc(info) if ok else f"❌ {esc(info)}"
                     edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
 
-                _heavy(_xall_txt)
+                if _heavy(_xall_txt) is False:
+                    _ctl_xray_all_lock.release()
+                    edit_msg(sw_mid, "⏳ Очередь задач переполнена, повтори чуть позже.")
             except Exception:
                 _ctl_xray_all_lock.release()
                 raise
@@ -3883,15 +4089,10 @@ def _handle_ctl_payload(req):
         if not _ctl_dns_lock.acquire(blocking=False):
             return 409, {"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}
         try:
-            with bot_ext.agh_file_lock():
-                res = subprocess.run(
-                    ["systemctl", "restart", "AdGuardHome"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35,
-                )
-                ok_d = (res.returncode == 0 and bot_ext._wait_agh_port_53(timeout=12.0))
-                info_d = "DNS (AdGuardHome) перезапущен." if ok_d else (
-                    _ctl_clip_utf8((res.stderr or "").strip(), 1600) or "AdGuardHome не поднял порт 53"
-                )
+            ok_d, err_d = _restart_agh_and_wait(timeout=35)
+            info_d = "DNS (AdGuardHome) перезапущен." if ok_d else (
+                _ctl_clip_utf8(err_d, 1600) or "AdGuardHome не поднял порт 53"
+            )
             return (200 if ok_d else 500), {"ok": ok_d, "info": info_d}
         except Exception as e:
             return 500, {"ok": False, "info": _ctl_clip_utf8(e, 500)}
@@ -3945,7 +4146,13 @@ def _handle_ctl_payload(req):
             return 409, {"ok": False, "info": "Обновление паузы AdGuard уже выполняется..."}
         try:
             if minutes == 0:
-                resume_ag(notify=False)
+                ok_r = resume_ag(notify=False)
+                if not ok_r:
+                    return 500, {
+                        "ok": False,
+                        "ag_pause_until": int(max(0, _ag_pause_remaining_sec() + time.time())),
+                        "info": "Не удалось снять правило паузы AdGuard в iptables.",
+                    }
                 _notify_ag_pause_bg(f"{chr(0x1f6e1)} Защита AdGuard снова включена (из дашборда).")
                 return 200, {"ok": True, "ag_pause_until": 0, "info": "Защита AdGuard включена."}
             ok_p, err_p, until_ts = _pause_ag_core(sec=minutes * 60)
@@ -4021,12 +4228,29 @@ def _ctl_send_reply(conn, status, body):
         if "info" in out_body and isinstance(out_body["info"], str):
             out_body["info"] = _ctl_clip_utf8(out_body["info"], 1600)
         payload = json.dumps({"status": int(status), "body": out_body}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-        if len(payload) > max_line:
+        if len(payload) > max_line and "info" in out_body:
             out_body["info"] = _ctl_clip_utf8(out_body.get("info", ""), 512)
             payload = json.dumps({"status": int(status), "body": out_body}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        if len(payload) > max_line and isinstance(out_body.get("profiles"), list):
+            profs = list(out_body["profiles"])
+            out_body["profiles_truncated"] = True
+            while profs and len(payload) > max_line:
+                drop = max(1, (len(profs) + 3) // 4)
+                profs = profs[:-drop]
+                out_body["profiles"] = profs
+                payload = json.dumps({"status": int(status), "body": out_body}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+            if len(payload) > max_line:
+                out_body["profiles"] = []
+                payload = json.dumps({"status": int(status), "body": out_body}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
         if len(payload) > max_line:
+            fallback_body = {"ok": int(status) < 400, "info": "Ответ IPC усечён."}
+            if "active" in out_body:
+                fallback_body["active"] = _ctl_clip_utf8(out_body["active"], 64)
+            if "profiles" in out_body:
+                fallback_body["profiles"] = []
+                fallback_body["profiles_truncated"] = True
             payload = json.dumps(
-                {"status": int(status), "body": {"ok": int(status) < 400, "info": "Ответ IPC усечён."}},
+                {"status": int(status), "body": fallback_body},
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8") + b"\n"
@@ -4168,6 +4392,7 @@ def start_ctl_server(sock_path=None):
             except OSError:
                 if _ctl_stop_event.is_set():
                     break
+                time.sleep(0.15)
                 continue
             if not _ctl_sem.acquire(blocking=False):
                 try:
@@ -4194,12 +4419,21 @@ def start_ctl_server(sock_path=None):
     return t
 
 
+def _shutdown_bot_resources():
+    stop_ctl_server()
+    for pool in (_UI_POOL, _HEAVY_POOL):
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
 def run_bot():
     """Запускает фоновые потоки и цикл long-polling Telegram getUpdates."""
     with bot_ext._ai_probe_lock:
         bot_ext.cleanup_stale_probe_files(min_age_sec=0)
     start_ctl_server()
-    atexit.register(stop_ctl_server)
+    atexit.register(_shutdown_bot_resources)
 
     def _on_term(_signum, _frame):
         # В обработчике сигнала нельзя брать не-reentrant _ctl_sock_lock: ставим флаг, закрытие выполнит atexit.
@@ -4266,9 +4500,12 @@ def run_bot():
                 if isinstance(doc, dict):
                     _ui(_ack_alerts_on_interaction)
                     if in_mid:
-                        r_del = api("deleteMessage", {"chat_id": ADM, "message_id": in_mid})
-                        if not (isinstance(r_del, dict) and (r_del.get("ok") or r_del.get("error_code") == 400)):
-                            dl(in_mid, delay=15)
+                        def _del_doc_msg(dmid=in_mid):
+                            r_del = api("deleteMessage", {"chat_id": ADM, "message_id": dmid})
+                            if not (isinstance(r_del, dict) and (r_del.get("ok") or r_del.get("error_code") == 400)):
+                                dl(dmid, delay=15)
+
+                        _ui(_del_doc_msg)
                     raw_cap = m.get("caption")
                     _heavy(handle_document, doc, raw_cap if isinstance(raw_cap, str) else "")
                 elif t:

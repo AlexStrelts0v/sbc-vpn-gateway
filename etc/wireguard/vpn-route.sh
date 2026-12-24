@@ -3,35 +3,41 @@ set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 FLUSH_CONNTRACK="${FLUSH_CONNTRACK:-0}"
+FLUSH_ONLY=0
 for arg in "$@"; do
     case "$arg" in
         --flush-conntrack) FLUSH_CONNTRACK=1 ;;
+        --flush-only) FLUSH_ONLY=1 ;;
     esac
 done
 
-LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
-    {
-        dev = ""; has_via = 0
-        for (i = 1; i <= NF; i++) {
-            if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
-            if ($i == "via") has_via = 1
-        }
-        if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
-        if (has_via) { print dev; found = 1; exit }
-        if (!fallback) fallback = dev
-    }
-    END { if (!found && fallback) print fallback }
-' || true)
-LAN_IF=${LAN_IF:-eth0}
-GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true)
-GW_IP=${GW_IP:-192.168.0.1}
-sysctl -w net.ipv4.ip_forward=1 >/dev/null
-sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0
-ip link set dev wg0 mtu 1280 2>/dev/null || true
-
+LAN_IF="eth0"
+GW_IP="192.168.0.1"
 XRAY_ALL=0
-if [ -f /etc/wireguard/xray-all.flag ]; then
-    XRAY_ALL=1
+if [ "$FLUSH_ONLY" -eq 0 ]; then
+    LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; has_via = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via") has_via = 1
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (has_via) { print dev; found = 1; exit }
+            if (!fallback) fallback = dev
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true)
+    LAN_IF=${LAN_IF:-eth0}
+    GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true)
+    GW_IP=${GW_IP:-192.168.0.1}
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0
+    ip link set dev wg0 mtu 1280 2>/dev/null || true
+
+    if [ -f /etc/wireguard/xray-all.flag ]; then
+        XRAY_ALL=1
+    fi
 fi
 
 filter_valid_cidrs() {
@@ -194,6 +200,11 @@ if [ "${VPN_ROUTE_LOCK_HELD:-0}" != "1" ]; then
     chmod 600 /run/vpn-route.lock 2>/dev/null || true
     flock -x 9
     export VPN_ROUTE_LOCK_HELD=1
+fi
+
+if [ "$FLUSH_ONLY" -eq 1 ]; then
+    flush_transit_conntrack
+    exit 0
 fi
 
 if [ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]; then

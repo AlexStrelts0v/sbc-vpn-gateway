@@ -67,9 +67,14 @@ class TestJournalEntries(unittest.TestCase):
         ]
         captured_cmds = []
 
-        def fake_run(cmd, **_kw):
+        def fake_popen(cmd, **_kw):
             captured_cmds.append(cmd)
-            return mock.Mock(returncode=0, stdout="\n".join(lines), stderr="")
+            p = mock.Mock()
+            p.stdout = io.BytesIO(("\n".join(lines) + "\n").encode("utf-8"))
+            p.stderr = io.BytesIO(b"")
+            p.wait.return_value = 0
+            p.kill.return_value = None
+            return p
 
         def fake_env(path="/etc/default/tg-bot"):
             if path == bot_ext.PI_DASH_ENV:
@@ -81,7 +86,7 @@ class TestJournalEntries(unittest.TestCase):
             return {}
 
         with mock.patch.object(bot_ext, "load_env_file", side_effect=fake_env), \
-             mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
+             mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_popen):
             ok, entries, err = bot_ext.get_journal_entries(
                 unit="all",
                 level="info",
@@ -113,20 +118,28 @@ class TestJournalEntries(unittest.TestCase):
         self.assertIn("_SYSTEMD_UNIT=pi-dash.service", cmd)
 
     def test_unit_level_validation_and_single_unit_clamp(self):
-        with mock.patch.object(bot_ext.sp, "run") as m_run:
+        with mock.patch.object(bot_ext.sp, "Popen") as m_popen:
             self.assertFalse(bot_ext.get_journal_entries(unit="sshd", level="warn")[0])
             self.assertFalse(bot_ext.get_journal_entries(unit="all", level="debug")[0])
             self.assertFalse(bot_ext.get_journal_entries(unit=123, level="warn")[0])
             self.assertFalse(bot_ext.get_journal_entries(unit="all", level="warn", limit=True)[0])
-            m_run.assert_not_called()
+            m_popen.assert_not_called()
+
+        def fake_empty_popen(cmd, **_kw):
+            p = mock.Mock()
+            p.stdout = io.BytesIO(b"")
+            p.stderr = io.BytesIO(b"")
+            p.wait.return_value = 0
+            p.kill.return_value = None
+            return p
 
         with mock.patch.object(bot_ext, "load_env_file", return_value={}), \
-             mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_run:
+             mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_empty_popen) as m_popen:
             ok, entries, err = bot_ext.get_journal_entries(unit="pi-dash", level="warn", limit=2)
         self.assertTrue(ok)
         self.assertEqual(entries, [])
         self.assertEqual(err, "")
-        cmd = m_run.call_args[0][0]
+        cmd = m_popen.call_args[0][0]
         self.assertEqual(cmd[cmd.index("-n") + 1], "10")
         self.assertEqual(cmd[cmd.index("-p") + 1], "warning..emerg")
         self.assertEqual(cmd[cmd.index("-u") + 1], "pi-dash")

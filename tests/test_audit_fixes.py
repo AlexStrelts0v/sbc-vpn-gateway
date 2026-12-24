@@ -182,18 +182,23 @@ class TestBotExtAuditFixes(unittest.TestCase):
             p.wait.return_value = 0
             return p
 
-        def fake_curl(cmd, **kw):
+        def fake_popen(cmd, **kw):
             seen_cmds.append(cmd)
-            return mock.Mock(returncode=0, stdout="HTTP/1.1 200 OK\r\n\r\nok", stderr="")
+            p = mock.Mock()
+            p.stdin = io.BytesIO()
+            p.stdout = io.BytesIO(b"HTTP/1.1 200 OK\r\n\r\nok")
+            p.stderr = io.BytesIO(b"")
+            p.wait.return_value = 0
+            p.kill.return_value = None
+            return p
 
         with mock.patch.object(bot_ext, "_check_sub_dns_not_private", return_value=(True, "93.184.216.34", "")), \
-             mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_popen), \
-             mock.patch.object(bot_ext.sp, "run", side_effect=fake_curl):
+             mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_popen):
             bot_ext._fetch_sub_text("https://sub.example.org/list")
             bot_ext._probe_chatgpt(timeout=5)
 
         self.assertEqual(len(seen_cmds), 2)
-        for idx, max_sz in ((0, "2097152"), (1, "262144")):
+        for idx, max_sz in ((0, "2097152"), (1, "65536")):
             cmd = seen_cmds[idx]
             self.assertIn("--proto", cmd)
             self.assertIn("=http,https", cmd)
@@ -202,17 +207,10 @@ class TestBotExtAuditFixes(unittest.TestCase):
             self.assertIn(max_sz, cmd)
         self.assertIn("--resolve", seen_cmds[0])
 
-        # Backup streams multipart via file handle (not bytes)
-        captured_bodies = []
-
-        def fake_request(method, path, body=None, headers=None):
-            captured_bodies.append(body)
-            self.assertFalse(isinstance(body, (bytes, bytearray)))
-            self.assertTrue(hasattr(body, "read"))
-            body.read()
-
+        # Backup streams multipart directly to socket without creating multipart.body
+        sent_chunks = []
         fake_conn = mock.Mock()
-        fake_conn.request.side_effect = fake_request
+        fake_conn.send.side_effect = lambda data: sent_chunks.append(bytes(data))
         fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda *a: b'{"ok":true}')
 
         def fake_tar(cmd, **kw):
@@ -233,7 +231,11 @@ class TestBotExtAuditFixes(unittest.TestCase):
              mock.patch.object(bot_ext, "tg_get_mode", return_value="wg0"), \
              mock.patch.object(bot_ext, "_open_tg_https_conn", return_value=fake_conn) as m_open:
             self.assertTrue(bot_ext.backup(tok="123:ABC", adm="999"))
-        self.assertEqual(len(captured_bodies), 1)
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "multipart.body")))
+        self.assertGreaterEqual(len(sent_chunks), 3)
+        self.assertIn(b"fake-archive-bytes", b"".join(sent_chunks))
+        fake_conn.putrequest.assert_called_once()
+        fake_conn.endheaders.assert_called_once()
         m_open.assert_called_once_with(use_proxy=True, timeout=30.0, allow_direct=False)
 
     def test_temp_xray_cleanup_and_probe_lock(self):

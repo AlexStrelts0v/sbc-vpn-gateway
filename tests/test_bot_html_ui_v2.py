@@ -217,8 +217,8 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
             wg_bak = wg_p + ".bak"
             xr_p = os.path.join(td, "config.json")
             xr_bak = xr_p + ".bak"
-            old_wg = "[Interface]\nPrivateKey = OLD\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = PUB\nEndpoint = 1.2.3.4:51820\n"
-            bak_wg = "[Interface]\nPrivateKey = BAK\nAddress = 10.0.0.3/32\n[Peer]\nPublicKey = PUB2\nEndpoint = 5.6.7.8:51820\n"
+            old_wg = "[Interface]\nPrivateKey = OLD\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = PUB\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n"
+            bak_wg = "[Interface]\nPrivateKey = BAK\nAddress = 10.0.0.3/32\n[Peer]\nPublicKey = PUB2\nEndpoint = 5.6.7.8:51820\nAllowedIPs = 0.0.0.0/0\n"
             with open(wg_p, "w", encoding="utf-8") as f:
                 f.write(old_wg)
             with open(wg_bak, "w", encoding="utf-8") as f:

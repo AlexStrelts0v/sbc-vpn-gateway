@@ -793,7 +793,7 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
             with open(wg_p, "w", encoding="utf-8") as f:
                 f.write("[Interface]\nPrivateKey = OLD\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = P\nEndpoint = 8.8.8.8:51820\n")
             with open(bak_p, "w", encoding="utf-8") as f:
-                f.write("[Interface]\nPrivateKey = BAK\nListenPort = 51820\nPostUp = echo evil\nAddress = 10.0.0.3/32\n[Peer]\nPublicKey = P2\nEndpoint = 1.1.1.1:51820\n")
+                f.write("[Interface]\nPrivateKey = BAK\nListenPort = 51820\nPostUp = echo evil\nAddress = 10.0.0.3/32\n[Peer]\nPublicKey = P2\nEndpoint = 1.1.1.1:51820\nAllowedIPs = 0.0.0.0/0\n")
             written = []
             with mock.patch.object(bot_ext, "WG_CONF", wg_p), \
                  mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
@@ -845,7 +845,11 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
             tg_bot.handle_callback({"id": "1", "from": {"id": tg_bot.ADM}, "data": "ai:node:best", "message": {"message_id": 1}})
             tg_bot.handle_callback({"id": "2", "from": {"id": tg_bot.ADM}, "data": "tg:mode:wg0", "message": {"message_id": 1}})
             tg_bot.handle_callback({"id": "3", "from": {"id": tg_bot.ADM}, "data": "ag:pause:900", "message": {"message_id": 1}})
+            self.assertTrue(tg_bot._ctl_ag_pause_lock.locked())
+            tg_bot._ctl_ag_pause_lock.release()
             tg_bot.handle_callback({"id": "4", "from": {"id": tg_bot.ADM}, "data": "ag:resume", "message": {"message_id": 1}})
+            self.assertTrue(tg_bot._ctl_ag_pause_lock.locked())
+            tg_bot._ctl_ag_pause_lock.release()
             tg_bot.handle_text("удалить устр 192.168.0.55")
         self.assertEqual(len(hv), 5)
         self.assertEqual(ui, [])

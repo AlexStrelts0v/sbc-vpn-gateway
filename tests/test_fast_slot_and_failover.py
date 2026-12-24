@@ -517,14 +517,15 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
         # 5. _wg_refresh_endpoint_unlocked uses resolved IP:port
         with tempfile.TemporaryDirectory() as tmpdir:
             conf_path = os.path.join(tmpdir, "wg0.conf")
+            test_pk = "A" * 42 + "A="
             with open(conf_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write("[Peer]\nPublicKey = TESTKEY=\nEndpoint = vpn.example.test:45000\n")
+                f.write(f"[Peer]\nPublicKey = {test_pk}\nEndpoint = vpn.example.test:45000\n")
             with mock.patch.object(bot_ext, "WG_CONF", conf_path), \
                  mock.patch.object(bot_ext, "_resolve_wg_endpoint_target", return_value="203.0.113.77:45000"), \
                  mock.patch.object(bot_ext.sp, "run") as m_wg_set:
                 self.assertTrue(bot_ext._wg_refresh_endpoint_unlocked())
             m_wg_set.assert_called_once()
-            self.assertEqual(m_wg_set.call_args[0][0], ["wg", "set", "wg0", "peer", "TESTKEY=", "endpoint", "203.0.113.77:45000"])
+            self.assertEqual(m_wg_set.call_args[0][0], ["wg", "set", "wg0", "peer", test_pk, "endpoint", "203.0.113.77:45000"])
 
     def test_sysctl_udp_conntrack_timeouts(self):
         path = os.path.join(REPO_ROOT, "etc", "sysctl.d", "99-net-tune.conf")
