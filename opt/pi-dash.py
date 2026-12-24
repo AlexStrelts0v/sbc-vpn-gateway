@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -44,6 +45,17 @@ _dns_lock = threading.Lock()
 _bypass_lock = threading.Lock()
 _ag_pause_lock = threading.Lock()
 _probe_lock = threading.Lock()
+_logs_lock = threading.Lock()
+_logs_cache_lock = threading.Lock()
+_logs_cache = {}
+_LOGS_CACHE_TTL = 2.5
+_net_top_lock = threading.Lock()
+_net_top_cache_lock = threading.Lock()
+_net_top_cache = {"ts": -999.0, "items": []}
+_NET_TOP_CACHE_TTL = 2.0
+_mut_sem = threading.BoundedSemaphore(3)
+_err_log_lock = threading.Lock()
+_err_log_last = {}
 _pin_lock = threading.Lock()
 _dash_pin_lock = threading.Lock()
 _PIN_MAX_FAILS = 5
@@ -54,7 +66,10 @@ DASH_ENV_FILE = "/etc/default/pi-dash"
 DASH_TLS_CERT = os.environ.get("DASH_TLS_CERT", "/etc/ssl/vpnpi/cert.pem")
 DASH_TLS_KEY = os.environ.get("DASH_TLS_KEY", "/etc/ssl/vpnpi/key.pem")
 DASH_TLS_PORT = 443
+DASH_HTTP_DEMO = os.environ.get("DASH_HTTP_DEMO", "0").strip() == "1"
+DASH_REQUIRE_AUTH_GET = os.environ.get("DASH_REQUIRE_AUTH_GET", "0").strip() == "1"
 _tls_active = False
+_AG_PAUSE_DNAT_RE = re.compile(r"(?:--to-destination\s+|to:)8\.8\.8\.8:53(?:\s|$)")
 AG_PAUSE_FILE = bot_ext.AG_PAUSE_FILE
 _ALLOWED_AG_PAUSE_MINUTES = frozenset((0, 15, 30, 60))
 _ALLOWED_LOG_UNITS = frozenset(("all", *bot_ext.SERVICES_LIST))
@@ -437,18 +452,88 @@ def _wg_iface_present():
     return os.path.isdir("/sys/class/net/wg0")
 
 
+def _log_err_throttled(key, exc, interval=60.0):
+    """Логирует ошибку в stderr не чаще раза в interval секунд для заданного key."""
+    now = time.monotonic()
+    with _err_log_lock:
+        last = _err_log_last.get(key)
+        if last is not None and (now - last) < interval:
+            return False
+        _err_log_last[key] = now
+    sys.stderr.write(f"[dash] {key}: {type(exc).__name__}: {exc}\n")
+    return True
+
+
+def _nat_has_ag_pause_rule(nat_out):
+    """Проверяет точное наличие правила DNAT на 8.8.8.8:53 в выводе iptables -t nat -S PREROUTING."""
+    if not nat_out:
+        return False
+    for line in nat_out.splitlines():
+        if "DNAT" in line and _AG_PAUSE_DNAT_RE.search(line):
+            return True
+    return False
+
+
+def _should_start_http_server(tls_active=None, http_demo=None):
+    """Определяет, нужно ли запускать plaintext HTTP :8888."""
+    ta = _tls_active if tls_active is None else bool(tls_active)
+    hd = DASH_HTTP_DEMO if http_demo is None else bool(http_demo)
+    return (not ta) or hd
+
+
+def _sanitize_api_for_demo(payload):
+    """Скрывает чувствительные поля в /api для гостевой HTTP-витрины при активном TLS."""
+    out = dict(payload)
+    out["http_demo"] = True
+    if isinstance(out.get("devices"), list):
+        clean_devs = []
+        for d in out["devices"]:
+            if isinstance(d, dict):
+                cd = dict(d)
+                cd["mac"] = ""
+                clean_devs.append(cd)
+        out["devices"] = clean_devs
+    out["wg_profile"] = ""
+    out["wg_profiles"] = []
+    if isinstance(out.get("ai"), dict):
+        out["ai"] = {
+            "mode": out["ai"].get("mode", "unknown"),
+            "node": "",
+            "limited": bool(out["ai"].get("limited")),
+        }
+    if isinstance(out.get("tg"), dict):
+        out["tg"] = {
+            "mode": out["tg"].get("mode", "xray"),
+            "nodes": [],
+            "limited": bool(out["tg"].get("limited")),
+        }
+    if isinstance(out.get("fast"), dict):
+        out["fast"] = {
+            "exists": bool(out["fast"].get("exists")),
+            "remark": "",
+            "country": "",
+            "limited": bool(out["fast"].get("limited")),
+            "no_yt_ads": bool(out["fast"].get("no_yt_ads")),
+            "ms": out["fast"].get("ms"),
+            "mbps": out["fast"].get("mbps"),
+        }
+    return out
+
+
 def probe_pings():
     """Лёгкий замер RTT до LAN-шлюза и внешнего хоста (для фонового 30-с цикла)."""
     global _icmp_fail_streak, _icmp_skip_until
     try:
         gw = bot_ext._lan_gateway_ip()
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("probe_pings.gw", e)
         gw = "192.168.0.1"
     pgw = _ping_once(gw, timeout_w=1, proc_timeout=2) if gw else None
 
     try:
         xall = bool(bot_ext.xray_all_get_mode())
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("probe_pings.xray_all", e)
         xall = False
 
     if xall:
@@ -477,7 +562,7 @@ def probe_pings():
                 else:
                     _icmp_fail_streak += 1
                     if _icmp_fail_streak >= _ICMP_FAIL_THRESHOLD:
-                        _icmp_skip_until = now_m + _ICMP_SKIP_SEC
+                        _icmp_skip_until = time.monotonic() + _ICMP_SKIP_SEC
                         _icmp_fail_streak = 0
         if pext is None:
             pext = _tcp_rtt_ms("1.1.1.1", 443, timeout=2.0, iface="wg0")
@@ -866,8 +951,12 @@ def _probe_wg0_circuit():
     return False, None, f"устаревший handshake ({hs})"
 
 
-def run_smoke_probe():
-    """Параллельная быстрая проверка 5 контуров и 4 инвариантов маршрутизации (без секретов, <= 3 с)."""
+def run_smoke_probe(release_lock=None):
+    """Параллельная быстрая проверка 5 контуров и 4 инвариантов маршрутизации (без секретов, <= 3 с).
+
+    Если передан release_lock, он удерживается до фактического завершения всех запущенных потоков
+    (при превышении 3.0 с ожидание выносится в фоновый reaper-поток).
+    """
     fast_port = int(getattr(bot_ext, "FAST_SOCKS_PORT", 10810))
     specs = (
         ("dns", "DNS (AdGuard :53)", lambda: _probe_dns_udp("127.0.0.1", 53, timeout=2.0)),
@@ -909,6 +998,23 @@ def run_smoke_probe():
         if rem > 0:
             t.join(timeout=rem)
 
+    alive = [t for t in threads if t.is_alive()]
+    if release_lock is not None:
+        if alive:
+            def _reap():
+                try:
+                    for t_a in alive:
+                        t_a.join()
+                finally:
+                    release_lock.release()
+            try:
+                threading.Thread(target=_reap, name="probe-reaper", daemon=True).start()
+            except Exception as e:
+                _log_err_throttled("run_smoke_probe.reaper", e)
+                release_lock.release()
+        else:
+            release_lock.release()
+
     results = []
     for cid, lbl, _fn in specs:
         with out_lock:
@@ -943,6 +1049,15 @@ def _collect_fast_meta():
         if not bot_ext.ai_fast_exists():
             return None
         meta = bot_ext.ai_fast_meta() or {}
+        mbps_val = None
+        raw_mbps = meta.get("mbps")
+        if raw_mbps is not None and not isinstance(raw_mbps, bool):
+            try:
+                f_mbps = float(raw_mbps)
+                if math.isfinite(f_mbps) and f_mbps > 0.0:
+                    mbps_val = round(f_mbps, 2)
+            except (TypeError, ValueError):
+                mbps_val = None
         return {
             "exists": True,
             "remark": str(meta.get("remark") or "fast").strip(),
@@ -950,9 +1065,10 @@ def _collect_fast_meta():
             "limited": bool(meta.get("limited")),
             "no_yt_ads": bool(meta.get("no_yt_ads")),
             "ms": int(meta["ms"]) if meta.get("ms") else None,
-            "mbps": round(float(meta["mbps"]), 2) if meta.get("mbps") else None,
+            "mbps": mbps_val,
         }
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("collect_fast_meta", e)
         return None
 
 
@@ -960,22 +1076,26 @@ def _collect_ai_tg_status():
     """Читает статус ИИ, слота fast, Telegram и режима xray-all через read-only функции bot_ext."""
     try:
         ai_mode = bot_ext.ai_get_mode()
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("ai_tg.ai_mode", e)
         ai_mode = "unknown"
     try:
         best_meta = bot_ext.ai_best_meta()
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("ai_tg.best_meta", e)
         best_meta = {}
     ai_node = str(best_meta.get("remark") or "").strip() if isinstance(best_meta, dict) else ""
     ai_limited = bool(best_meta.get("limited")) if isinstance(best_meta, dict) else False
 
     try:
         tg_mode = bot_ext.tg_get_mode()
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("ai_tg.tg_mode", e)
         tg_mode = "xray"
     try:
         tg_meta = bot_ext.ai_tg_meta()
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("ai_tg.tg_meta", e)
         tg_meta = {}
     tg_nodes = []
     tg_limited = False
@@ -988,11 +1108,13 @@ def _collect_ai_tg_status():
                     tg_limited = True
     try:
         xall = bool(bot_ext.xray_all_get_mode())
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("ai_tg.xray_all", e)
         xall = False
     try:
         xall_auto = bool(bot_ext.xray_all_is_auto()) if xall else False
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("ai_tg.xray_all_auto", e)
         xall_auto = False
     return {
         "ai": {"mode": ai_mode, "node": ai_node, "limited": ai_limited},
@@ -1019,16 +1141,19 @@ def _collect_devices():
     dv = bot_ext.load_devices()
     try:
         bypass_macs = set(bot_ext.get_bypass_macs() or ())
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("collect_devices.bypass_macs", e)
         bypass_macs = set()
     try:
         lan_if, gw_ip = bot_ext._lan_default_route()
         gw_ip = str(gw_ip or "").strip()
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("collect_devices.lan_route", e)
         lan_if, gw_ip = "eth0", ""
     try:
         leases = bot_ext._read_agh_leases(include_gateway=False) or {}
-    except Exception:
+    except Exception as e:
+        _log_err_throttled("collect_devices.leases", e)
         leases = {}
     devices = []
     dl = []
@@ -1166,13 +1291,12 @@ def refresh_cache():
             wp = bot_ext.wg_list_profiles()
             snap["wg_profile"] = str(wp.get("active") or "")
             snap["wg_profiles"] = list(wp.get("profiles") or [])
-        except Exception:
-            snap["wg_profile"] = ""
-            snap["wg_profiles"] = []
+        except Exception as e:
+            _log_err_throttled("refresh_cache.wg_profiles", e)
         try:
             snap["p2p_block"] = bool(bot_ext.p2p_block_enabled())
-        except Exception:
-            snap["p2p_block"] = False
+        except Exception as e:
+            _log_err_throttled("refresh_cache.p2p_block", e)
 
         ai_tg = _collect_ai_tg_status()
         snap["ai"] = ai_tg["ai"]
@@ -1209,13 +1333,13 @@ def refresh_cache():
         services, has_svc_out = _collect_services_status()
         snap["services"] = services
 
-        nat_out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=5)
+        nat_out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=7)
         ag_active = services.get("AdGuardHome", False) if has_svc_out else None
         if ag_active is False:
             snap["ag"] = "Остановлен"
         elif not nat_out:
             snap["ag"] = "Неизвестно"
-        elif "8.8.8.8:53" in nat_out:
+        elif _nat_has_ag_pause_rule(nat_out):
             snap["ag"] = "Пауза"
         elif ag_active is True:
             snap["ag"] = "Активен"
@@ -1226,8 +1350,8 @@ def refresh_cache():
             devices, dl = _collect_devices()
             snap["devices"] = devices
             snap["dl"] = dl
-        except Exception:
-            pass
+        except Exception as e:
+            _log_err_throttled("refresh_cache.devices", e)
 
         with _cache_lock:
             if start_gen == _cache_gen:
@@ -1395,7 +1519,7 @@ def _update_dash_env_pin(env_path, new_pin):
     for line in lines:
         stripped = line.strip()
         if stripped and not stripped.startswith("#") and "=" in stripped:
-            key = stripped.split("=", 1)[0].strip()
+            key = re.sub(r"^export\s+", "", stripped.split("=", 1)[0].strip())
             if key == "DASH_PIN":
                 if not replaced:
                     new_lines.append(f"DASH_PIN={new_pin}")
@@ -2277,6 +2401,45 @@ function cssVar(name){
 function isAsciiPin(v){
   return typeof v==="string"&&v.length>0&&/^[\x21-\x7e]+$/.test(v);
 }
+let httpDemoMode=false,authPromptActive=false,serverDemoChecked=false;
+function isHttpDemo(){
+  return httpDemoMode||(location.protocol==="http:"&&!!(lastApiData&&lastApiData.http_demo));
+}
+function shouldSendPinHeader(){
+  if(isHttpDemo())return false;
+  if(location.protocol==="http:"&&!serverDemoChecked)return false;
+  return true;
+}
+function applyHttpDemoUi(on){
+  const next=!!on;
+  const changed=(next!==httpDemoMode);
+  httpDemoMode=next;
+  const hideIds=["authbtn","openpinbtn","logoutbtn","xallbtn","p2pbtn","rstbtn","dnsbtn","rtbtn","prbbtn","prbbtn2","nettopbtn","wgprofwrap","agresbtn"];
+  for(const id of hideIds){
+    const el=document.getElementById(id);
+    if(!el)continue;
+    if(next){
+      el.disabled=true;
+      el.style.display="none";
+    }else if(changed){
+      el.style.display="";
+      if(id!=="agresbtn")el.disabled=false;
+    }
+  }
+  document.querySelectorAll("[data-agp],.ag-pause-bar,.sw-wrap").forEach(el=>{
+    if(next){el.style.display="none";if("disabled"in el)el.disabled=true;}
+    else if(changed){el.style.display="";if("disabled"in el)el.disabled=false;}
+  });
+  const mp=document.getElementById("modepill");
+  if(mp){
+    mp.disabled=next;
+    mp.style.cursor=next?"default":"pointer";
+  }
+  if(next){
+    closeAuthModal(null);
+    closePinModal();
+  }
+}
 function sanitizeStoredPin(){
   try{
     const p=localStorage.getItem("dash_pin");
@@ -2385,6 +2548,13 @@ function renderSystemLogs(){
   }
 }
 async function loadSystemLogs(promptPin){
+  if(isHttpDemo()){
+    sysLogEntries=[];
+    sysLogState="https_only";
+    sysLogMsg="Системный журнал доступен только по HTTPS (:443)";
+    renderSystemLogs();
+    return;
+  }
   let pin=readStoredPin();
   if(!pin&&promptPin)pin=await openAuthModal();
   if(!pin){
@@ -2534,6 +2704,7 @@ function setTab(name){
 
 let authResolver=null;
 function openAuthModal(){
+  if(isHttpDemo())return Promise.resolve(null);
   return new Promise(resolve=>{
     authResolver=resolve;
     const m=document.getElementById("authmodal");
@@ -2553,6 +2724,7 @@ function closeAuthModal(val){
   if(authResolver){const r=authResolver;authResolver=null;r(val||null)}
 }
 async function getPin(){
+  if(isHttpDemo())return null;
   const p=readStoredPin();
   if(p)return p;
   return await openAuthModal();
@@ -2568,6 +2740,7 @@ function logoutPin(){
   toast("PIN удалён","ok");
 }
 function openPinModal(){
+  if(isHttpDemo())return;
   const el=document.getElementById("pinmodal"),err=document.getElementById("pinerr");
   if(!el)return;
   if(err)err.textContent="";
@@ -2589,6 +2762,7 @@ function validatePinClient(v){
 }
 function submitPin(ev){
   ev.preventDefault();
+  if(isHttpDemo()){closePinModal();return}
   const cur=document.getElementById("pincur").value;
   const nw=document.getElementById("pinnew").value;
   const rep=document.getElementById("pinrep").value;
@@ -2636,6 +2810,7 @@ function restoreChildren(el,nodes){
 }
 
 async function act(url,btn,opts){
+  if(isHttpDemo()){toast("Режим просмотра: управление доступно по HTTPS","warn");return null}
   const cfg=opts||{};
   if(btn&&btn.disabled)return;
   const p=await getPin();
@@ -2829,6 +3004,7 @@ function updateAgTimerUi(){
     if(resBtn)resBtn.disabled=false;
     if(badge){badge.className="badge";badge.textContent=fmtCountdown(rem)}
   }else{
+    if(agTimerIv){clearInterval(agTimerIv);agTimerIv=null;}
     if(el)el.textContent="";
     if(agPauseUntil>0){
       agPauseUntil=0;
@@ -2902,7 +3078,7 @@ function renderDevices(devs){
     main.appendChild(txt);
     row.appendChild(main);
 
-    if(d.mac){
+    if(d.mac&&!isHttpDemo()){
       const swWrap=mkEl("div","sw-wrap");
       const canDisableOnly=(d.is_gw&&!d.bypass);
       swWrap.appendChild(mkEl("span","sw-lbl",d.is_gw&&d.bypass?"Снять":"Мимо VPN"));
@@ -2925,6 +3101,7 @@ function renderDevices(devs){
 }
 
 async function toggleBypass(mac,btn,nextVal,isGw){
+  if(isHttpDemo())return;
   if(isGw&&nextVal){
     toast("Нельзя включить обход для шлюза","err");
     return;
@@ -2979,6 +3156,7 @@ let lastWgProfilesKey="";
 function renderWgProfiles(active,profiles){
   const wrap=document.getElementById("wgprofwrap");
   if(!wrap)return;
+  if(isHttpDemo()){wrap.style.display="none";wrap.textContent="";lastWgProfilesKey="";return}
   const list=Array.isArray(profiles)?profiles.filter(x=>typeof x==="string"&&x):[];
   const act=typeof active==="string"?active:"";
   const key=act+"|"+list.join(",");
@@ -3011,6 +3189,7 @@ function renderWgProfiles(active,profiles){
 }
 
 async function switchWgProfile(name,selEl,prevActive){
+  if(isHttpDemo()){if(selEl)selEl.value=prevActive;return}
   if(!name||name===prevActive)return;
   if(!confirm("Переключить WireGuard на профиль «"+name+"»? Туннель кратковременно переподключится.")){
     if(selEl)selEl.value=prevActive;
@@ -3046,6 +3225,7 @@ async function switchWgProfile(name,selEl,prevActive){
 async function loadNetTop(btn){
   const box=document.getElementById("nettoplist");
   if(!box)return;
+  if(isHttpDemo()){box.textContent="";box.appendChild(mkEl("div","sub","Доступно только по HTTPS (:443)."));return}
   const p=await getPin();
   if(!p)return;
   if(btn)btn.disabled=true;
@@ -3531,14 +3711,45 @@ function setConnState(online,errDetail){
   }
 }
 
+async function promptGetAuth(hadPin){
+  if(isHttpDemo())return;
+  if(hadPin)clearStoredPin();
+  if(tm){clearTimeout(tm);tm=null}
+  if(htm){clearTimeout(htm);htm=null}
+  if(authPromptActive)return;
+  authPromptActive=true;
+  try{
+    const p=await openAuthModal();
+    if(p){u();uh(true);}
+  }finally{
+    authPromptActive=false;
+  }
+}
+
 async function u(){
   if(tm){clearTimeout(tm);tm=null}
   if(document.hidden===true)return;
   try{
-    const resp=await fetchWithTimeout("/api",{},8000);
+    const curPin=shouldSendPinHeader()?readStoredPin():"";
+    const hdrs=curPin?{"X-Auth-Token":curPin}:{};
+    const resp=await fetchWithTimeout("/api",{headers:hdrs},8000);
+    if(resp.status===401){
+      if(isHttpDemo())return;
+      let d401=null;try{d401=await resp.json()}catch(_){}
+      if(d401&&d401.auth_required){
+        httpDemoMode=false;
+        serverDemoChecked=true;
+        if(!curPin&&readStoredPin()){u();uh(true);return;}
+        promptGetAuth(!!curPin);
+        return;
+      }
+      throw new Error("HTTP 401");
+    }
     if(!resp.ok)throw new Error("HTTP "+resp.status);
     const d=await resp.json();
+    serverDemoChecked=true;
     lastApiData=d;
+    applyHttpDemoUi(d.http_demo===true);
     setConnState(true);
     for(const k of ["cpu","mu","mt","ag","pw","cn","ru","up","vrx","vtx","rx","tx"]){
       const el=document.getElementById(k);if(el)el.textContent=d[k];
@@ -3641,7 +3852,22 @@ async function uh(force){
   histCtrl=ctrl;
   const tOut=setTimeout(()=>ctrl.abort(),10000);
   try{
-    const resp=await fetch("/api/history?range="+encodeURIComponent(reqRng),{signal:ctrl.signal});
+    const curPin=shouldSendPinHeader()?readStoredPin():"";
+    const hdrs=curPin?{"X-Auth-Token":curPin}:{};
+    const resp=await fetch("/api/history?range="+encodeURIComponent(reqRng),{headers:hdrs,signal:ctrl.signal});
+    if(resp.status===401){
+      if(isHttpDemo())return;
+      let d401=null;try{d401=await resp.json()}catch(_){}
+      if(d401&&d401.auth_required){
+        httpDemoMode=false;
+        serverDemoChecked=true;
+        if(!curPin&&readStoredPin()){uh(true);return;}
+        promptGetAuth(!!curPin);
+        return;
+      }
+      throw new Error("HTTP 401");
+    }
+    if(resp.status===403&&isHttpDemo())return;
     if(!resp.ok)throw new Error("HTTP "+resp.status);
     const r=await resp.json();
     if(histCtrl!==ctrl||reqRng!==curRange)return;
@@ -3729,7 +3955,9 @@ function closeCmd(){
 function renderCmd(q){
   const box=document.getElementById("cmdlist");if(!box)return;
   const s=(q||"").trim().toLowerCase();
-  cmdFiltered=CMD_ITEMS.filter(it=>!s||it.label.toLowerCase().includes(s)||it.grp.toLowerCase().includes(s));
+  const demo=isHttpDemo();
+  const allowedGrps=new Set(["Раздел","Вид","Графики","Система"]);
+  cmdFiltered=CMD_ITEMS.filter(it=>(!demo||allowedGrps.has(it.grp))&&(!s||it.label.toLowerCase().includes(s)||it.grp.toLowerCase().includes(s)));
   if(cmdSel>=cmdFiltered.length)cmdSel=0;
   box.textContent="";
   if(!cmdFiltered.length){
@@ -3779,6 +4007,7 @@ document.querySelectorAll("[data-agp]").forEach(b=>{
   b.addEventListener("click",()=>pauseAg(Number(b.dataset.agp),b));
 });
 document.getElementById("modepill").addEventListener("click",()=>{
+  if(isHttpDemo())return;
   const isXall=!!(lastApiData&&lastApiData.xray_all);
   const q=isXall?"Вернуть штатный режим WireGuard?":"Включить аварийный режим «Всё через Xray»?";
   if(!confirm(q))return;
@@ -3812,6 +4041,7 @@ document.getElementById("pincancel").addEventListener("click",closePinModal);
 document.getElementById("pinmodal").addEventListener("click",e=>{if(e.target===e.currentTarget)closePinModal()});
 document.getElementById("authform").addEventListener("submit",e=>{
   e.preventDefault();
+  if(isHttpDemo()){closeAuthModal(null);return}
   const inp=document.getElementById("authinp"),err=document.getElementById("autherr");
   const val=inp.value;
   if(!isAsciiPin(val)){err.textContent="PIN должен содержать только печатные ASCII символы.";return}
@@ -3990,8 +4220,12 @@ _RFC1918_NETS = (
 _TS_NET_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$")
 
 
-def _is_allowed_host(host_header):
-    """Защита от DNS rebinding: разрешены localhost, 127.0.0.1, [::1], RFC1918, CGNAT 100.64.0.0/10 (:8888) и *.ts.net (:443/:8888)."""
+def _is_allowed_host(host_header, is_tls=None):
+    """Защита от DNS rebinding: localhost, 127.0.0.1, [::1], RFC1918, CGNAT 100.64.0.0/10 и *.ts.net.
+
+    При is_tls=True разрешены дефолтный порт или :443 (отклоняется :8888).
+    При is_tls=False разрешены дефолтный порт или :8888 (отклоняется :443).
+    """
     if not isinstance(host_header, str):
         return False
     raw = host_header.strip()
@@ -4015,10 +4249,21 @@ def _is_allowed_host(host_header):
     else:
         host = raw
     host_low = host.lower()
-    if len(host_low) <= 253 and _TS_NET_HOST_RE.match(host_low):
-        return port in (None, "443", "8888")
-    if port is not None and port != "8888":
-        return False
+    is_ts = len(host_low) <= 253 and bool(_TS_NET_HOST_RE.match(host_low))
+    if is_tls is True:
+        if port not in (None, "443"):
+            return False
+    elif is_tls is False:
+        if port not in (None, "8888"):
+            return False
+    else:
+        if is_ts:
+            if port not in (None, "443", "8888"):
+                return False
+        elif port not in (None, "8888"):
+            return False
+    if is_ts:
+        return True
     if host_low in ("localhost", "::1"):
         return True
     try:
@@ -4201,15 +4446,16 @@ class H(http.server.BaseHTTPRequestHandler):
             s.close_connection = True
 
     def _check_host(s):
+        is_tls = s._is_tls_request()
         get_all = getattr(s.headers, "get_all", None)
         if callable(get_all):
             hosts = get_all("Host") or []
-            if len(hosts) != 1 or not _is_allowed_host(hosts[0]):
+            if len(hosts) != 1 or not _is_allowed_host(hosts[0], is_tls=is_tls):
                 s._send_json({"error": "Forbidden"}, status=403)
                 return False
             return True
         host_hdr = s.headers.get("Host", "")
-        if not _is_allowed_host(host_hdr):
+        if not _is_allowed_host(host_hdr, is_tls=is_tls):
             s._send_json({"error": "Forbidden"}, status=403)
             return False
         return True
@@ -4238,16 +4484,70 @@ class H(http.server.BaseHTTPRequestHandler):
             except Exception:
                 s._send_json({"error": "Forbidden"}, status=403)
                 return False
+            expected_scheme = "https" if s._is_tls_request() else "http"
             req_host = (s.headers.get("Host") or "").strip().lower()
             if o_scheme == "https":
-                o_base = o_host[:-4] if o_host.endswith(".ts.net:443") else o_host
-                r_base = req_host[:-4] if req_host.endswith(".ts.net:443") else req_host
-                host_ok = bool(o_base) and (o_base == r_base) if o_base.endswith(".ts.net") else (o_host == req_host)
+                o_base = o_host[:-4] if o_host.endswith(":443") else o_host
+                r_base = req_host[:-4] if req_host.endswith(":443") else req_host
+                host_ok = bool(o_base) and (o_base == r_base)
             else:
-                host_ok = (o_host == req_host)
-            if o_scheme not in ("http", "https") or not o_host or not host_ok:
+                o_base = o_host[:-3] if o_host.endswith(":80") else o_host
+                r_base = req_host[:-3] if req_host.endswith(":80") else req_host
+                host_ok = bool(o_base) and (o_base == r_base)
+            if o_scheme != expected_scheme or not o_host or not host_ok:
                 s._send_json({"error": "Forbidden"}, status=403)
                 return False
+        return True
+
+    def _extract_auth_token(s):
+        get_all = getattr(s.headers, "get_all", None)
+        if callable(get_all):
+            tok_vals = get_all("X-Auth-Token") or []
+            if len(tok_vals) > 1:
+                return "", 400, "Дублирующийся заголовок X-Auth-Token."
+            return (tok_vals[0] if tok_vals else "").strip(), 0, ""
+        return (s.headers.get("X-Auth-Token", "") or "").strip(), 0, ""
+
+    def _check_get_auth(s):
+        """Проверяет X-Auth-Token для GET /api и GET /api/history при DASH_REQUIRE_AUTH_GET=1."""
+        if not DASH_REQUIRE_AUTH_GET:
+            return True
+        dash_pin = _get_dash_pin()
+        if not dash_pin:
+            return True
+        token, tok_err, tok_msg = s._extract_auth_token()
+        if tok_err:
+            s._send_json({"ok": False, "error": "Bad Request", "info": tok_msg}, status=tok_err)
+            return False
+        client_ip = s.client_address[0]
+        retry_after = _pin_retry_after(client_ip)
+        if retry_after > 0:
+            sys.stderr.write(f"[dash] 429 rate-limit PIN (GET) from {client_ip} (retry_after={retry_after}s)\n")
+            s._send_json(
+                {"ok": False, "error": "Too Many Requests", "info": "Слишком много неверных попыток PIN. Повтори через 5 мин."},
+                status=429,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
+            return False
+        if not token:
+            hmac.compare_digest(b"", dash_pin.encode("utf-8"))
+            s._send_json({"ok": False, "error": "PIN required", "auth_required": True}, status=401)
+            return False
+        if not hmac.compare_digest(token.encode("utf-8"), dash_pin.encode("utf-8")):
+            _record_pin_failure(client_ip)
+            sys.stderr.write(f"[dash] 401 unauthorized PIN (GET) from {client_ip}\n")
+            s._send_json({"ok": False, "error": "PIN required", "auth_required": True}, status=401)
+            return False
+        _clear_pin_failures(client_ip)
+        return True
+
+    def _acquire_mut_slot(s):
+        if not _mut_sem.acquire(blocking=False):
+            s._send_json(
+                {"ok": False, "error": "Server Busy", "info": "Сервер занят другой операцией. Повтори через пару секунд."},
+                status=503,
+            )
+            return False
         return True
 
     def _send_json(s, payload, status=200, extra_headers=None):
@@ -4398,15 +4698,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 status=403,
             )
             return
-        get_all = getattr(s.headers, "get_all", None)
-        if callable(get_all):
-            tok_vals = get_all("X-Auth-Token") or []
-            if len(tok_vals) > 1:
-                s._send_json({"error": "Bad Request", "info": "Дублирующийся заголовок X-Auth-Token."}, status=400)
-                return
-            token = (tok_vals[0] if tok_vals else "").strip()
-        else:
-            token = s.headers.get("X-Auth-Token", "").strip()
+        token, tok_err, tok_msg = s._extract_auth_token()
+        if tok_err:
+            s._send_json({"error": "Bad Request", "info": tok_msg}, status=tok_err)
+            return
         client_ip = s.client_address[0]
         retry_after = _pin_retry_after(client_ip)
         if retry_after > 0:
@@ -4436,11 +4731,29 @@ class H(http.server.BaseHTTPRequestHandler):
                 _, ok_body = s._read_json_body_or_reply("Некорректный JSON.")
                 if not ok_body:
                     return
+            now_m = time.monotonic()
+            with _net_top_cache_lock:
+                if now_m - _net_top_cache["ts"] < _NET_TOP_CACHE_TTL:
+                    s._send_json({"ok": True, "items": list(_net_top_cache["items"])}, status=200)
+                    return
+            if not _net_top_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Топ активных устройств уже загружается..."}, status=409)
+                return
             try:
-                items = bot_ext.get_net_top(limit=10)
-                s._send_json({"ok": True, "items": items}, status=200)
-            except Exception as e:
-                s._send_json({"ok": False, "items": [], "info": f"Ошибка сбора conntrack ({type(e).__name__})."}, status=500)
+                if not s._acquire_mut_slot():
+                    return
+                try:
+                    items = bot_ext.get_net_top(limit=10)
+                    with _net_top_cache_lock:
+                        _net_top_cache["ts"] = time.monotonic()
+                        _net_top_cache["items"] = list(items)
+                    s._send_json({"ok": True, "items": items}, status=200)
+                except Exception as e:
+                    s._send_json({"ok": False, "items": [], "info": f"Ошибка сбора conntrack ({type(e).__name__})."}, status=500)
+                finally:
+                    _mut_sem.release()
+            finally:
+                _net_top_lock.release()
             return
         if path == "/wg_profile":
             clen, cl_st, cl_err = s._parse_content_length()
@@ -4458,32 +4771,37 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Переключение профиля уже выполняется..."}, status=409)
                 return
             try:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(90.0)
-                    except Exception:
-                        pass
+                if not s._acquire_mut_slot():
+                    return
                 try:
-                    st_c, body_c = bot_ext.ctl_request({"action": "wg_switch", "name": prof_name}, timeout=85.0)
-                    _invalidate_cache()
-                    s._send_json(body_c, status=st_c)
-                    return
-                except TimeoutError:
-                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (wg_switch)."}, status=504)
-                    return
-                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
-                    return
-                except Exception as e:
-                    sys.stderr.write(f"[dash] ctl_sock wg_switch error ({type(e).__name__}: {e}) — без повтора\n")
-                    s._send_json({"ok": False, "info": f"Ошибка IPC при wg_switch ({type(e).__name__})."}, status=502)
-                    return
-            finally:
-                if getattr(s, "request", None) is not None:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(90.0)
+                        except Exception:
+                            pass
                     try:
-                        s.request.settimeout(5.0)
-                    except Exception:
-                        pass
+                        st_c, body_c = bot_ext.ctl_request({"action": "wg_switch", "name": prof_name}, timeout=85.0)
+                        _invalidate_cache()
+                        s._send_json(body_c, status=st_c)
+                        return
+                    except TimeoutError:
+                        s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (wg_switch)."}, status=504)
+                        return
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                        return
+                    except Exception as e:
+                        sys.stderr.write(f"[dash] ctl_sock wg_switch error ({type(e).__name__}: {e}) — без повтора\n")
+                        s._send_json({"ok": False, "info": f"Ошибка IPC при wg_switch ({type(e).__name__})."}, status=502)
+                        return
+                finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
+                    _mut_sem.release()
+            finally:
                 _wg_profile_lock.release()
             return
         if path == "/p2p_block":
@@ -4504,34 +4822,39 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Обновление P2P-правила уже выполняется..."}, status=409)
                 return
             try:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(55.0)
-                    except Exception:
-                        pass
-                has_explicit = (body_obj is not None and "enable" in body_obj)
-                ipc_payload = {"action": "p2p_block", "enable": body_obj["enable"]} if has_explicit else {"action": "p2p_block"}
+                if not s._acquire_mut_slot():
+                    return
                 try:
-                    st_c, body_c = bot_ext.ctl_request(ipc_payload, timeout=50.0)
-                    _invalidate_cache()
-                    s._send_json(body_c, status=st_c)
-                    return
-                except TimeoutError:
-                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (p2p_block)."}, status=504)
-                    return
-                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
-                    return
-                except Exception as e:
-                    sys.stderr.write(f"[dash] ctl_sock p2p_block error ({type(e).__name__}: {e}) — без повтора\n")
-                    s._send_json({"ok": False, "info": f"Ошибка IPC при p2p_block ({type(e).__name__})."}, status=502)
-                    return
-            finally:
-                if getattr(s, "request", None) is not None:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(55.0)
+                        except Exception:
+                            pass
+                    has_explicit = (body_obj is not None and "enable" in body_obj)
+                    ipc_payload = {"action": "p2p_block", "enable": body_obj["enable"]} if has_explicit else {"action": "p2p_block"}
                     try:
-                        s.request.settimeout(5.0)
-                    except Exception:
-                        pass
+                        st_c, body_c = bot_ext.ctl_request(ipc_payload, timeout=50.0)
+                        _invalidate_cache()
+                        s._send_json(body_c, status=st_c)
+                        return
+                    except TimeoutError:
+                        s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (p2p_block)."}, status=504)
+                        return
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                        return
+                    except Exception as e:
+                        sys.stderr.write(f"[dash] ctl_sock p2p_block error ({type(e).__name__}: {e}) — без повтора\n")
+                        s._send_json({"ok": False, "info": f"Ошибка IPC при p2p_block ({type(e).__name__})."}, status=502)
+                        return
+                finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
+                    _mut_sem.release()
+            finally:
                 _p2p_block_lock.release()
             return
         if path == "/api/logs":
@@ -4560,25 +4883,51 @@ class H(http.server.BaseHTTPRequestHandler):
             unit_s = unit.strip()
             level_s = level.strip().lower()
             limit_n = max(10, min(100, limit))
-            if getattr(s, "request", None) is not None:
-                try:
-                    s.request.settimeout(12.0)
-                except Exception:
-                    pass
+            cache_key = (unit_s, level_s, limit_n)
+            now_m = time.monotonic()
+            with _logs_cache_lock:
+                cached = _logs_cache.get(cache_key)
+                if cached and (now_m - cached[0]) < _LOGS_CACHE_TTL:
+                    s._send_json({"ok": True, "unit": unit_s, "level": level_s, "entries": list(cached[1])}, status=200)
+                    return
+            if not _logs_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Логи уже загружаются..."}, status=409)
+                return
             try:
-                ok_l, entries, err_l = bot_ext.get_journal_entries(
-                    unit=unit_s,
-                    level=level_s,
-                    limit=limit_n,
-                    extra_secrets=(_get_dash_pin(),),
-                )
+                if not s._acquire_mut_slot():
+                    return
+                try:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(12.0)
+                        except Exception:
+                            pass
+                    ok_l, entries, err_l = bot_ext.get_journal_entries(
+                        unit=unit_s,
+                        level=level_s,
+                        limit=limit_n,
+                        extra_secrets=(_get_dash_pin(),),
+                    )
+                finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
+                    _mut_sem.release()
             finally:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(5.0)
-                    except Exception:
-                        pass
+                _logs_lock.release()
             if ok_l:
+                with _logs_cache_lock:
+                    now_c = time.monotonic()
+                    if len(_logs_cache) >= 16:
+                        expired = [k for k, v in _logs_cache.items() if (now_c - v[0]) >= _LOGS_CACHE_TTL]
+                        for k in expired:
+                            _logs_cache.pop(k, None)
+                        if len(_logs_cache) >= 16:
+                            oldest = min(_logs_cache, key=lambda k: _logs_cache[k][0])
+                            _logs_cache.pop(oldest, None)
+                    _logs_cache[cache_key] = (now_c, list(entries))
                 s._send_json({"ok": True, "unit": unit_s, "level": level_s, "entries": entries}, status=200)
             else:
                 s._send_json(
@@ -4646,23 +4995,28 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _MAC_RE.match(raw_mac) or not bot_ext.is_valid_unicast_mac(raw_mac):
                 s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается bool)."}, status=400)
                 return
-            gw_mac = _get_gateway_mac(refresh=enable)
-            if enable and not gw_mac:
-                s._send_json({"ok": False, "info": "Не удалось определить MAC шлюза — обход временно недоступен."}, status=503)
-                return
-            if enable and raw_mac == gw_mac:
-                s._send_json({"ok": False, "info": "Нельзя включить обход для шлюза по умолчанию."}, status=400)
-                return
             if not _bypass_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Обновление списка обхода уже выполняется..."}, status=409)
                 return
             try:
-                ok_b, cur_b, info_b = bot_ext.set_bypass_mac(raw_mac, enable)
-                _invalidate_cache()
-                s._send_json(
-                    {"ok": bool(ok_b), "mac": raw_mac, "bypass": bool(cur_b), "info": info_b},
-                    status=200 if ok_b else 500,
-                )
+                if not s._acquire_mut_slot():
+                    return
+                try:
+                    gw_mac = _get_gateway_mac(refresh=enable)
+                    if enable and not gw_mac:
+                        s._send_json({"ok": False, "info": "Не удалось определить MAC шлюза — обход временно недоступен."}, status=503)
+                        return
+                    if enable and raw_mac == gw_mac:
+                        s._send_json({"ok": False, "info": "Нельзя включить обход для шлюза по умолчанию."}, status=400)
+                        return
+                    ok_b, cur_b, info_b = bot_ext.set_bypass_mac(raw_mac, enable)
+                    _invalidate_cache()
+                    s._send_json(
+                        {"ok": bool(ok_b), "mac": raw_mac, "bypass": bool(cur_b), "info": info_b},
+                        status=200 if ok_b else 500,
+                    )
+                finally:
+                    _mut_sem.release()
             finally:
                 _bypass_lock.release()
             return
@@ -4682,32 +5036,37 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Обновление паузы AdGuard уже выполняется..."}, status=409)
                 return
             try:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(40.0)
-                    except Exception:
-                        pass
+                if not s._acquire_mut_slot():
+                    return
                 try:
-                    st_c, body_c = bot_ext.ctl_request({"action": "ag_pause", "minutes": minutes}, timeout=35.0)
-                    _invalidate_cache()
-                    s._send_json(body_c, status=st_c)
-                    return
-                except TimeoutError:
-                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (ag_pause)."}, status=504)
-                    return
-                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна для управления паузой AdGuard."}, status=503)
-                    return
-                except Exception as e:
-                    sys.stderr.write(f"[dash] ctl_sock ag_pause error ({type(e).__name__}: {e})\n")
-                    s._send_json({"ok": False, "info": f"Ошибка IPC при ag_pause ({type(e).__name__})."}, status=502)
-                    return
-            finally:
-                if getattr(s, "request", None) is not None:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(40.0)
+                        except Exception:
+                            pass
                     try:
-                        s.request.settimeout(5.0)
-                    except Exception:
-                        pass
+                        st_c, body_c = bot_ext.ctl_request({"action": "ag_pause", "minutes": minutes}, timeout=35.0)
+                        _invalidate_cache()
+                        s._send_json(body_c, status=st_c)
+                        return
+                    except TimeoutError:
+                        s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (ag_pause)."}, status=504)
+                        return
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна для управления паузой AdGuard."}, status=503)
+                        return
+                    except Exception as e:
+                        sys.stderr.write(f"[dash] ctl_sock ag_pause error ({type(e).__name__}: {e})\n")
+                        s._send_json({"ok": False, "info": f"Ошибка IPC при ag_pause ({type(e).__name__})."}, status=502)
+                        return
+                finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
+                    _mut_sem.release()
+            finally:
                 _ag_pause_lock.release()
             return
         if path == "/probe":
@@ -4718,21 +5077,29 @@ class H(http.server.BaseHTTPRequestHandler):
             if not _probe_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Проверка уже выполняется..."}, status=409)
                 return
+            handed_off = False
             try:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(10.0)
-                    except Exception:
-                        pass
-                res = run_smoke_probe()
-                s._send_json(res, status=200)
+                if not s._acquire_mut_slot():
+                    return
+                try:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(10.0)
+                        except Exception:
+                            pass
+                    res = run_smoke_probe(release_lock=_probe_lock)
+                    handed_off = True
+                    s._send_json(res, status=200)
+                finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
+                    _mut_sem.release()
             finally:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(5.0)
-                    except Exception:
-                        pass
-                _probe_lock.release()
+                if not handed_off:
+                    _probe_lock.release()
             return
         if path == "/restart":
             clen, cl_st, cl_err = s._parse_content_length()
@@ -4743,6 +5110,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Перезапуск VPN уже выполняется..."}, status=409)
                 return
             try:
+                if not s._acquire_mut_slot():
+                    return
                 try:
                     st_c, body_c = bot_ext.ctl_request({"action": "restart"}, timeout=40.0)
                     _invalidate_cache()
@@ -4758,6 +5127,8 @@ class H(http.server.BaseHTTPRequestHandler):
                     sys.stderr.write(f"[dash] ctl_sock restart error ({type(e).__name__}: {e}) — без повтора\n")
                     s._send_json({"ok": False, "info": f"Ошибка IPC при restart ({type(e).__name__})."}, status=502)
                     return
+                finally:
+                    _mut_sem.release()
             finally:
                 _restart_wg_lock.release()
         elif path == "/routes":
@@ -4769,6 +5140,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Обновление маршрутов уже выполняется..."}, status=409)
                 return
             try:
+                if not s._acquire_mut_slot():
+                    return
                 try:
                     st_c, body_c = bot_ext.ctl_request({"action": "routes"}, timeout=50.0)
                     _invalidate_cache()
@@ -4784,6 +5157,8 @@ class H(http.server.BaseHTTPRequestHandler):
                     sys.stderr.write(f"[dash] ctl_sock routes error ({type(e).__name__}: {e}) — без повтора\n")
                     s._send_json({"ok": False, "info": f"Ошибка IPC при routes ({type(e).__name__})."}, status=502)
                     return
+                finally:
+                    _mut_sem.release()
             finally:
                 _routes_lock.release()
         elif path == "/xray_all":
@@ -4805,34 +5180,39 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Переключение режима уже выполняется..."}, status=409)
                 return
             try:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(70.0)
-                    except Exception:
-                        pass
-                has_explicit_enable = (body_obj is not None and "enable" in body_obj)
-                ipc_payload = {"action": "xray_all", "enable": body_obj["enable"]} if has_explicit_enable else {"action": "xray_all"}
+                if not s._acquire_mut_slot():
+                    return
                 try:
-                    st_c, body_c = bot_ext.ctl_request(ipc_payload, timeout=65.0)
-                    _invalidate_cache()
-                    s._send_json(body_c, status=st_c)
-                    return
-                except TimeoutError:
-                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (xray_all)."}, status=504)
-                    return
-                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
-                    return
-                except Exception as e:
-                    sys.stderr.write(f"[dash] ctl_sock xray_all error ({type(e).__name__}: {e}) — без повтора\n")
-                    s._send_json({"ok": False, "info": f"Ошибка IPC при xray_all ({type(e).__name__})."}, status=502)
-                    return
-            finally:
-                if getattr(s, "request", None) is not None:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(70.0)
+                        except Exception:
+                            pass
+                    has_explicit_enable = (body_obj is not None and "enable" in body_obj)
+                    ipc_payload = {"action": "xray_all", "enable": body_obj["enable"]} if has_explicit_enable else {"action": "xray_all"}
                     try:
-                        s.request.settimeout(5.0)
-                    except Exception:
-                        pass
+                        st_c, body_c = bot_ext.ctl_request(ipc_payload, timeout=65.0)
+                        _invalidate_cache()
+                        s._send_json(body_c, status=st_c)
+                        return
+                    except TimeoutError:
+                        s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (xray_all)."}, status=504)
+                        return
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                        return
+                    except Exception as e:
+                        sys.stderr.write(f"[dash] ctl_sock xray_all error ({type(e).__name__}: {e}) — без повтора\n")
+                        s._send_json({"ok": False, "info": f"Ошибка IPC при xray_all ({type(e).__name__})."}, status=502)
+                        return
+                finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
+                    _mut_sem.release()
+            finally:
                 _xray_all_lock.release()
             return
         elif path == "/dns":
@@ -4844,6 +5224,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Перезапуск AdGuard уже выполняется..."}, status=409)
                 return
             try:
+                if not s._acquire_mut_slot():
+                    return
                 try:
                     st_c, body_c = bot_ext.ctl_request({"action": "dns"}, timeout=55.0)
                     _invalidate_cache()
@@ -4859,6 +5241,8 @@ class H(http.server.BaseHTTPRequestHandler):
                     sys.stderr.write(f"[dash] ctl_sock dns error ({type(e).__name__}: {e}) — без повтора\n")
                     s._send_json({"ok": False, "info": f"Ошибка IPC при dns ({type(e).__name__})."}, status=502)
                     return
+                finally:
+                    _mut_sem.release()
             finally:
                 _dns_lock.release()
         else:
@@ -4869,9 +5253,24 @@ class H(http.server.BaseHTTPRequestHandler):
         if not s._check_host():
             return
         path = s.path.split("?", 1)[0]
+        is_demo = bool(_tls_active and DASH_HTTP_DEMO and not s._is_tls_request())
         if path == "/api":
+            if is_demo:
+                s._send_json(_sanitize_api_for_demo(dat()))
+                return
+            if not s._check_get_auth():
+                return
             s._send_json(dat())
         elif path == "/api/history":
+            if is_demo:
+                if DASH_REQUIRE_AUTH_GET:
+                    s._send_json(
+                        {"ok": False, "error": "HTTPS Required", "info": "История доступна только по HTTPS (:443)."},
+                        status=403,
+                    )
+                    return
+            elif not s._check_get_auth():
+                return
             qs_raw = s.path.split("?", 1)[1] if "?" in s.path else ""
             qs = urllib.parse.parse_qs(qs_raw, keep_blank_values=True)
             if "range" in qs:
@@ -5076,9 +5475,52 @@ def _start_tls_server_if_configured(cert_file=None, key_file=None, port=None, bi
     return srv
 
 
+def _wait_for_shutdown(tls_srv=None, stop_event=None):
+    """Ожидает SIGTERM/SIGINT и корректно останавливает TLS-сервер."""
+    ev = threading.Event() if stop_event is None else stop_event
+    prev_handlers = {}
+
+    def _on_signal(_signum, _frame):
+        ev.set()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
+    try:
+        while not ev.is_set():
+            ev.wait(timeout=0.5)
+    except KeyboardInterrupt:
+        ev.set()
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+    if tls_srv is not None:
+        try:
+            tls_srv.shutdown()
+        except Exception as e:
+            _log_err_throttled("shutdown.tls_shutdown", e)
+        try:
+            tls_srv.server_close()
+        except Exception as e:
+            _log_err_throttled("shutdown.tls_close", e)
+    return ev
+
+
 if __name__ == "__main__":
     _trigger_cache_refresh_bg()
     threading.Thread(target=ping_loop, daemon=True).start()
     threading.Thread(target=mon, daemon=True).start()
-    _start_tls_server_if_configured()
-    ThreadedDashServer(("0.0.0.0", 8888), H).serve_forever()
+    _tls_srv = _start_tls_server_if_configured()
+    if _should_start_http_server():
+        ThreadedDashServer(("0.0.0.0", 8888), H).serve_forever()
+    else:
+        sys.stderr.write("[dash] HTTPS активен и DASH_HTTP_DEMO=0 — HTTP :8888 отключён.\n")
+        _wait_for_shutdown(_tls_srv)

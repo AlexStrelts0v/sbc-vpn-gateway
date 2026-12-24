@@ -301,17 +301,28 @@ class TestPiDashAuditRound2(unittest.TestCase):
         ):
             self.assertFalse(pi_dash._is_allowed_host(bad), msg=bad)
 
-        # Same-origin accepts https://*.ts.net against Host with/without :443
+        # Same-origin accepts https://*.ts.net against Host with/without :443 on TLS listener
         for host_h, orig_h in (
             ("vpnpi.tail1234.ts.net", "https://vpnpi.tail1234.ts.net"),
             ("vpnpi.tail1234.ts.net:443", "https://vpnpi.tail1234.ts.net"),
             ("vpnpi.tail1234.ts.net", "https://vpnpi.tail1234.ts.net:443"),
         ):
             h_ok = self._mk_handler("POST", "/xray_all", headers={"Host": host_h, "Origin": orig_h})
+            h_ok.server = mock.Mock(spec=pi_dash.ThreadedTLSServer)
             self.assertTrue(h_ok._check_same_origin(), msg=(host_h, orig_h))
         h_bad = self._mk_handler("POST", "/xray_all", headers={"Host": "vpnpi.tail1234.ts.net", "Origin": "https://other.tail1234.ts.net"})
+        h_bad.server = mock.Mock(spec=pi_dash.ThreadedTLSServer)
         self.assertFalse(h_bad._check_same_origin())
         self.assertEqual(h_bad._status, 403)
+        # Reject http Origin on TLS listener and https Origin on HTTP listener
+        h_sch_tls = self._mk_handler("POST", "/xray_all", headers={"Host": "vpnpi.tail1234.ts.net", "Origin": "http://vpnpi.tail1234.ts.net"})
+        h_sch_tls.server = mock.Mock(spec=pi_dash.ThreadedTLSServer)
+        self.assertFalse(h_sch_tls._check_same_origin())
+        self.assertEqual(h_sch_tls._status, 403)
+        h_sch_http = self._mk_handler("POST", "/xray_all", headers={"Host": "vpnpi.tail1234.ts.net", "Origin": "https://vpnpi.tail1234.ts.net"})
+        h_sch_http.server = mock.Mock(spec=pi_dash.ThreadedDashServer)
+        self.assertFalse(h_sch_http._check_same_origin())
+        self.assertEqual(h_sch_http._status, 403)
 
     def test_pwa_endpoints_html_meta_and_mobile_tabs(self):
         # manifest.webmanifest
@@ -468,12 +479,14 @@ class TestPiDashAuditRound2(unittest.TestCase):
 
         # Host/Origin checks for https://node.tail1234.ts.net (with and without :443) and foreign Origin rejection
         for host_h in ("node.tail1234.ts.net", "node.tail1234.ts.net:443"):
-            self.assertTrue(pi_dash._is_allowed_host(host_h), msg=host_h)
+            self.assertTrue(pi_dash._is_allowed_host(host_h, is_tls=True), msg=host_h)
             for orig_h in ("https://node.tail1234.ts.net", "https://node.tail1234.ts.net:443"):
                 h_ok = self._mk_handler("POST", "/xray_all", headers={"Host": host_h, "Origin": orig_h})
+                h_ok.server = mock.Mock(spec=pi_dash.ThreadedTLSServer)
                 self.assertTrue(h_ok._check_same_origin(), msg=(host_h, orig_h))
-        for bad_orig in ("https://evil.example", "https://other.tail1234.ts.net", "https://node.tail1234.ts.net:8888"):
+        for bad_orig in ("https://evil.example", "https://other.tail1234.ts.net", "https://node.tail1234.ts.net:8888", "http://node.tail1234.ts.net"):
             h_bad = self._mk_handler("POST", "/xray_all", headers={"Host": "node.tail1234.ts.net", "Origin": bad_orig})
+            h_bad.server = mock.Mock(spec=pi_dash.ThreadedTLSServer)
             self.assertFalse(h_bad._check_same_origin(), msg=bad_orig)
             self.assertEqual(h_bad._status, 403, msg=bad_orig)
 
@@ -581,13 +594,13 @@ class TestPiDashAuditRound2(unittest.TestCase):
             m_rf.assert_not_called()
 
             # 3) _tls_active=True + TLS POST (via ThreadedTLSServer or SSLSocket) -> reaches PIN check (401)
-            h_tls_srv = self._mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"})
+            h_tls_srv = self._mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:443"})
             h_tls_srv.client_address = ("192.168.0.199", 50124)
             h_tls_srv.server = mock.Mock(spec=pi_dash.ThreadedTLSServer)
             h_tls_srv.do_POST()
             self.assertEqual(h_tls_srv._status, 401)
 
-            h_tls_sock = self._mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"})
+            h_tls_sock = self._mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:443"})
             h_tls_sock.client_address = ("192.168.0.199", 50125)
             h_tls_sock.server = mock.Mock(spec=pi_dash.ThreadedDashServer)
             h_tls_sock.connection = mock.Mock(spec=ssl.SSLSocket)
