@@ -198,28 +198,19 @@ class TestBatch3DashSecurity(unittest.TestCase):
 
     def test_http_demo_ui_polish(self):
         html = pi_dash.P
-        # 1) Charts placeholder on 403 / http_demo
-        self.assertIn('const HIST_DEMO_MSG="История доступна по HTTPS (:443)";', html)
-        self.assertIn("histBlocked=false;", html)
-        self.assertIn("const demoMsg=histBlocked||(isHttpDemo()&&n===0);", html)
-        self.assertIn("const demoMsg=histBlocked||(isHttpDemo()&&pts.length===0);", html)
-        self.assertIn('demoMsg?HIST_DEMO_MSG:"Собираем историю..."', html)
-        self.assertIn('demoMsg?HIST_DEMO_MSG:"Собираем скорость..."', html)
-        self.assertIn('demoMsg?HIST_DEMO_MSG:"Собираем пинг..."', html)
-        self.assertEqual(html.count("if(demoMsg){hs.textContent=HIST_DEMO_MSG}"), 1)
-        self.assertEqual(html.count("if(demoMsg){ps.textContent=HIST_DEMO_MSG}"), 1)
-        self.assertEqual(
-            html.count("tip.textContent=(histBlocked||isHttpDemo())?HIST_DEMO_MSG:\"Нет данных\";return"),
-            3,
-        )
+        # 1) History charts stay enabled in HTTP demo mode (no HIST_DEMO_MSG/histBlocked lock)
+        self.assertNotIn("HIST_DEMO_MSG", html)
+        self.assertNotIn("histBlocked", html)
+        self.assertIn('"Собираем историю..."', html)
+        self.assertIn('"Собираем скорость..."', html)
+        self.assertIn('"Собираем пинг..."', html)
+        self.assertEqual(html.count('if(!pts.length){tip.textContent="Нет данных";return}'), 3)
         m_uh = re.search(r"async function uh\(force\)\{(.*?)\n\}", html, re.S)
         self.assertIsNotNone(m_uh)
         uh_body = m_uh.group(1)
-        self.assertIn("if(resp.status===403){", uh_body)
-        self.assertIn('if(d403&&d403.error==="HTTPS Required"){', uh_body)
-        self.assertIn("applyHttpDemoUi(true);", uh_body)
-        self.assertIn("histBlocked=true;", uh_body)
-        self.assertIn("histBlocked=false;", uh_body)
+        self.assertNotIn("histBlocked", uh_body)
+        self.assertNotIn("HTTPS Required", uh_body)
+        self.assertIn("renderAllCharts();", uh_body)
 
         # 2) Access card badge shows Демо (read-only) without clearing localStorage
         m_auth = re.search(r"function updateAuthUi\(\)\{(.*?)\n\}", html, re.S)
@@ -240,8 +231,6 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertIn('"ctrlcard"', demo_body)
         self.assertIn('ovb.classList.toggle("single",next);', demo_body)
         self.assertIn("updateAuthUi();", demo_body)
-        self.assertIn("renderAllCharts();", demo_body)
-        self.assertIn("histBlocked=false;", demo_body)
 
         # Security invariants: strict CSP SHA-256 and zero innerHTML
         self.assertNotIn("innerHTML", html)
@@ -337,9 +326,34 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertEqual(dd["ai"]["node"], "")
         self.assertEqual(dd["tg"]["nodes"], [])
 
-        h_demo_h = _mk_handler("GET", "/api/history", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
-        h_demo_h.do_GET()
-        self.assertEqual(h_demo_h._status, 403)
+        sample_pt = {
+            "ts": 1700000000,
+            "cpu": 12.5,
+            "temp": 44.0,
+            "ram": 38.2,
+            "rx": 1.2,
+            "tx": 0.4,
+            "vrx": 0.8,
+            "vtx": 0.2,
+            "pgw": 1.1,
+            "pext": 42.0,
+        }
+        with mock.patch.object(pi_dash._history, "snapshot", return_value=[sample_pt]):
+            h_demo_h = _mk_handler("GET", "/api/history", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
+            h_demo_h.do_GET()
+        self.assertEqual(h_demo_h._status, 200)
+        hd = _resp_json(h_demo_h)
+        self.assertEqual(hd["points"], [sample_pt])
+        self.assertEqual(set(hd["points"][0].keys()), {"ts", "cpu", "temp", "ram", "rx", "tx", "vrx", "vtx", "pgw", "pext"})
+
+        with mock.patch.object(pi_dash._history, "query", return_value=("1h", 30, [sample_pt])):
+            h_demo_hr = _mk_handler("GET", "/api/history?range=1h", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
+            h_demo_hr.do_GET()
+        self.assertEqual(h_demo_hr._status, 200)
+        hdr = _resp_json(h_demo_hr)
+        self.assertEqual(hdr["range"], "1h")
+        self.assertEqual(hdr["step_sec"], 30)
+        self.assertEqual(hdr["points"], [sample_pt])
 
         # 6) HTTP fallback (TLS inactive) still enforces DASH_REQUIRE_AUTH_GET=1
         pi_dash._tls_active = False
@@ -347,6 +361,10 @@ class TestBatch3DashSecurity(unittest.TestCase):
         h_fb.do_GET()
         self.assertEqual(h_fb._status, 401)
         self.assertTrue(_resp_json(h_fb)["auth_required"])
+        h_fb_h = _mk_handler("GET", "/api/history", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
+        h_fb_h.do_GET()
+        self.assertEqual(h_fb_h._status, 401)
+        self.assertTrue(_resp_json(h_fb_h)["auth_required"])
 
     def test_host_and_same_origin_scheme_port_alignment(self):
         # TLS accepts :443 (including IP:443) and rejects :8888

@@ -2442,12 +2442,9 @@ function applyHttpDemoUi(on){
   if(next){
     closeAuthModal(null);
     closePinModal();
-  }else if(changed){
-    histBlocked=false;
   }
   if(changed){
     updateAuthUi();
-    renderAllCharts();
   }
 }
 function sanitizeStoredPin(){
@@ -3375,8 +3372,7 @@ function renderGateway(d){
   }
 }
 
-const HIST_DEMO_MSG="История доступна по HTTPS (:443)";
-let histPts=[],histStep=30,curRange="1h",histCtrl=null,histBlocked=false;
+let histPts=[],histStep=30,curRange="1h",histCtrl=null;
 const RANGE_LBL={"15m":"15 мин","1h":"1 ч","6h":"6 ч","24h":"24 ч"};
 let hiddenSeries={h:{},s:{},p:{}};
 let selIdx={h:-1,s:-1,p:-1};
@@ -3481,7 +3477,7 @@ function buildSeries(pts,L,W,T,H,key,yMin,yMax){
 function updateChartTip(idx){
   const tip=document.getElementById("htip"),cur=document.getElementById("hcur");
   const pts=slicedPts("h");
-  if(!pts.length){tip.textContent=(histBlocked||isHttpDemo())?HIST_DEMO_MSG:"Нет данных";return}
+  if(!pts.length){tip.textContent="Нет данных";return}
   if(idx<0||idx>=pts.length)idx=pts.length-1;
   selIdx.h=idx;
   const p=pts[idx];
@@ -3501,9 +3497,7 @@ function renderHistory(){
   svg.textContent="";
   const pts=slicedPts("h");
   const n=pts.length;
-  const demoMsg=histBlocked||(isHttpDemo()&&n===0);
-  if(demoMsg){hs.textContent=HIST_DEMO_MSG}
-  else if(n===0){hs.textContent="Собираем историю... (точек: 0)"}
+  if(n===0){hs.textContent="Собираем историю... (точек: 0)"}
   else{
     const cpuPk=Math.max(...pts.map(p=>Number(p.cpu)||0));
     const rams=pts.map(p=>p.ram).filter(isNumVal).map(Number);
@@ -3529,9 +3523,8 @@ function renderHistory(){
     svg.appendChild(svgEl("text",{x:L+4,y:Math.max(T+10,y60-3),fill:cWarn,"font-size":10},"60°C"));
   }
   if(n<2){
-    svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},demoMsg?HIST_DEMO_MSG:"Собираем историю..."));
-    if(demoMsg){const tip=document.getElementById("htip");if(tip)tip.textContent=HIST_DEMO_MSG;}
-    else if(n===1)updateChartTip(0);
+    svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},"Собираем историю..."));
+    if(n===1)updateChartTip(0);
     return;
   }
   const xs=pts.map((_,i)=>L+(W*i)/(n-1));
@@ -3566,7 +3559,7 @@ function renderHistory(){
 function updateSpeedTip(idx){
   const tip=document.getElementById("stip"),cur=document.getElementById("scur");
   const pts=slicedPts("s");
-  if(!pts.length){tip.textContent=(histBlocked||isHttpDemo())?HIST_DEMO_MSG:"Нет данных";return}
+  if(!pts.length){tip.textContent="Нет данных";return}
   if(idx<0||idx>=pts.length)idx=pts.length-1;
   selIdx.s=idx;
   const p=pts[idx],fv=v=>isNumVal(v)?Number(v).toFixed(2):"н/д";
@@ -3597,8 +3590,7 @@ function renderSpeedChart(){
     svg.appendChild(svgEl("text",{x:L-5,y:y+4,"text-anchor":"end",fill:axCol,"font-size":10},val>=10?Math.round(val):val.toFixed(1)));
   }
   const n=pts.length;
-  const demoMsg=histBlocked||(isHttpDemo()&&n===0);
-  if(n<2){svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},demoMsg?HIST_DEMO_MSG:"Собираем скорость..."));if(demoMsg){const tip=document.getElementById("stip");if(tip)tip.textContent=HIST_DEMO_MSG;}else if(n===1)updateSpeedTip(0);return}
+  if(n<2){svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},"Собираем скорость..."));if(n===1)updateSpeedTip(0);return}
   const xs=pts.map((_,i)=>L+(W*i)/(n-1));
   const cRx=cssVar("--green-line"),cTx=cssVar("--accent"),cVrx=cssVar("--ok"),cVtx=cssVar("--warn");
   const sRx=buildSeries(pts,L,W,T,H,"rx",0,yMax);
@@ -3632,7 +3624,7 @@ function renderSpeedChart(){
 function updatePingTip(idx){
   const tip=document.getElementById("ptip"),cur=document.getElementById("pcur");
   const pts=slicedPts("p");
-  if(!pts.length){tip.textContent=(histBlocked||isHttpDemo())?HIST_DEMO_MSG:"Нет данных";return}
+  if(!pts.length){tip.textContent="Нет данных";return}
   if(idx<0||idx>=pts.length)idx=pts.length-1;
   selIdx.p=idx;
   const p=pts[idx];
@@ -3653,9 +3645,7 @@ function renderPingChart(){
   const pts=slicedPts("p");
   const gws=pts.map(p=>p.pgw).filter(isNumVal).map(Number);
   const exts=pts.map(p=>p.pext).filter(isNumVal).map(Number);
-  const demoMsg=histBlocked||(isHttpDemo()&&pts.length===0);
-  if(demoMsg){ps.textContent=HIST_DEMO_MSG}
-  else if(!pts.length){ps.textContent="Ожидание замеров..."}
+  if(!pts.length){ps.textContent="Ожидание замеров..."}
   else{
     const avg=a=>(a.reduce((x,y)=>x+y,0)/a.length).toFixed(1)+" мс";
     const gwTxt=gws.length?avg(gws):"100% потерь";
@@ -3673,7 +3663,7 @@ function renderPingChart(){
     svg.appendChild(svgEl("text",{x:L-5,y:y+4,"text-anchor":"end",fill:axCol,"font-size":10},Math.round(yMax*(1-i/4))));
   }
   const n=pts.length;
-  if(n<2){svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},demoMsg?HIST_DEMO_MSG:"Собираем пинг..."));if(demoMsg){const tip=document.getElementById("ptip");if(tip)tip.textContent=HIST_DEMO_MSG;}else if(n===1)updatePingTip(0);return}
+  if(n<2){svg.appendChild(svgEl("text",{x:300,y:88,"text-anchor":"middle",fill:axCol,"font-size":13},"Собираем пинг..."));if(n===1)updatePingTip(0);return}
   const xs=pts.map((_,i)=>L+(W*i)/(n-1));
   const cGw=cssVar("--green-line"),cExt=cssVar("--purple");
   const sGw=buildSeries(pts,L,W,T,H,"pgw",0,yMax);
@@ -3890,27 +3880,10 @@ async function uh(force){
       }
       throw new Error("HTTP 401");
     }
-    if(resp.status===403){
-      if(isHttpDemo()){
-        histBlocked=true;
-        histPts=[];
-        renderAllCharts();
-        return;
-      }
-      let d403=null;try{d403=await resp.json()}catch(_){}
-      if(d403&&d403.error==="HTTPS Required"){
-        applyHttpDemoUi(true);
-        histBlocked=true;
-        histPts=[];
-        renderAllCharts();
-        return;
-      }
-    }
     if(!resp.ok)throw new Error("HTTP "+resp.status);
     const r=await resp.json();
     if(histCtrl!==ctrl||reqRng!==curRange)return;
     if(Array.isArray(r.points)){
-      histBlocked=false;
       histStep=Number(r.step_sec||r.step)||30;
       histPts=r.points;
       renderAllCharts();
@@ -5302,14 +5275,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
             s._send_json(dat())
         elif path == "/api/history":
-            if is_demo:
-                if DASH_REQUIRE_AUTH_GET:
-                    s._send_json(
-                        {"ok": False, "error": "HTTPS Required", "info": "История доступна только по HTTPS (:443)."},
-                        status=403,
-                    )
-                    return
-            elif not s._check_get_auth():
+            if not is_demo and not s._check_get_auth():
                 return
             qs_raw = s.path.split("?", 1)[1] if "?" in s.path else ""
             qs = urllib.parse.parse_qs(qs_raw, keep_blank_values=True)
