@@ -13,6 +13,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,6 +22,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Install PyYAML
+        run: python3 -m pip install --disable-pip-version-check --quiet pyyaml
 
       - name: Check LF line endings (no CRLF)
         run: |
@@ -48,33 +52,16 @@ jobs:
         run: |
           python3 -m json.tool etc/xray/config.example.json > /dev/null
           python3 - <<'PY'
-          import sys
+          import sys, yaml
           yml_path = "opt/AdGuardHome/AdGuardHome.example.yaml"
-          try:
-              import yaml
-          except ImportError:
-              yaml = None
           with open(yml_path, encoding="utf-8") as f:
               txt = f.read()
           if "\t" in txt:
               print(f"Tab indentation found in {yml_path}", file=sys.stderr)
               sys.exit(1)
-          if yaml is not None:
-              data = yaml.safe_load(txt)
-              assert isinstance(data, dict) and "dns" in data, "Missing dns section"
-              print(f"YAML syntax OK (PyYAML): {yml_path}")
-          else:
-              for idx, line in enumerate(txt.splitlines(), 1):
-                  s = line.lstrip()
-                  if s.startswith("- "):
-                      s = s[2:].lstrip()
-                  elif ":" in s and not s.startswith("#"):
-                      s = s.split(":", 1)[1].lstrip()
-                  if s.startswith("'") and s.count("'") % 2 != 0:
-                      print(f"Unbalanced single quote at {yml_path}:{idx}", file=sys.stderr)
-                      sys.exit(1)
-              assert "\ndns:" in ("\n" + txt) and "upstream_dns:" in txt, "Missing dns.upstream_dns"
-              print(f"YAML basic check OK (no PyYAML): {yml_path}")
+          data = yaml.safe_load(txt)
+          assert isinstance(data, dict) and "dns" in data, "Missing dns section"
+          print(f"YAML syntax OK (PyYAML): {yml_path}")
           PY
 
       - name: Bash syntax check
@@ -87,12 +74,12 @@ jobs:
             bash -n "$f"
           done
 
-      - name: ShellCheck (errors only)
+      - name: ShellCheck (warnings and errors)
         run: |
           if ! command -v shellcheck >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
           fi
-          shellcheck -S error \
+          shellcheck -S warning \
             etc/wireguard/vpn-route.sh \
             etc/wireguard/custom.example.sh \
             usr/local/bin/ai-node.sh \

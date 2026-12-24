@@ -219,7 +219,8 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
         self.assertIn("timeout 5 conntrack", vr)
         self.assertIn("timeout 10 xargs -r -P 4 -n 1 conntrack -D -f ipv4 -d", vr)
         self.assertIn("max_ops=500", vr)
-        self.assertIn("deadline=$(( $(date +%s) + 10 ))", vr)
+        self.assertIn("now_s=$(date +%s)", vr)
+        self.assertIn("deadline=$(( now_s + 10 ))", vr)
         self.assertIn("if (is_local[dst]) next", vr)
         self.assertIn('if (is_local[src] && proto == "tcp" && dport == "22")', vr)
 

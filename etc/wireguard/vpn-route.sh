@@ -11,26 +11,117 @@ for arg in "$@"; do
     esac
 done
 
+_is_valid_ipv4() {
+    local ip="$1" o1 o2 o3 o4 o
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    o1="${BASH_REMATCH[1]}"
+    o2="${BASH_REMATCH[2]}"
+    o3="${BASH_REMATCH[3]}"
+    o4="${BASH_REMATCH[4]}"
+    for o in "$o1" "$o2" "$o3" "$o4"; do
+        if [[ "$o" =~ ^0[0-9] ]] || [ "$o" -gt 255 ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+_is_valid_ipv4_cidr() {
+    local cidr="$1" ip prefix
+    [[ "$cidr" == */* ]] || return 1
+    ip="${cidr%/*}"
+    prefix="${cidr#*/}"
+    [[ "$prefix" =~ ^([89]|[12][0-9]|3[0-2])$ ]] || return 1
+    _is_valid_ipv4 "$ip"
+}
+
+_load_install_env() {
+    local env_file="/etc/vpnpi/install.env"
+    local line k v
+    [ -f "$env_file" ] || return 0
+    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+        k="${k%$'\r'}"
+        v="${v%$'\r'}"
+        k="${k#"${k%%[![:space:]]*}"}"
+        k="${k%"${k##*[![:space:]]}"}"
+        [ -n "$k" ] || continue
+        case "$k" in
+            \#*) continue ;;
+        esac
+        v="${v#"${v%%[![:space:]]*}"}"
+        v="${v%"${v##*[![:space:]]}"}"
+        if [ "${#v}" -ge 2 ]; then
+            if [ "${v:0:1}" = '"' ] && [ "${v: -1}" = '"' ]; then
+                v="${v:1:${#v}-2}"
+            elif [ "${v:0:1}" = "'" ] && [ "${v: -1}" = "'" ]; then
+                v="${v:1:${#v}-2}"
+            fi
+        fi
+        case "$k" in
+            LAN_IF)
+                if [ -n "$v" ] && [[ "$v" =~ ^[A-Za-z0-9._-]{1,15}$ ]]; then
+                    ENV_LAN_IF="$v"
+                fi
+                ;;
+            GW_IP)
+                if [ -n "$v" ] && _is_valid_ipv4 "$v"; then
+                    ENV_GW_IP="$v"
+                fi
+                ;;
+            LAN_IP)
+                if [ -n "$v" ] && _is_valid_ipv4 "$v"; then
+                    LAN_IP="$v"
+                fi
+                ;;
+            LAN_CIDR)
+                if [ -n "$v" ] && _is_valid_ipv4_cidr "$v"; then
+                    LAN_CIDR="$v"
+                fi
+                ;;
+            VPNPI_PROFILE)
+                case "$v" in
+                    low-mem|standard) VPNPI_PROFILE="$v" ;;
+                esac
+                ;;
+        esac
+    done < "$env_file"
+}
+
+ENV_LAN_IF=""
+ENV_GW_IP=""
+LAN_IP=""
+LAN_CIDR=""
+VPNPI_PROFILE="low-mem"
 LAN_IF="eth0"
 GW_IP="192.168.0.1"
 XRAY_ALL=0
 if [ "$FLUSH_ONLY" -eq 0 ]; then
-    LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
-        {
-            dev = ""; has_via = 0
-            for (i = 1; i <= NF; i++) {
-                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
-                if ($i == "via") has_via = 1
+    _load_install_env
+    if [ -n "$ENV_LAN_IF" ]; then
+        LAN_IF="$ENV_LAN_IF"
+    else
+        LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
+            {
+                dev = ""; has_via = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                    if ($i == "via") has_via = 1
+                }
+                if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+                if (has_via) { print dev; found = 1; exit }
+                if (!fallback) fallback = dev
             }
-            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
-            if (has_via) { print dev; found = 1; exit }
-            if (!fallback) fallback = dev
-        }
-        END { if (!found && fallback) print fallback }
-    ' || true)
-    LAN_IF=${LAN_IF:-eth0}
-    GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true)
-    GW_IP=${GW_IP:-192.168.0.1}
+            END { if (!found && fallback) print fallback }
+        ' || true)
+        LAN_IF=${LAN_IF:-eth0}
+    fi
+    if [ -n "$ENV_GW_IP" ]; then
+        GW_IP="$ENV_GW_IP"
+    else
+        GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true)
+        GW_IP=${GW_IP:-192.168.0.1}
+    fi
+    export LAN_IF GW_IP LAN_IP LAN_CIDR VPNPI_PROFILE
     sysctl -w net.ipv4.ip_forward=1 >/dev/null
     sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0
     ip link set dev wg0 mtu 1280 2>/dev/null || true
@@ -158,7 +249,9 @@ flush_transit_conntrack() {
     if [ -z "$ct_plan" ]; then
         return 0
     fi
-    local deadline=$(( $(date +%s) + 10 ))
+    local now_s deadline
+    now_s=$(date +%s)
+    deadline=$(( now_s + 10 ))
     local max_ops=500
     local ops=0
     local dst_batch=""
@@ -595,8 +688,11 @@ if [ -f /etc/sysctl.d/99-net-tune.conf ]; then
     sysctl -p /etc/sysctl.d/99-net-tune.conf >/dev/null 2>&1 || true
 fi
 tc qdisc replace dev "$LAN_IF" root fq_codel 2>/dev/null || true
-echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null || true
+if readlink -f "/sys/class/net/${LAN_IF}/device" 2>/dev/null | grep -q '/usb'; then
+    echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null || true
+fi
 if [ -f /etc/wireguard/custom.sh ]; then
+    # shellcheck disable=SC1091
     . /etc/wireguard/custom.sh || log_vpn_route "WARN: custom.sh exited with status $?"
 fi
 if [ "$FLUSH_CONNTRACK" = "1" ]; then

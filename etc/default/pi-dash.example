@@ -1,5 +1,5 @@
 # Pi Web Dashboard environment configuration
-# Permissions on Raspberry Pi: chmod 600 /etc/default/pi-dash
+# File permissions: chmod 600 /etc/default/pi-dash
 DASH_PIN="your_pin_here"
 
 # Require X-Auth-Token (DASH_PIN) for GET /api and GET /api/history (1=on, 0=off)

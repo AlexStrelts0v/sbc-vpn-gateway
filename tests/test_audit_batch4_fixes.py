@@ -681,7 +681,7 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, \
              mock.patch("tempfile.TemporaryDirectory", return_value=mock.MagicMock(__enter__=lambda s: td, __exit__=lambda s, *a: False)), \
-             mock.patch("os.path.exists", side_effect=lambda p: p == "/etc/sysctl.d/98-rpi.conf"), \
+             mock.patch("os.path.exists", side_effect=lambda p: p == "/etc/sysctl.d/98-low-mem.conf"), \
              mock.patch("glob.glob", return_value=[]), \
              mock.patch.object(bot_ext.sp, "run", side_effect=fake_tar), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
@@ -699,7 +699,7 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
         sleeps = []
         with tempfile.TemporaryDirectory() as td, \
              mock.patch("tempfile.TemporaryDirectory", return_value=mock.MagicMock(__enter__=lambda s: td, __exit__=lambda s, *a: False)), \
-             mock.patch("os.path.exists", side_effect=lambda p: p == "/etc/sysctl.d/98-rpi.conf"), \
+             mock.patch("os.path.exists", side_effect=lambda p: p == "/etc/sysctl.d/98-low-mem.conf"), \
              mock.patch("glob.glob", return_value=[]), \
              mock.patch.object(bot_ext.sp, "run", side_effect=fake_tar), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \

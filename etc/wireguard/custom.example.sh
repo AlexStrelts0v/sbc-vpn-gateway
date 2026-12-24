@@ -2,6 +2,22 @@
 # Дополнительные правила маршрутизации (подключается из /etc/wireguard/vpn-route.sh)
 # Скопируйте в /etc/wireguard/custom.sh и раскомментируйте нужные секции.
 
+if [ -z "${LAN_IF:-}" ] && [ -f /etc/vpnpi/install.env ]; then
+    while IFS='=' read -r _k _v || [ -n "${_k:-}" ]; do
+        _k="${_k%$'\r'}"
+        _v="${_v%$'\r'}"
+        _k="${_k#"${_k%%[![:space:]]*}"}"
+        _k="${_k%"${_k##*[![:space:]]}"}"
+        _v="${_v#"${_v%%[![:space:]]*}"}"
+        _v="${_v%"${_v##*[![:space:]]}"}"
+        if [ "${#_v}" -ge 2 ] && { { [ "${_v:0:1}" = '"' ] && [ "${_v: -1}" = '"' ]; } || { [ "${_v:0:1}" = "'" ] && [ "${_v: -1}" = "'" ]; }; }; then
+            _v="${_v:1:${#_v}-2}"
+        fi
+        if [ "$_k" = "LAN_IF" ] && [ -n "$_v" ] && [[ "$_v" =~ ^[A-Za-z0-9._-]{1,15}$ ]]; then
+            LAN_IF="$_v"
+        fi
+    done < /etc/vpnpi/install.env
+fi
 LAN_IF="${LAN_IF:-$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)}"
 LAN_IF="${LAN_IF:-eth0}"
 CLIENT_MAC="aa:bb:cc:dd:ee:ff"

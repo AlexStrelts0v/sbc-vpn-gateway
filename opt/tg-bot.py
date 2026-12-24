@@ -1125,13 +1125,8 @@ def _format_tg_status_line():
 
 def get_status_text():
     """Собирает HTML-сводку «Статус» (2 blockquote: контуры + службы 6/6 и железо)."""
-    tp = "--"
-    if os.path.exists("/sys/class/thermal/thermal_zone0/temp"):
-        try:
-            with open("/sys/class/thermal/thermal_zone0/temp", encoding="utf-8") as f:
-                tp = round(int(f.read().strip()) / 1000, 1)
-        except Exception:
-            pass
+    tval = bot_ext.read_cpu_temp_c()
+    tp = "--" if tval is None else tval
     up = _read_uptime()
     mu, mt = _read_mem_mb()
     wg = _read_wg_and_ru()
@@ -2242,9 +2237,9 @@ def guard():
                     sys.stdout.flush()
             bot_ext.ai_check(send_alert)
             _heavy(_run_ai_sub_tick_bg)
-            if os.path.exists("/sys/class/thermal/thermal_zone0/temp"):
-                with open("/sys/class/thermal/thermal_zone0/temp", encoding="utf-8") as f:
-                    tp = int(f.read().strip()) // 1000
+            tval = bot_ext.read_cpu_temp_c()
+            if tval is not None:
+                tp = int(tval)
                 if tp > 70 and (now_m - last_heat_alert >= 1800):
                     last_heat_alert = now_m
                     last_warm_alert = now_m

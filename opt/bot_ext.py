@@ -73,6 +73,34 @@ AI_SUB_FP_FILE = "/etc/wireguard/ai-sub-fp.json"
 AI_SUB_ENV = "/etc/default/ai-sub"
 PI_DASH_ENV = "/etc/default/pi-dash"
 TG_BOT_ENV = "/etc/default/tg-bot"
+INSTALL_ENV = "/etc/vpnpi/install.env"
+_GOMEMLIMIT_RE = re.compile(r"^[1-9][0-9]{0,3}(MiB|GiB|M|G)$")
+_IFACE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,15}$")
+_HWMON_CPU_DRIVERS = (
+    "k10temp",
+    "zenpower",
+    "coretemp",
+    "cpu_thermal",
+    "soc_thermal",
+    "sun8i_thermal",
+    "rockchip_thermal",
+    "armada_thermal",
+    "acpitz",
+)
+_HWMON_CPU_LABELS = ("tctl", "tdie", "package", "core 0", "cpu")
+_THERMAL_CPU_TYPES = ("cpu", "x86_pkg_temp", "soc", "arm")
+_DMI_JUNK_NAMES = frozenset({
+    "to be filled by o.e.m.",
+    "default string",
+    "system product name",
+    "system version",
+    "chassis version",
+    "not applicable",
+    "not specified",
+    "unknown",
+    "none",
+    "n/a",
+})
 _SUB_MAX_BYTES = 2 * 1024 * 1024
 _MAX_DECODED_SUB_BYTES = 4 * 1024 * 1024
 _MAX_NODES_PER_SOURCE = 1000
@@ -1566,10 +1594,13 @@ def diag(msg, edit=None, mid=None, include_probe=False):
                 cn = f.read().strip()
         except Exception:
             pass
-    thr = _run_out(["vcgencmd", "get_throttled"], timeout=3)
-    m_thr = re.search(r"0x([0-9a-fA-F]+)", thr)
-    if m_thr:
-        pw = "ОК" if int(m_thr.group(1), 16) == 0 else "ПРОСАДКА"
+    if shutil.which("vcgencmd"):
+        thr = _run_out(["vcgencmd", "get_throttled"], timeout=3)
+        m_thr = re.search(r"0x([0-9a-fA-F]+)", thr)
+        if m_thr:
+            pw = "ОК" if int(m_thr.group(1), 16) == 0 else "ПРОСАДКА"
+        else:
+            pw = "Н/Д"
     else:
         pw = "Н/Д"
     body_lines = [
@@ -1634,6 +1665,166 @@ def load_env_file(path="/etc/default/tg-bot"):
     except (OSError, UnicodeDecodeError) as e:
         sys.stderr.write(f"[env] Ошибка чтения {path}: {e}\n")
     return env
+
+
+def load_install_env():
+    """Читает параметры среды из /etc/vpnpi/install.env (при отсутствии файла возвращает {})."""
+    data = load_env_file(INSTALL_ENV)
+    return data if isinstance(data, dict) else {}
+
+
+def get_xray_temp_gomemlimit():
+    """Возвращает валидный GOMEMLIMIT для временных процессов xray из install.env/профиля."""
+    env = load_install_env()
+    val = str(env.get("XRAY_TEMP_GOMEMLIMIT") or "").strip()
+    if val and _GOMEMLIMIT_RE.match(val):
+        return val
+    profile = str(env.get("VPNPI_PROFILE") or "").strip().lower()
+    return "64MiB" if profile == "standard" else "24MiB"
+
+
+def _parse_temp_millic(raw):
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if val > 1000.0:
+        val /= 1000.0
+    if -20.0 <= val <= 125.0:
+        return round(val, 1)
+    return None
+
+
+def read_cpu_temp_c():
+    """Читает температуру CPU из hwmon (AMD/Intel/ARM) или thermal_zone*, возвращает float или None."""
+    hwmon_root = "/sys/class/hwmon"
+    hwmon_dirs = []
+    if os.path.isdir(hwmon_root):
+        try:
+            hwmon_dirs = sorted(glob.glob(os.path.join(hwmon_root, "hwmon*")))
+        except OSError:
+            hwmon_dirs = []
+    if hwmon_dirs:
+        by_driver = {}
+        for hdir in hwmon_dirs:
+            name_path = os.path.join(hdir, "name")
+            if not os.path.isfile(name_path):
+                continue
+            try:
+                with open(name_path, encoding="utf-8", errors="ignore") as f:
+                    drv = f.read().strip().lower()
+            except OSError:
+                continue
+            if drv in _HWMON_CPU_DRIVERS and drv not in by_driver:
+                by_driver[drv] = hdir
+        for drv in _HWMON_CPU_DRIVERS:
+            hdir = by_driver.get(drv)
+            if not hdir:
+                continue
+            try:
+                inputs = sorted(glob.glob(os.path.join(hdir, "temp*_input")))
+            except OSError:
+                inputs = []
+            labeled_temp = None
+            first_temp = None
+            for inp in inputs:
+                try:
+                    with open(inp, encoding="utf-8", errors="ignore") as f:
+                        tval = _parse_temp_millic(f.read())
+                except OSError:
+                    continue
+                if tval is None:
+                    continue
+                if first_temp is None:
+                    first_temp = tval
+                lbl_path = inp[:-len("_input")] + "_label"
+                if os.path.isfile(lbl_path):
+                    try:
+                        with open(lbl_path, encoding="utf-8", errors="ignore") as f:
+                            lbl = f.read().strip().lower()
+                    except OSError:
+                        lbl = ""
+                    if any(tok in lbl for tok in _HWMON_CPU_LABELS):
+                        labeled_temp = tval
+                        break
+            if labeled_temp is not None:
+                return labeled_temp
+            if first_temp is not None:
+                return first_temp
+
+    tz_root = "/sys/class/thermal"
+    tz_dirs = []
+    if os.path.isdir(tz_root):
+        try:
+            tz_dirs = sorted(glob.glob(os.path.join(tz_root, "thermal_zone*")))
+        except OSError:
+            tz_dirs = []
+    tz0_temp = None
+    for tzdir in tz_dirs:
+        temp_path = os.path.join(tzdir, "temp")
+        type_path = os.path.join(tzdir, "type")
+        if not os.path.isfile(temp_path):
+            continue
+        try:
+            with open(temp_path, encoding="utf-8", errors="ignore") as f:
+                tval = _parse_temp_millic(f.read())
+        except OSError:
+            continue
+        if tval is None:
+            continue
+        if os.path.basename(tzdir) == "thermal_zone0" and tz0_temp is None:
+            tz0_temp = tval
+        if os.path.isfile(type_path):
+            try:
+                with open(type_path, encoding="utf-8", errors="ignore") as f:
+                    ztype = f.read().strip().lower()
+            except OSError:
+                ztype = ""
+            if any(tok in ztype for tok in _THERMAL_CPU_TYPES):
+                return tval
+    if tz0_temp is not None:
+        return tz0_temp
+    direct_tz0 = os.path.join(tz_root, "thermal_zone0", "temp")
+    if os.path.isfile(direct_tz0):
+        try:
+            with open(direct_tz0, encoding="utf-8", errors="ignore") as f:
+                return _parse_temp_millic(f.read())
+        except OSError:
+            return None
+    return None
+
+
+def detect_device_model():
+    """Определяет модель устройства: install.env -> device-tree -> DMI -> hostname -> Linux Gateway."""
+    env_model = str(load_install_env().get("DEVICE_MODEL") or "").strip()
+    if env_model:
+        return _sanitize_ctrl(env_model, max_len=80) or "Linux Gateway"
+    dt_path = "/proc/device-tree/model"
+    if os.path.isfile(dt_path):
+        try:
+            with open(dt_path, "rb") as f:
+                raw = f.read(256).replace(b"\x00", b"").decode("utf-8", errors="ignore")
+            val = _sanitize_ctrl(raw, max_len=80)
+            if val:
+                return val
+        except OSError:
+            pass
+    dmi_path = "/sys/devices/virtual/dmi/id/product_name"
+    if os.path.isfile(dmi_path):
+        try:
+            with open(dmi_path, encoding="utf-8", errors="ignore") as f:
+                val = _sanitize_ctrl(f.read(256), max_len=80)
+            if val and val.lower() not in _DMI_JUNK_NAMES:
+                return val
+        except OSError:
+            pass
+    try:
+        host = _sanitize_ctrl(socket.gethostname(), max_len=80)
+        if host:
+            return host
+    except OSError:
+        pass
+    return "Linux Gateway"
 
 
 def _open_tg_https_conn(use_proxy=True, timeout=30.0, allow_direct=True):
@@ -2132,13 +2323,19 @@ def backup(tok=None, adm=None):
         "/etc/default/pi-dash",
         "/etc/default/ai-sub",
         *glob.glob("/etc/NetworkManager/system-connections/*.nmconnection"),
+        *glob.glob("/etc/netplan/*.yaml"),
+        *glob.glob("/etc/systemd/network/*.network"),
+        "/etc/network/interfaces",
+        *glob.glob("/etc/network/interfaces.d/*"),
+        "/etc/vpnpi/install.env",
         "/etc/devices.json",
         "/etc/bot-links.txt",
         *glob.glob("/etc/bot-*.txt"),
         "/etc/modules-load.d/nf_conntrack.conf",
+        "/etc/sysctl.d/98-low-mem.conf",
         "/etc/sysctl.d/98-rpi.conf",
         "/etc/sysctl.d/99-net-tune.conf",
-        "/etc/systemd/system.conf",
+        "/etc/systemd/system.conf.d/10-watchdog.conf",
         "/etc/systemd/journald.conf.d/00-volatile.conf",
         *glob.glob("/etc/systemd/system/tg-bot*"),
         *glob.glob("/etc/systemd/system/pi-dash*"),
@@ -2699,19 +2896,34 @@ def _wait_agh_port_53(timeout=12.0):
 
 
 def _lan_default_route():
-    """Возвращает (lan_if, gw_ip) из единственного вызова ip -4 route show default (приоритет via+dev)."""
-    out = _run_out(["ip", "-4", "route", "show", "default"], timeout=3)
-    lan_if = ""
-    gw_ip = ""
+    """Возвращает (lan_if, gw_ip): сперва /etc/vpnpi/install.env, затем ip route, fallback eth0/192.168.0.1."""
+    env = load_install_env()
+    env_if = str(env.get("LAN_IF") or "").strip()
+    if not _IFACE_NAME_RE.match(env_if):
+        env_if = ""
+    env_gw = str(env.get("GW_IP") or "").strip()
+    if not is_ipv4(env_gw):
+        env_gw = ""
+    if env_if and env_gw:
+        return env_if, env_gw
+
+    route_cmd = ["ip", "-4", "route", "show", "default"]
+    if env_if:
+        route_cmd.extend(["dev", env_if])
+    out = _run_out(route_cmd, timeout=3)
+    lan_if = env_if
+    gw_ip = env_gw
     for line in out.splitlines():
         parts = line.split()
-        cur_if = ""
-        cur_gw = ""
-        if "dev" in parts:
+        cur_if = env_if
+        cur_gw = env_gw
+        if not cur_if and "dev" in parts:
             idx = parts.index("dev")
             if idx + 1 < len(parts):
-                cur_if = parts[idx + 1]
-        if "via" in parts:
+                cand_if = parts[idx + 1]
+                if not cand_if.startswith(("wg", "tailscale", "tun", "lo")):
+                    cur_if = cand_if
+        if not cur_gw and "via" in parts:
             idx = parts.index("via")
             if idx + 1 < len(parts) and is_ipv4(parts[idx + 1]):
                 cur_gw = parts[idx + 1]
@@ -2724,6 +2936,34 @@ def _lan_default_route():
     return (lan_if or "eth0"), (gw_ip or "192.168.0.1")
 
 
+def get_lan_network():
+    """Возвращает IPv4Network локальной сети: LAN_CIDR -> ip addr show dev <lan_if> -> 192.168.0.0/24."""
+    env = load_install_env()
+    env_cidr = str(env.get("LAN_CIDR") or "").strip()
+    if env_cidr:
+        try:
+            return ipaddress.IPv4Network(env_cidr, strict=False)
+        except ValueError:
+            pass
+    lan_if, gw_ip = _lan_default_route()
+    out = _run_out(["ip", "-4", "-o", "addr", "show", "dev", lan_if], timeout=2)
+    for line in out.splitlines():
+        parts = line.split()
+        if "inet" in parts:
+            idx = parts.index("inet")
+            if idx + 1 < len(parts):
+                try:
+                    return ipaddress.IPv4Interface(parts[idx + 1]).network
+                except ValueError:
+                    pass
+    if gw_ip and is_ipv4(gw_ip):
+        try:
+            return ipaddress.IPv4Network(f"{gw_ip}/24", strict=False)
+        except ValueError:
+            pass
+    return ipaddress.IPv4Network("192.168.0.0/24", strict=False)
+
+
 def _lan_if_name():
     """Возвращает имя LAN-интерфейса маршрута по умолчанию."""
     return _lan_default_route()[0]
@@ -2731,6 +2971,9 @@ def _lan_if_name():
 
 def _lan_gateway_ip(lan_if=None):
     """Возвращает IPv4-шлюз по умолчанию для LAN-интерфейса (по умолчанию 192.168.0.1)."""
+    env_gw = str(load_install_env().get("GW_IP") or "").strip()
+    if env_gw and is_ipv4(env_gw):
+        return env_gw
     def_if, def_gw = _lan_default_route()
     if not lan_if or lan_if == def_if:
         return def_gw
@@ -3837,12 +4080,12 @@ def _probe_tg_head(proxy_url, timeout=6, connect_timeout=None):
 
 
 def _probe_tg_slots_temp(proxy_outbounds, timeout=6):
-    """Поднимает временный xray (GOMEMLIMIT=24MiB) и параллельно проверяет переданные TG-outbounds."""
+    """Поднимает временный xray и параллельно проверяет переданные TG-outbounds."""
     if not proxy_outbounds:
         return {}
     with _ai_probe_lock:
         cleanup_stale_probe_files(min_age_sec=300)
-        proc, tmp_cfg, node_ports = _start_temp_xray(proxy_outbounds, gomemlimit="24MiB")
+        proc, tmp_cfg, node_ports = _start_temp_xray(proxy_outbounds, gomemlimit=get_xray_temp_gomemlimit())
         try:
             if proc.poll() is not None:
                 return {ob["tag"]: {"ok": False, "code": "000", "ms": 0} for ob in proxy_outbounds}
@@ -4148,8 +4391,10 @@ def cleanup_stale_probe_files(min_age_sec=300):
     return removed
 
 
-def _start_temp_xray(outbounds, gomemlimit="24MiB"):
+def _start_temp_xray(outbounds, gomemlimit=None):
     """Поднимает временный процесс xray с отдельным SOCKS5-портом на каждый outbound и SSRF-блокировкой."""
+    if not gomemlimit:
+        gomemlimit = get_xray_temp_gomemlimit()
     ports = _alloc_local_ports(len(outbounds))
     inbounds = []
     probe_inb_tags = []
@@ -4301,7 +4546,7 @@ def ai_probe_all_nodes(timeout=7):
         if not proxy_outbounds:
             return False, [], "В конфиге Xray нет узлов для проверки (best / tg1..tg2)"
 
-        proc, tmp_cfg, node_ports = _start_temp_xray(proxy_outbounds, gomemlimit="24MiB")
+        proc, tmp_cfg, node_ports = _start_temp_xray(proxy_outbounds, gomemlimit=get_xray_temp_gomemlimit())
         try:
             if proc.poll() is not None:
                 err = ""
@@ -5092,11 +5337,12 @@ def _extract_xray_json_nodes(raw):
 def _fetch_sub_nodes(url, env):
     """Загружает и парсит подписку; при заглушках или 0 узлах повторяет с заголовками Happ + HWID."""
     hwid = _ai_sub_hwid(env)
+    dev_model = str((env or {}).get("XRAY_DEVICE_MODEL") or os.environ.get("XRAY_DEVICE_MODEL") or "Linux").strip() or "Linux"
     happ_headers = {
         "x-hwid": hwid,
         "x-device-os": "Linux",
         "x-ver-os": "6.18",
-        "x-device-model": "RaspberryPi",
+        "x-device-model": dev_model,
     }
     attempts = (
         ("v2rayN/6.45", None),
@@ -5651,7 +5897,7 @@ def _validate_xray_cfg_text(cfg_text):
                     os.fchown(f.fileno(), 0, 0)
                 f.write(cfg_text)
             env = dict(os.environ)
-            env["GOMEMLIMIT"] = "24MiB"
+            env["GOMEMLIMIT"] = get_xray_temp_gomemlimit()
             chk = sp.run([XRAY_BIN, "run", "-test", "-format", "json", "-c", tmp_cfg], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, env=env)
             if chk.returncode != 0:
                 return False, _format_xray_test_err(chk.stderr, chk.stdout)
@@ -5892,7 +6138,7 @@ def _probe_fast_outbound_alive_unlocked(timeout=4):
     proc = None
     tmp_cfg = None
     try:
-        proc, tmp_cfg, node_ports = _start_temp_xray([_sanitize_outbound(fast_ob, tag=FAST_NODE_TAG)], gomemlimit="24MiB")
+        proc, tmp_cfg, node_ports = _start_temp_xray([_sanitize_outbound(fast_ob, tag=FAST_NODE_TAG)], gomemlimit=get_xray_temp_gomemlimit())
         if proc.poll() is not None or not node_ports:
             return False
         proxy_url = f"socks5h://127.0.0.1:{node_ports[0][1]}"
@@ -5905,7 +6151,7 @@ def _probe_fast_outbound_alive_unlocked(timeout=4):
 
 
 def _probe_fast_outbound_alive(timeout=4):
-    """Проверяет живой ли текущий outbound fast через временный xray (GOMEMLIMIT=24MiB)."""
+    """Проверяет живой ли текущий outbound fast через временный xray."""
     with _ai_probe_lock:
         return _probe_fast_outbound_alive_unlocked(timeout=timeout)
 
@@ -5952,7 +6198,7 @@ def _probe_outbound_tag_temp_unlocked(tag, timeout=5):
     proc = None
     tmp_cfg = None
     try:
-        proc, tmp_cfg, node_ports = _start_temp_xray([_sanitize_outbound(ob, tag=tag)], gomemlimit="24MiB")
+        proc, tmp_cfg, node_ports = _start_temp_xray([_sanitize_outbound(ob, tag=tag)], gomemlimit=get_xray_temp_gomemlimit())
         if proc.poll() is not None or not node_ports:
             return False
         _, port = node_ports[0]
@@ -6103,7 +6349,7 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=3, speed_timeout=_FAST_SP
                 meta_by_tag[tag] = item
 
             with _ai_probe_lock:
-                proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit="24MiB")
+                proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit=get_xray_temp_gomemlimit())
                 try:
                     if proc.poll() is None:
                         def _stage1_one(np_item):
@@ -6168,7 +6414,7 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=3, speed_timeout=_FAST_SP
         speed_obs = [_sanitize_outbound(c["outbound"], tag=f"sp{i}") for i, c in enumerate(shortlist)]
         speed_results = []
         with _ai_probe_lock:
-            proc, tmp_cfg, node_ports = _start_temp_xray(speed_obs, gomemlimit="24MiB")
+            proc, tmp_cfg, node_ports = _start_temp_xray(speed_obs, gomemlimit=get_xray_temp_gomemlimit())
             try:
                 if proc.poll() is None:
                     for idx, (_, port) in enumerate(node_ports):
@@ -6256,7 +6502,7 @@ def ai_scan_nodes(progress_cb=None, timeout=4, batch_size=12, connect_timeout=2,
                 meta_by_tag[tag] = item
 
             with _ai_probe_lock:
-                proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit="24MiB")
+                proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit=get_xray_temp_gomemlimit())
                 try:
                     if proc.poll() is None:
                         def _scan_one(np_item):
@@ -6464,7 +6710,7 @@ def ai_scan_tg_fast(progress_cb=None, timeout=3, batch_size=12, target_tags=None
                     meta_by_tag[tag] = item
 
                 with _ai_probe_lock:
-                    proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit="24MiB")
+                    proc, tmp_cfg, node_ports = _start_temp_xray(batch_obs, gomemlimit=get_xray_temp_gomemlimit())
                     try:
                         if proc.poll() is None:
                             def _probe_tg_one(np_item):
@@ -7172,7 +7418,7 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
 
 
 def ai_tg_health_step(timeout=6, retry_delay=15, sleep_fn=None):
-    """Проверяет tg1/tg2 через временный xray (GOMEMLIMIT=24MiB) и при подтверждённом падении лечит только упавшие слоты."""
+    """Проверяет tg1/tg2 через временный xray и при подтверждённом падении лечит только упавшие слоты."""
     if tg_get_mode() != "xray":
         return "skip", ""
     if not ai_sub_configured():
@@ -8982,8 +9228,8 @@ def _lan_subnet_and_self_ips():
     """Возвращает (IPv4Network LAN, set[str] собственных/шлюзовых IP для фильтрации)."""
     lan_if, gw_ip = _lan_default_route()
     exclude = {gw_ip} if gw_ip else set()
-    net = None
-    out = _run_out(["ip", "-4", "addr", "show", "dev", lan_if], timeout=2)
+    net = get_lan_network()
+    out = _run_out(["ip", "-4", "-o", "addr", "show", "dev", lan_if], timeout=2)
     for line in out.splitlines():
         parts = line.split()
         if "inet" in parts:
@@ -8992,15 +9238,11 @@ def _lan_subnet_and_self_ips():
                 try:
                     iface = ipaddress.IPv4Interface(parts[idx + 1])
                     exclude.add(str(iface.ip))
-                    if net is None:
-                        net = iface.network
                 except ValueError:
                     pass
-    if net is None:
-        try:
-            net = ipaddress.IPv4Network(f"{gw_ip}/24", strict=False)
-        except ValueError:
-            net = ipaddress.IPv4Network("192.168.0.0/24", strict=False)
+    env_lan_ip = str(load_install_env().get("LAN_IP") or "").strip()
+    if env_lan_ip and is_ipv4(env_lan_ip):
+        exclude.add(env_lan_ip)
     return net, exclude
 
 

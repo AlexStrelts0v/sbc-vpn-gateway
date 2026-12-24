@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import html
 import http.server
 import io
 import ipaddress
@@ -325,12 +326,9 @@ _history = HistoryCollector()
 
 
 def get_temp(default=0.0):
-    """Читает температуру CPU из sysfs thermal_zone0 в градусах Цельсия."""
-    try:
-        with open("/sys/class/thermal/thermal_zone0/temp") as f:
-            return round(int(f.read().strip()) / 1000.0, 1)
-    except Exception:
-        return default
+    """Читает температуру CPU через универсальный детектор bot_ext.read_cpu_temp_c()."""
+    val = bot_ext.read_cpu_temp_c()
+    return default if val is None else val
 
 
 def parse_ping_ms(out):
@@ -1320,14 +1318,17 @@ def refresh_cache():
         snap["ru_health"] = _collect_ru_health()
         snap["disk"] = _collect_disk_info("/")
 
-        try:
-            thr = sp.run(["vcgencmd", "get_throttled"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=3).stdout
-            m_thr = re.search(r"0x([0-9a-fA-F]+)", thr)
-            if m_thr:
-                snap["pw"] = "ОК" if int(m_thr.group(1), 16) == 0 else "СБОЙ"
-            else:
+        if shutil.which("vcgencmd"):
+            try:
+                thr = sp.run(["vcgencmd", "get_throttled"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=3).stdout
+                m_thr = re.search(r"0x([0-9a-fA-F]+)", thr)
+                if m_thr:
+                    snap["pw"] = "ОК" if int(m_thr.group(1), 16) == 0 else "СБОЙ"
+                else:
+                    snap["pw"] = "Н/Д"
+            except Exception:
                 snap["pw"] = "Н/Д"
-        except Exception:
+        else:
             snap["pw"] = "Н/Д"
 
         services, has_svc_out = _collect_services_status()
@@ -1530,7 +1531,7 @@ def _update_dash_env_pin(env_path, new_pin):
         new_lines.append(f"DASH_PIN={new_pin}")
     bot_ext._atomic_write(env_path, "\n".join(new_lines) + "\n", mode=0o600, root_own=True)
 
-P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>vpnpi · Pi Zero 2W</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png"><meta name="theme-color" content="#05070e"><meta name="mobile-web-app-capable" content="yes"><script>(function(){try{var t=localStorage.getItem("dash_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t)}else{document.documentElement.setAttribute("data-theme","dark")}}catch(_){document.documentElement.setAttribute("data-theme","dark")}})()</script><style>
+P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>vpnpi · __VPNPI_DEVICE_MODEL__</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png"><meta name="theme-color" content="#05070e"><meta name="mobile-web-app-capable" content="yes"><script>(function(){try{var t=localStorage.getItem("dash_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t)}else{document.documentElement.setAttribute("data-theme","dark")}}catch(_){document.documentElement.setAttribute("data-theme","dark")}})()</script><style>
 :root,[data-theme="dark"]{
   --bg:#05070e;
   --orb-1:radial-gradient(circle,rgba(34,211,238,.18) 0%,rgba(14,165,233,.06) 40%,transparent 70%);
@@ -4123,6 +4124,7 @@ def _build_csp_header(html_doc):
     )
 
 
+P = P.replace("__VPNPI_DEVICE_MODEL__", html.escape(bot_ext.detect_device_model(), quote=True), 1)
 _CSP_HEADER = _build_csp_header(P)
 P_BYTES = P.encode("utf-8")
 

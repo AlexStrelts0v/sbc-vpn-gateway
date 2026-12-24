@@ -36,7 +36,7 @@ for arg in "$@"; do
     esac
 done
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)" || exit 1
 if [ -z "$ARCHIVE" ]; then
     for candidate in \
         "$SCRIPT_DIR/vpnpi-backup.tar.gz" \
@@ -73,7 +73,7 @@ cleanup_tmp() {
         echo "⚠️ Сбой восстановления (код $rc) — выполняется откат файлов..." >&2
         if [ -d "${ROLLBACK_DIR:-}" ]; then
             (
-                cd "$ROLLBACK_DIR"
+                cd "$ROLLBACK_DIR" || exit 0
                 find . -mindepth 1 \( -type f -o -type l \) -print0 | while IFS= read -r -d '' f; do
                     rel="${f#./}"
                     mkdir -p "$(dirname "/$rel")"
@@ -143,7 +143,12 @@ EXACT_FILES = {
     "etc/ssh/sshd_config.d/00-no-password.conf",
     "etc/devices.json",
     "etc/vpnpi-root.crontab",
+    "etc/vpnpi/install.env",
+    "etc/network/interfaces",
+    "etc/sysctl.d/98-low-mem.conf",
+    "etc/sysctl.d/98-rpi.conf",
     "etc/systemd/system.conf",
+    "etc/systemd/system.conf.d/10-watchdog.conf",
     "etc/systemd/journald.conf.d/00-volatile.conf",
     "opt/bot_ext.py",
     "opt/pi-dash.py",
@@ -167,6 +172,9 @@ ALLOWED_PREFIXES = (
 
 ALLOWED_PATTERNS = (
     re.compile(r"^etc/NetworkManager/system-connections/[A-Za-z0-9._ -]+\.nmconnection$"),
+    re.compile(r"^etc/netplan/[A-Za-z0-9._-]+\.yaml$"),
+    re.compile(r"^etc/systemd/network/[A-Za-z0-9._-]+\.network$"),
+    re.compile(r"^etc/network/interfaces\.d/[A-Za-z0-9._-]+$"),
     re.compile(r"^etc/bot-[A-Za-z0-9._-]+\.txt$"),
 )
 
@@ -180,6 +188,8 @@ ALLOWED_DIRS = {
     "etc/ssl/vpnpi",
     "etc/systemd",
     "etc/systemd/system",
+    "etc/systemd/system.conf.d",
+    "etc/systemd/network",
     "etc/systemd/journald.conf.d",
     "etc/sysctl.d",
     "etc/modules-load.d",
@@ -187,6 +197,9 @@ ALLOWED_DIRS = {
     "etc/ssh/sshd_config.d",
     "etc/NetworkManager",
     "etc/NetworkManager/system-connections",
+    "etc/netplan",
+    "etc/network",
+    "etc/network/interfaces.d",
     "etc/vpnpi",
     "opt",
     "opt/AdGuardHome",
@@ -219,15 +232,19 @@ def is_allowed_file(np):
         return False
     if np in EXACT_FILES:
         return True
-    if any(np.startswith(pref) for pref in ALLOWED_PREFIXES):
-        return True
     if any(rx.match(np) for rx in ALLOWED_PATTERNS):
+        return True
+    if np.startswith("etc/systemd/network/"):
+        return False
+    if any(np.startswith(pref) for pref in ALLOWED_PREFIXES):
         return True
     return False
 
 def is_allowed_dir(np):
     if np in ALLOWED_DIRS:
         return True
+    if np.startswith("etc/systemd/network/"):
+        return False
     if any(np.startswith(pref) for pref in ALLOWED_PREFIXES):
         return True
     return False
@@ -366,8 +383,12 @@ while IFS= read -r raw_entry; do
     rel="${rel%/}"
     [ -z "$rel" ] && continue
     [ "$rel" = "." ] && continue
-    if [ "$KEEP_NETWORK" -eq 1 ] && [[ "$rel" == etc/NetworkManager/system-connections/* ]]; then
-        continue
+    if [ "$KEEP_NETWORK" -eq 1 ]; then
+        case "$rel" in
+            etc/NetworkManager/system-connections/*|etc/netplan/*|etc/systemd/network/*|etc/network/interfaces|etc/network/interfaces.d/*)
+                continue
+                ;;
+        esac
     fi
     if [ -e "/$rel" ] && [ ! -d "/$rel" ]; then
         mkdir -p "$(dirname "$ROLLBACK_DIR/$rel")"
@@ -390,8 +411,14 @@ systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev
 # Распаковка файлов в корень файловой системы строго под umask 077 (без окна 0644 на секретах)
 TAR_EXCLUDES=()
 if [ "$KEEP_NETWORK" -eq 1 ]; then
-    echo "ℹ️ Флаг --keep-network: пропускаем etc/NetworkManager/system-connections/*"
-    TAR_EXCLUDES+=(--exclude='etc/NetworkManager/system-connections/*' --exclude='./etc/NetworkManager/system-connections/*')
+    echo "ℹ️ Флаг --keep-network: пропускаем сетевые конфиги (NM, netplan, systemd-networkd, ifupdown)"
+    TAR_EXCLUDES+=(
+        --exclude='etc/NetworkManager/system-connections/*' --exclude='./etc/NetworkManager/system-connections/*'
+        --exclude='etc/netplan/*' --exclude='./etc/netplan/*'
+        --exclude='etc/systemd/network/*' --exclude='./etc/systemd/network/*'
+        --exclude='etc/network/interfaces' --exclude='./etc/network/interfaces'
+        --exclude='etc/network/interfaces.d/*' --exclude='./etc/network/interfaces.d/*'
+    )
 fi
 (umask 077 && tar --no-same-owner --no-same-permissions "${TAR_EXCLUDES[@]}" -xzf "$WORK_ARCHIVE" -C /)
 
@@ -430,14 +457,32 @@ fi
 [ -f /etc/default/tg-bot ] && chmod 600 /etc/default/tg-bot && chown root:root /etc/default/tg-bot
 [ -f /etc/default/pi-dash ] && chmod 600 /etc/default/pi-dash && chown root:root /etc/default/pi-dash
 [ -f /etc/default/ai-sub ] && chmod 600 /etc/default/ai-sub && chown root:root /etc/default/ai-sub
+[ -d /etc/vpnpi ] && chmod 700 /etc/vpnpi && chown root:root /etc/vpnpi
+[ -f /etc/vpnpi/install.env ] && chmod 600 /etc/vpnpi/install.env && chown root:root /etc/vpnpi/install.env
 if [ -d /etc/ssl/vpnpi ]; then
     chmod 700 /etc/ssl/vpnpi && chown root:root /etc/ssl/vpnpi
     [ -f /etc/ssl/vpnpi/cert.pem ] && chmod 644 /etc/ssl/vpnpi/cert.pem && chown root:root /etc/ssl/vpnpi/cert.pem
     [ -f /etc/ssl/vpnpi/key.pem ] && chmod 600 /etc/ssl/vpnpi/key.pem && chown root:root /etc/ssl/vpnpi/key.pem
 fi
 if [ "$KEEP_NETWORK" -eq 0 ]; then
-    [ -f "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" ] && chmod 600 "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" && chown root:root "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
+    if [ -d /etc/NetworkManager/system-connections ]; then
+        find /etc/NetworkManager/system-connections -maxdepth 1 -type f -name '*.nmconnection' -exec chmod 600 {} + -exec chown root:root {} +
+    fi
+    if [ -d /etc/netplan ]; then
+        find /etc/netplan -maxdepth 1 -type f -name '*.yaml' -exec chmod 600 {} + -exec chown root:root {} +
+    fi
+    if [ -d /etc/systemd/network ]; then
+        find /etc/systemd/network -maxdepth 1 -type f -name '*.network' -exec chmod 644 {} + -exec chown root:root {} +
+    fi
+    [ -f /etc/network/interfaces ] && chmod 644 /etc/network/interfaces && chown root:root /etc/network/interfaces
+    if [ -d /etc/network/interfaces.d ]; then
+        find /etc/network/interfaces.d -maxdepth 1 -type f -exec chmod 644 {} + -exec chown root:root {} +
+    fi
     command -v nmcli >/dev/null 2>&1 && nmcli connection reload 2>/dev/null || true
+    if [ -d /etc/netplan ] && command -v netplan >/dev/null 2>&1; then
+        netplan generate 2>/dev/null && netplan apply 2>/dev/null || true
+    fi
+    command -v networkctl >/dev/null 2>&1 && networkctl reload 2>/dev/null || true
 fi
 if [ -f /etc/ssh/sshd_config.d/00-no-password.conf ]; then
     chmod 644 /etc/ssh/sshd_config.d/00-no-password.conf && chown root:root /etc/ssh/sshd_config.d/00-no-password.conf
@@ -463,9 +508,12 @@ done
 chmod 644 /etc/bot-*.txt 2>/dev/null || true
 chown root:root /etc/bot-*.txt 2>/dev/null || true
 [ -f /etc/modules-load.d/nf_conntrack.conf ] && chmod 644 /etc/modules-load.d/nf_conntrack.conf && chown root:root /etc/modules-load.d/nf_conntrack.conf
+[ -f /etc/sysctl.d/98-low-mem.conf ] && chmod 644 /etc/sysctl.d/98-low-mem.conf && chown root:root /etc/sysctl.d/98-low-mem.conf
 [ -f /etc/sysctl.d/98-rpi.conf ] && chmod 644 /etc/sysctl.d/98-rpi.conf && chown root:root /etc/sysctl.d/98-rpi.conf
 [ -f /etc/sysctl.d/99-net-tune.conf ] && chmod 644 /etc/sysctl.d/99-net-tune.conf && chown root:root /etc/sysctl.d/99-net-tune.conf
 [ -f /etc/systemd/journald.conf.d/00-volatile.conf ] && chmod 644 /etc/systemd/journald.conf.d/00-volatile.conf && chown root:root /etc/systemd/journald.conf.d/00-volatile.conf
+[ -d /etc/systemd/system.conf.d ] && chmod 755 /etc/systemd/system.conf.d && chown root:root /etc/systemd/system.conf.d
+[ -f /etc/systemd/system.conf.d/10-watchdog.conf ] && chmod 644 /etc/systemd/system.conf.d/10-watchdog.conf && chown root:root /etc/systemd/system.conf.d/10-watchdog.conf
 [ -f /etc/systemd/system.conf ] && chmod 644 /etc/systemd/system.conf && chown root:root /etc/systemd/system.conf
 chmod 644 /etc/systemd/system/*.service 2>/dev/null || true
 chown root:root /etc/systemd/system/*.service 2>/dev/null || true
