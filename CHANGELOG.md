@@ -24,7 +24,7 @@
   - 4 быстрые проверки маршрутов `probe_routes()` (`route_ru`, `route_world`, `route_ai`, `route_ipv6`) в Smoke Probe бота и дашборда.
   - Живой просмотр системного журнала `journalctl` (`POST /api/logs`, HTTPS+PIN) в дашборде со стилизованным скроллбаром под тёмную/светлую тему.
   - Флаг `--flush-only` в [`etc/wireguard/vpn-route.sh`](etc/wireguard/vpn-route.sh) для сброса транзитного conntrack без пересоздания таблиц iptables.
-- **CI и тесты:** расширена проверка `.github/workflows/ci.yml` (ветки `feat/*`, валидация `versions.env`, `install.sh`, `update.sh`, ShellCheck `-S warning`); набор unit-тестов вырос до **393 тестов** в 29 файлах (включая регрессионные тесты совместимости и валидации служб).
+- **CI и тесты:** расширена проверка `.github/workflows/ci.yml` (ветки `feat/*`, валидация `versions.env`, `install.sh`, `update.sh`, ShellCheck `-S warning`); набор unit-тестов вырос до **402 тестов** в 30 файлах (включая регрессионные тесты совместимости, валидации служб и миграции плоского VLESS `settings`).
 
 ### Changed
 - **Sysctl и systemd watchdog разделены для переносимости:** аппаратный watchdog вынесен в drop-in [`etc/systemd/system.conf.d/10-watchdog.conf`](etc/systemd/system.conf.d/10-watchdog.conf) (`RuntimeWatchdogSec=15s`) вместо полного файла `/etc/systemd/system.conf`; профиль памяти `low-mem` перенесён в [`etc/sysctl.d/98-low-mem.conf`](etc/sysctl.d/98-low-mem.conf) вместо устаревшего `98-rpi.conf` (`update.sh` автоматически удаляет старый файл в `low-mem` с предварительным бэкапом).
@@ -35,6 +35,14 @@
 - **Вечный хаб и PWA/HTTPS:** переработан вечный HTML inline-хаб «Статус» в `tg-bot`, добавлен опциональный `ThreadedTLSServer` на `:443` и PWA (`/manifest.webmanifest`, `/sw.js`, иконки).
 
 ### Fixed
+- **Плоский формат VLESS `settings` для `Xray-core v26.12.22` и автомиграция `vnext`:**
+  - [`etc/xray/config.example.json`](etc/xray/config.example.json) и генераторы в [`opt/bot_ext.py`](opt/bot_ext.py) (`_parse_vless_uri()`, `_extract_xray_json_nodes()`, `_sanitize_outbound()`) переведены с удалённого `settings.vnext` на плоский `settings` (`address`, `port`, `id`, `encryption`, опционально непустой `flow` и `level`).
+  - Добавлена идемпотентная миграция `migrate_xray_vnext_to_flat(cfg)` и универсальное чтение `_read_vless_settings(ob)` с fallback на legacy `vnext`; автомиграция выполняется при сохранении `config.json` через `bot_ext.py` (`_ensure_xray_wg_direct_and_youtube_rule()`, `ai_sub_update()`, `rollback_xray()`).
+  - [`update.sh`](update.sh) в `--upgrade-bins` прогоняет `xray run -test` на новом бинарнике до подмены на диске, автоматически мигрирует `settings.vnext` → плоский `settings`, сохраняет старый `config.json` в `$BACKUP_DIR` (`.backed-up`) для полного отката и останавливается до записи на диск при ошибке теста (вкл. уже плоский настроенный конфиг).
+  - [`restore.sh`](restore.sh) допускает legacy `vnext` в `pre-check`, после распаковки автоматически мигрирует `/etc/xray/config.json` (`0600 root:root`, `[MIGRATE] ...`) и проверяет его через `xray run -test` при наличии бинарника; `xray_is_configured()` в `install.sh` и `restore.sh` понимает плоский и legacy `vnext` форматы.
+  - [`install.sh`](install.sh) после установки `Xray-core` и создания `/etc/xray/config.json` запускает `xray run -test -c /etc/xray/config.json` с выводом stderr при ошибке.
+- **Обрезка `\r` и пробелов в интерактивных запросах (`ssh -t` из Windows OpenSSH):** добавлен helper `_trim_reply()` во все `read -r -p` запросы `install.sh`, `update.sh` и `restore.sh`.
+- **Дубли строк в плане `install.sh --dry-run`:** удалён повторный вывод `wg-quick@wg0.service.d/restart.conf` и `journald.conf.d/00-volatile.conf` (и неиспользуемая переменная `WG_DROPIN_SRC`).
 - **Исправления совместимости и валидации при чистой установке:**
   1. Пин `AdGuardHome v1.0.3` с актуальными SHA-256, `schema_version: 35`, запуск `--check-config` с `-w /opt/AdGuardHome` и выводом stderr в `install.sh`.
   2. Возврат `None` в `get_temp()` при отсутствии датчиков температуры и нейтральное отображение `н/д` в дашборде (вместо `0.0 °C`).

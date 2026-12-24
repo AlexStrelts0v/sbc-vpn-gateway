@@ -61,19 +61,11 @@
       "tag": "best",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "YOUR_BEST_SERVER_IP_OR_HOST",
-            "port": 443,
-            "users": [
-              {
-                "id": "00000000-0000-0000-0000-000000000000",
-                "encryption": "none",
-                "flow": "xtls-rprx-vision"
-              }
-            ]
-          }
-        ]
+        "address": "YOUR_BEST_SERVER_IP_OR_HOST",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       },
       "streamSettings": {
         "network": "tcp",
@@ -93,19 +85,11 @@
       "tag": "fast",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "YOUR_FAST_SERVER_IP_OR_HOST",
-            "port": 443,
-            "users": [
-              {
-                "id": "00000000-0000-0000-0000-000000000000",
-                "encryption": "none",
-                "flow": "xtls-rprx-vision"
-              }
-            ]
-          }
-        ]
+        "address": "YOUR_FAST_SERVER_IP_OR_HOST",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       },
       "streamSettings": {
         "network": "tcp",
@@ -125,18 +109,10 @@
       "tag": "tg1",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "YOUR_TG1_SERVER_IP_OR_HOST",
-            "port": 443,
-            "users": [
-              {
-                "id": "00000000-0000-0000-0000-000000000000",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
+        "address": "YOUR_TG1_SERVER_IP_OR_HOST",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -158,18 +134,10 @@
       "tag": "tg2",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "YOUR_TG2_SERVER_IP_OR_HOST",
-            "port": 443,
-            "users": [
-              {
-                "id": "00000000-0000-0000-0000-000000000000",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
+        "address": "YOUR_TG2_SERVER_IP_OR_HOST",
+        "port": 443,
+        "id": "00000000-0000-0000-0000-000000000000",
+        "encryption": "none"
       },
       "streamSettings": {
         "network": "xhttp",

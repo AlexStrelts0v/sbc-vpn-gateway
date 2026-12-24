@@ -154,7 +154,7 @@ class TestFastSlotRoutingAndScanner(unittest.TestCase):
                 "sni": "example.com",
                 "outbound": {
                     "protocol": "vless",
-                    "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": "u", "encryption": "none"}]}]},
+                    "settings": {"address": addr, "port": 443, "id": "u", "encryption": "none"},
                     "streamSettings": {"network": "tcp", "security": "reality"},
                 },
             }
@@ -185,8 +185,8 @@ class TestFastSlotRoutingAndScanner(unittest.TestCase):
             cfg_data = _load_example_cfg()
             for ob in cfg_data["outbounds"]:
                 if ob.get("tag") in ("best", "fast"):
-                    ob["settings"]["vnext"][0]["address"] = "203.0.113.10"
-                    ob["settings"]["vnext"][0]["users"][0]["id"] = "11111111-2222-3333-4444-555555555555"
+                    ob["settings"]["address"] = "203.0.113.10"
+                    ob["settings"]["id"] = "11111111-2222-3333-4444-555555555555"
             with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump(cfg_data, f)
 
@@ -234,8 +234,8 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
             cfg_data = _load_example_cfg()
             for ob in cfg_data["outbounds"]:
                 if ob.get("tag") in ("best", "fast"):
-                    ob["settings"]["vnext"][0]["address"] = "203.0.113.10"
-                    ob["settings"]["vnext"][0]["users"][0]["id"] = "11111111-2222-3333-4444-555555555555"
+                    ob["settings"]["address"] = "203.0.113.10"
+                    ob["settings"]["id"] = "11111111-2222-3333-4444-555555555555"
             with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump(cfg_data, f)
 

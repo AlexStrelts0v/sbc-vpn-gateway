@@ -42,7 +42,7 @@ def _mk_node(rem, addr, port=443, net="tcp", sec="reality"):
         "sni": "example.com",
         "outbound": {
             "protocol": "vless",
-            "settings": {"vnext": [{"address": addr, "port": port, "users": [{"id": "u", "encryption": "none"}]}]},
+            "settings": {"address": addr, "port": port, "id": "u", "encryption": "none"},
             "streamSettings": {"network": net, "security": sec},
         },
     }
@@ -215,7 +215,7 @@ class TestFastTgScan(unittest.TestCase):
 
         def fake_start(obs, gomemlimit="24MiB"):
             for ob in obs:
-                tested_order.append(ob["settings"]["vnext"][0]["address"])
+                tested_order.append(ob["settings"]["address"])
             p = mock.Mock()
             p.poll.return_value = None
             return p, "/run/xray-probe-prio.json", [(ob["tag"], 26000 + i) for i, ob in enumerate(obs)]
@@ -256,7 +256,7 @@ class TestFastTgScan(unittest.TestCase):
         batches = []
 
         def fake_start_1(obs, gomemlimit="24MiB"):
-            addrs = [ob["settings"]["vnext"][0]["address"] for ob in obs]
+            addrs = [ob["settings"]["address"] for ob in obs]
             batches.append(addrs)
             p = mock.Mock()
             p.poll.return_value = None
@@ -268,7 +268,7 @@ class TestFastTgScan(unittest.TestCase):
         def fake_start_1_track(obs, gomemlimit="24MiB"):
             p, cfg, nps = fake_start_1(obs, gomemlimit)
             for (tag, port), ob in zip(nps, obs):
-                addr = ob["settings"]["vnext"][0]["address"]
+                addr = ob["settings"]["address"]
                 port_ms[port] = 220 if addr.startswith("10.2.") else 1500
             return p, cfg, nps
 
@@ -313,7 +313,7 @@ class TestFastTgScan(unittest.TestCase):
             base = 28000 + len(batches2) * 10
             nps = [(ob["tag"], base + i) for i, ob in enumerate(obs)]
             for (_, port), ob in zip(nps, obs):
-                port_ms2[port] = addr_to_ms[ob["settings"]["vnext"][0]["address"]]
+                port_ms2[port] = addr_to_ms[ob["settings"]["address"]]
             return p, "/run/xray-probe-all-slow.json", nps
 
         with mock.patch.object(bot_ext, "load_env_file", return_value={"AI_SUB_URL": "https://sub.example/1"}), \

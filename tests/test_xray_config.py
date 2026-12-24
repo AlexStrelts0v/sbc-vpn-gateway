@@ -183,7 +183,7 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
                 "address": addr,
                 "limited": bot_ext.is_limited_node(rem),
                 "tg_ms": ms,
-                "outbound": {"protocol": "vless", "settings": {"vnext": [{"address": addr, "port": 443, "users": []}]}},
+                "outbound": {"protocol": "vless", "settings": {"address": addr, "port": 443, "encryption": "none"}},
             }
 
         # Unlimited nodes with same host + one limited node: must pick ONLY 1 unlimited (no limited fallback)
@@ -224,7 +224,7 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
                 "sni": "example.com",
                 "outbound": {
                     "protocol": "vless",
-                    "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": "u", "encryption": "none"}]}]},
+                    "settings": {"address": addr, "port": 443, "id": "u", "encryption": "none"},
                     "streamSettings": {"network": "tcp", "security": "reality"},
                 },
             }
@@ -318,7 +318,7 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
                 "sni": "example.com",
                 "outbound": {
                     "protocol": "vless",
-                    "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": "u", "encryption": "none"}]}]},
+                    "settings": {"address": addr, "port": 443, "id": "u", "encryption": "none"},
                     "streamSettings": {"network": "xhttp", "security": "tls"},
                 },
             }

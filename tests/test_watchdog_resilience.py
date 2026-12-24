@@ -197,7 +197,7 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         cfg = _load_example_cfg()
         orig_tg1 = copy.deepcopy(next(ob for ob in cfg["outbounds"] if ob.get("tag") == "tg1"))
         new_tg2_ob = copy.deepcopy(next(ob for ob in cfg["outbounds"] if ob.get("tag") == "tg2"))
-        new_tg2_ob["settings"]["vnext"][0]["address"] = "198.51.100.77"
+        new_tg2_ob["settings"]["address"] = "198.51.100.77"
         new_cand = {
             "tag": "tg2",
             "remark": "NewTG2",
@@ -234,7 +234,7 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
             with open(meta_path, encoding="utf-8") as f:
                 saved_meta = json.load(f)
             self.assertEqual(saved_tg1, orig_tg1)
-            self.assertEqual(saved_tg2["settings"]["vnext"][0]["address"], "198.51.100.77")
+            self.assertEqual(saved_tg2["settings"]["address"], "198.51.100.77")
             self.assertEqual(saved_meta["tg1"]["remark"], "AliveTG1")
             self.assertEqual(saved_meta["tg2"]["remark"], "NewTG2")
 

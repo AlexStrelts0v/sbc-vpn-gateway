@@ -153,8 +153,9 @@ class TestBotExtAuditReportFixes(unittest.TestCase):
         })
         nodes = bot_ext._extract_xray_json_nodes(raw)
         self.assertEqual(len(nodes), 1)
-        self.assertEqual(len(nodes[0]["outbound"]["settings"]["vnext"]), 1)
-        self.assertEqual(nodes[0]["outbound"]["settings"]["vnext"][0]["address"], "8.8.8.8")
+        self.assertNotIn("vnext", nodes[0]["outbound"]["settings"])
+        self.assertEqual(nodes[0]["outbound"]["settings"]["address"], "8.8.8.8")
+        self.assertEqual(nodes[0]["outbound"]["settings"]["id"], "11111111-1111-1111-1111-111111111111")
         self.assertNotIn("\x1b", nodes[0]["remark"])
         self.assertNotIn("\n", nodes[0]["remark"])
         self.assertNotIn("\u202e", nodes[0]["remark"])
@@ -251,13 +252,10 @@ class TestBotExtAuditReportFixes(unittest.TestCase):
                                 "tag": "best",
                                 "protocol": "vless",
                                 "settings": {
-                                    "vnext": [
-                                        {
-                                            "address": "203.0.113.10",
-                                            "port": 443,
-                                            "users": [{"id": "11111111-2222-3333-4444-555555555555"}],
-                                        }
-                                    ]
+                                    "address": "203.0.113.10",
+                                    "port": 443,
+                                    "id": "11111111-2222-3333-4444-555555555555",
+                                    "encryption": "none",
                                 },
                             }
                         ],

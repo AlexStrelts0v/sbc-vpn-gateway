@@ -38,7 +38,7 @@ def _make_sample_node(remark, addr, uid="11111111-2222-3333-4444-555555555555"):
         "sni": "example.net",
         "outbound": {
             "protocol": "vless",
-            "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": uid, "encryption": "none"}]}]},
+            "settings": {"address": addr, "port": 443, "id": uid, "encryption": "none"},
             "streamSettings": {"network": "tcp", "security": "reality", "sockopt": {"mark": 255}},
         },
     }
@@ -402,8 +402,8 @@ class TestDynamicTgAndMetaSubUpdate(unittest.TestCase):
             with open(cfg_path, encoding="utf-8") as f:
                 new_cfg = json.load(f)
             by_tag = {ob.get("tag"): ob for ob in new_cfg["outbounds"]}
-            self.assertEqual(by_tag["tg1"]["settings"]["vnext"][0]["address"], "1.1.1.9")
-            self.assertEqual(by_tag["tg2"]["settings"]["vnext"][0]["address"], "2.2.2.2")
+            self.assertEqual(by_tag["tg1"]["settings"]["address"], "1.1.1.9")
+            self.assertEqual(by_tag["tg2"]["settings"]["address"], "2.2.2.2")
 
     def test_install_tg_candidates_drops_tg3_and_writes_meta(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -537,8 +537,8 @@ class TestDynamicTgAndMetaSubUpdate(unittest.TestCase):
             by_tag = {ob.get("tag"): ob for ob in new_cfg["outbounds"]}
             self.assertNotIn("tg3", by_tag)
             self.assertNotIn("tg2", by_tag)
-            self.assertEqual(by_tag["best"]["settings"]["vnext"][0]["address"], "4.4.4.4")
-            self.assertEqual(by_tag["tg1"]["settings"]["vnext"][0]["address"], "5.5.5.5")
+            self.assertEqual(by_tag["best"]["settings"]["address"], "4.4.4.4")
+            self.assertEqual(by_tag["tg1"]["settings"]["address"], "5.5.5.5")
             self.assertEqual(new_cfg["observatory"]["subjectSelector"], ["tg1"])
             self.assertEqual(new_cfg["routing"]["balancers"][0]["selector"], ["tg1"])
             with open(best_meta_path, encoding="utf-8") as f:

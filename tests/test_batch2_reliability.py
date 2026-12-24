@@ -180,7 +180,8 @@ class TestBatch2SecurityAndParsers(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["remark"], "Germany")
         self.assertEqual(parsed["outbound"]["streamSettings"]["sockopt"], {"mark": 255})
-        self.assertEqual(parsed["outbound"]["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision")
+        self.assertNotIn("vnext", parsed["outbound"]["settings"])
+        self.assertEqual(parsed["outbound"]["settings"]["flow"], "xtls-rprx-vision")
 
 
 class TestBatch2PiDashLocksAndLimit(unittest.TestCase):

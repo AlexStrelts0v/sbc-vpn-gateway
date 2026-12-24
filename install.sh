@@ -76,6 +76,14 @@ _is_valid_iface() {
     [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]
 }
 
+_trim_reply() {
+    local v="$1"
+    v="${v//$'\r'/}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
 _require_opt_arg() {
     local flag="$1"
     local count="$2"
@@ -715,13 +723,40 @@ xray_is_configured() {
     fi
     python3 - "$cfg" <<'PY' >/dev/null 2>&1 || return 1
 import json, sys
+PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
+def is_bad_addr(addr):
+    s = str(addr or "").strip().lower().strip("[]").rstrip(".")
+    return (not s) or s in PLACEHOLDER_DOMAINS or any(s.endswith("." + d) for d in PLACEHOLDER_DOMAINS)
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     data = json.load(f)
 if not isinstance(data, dict) or not data.get("inbounds") or not data.get("outbounds"):
     raise SystemExit(1)
+obs = data.get("outbounds")
+if not isinstance(obs, list):
+    raise SystemExit(1)
+vless_obs = [ob for ob in obs if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
+if vless_obs:
+    has_real = False
+    for ob in vless_obs:
+        st = ob.get("settings")
+        if not isinstance(st, dict):
+            continue
+        if "vnext" in st:
+            vn = st.get("vnext")
+            if isinstance(vn, list) and vn and isinstance(vn[0], dict):
+                users = vn[0].get("users")
+                u0 = users[0] if isinstance(users, list) and users and isinstance(users[0], dict) else {}
+                if not is_bad_addr(vn[0].get("address")) and str(u0.get("id") or "").strip():
+                    has_real = True
+                    break
+        elif not is_bad_addr(st.get("address")) and str(st.get("id") or "").strip():
+            has_real = True
+            break
+    if not has_real:
+        raise SystemExit(1)
 PY
     if [ -x "$XRAY_BIN" ]; then
-        "$XRAY_BIN" run -test -c "$cfg" >/dev/null 2>&1 || return 1
+        GOMEMLIMIT="${XRAY_TEMP_GOMEMLIMIT:-64MiB}" "$XRAY_BIN" run -test -c "$cfg" >/dev/null 2>&1 || return 1
     fi
     return 0
 }
@@ -841,7 +876,6 @@ AI_SUB_TMPL_SRC="${SRC_DIR}/etc/default/ai-sub.example"
 BYPASS_MACS_SRC="${SRC_DIR}/etc/wireguard/bypass-macs.txt"
 BOT_GUIDE_SRC="${SRC_DIR}/etc/bot-guide.txt"
 BOT_FEATURES_SRC="${SRC_DIR}/etc/bot-features.txt"
-WG_DROPIN_SRC="${SRC_DIR}/etc/systemd/system/wg-quick@wg0.service.d/restart.conf"
 SSH_HARDEN_SRC="${SRC_DIR}/etc/ssh/sshd_config.d/00-no-password.conf"
 
 # Pre-flight проверка наличия файлов манифеста, шаблонов и синтаксиса
@@ -867,8 +901,7 @@ for req_file in \
     "$AI_SUB_TMPL_SRC" \
     "$BYPASS_MACS_SRC" \
     "$BOT_GUIDE_SRC" \
-    "$BOT_FEATURES_SRC" \
-    "$WG_DROPIN_SRC"; do
+    "$BOT_FEATURES_SRC"; do
     if [ ! -f "$req_file" ] || [ -L "$req_file" ]; then
         echo "[FAIL] pre-flight error: missing required template (or symlink): ${req_file}" >&2
         exit 1
@@ -1052,20 +1085,6 @@ print_plan() {
         fi
         echo "  ${action} ${dst} (root:root ${mode})"
     done
-    if [ -f "$WG_DROPIN_SRC" ]; then
-        if [ -e /etc/systemd/system/wg-quick@wg0.service.d/restart.conf ]; then
-            echo "  [SKIP] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf exists"
-        else
-            echo "  [CREATE] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf (root:root 644)"
-        fi
-    fi
-    if [ "$VPNPI_PROFILE" = "low-mem" ] && [ -f "$JOURNAL_DROPIN_SRC" ]; then
-        if [ -e /etc/systemd/journald.conf.d/00-volatile.conf ]; then
-            echo "  [SKIP] /etc/systemd/journald.conf.d/00-volatile.conf exists"
-        else
-            echo "  [CREATE] /etc/systemd/journald.conf.d/00-volatile.conf (root:root 644)"
-        fi
-    fi
     echo ""
     echo "Configs and secrets (not overwritten on re-run):"
     if [ ! -e "$INSTALL_ENV_FILE" ]; then
@@ -1130,6 +1149,7 @@ fi
 if [ "$ASSUME_YES" -eq 0 ]; then
     if [ -t 0 ]; then
         read -r -p "Proceed with installation? [y/N]: " ans
+        ans=$(_trim_reply "${ans:-}")
         case "${ans:-}" in
             [yY]|[yY][eE][sS]) ;;
             *)
@@ -1302,6 +1322,7 @@ if [ "$TS_ALREADY_INSTALLED" -eq 0 ] && [ "$SKIP_TAILSCALE" -eq 0 ]; then
         INSTALL_TS_NOW=1
     elif [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
         read -r -p "Install Tailscale (official script https://tailscale.com/install.sh)? [y/N]: " ts_ans
+        ts_ans=$(_trim_reply "${ts_ans:-}")
         case "${ts_ans:-}" in
             [yY]|[yY][eE][sS]) INSTALL_TS_NOW=1 ;;
             *) echo "  [SKIP] Tailscale installation skipped." ;;
@@ -1654,6 +1675,19 @@ else
 fi
 
 install_if_missing "$XRAY_TMPL_SRC" "/etc/xray/config.json" "600"
+XRAY_CFG_TEST_OK=1
+if [ -x "$XRAY_BIN" ] && [ -f /etc/xray/config.json ] && [ ! -L /etc/xray/config.json ]; then
+    xray_cfg_err=""
+    if xray_cfg_err=$(GOMEMLIMIT="${XRAY_TEMP_GOMEMLIMIT:-64MiB}" "$XRAY_BIN" run -test -c /etc/xray/config.json 2>&1); then
+        echo "  [OK] /etc/xray/config.json validated (xray run -test)"
+    else
+        XRAY_CFG_TEST_OK=0
+        echo "[WARN] xray run -test failed for /etc/xray/config.json" >&2
+        if [ -n "$xray_cfg_err" ]; then
+            printf '%s\n' "$xray_cfg_err" >&2
+        fi
+    fi
+fi
 install_if_missing "$CUSTOM_TMPL_SRC" "/etc/wireguard/custom.sh" "755"
 install_if_missing "$AG_IPSET_TMPL_SRC" "/etc/wireguard/ag-ipset.txt" "644"
 install_if_missing "$BYPASS_MACS_SRC" "/etc/wireguard/bypass-macs.txt" "644"
@@ -1937,7 +1971,9 @@ else
     echo "  [WAIT] tg-bot: waiting for config (/etc/default/tg-bot)"
 fi
 
-if xray_is_configured; then
+if [ "$XRAY_CFG_TEST_OK" -eq 0 ]; then
+    SVC_STATUS_XRAY="waiting for valid config"
+elif xray_is_configured; then
     if systemctl enable --now xray-ai >/dev/null 2>&1 && systemctl is-active --quiet xray-ai; then
         SVC_STATUS_XRAY="active"
     else

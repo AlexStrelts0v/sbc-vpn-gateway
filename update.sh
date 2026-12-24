@@ -29,6 +29,14 @@ Options:
 EOF
 }
 
+_trim_reply() {
+    local v="$1"
+    v="${v//$'\r'/}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --from-dir)
@@ -607,6 +615,7 @@ fi
 if [ "$ASSUME_YES" -eq 0 ]; then
     if [ -t 0 ]; then
         read -r -p "Apply update? [y/N]: " ans
+        ans=$(_trim_reply "${ans:-}")
         case "${ans:-}" in
             [yY]|[yY][eE][sS]) ;;
             *)
@@ -720,6 +729,133 @@ PY
 fi
 
 # Создание резервной копии (chmod 700)
+XRAY_CFG="/etc/xray/config.json"
+MIGRATED_XRAY_CFG=""
+NEED_XRAY_CFG_MIGRATE=0
+if [ "$NEED_XRAY_UPGRADE" -eq 1 ] && [ -f "$XRAY_CFG" ] && [ ! -L "$XRAY_CFG" ]; then
+    xray_gomem="64MiB"
+    if [ "$VPNPI_PROFILE" = "low-mem" ]; then
+        xray_gomem="24MiB"
+    fi
+    migrated_tmp="${TMP_DIR}/xray-config-migrated.json"
+    mig_rc=0
+    mig_state=$(python3 - "$XRAY_CFG" "$migrated_tmp" <<'PY'
+import json, os, re, sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+PLACEHOLDER_RE = re.compile(r"(?:YOUR_[A-Z0-9_]+|CHANGE_ME|00000000-0000-0000-0000-000000000000|<[^>]+>)", re.I)
+PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
+
+def is_bad_addr(addr):
+    s = str(addr or "").strip().lower().strip("[]").rstrip(".")
+    return (not s) or s in PLACEHOLDER_DOMAINS or any(s.endswith("." + d) for d in PLACEHOLDER_DOMAINS)
+
+def migrate_vnext_to_flat(cfg):
+    if not isinstance(cfg, dict):
+        return False
+    outbounds = cfg.get("outbounds")
+    if not isinstance(outbounds, list):
+        return False
+    changed = False
+    for ob in outbounds:
+        if not isinstance(ob, dict):
+            continue
+        if str(ob.get("protocol") or "").strip().lower() != "vless":
+            continue
+        settings = ob.get("settings")
+        if not isinstance(settings, dict) or "vnext" not in settings:
+            continue
+        vnext = settings.get("vnext")
+        if not isinstance(vnext, list):
+            continue
+        new_s = {}
+        if vnext and isinstance(vnext[0], dict):
+            vn0 = vnext[0]
+            if "address" in vn0 and vn0.get("address") is not None:
+                new_s["address"] = vn0["address"]
+            if "port" in vn0 and vn0.get("port") is not None:
+                new_s["port"] = vn0["port"]
+            users = vn0.get("users")
+            if isinstance(users, list) and users and isinstance(users[0], dict):
+                u0 = users[0]
+                if "id" in u0 and u0.get("id") is not None:
+                    new_s["id"] = u0["id"]
+                enc = u0.get("encryption")
+                new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
+                flow = u0.get("flow")
+                if isinstance(flow, str) and flow:
+                    new_s["flow"] = flow
+                if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+                    new_s["level"] = u0["level"]
+            for k, v in settings.items():
+                if k != "vnext" and k not in new_s:
+                    new_s[k] = v
+            ob["settings"] = new_s
+            changed = True
+        elif not vnext:
+            for k, v in settings.items():
+                if k != "vnext":
+                    new_s[k] = v
+            ob["settings"] = new_s
+            changed = True
+    return changed
+
+def is_configured(raw_txt, cfg):
+    if not raw_txt.strip() or PLACEHOLDER_RE.search(raw_txt):
+        return False
+    if not isinstance(cfg, dict) or not cfg.get("inbounds") or not isinstance(cfg.get("outbounds"), list) or not cfg.get("outbounds"):
+        return False
+    vless_obs = [ob for ob in cfg["outbounds"] if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
+    if not vless_obs:
+        return True
+    for ob in vless_obs:
+        st = ob.get("settings")
+        if not isinstance(st, dict):
+            continue
+        if not is_bad_addr(st.get("address")) and str(st.get("id") or "").strip():
+            return True
+    return False
+
+with open(src_path, "r", encoding="utf-8") as f:
+    raw = f.read()
+data = json.loads(raw)
+if migrate_vnext_to_flat(data):
+    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+        json.dump(data, out, indent=2, ensure_ascii=False)
+        out.write("\n")
+    raise SystemExit(10)
+print("configured" if is_configured(raw, data) else "template")
+PY
+) || mig_rc=$?
+    if [ "$mig_rc" -eq 10 ]; then
+        xray_test_err=""
+        if ! xray_test_err=$(GOMEMLIMIT="$xray_gomem" "$NEW_XRAY_BIN" run -test -c "$migrated_tmp" 2>&1); then
+            echo "[FAIL] Error: new xray failed config test after VLESS settings.vnext -> flat migration" >&2
+            if [ -n "$xray_test_err" ]; then
+                printf '%s\n' "$xray_test_err" >&2
+            fi
+            exit 1
+        fi
+        NEED_XRAY_CFG_MIGRATE=1
+        MIGRATED_XRAY_CFG="$migrated_tmp"
+    elif [ "$mig_rc" -eq 0 ]; then
+        if [ "$mig_state" = "configured" ]; then
+            xray_test_err=""
+            if ! xray_test_err=$(GOMEMLIMIT="$xray_gomem" "$NEW_XRAY_BIN" run -test -c "$XRAY_CFG" 2>&1); then
+                echo "[FAIL] Error: new xray failed config test for ${XRAY_CFG}" >&2
+                if [ -n "$xray_test_err" ]; then
+                    printf '%s\n' "$xray_test_err" >&2
+                fi
+                exit 1
+            fi
+        fi
+    else
+        echo "[FAIL] Error: failed to inspect/migrate ${XRAY_CFG} before xray upgrade" >&2
+        exit 1
+    fi
+fi
+
 ts=$(date +%Y%m%d-%H%M%S)
 BACKUP_DIR="/var/backups/vpnpi-update-${ts}"
 if [ -e "$BACKUP_DIR" ]; then
@@ -750,6 +886,9 @@ fi
 if [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
     backup_target_if_present "usr/local/bin/xray"
 fi
+if [ "$NEED_XRAY_CFG_MIGRATE" -eq 1 ]; then
+    backup_target_if_present "etc/xray/config.json"
+fi
 
 # Начинаем атомарное применение (с этого момента любая ошибка запускает автооткат)
 APPLY_STARTED=1
@@ -766,6 +905,10 @@ fi
 
 if [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
     atomic_install_file "$NEW_AGH_BIN" "$AGH_BIN" "755"
+fi
+if [ "$NEED_XRAY_CFG_MIGRATE" -eq 1 ]; then
+    atomic_install_file "$MIGRATED_XRAY_CFG" "$XRAY_CFG" "600"
+    echo "[MIGRATE] /etc/xray/config.json: VLESS settings.vnext -> flat settings"
 fi
 if [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
     atomic_install_file "$NEW_XRAY_BIN" "$XRAY_BIN" "755"

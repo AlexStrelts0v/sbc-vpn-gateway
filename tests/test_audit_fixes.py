@@ -43,8 +43,8 @@ class TestBotExtAuditFixes(unittest.TestCase):
                 cfg = json.load(f)
             for ob in cfg["outbounds"]:
                 if ob.get("tag") in ("best", "fast"):
-                    ob["settings"]["vnext"][0]["address"] = "203.0.113.10"
-                    ob["settings"]["vnext"][0]["users"][0]["id"] = "11111111-2222-3333-4444-555555555555"
+                    ob["settings"]["address"] = "203.0.113.10"
+                    ob["settings"]["id"] = "11111111-2222-3333-4444-555555555555"
             with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump(cfg, f)
 
@@ -142,7 +142,7 @@ class TestBotExtAuditFixes(unittest.TestCase):
     def test_sanitize_allow_insecure_case_insensitive(self):
         raw_ob = {
             "protocol": "vless",
-            "settings": {"vnext": [{"address": "8.8.8.8", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
+            "settings": {"address": "8.8.8.8", "port": 443, "id": "11111111-2222-3333-4444-555555555555", "encryption": "none"},
             "streamsettings": {
                 "network": "tcp",
                 "security": "tls",
@@ -166,7 +166,7 @@ class TestBotExtAuditFixes(unittest.TestCase):
         # Case-insensitive duplicate keys must be rejected
         dup_ob = {
             "protocol": "vless",
-            "settings": {"vnext": [{"address": "8.8.8.8", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
+            "settings": {"address": "8.8.8.8", "port": 443, "id": "11111111-2222-3333-4444-555555555555", "encryption": "none"},
             "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"allowinsecure": True, "AllowInsecure": True}},
         }
         with self.assertRaises(ValueError):
@@ -550,7 +550,7 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
         js_node = json.dumps({
             "outbounds": [{
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": "8.8.8.8", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}]},
+                "settings": {"address": "8.8.8.8", "port": 443, "id": "11111111-2222-3333-4444-555555555555", "encryption": "none"},
                 "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "vpn.example.com"}},
             }]
         })
@@ -599,13 +599,13 @@ class TestPiDashAndScriptsAuditFixes(unittest.TestCase):
             best_meta = os.path.join(tmpdir, "best.json")
             with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
                 old_cfg = json.load(f)
-            old_cfg["outbounds"][0]["settings"]["vnext"][0]["address"] = "198.51.100.1"
+            old_cfg["outbounds"][0]["settings"]["address"] = "198.51.100.1"
             old_text = json.dumps(old_cfg, indent=2, ensure_ascii=False) + "\n"
             with open(cfg_path, "w", encoding="utf-8") as f:
                 f.write(old_text)
             cand_file = os.path.join(tmpdir, "cands.json")
             new_ob = json.loads(json.dumps(old_cfg["outbounds"][0]))
-            new_ob["settings"]["vnext"][0]["address"] = "203.0.113.2"
+            new_ob["settings"]["address"] = "203.0.113.2"
             with open(cand_file, "w", encoding="utf-8") as f:
                 json.dump({"ts": time.time(), "candidates": [{"idx": 1, "remark": "NewNode", "outbound": new_ob}], "tg_candidates": []}, f)
 

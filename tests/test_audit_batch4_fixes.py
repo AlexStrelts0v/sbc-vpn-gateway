@@ -506,7 +506,7 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
         self.assertFalse(bot_ext._is_disallowed_vless_ip("8.8.8.8"))
 
         # Case-insensitive duplicate security key rejected
-        dup_json = '{"remarks":"X","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"8.8.8.8","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]},"streamSettings":{"security":"tls","SECURITY":"none"}}]}'
+        dup_json = '{"remarks":"X","outbounds":[{"protocol":"vless","settings":{"address":"8.8.8.8","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"},"streamSettings":{"security":"tls","SECURITY":"none"}}]}'
         self.assertEqual(bot_ext._extract_xray_json_nodes(dup_json), [])
 
         # domainsocket / non-whitelisted network rejected; dsSettings/proxySettings/sendThrough stripped
@@ -551,7 +551,7 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
         deep_json = json.dumps({
             "outbounds": [{
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": "8.8.8.8", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111"}]}]},
+                "settings": {"address": "8.8.8.8", "port": 443, "id": "11111111-1111-1111-1111-111111111111", "encryption": "none"},
                 "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": deep},
             }]
         })
@@ -748,9 +748,9 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
             with open(best_m, "w", encoding="utf-8") as f:
                 f.write('{"remark":"OLD_BEST"}\n')
             new_ob = json.loads(json.dumps(base_cfg["outbounds"][0]))
-            new_ob["settings"]["vnext"][0]["address"] = "8.8.8.8"
+            new_ob["settings"]["address"] = "8.8.8.8"
             tg_ob = json.loads(json.dumps(new_ob))
-            tg_ob["settings"]["vnext"][0]["address"] = "1.1.1.1"
+            tg_ob["settings"]["address"] = "1.1.1.1"
             with open(scan_p, "w", encoding="utf-8") as f:
                 json.dump({
                     "ts": 9999999999,
@@ -808,7 +808,7 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
         # 3) refresh_sub_fingerprint does NOT overwrite ai-sub-fp.json on partial fetch error
         jobs = [{"url": "https://a.example/s", "src_label": "A", "sub_keys": ["AI_SUB_URL"]},
                 {"url": "https://b.example/s", "src_label": "B", "sub_keys": ["AI_SUB_URL_EXTRA_1"]}]
-        good_node = [{"remark": "N1", "address": "8.8.8.8", "sni": "sni.test", "outbound": {"settings": {"vnext": [{"address": "8.8.8.8", "port": 443}]}, "streamSettings": {"network": "tcp"}}}]
+        good_node = [{"remark": "N1", "address": "8.8.8.8", "sni": "sni.test", "outbound": {"settings": {"address": "8.8.8.8", "port": 443}, "streamSettings": {"network": "tcp"}}}]
         with mock.patch.object(bot_ext, "_collect_all_sub_jobs", return_value=jobs), \
              mock.patch.object(bot_ext, "_fetch_sub_nodes", side_effect=[(True, good_node, ""), (False, [], "timeout")]), \
              mock.patch.object(bot_ext, "_save_sub_fingerprint_if_changed") as m_fp:

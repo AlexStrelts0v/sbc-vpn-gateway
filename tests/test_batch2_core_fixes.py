@@ -421,13 +421,10 @@ class TestBatch2BotExtCoreFixes(unittest.TestCase):
                                 "tag": "best",
                                 "protocol": "vless",
                                 "settings": {
-                                    "vnext": [
-                                        {
-                                            "address": "203.0.113.10",
-                                            "port": 443,
-                                            "users": [{"id": "11111111-2222-3333-4444-555555555555"}],
-                                        }
-                                    ]
+                                    "address": "203.0.113.10",
+                                    "port": 443,
+                                    "id": "11111111-2222-3333-4444-555555555555",
+                                    "encryption": "none",
                                 },
                             }
                         ]
@@ -525,13 +522,10 @@ class TestBatch2BotExtCoreFixes(unittest.TestCase):
                                 "tag": "best",
                                 "protocol": "vless",
                                 "settings": {
-                                    "vnext": [
-                                        {
-                                            "address": "203.0.113.10",
-                                            "port": 443,
-                                            "users": [{"id": "11111111-2222-3333-4444-555555555555"}],
-                                        }
-                                    ]
+                                    "address": "203.0.113.10",
+                                    "port": 443,
+                                    "id": "11111111-2222-3333-4444-555555555555",
+                                    "encryption": "none",
                                 },
                             }
                         ]

@@ -63,13 +63,10 @@ def _vless_ob(tag, address, uid="11111111-2222-3333-4444-555555555555"):
         "tag": tag,
         "protocol": "vless",
         "settings": {
-            "vnext": [
-                {
-                    "address": address,
-                    "port": 443,
-                    "users": [{"id": uid, "encryption": "none"}],
-                }
-            ]
+            "address": address,
+            "port": 443,
+            "id": uid,
+            "encryption": "none",
         },
     }
 

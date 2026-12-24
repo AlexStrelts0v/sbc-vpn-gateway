@@ -100,6 +100,14 @@ _read_env_value() {
     printf '%s' "$result"
 }
 
+_trim_reply() {
+    local v="$1"
+    v="${v//$'\r'/}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
 unit_load_state() {
     local unit="$1" ls=""
     ls=$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)
@@ -149,10 +157,37 @@ xray_is_configured() {
     fi
     python3 - "$cfg" <<'PY' >/dev/null 2>&1 || return 1
 import json, sys
+PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
+def is_bad_addr(addr):
+    s = str(addr or "").strip().lower().strip("[]").rstrip(".")
+    return (not s) or s in PLACEHOLDER_DOMAINS or any(s.endswith("." + d) for d in PLACEHOLDER_DOMAINS)
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     data = json.load(f)
 if not isinstance(data, dict) or not data.get("inbounds") or not data.get("outbounds"):
     raise SystemExit(1)
+obs = data.get("outbounds")
+if not isinstance(obs, list):
+    raise SystemExit(1)
+vless_obs = [ob for ob in obs if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
+if vless_obs:
+    has_real = False
+    for ob in vless_obs:
+        st = ob.get("settings")
+        if not isinstance(st, dict):
+            continue
+        if "vnext" in st:
+            vn = st.get("vnext")
+            if isinstance(vn, list) and vn and isinstance(vn[0], dict):
+                users = vn[0].get("users")
+                u0 = users[0] if isinstance(users, list) and users and isinstance(users[0], dict) else {}
+                if not is_bad_addr(vn[0].get("address")) and str(u0.get("id") or "").strip():
+                    has_real = True
+                    break
+        elif not is_bad_addr(st.get("address")) and str(st.get("id") or "").strip():
+            has_real = True
+            break
+    if not has_real:
+        raise SystemExit(1)
 PY
     if [ -x "$XRAY_BIN" ]; then
         "$XRAY_BIN" run -test -c "$cfg" >/dev/null 2>&1 || return 1
@@ -440,7 +475,7 @@ if extract_staged "etc/xray/config.json"; then
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     cfg = json.load(f)
-if not isinstance(cfg, dict) or not cfg.get("outbounds"):
+if not isinstance(cfg, dict) or not isinstance(cfg.get("outbounds"), list) or not cfg.get("outbounds"):
     sys.exit(1)
 PY
     then
@@ -485,6 +520,7 @@ if [ "$KEEP_NETWORK" -eq 0 ] && [ -n "$nm_entries" ] && [ -t 0 ]; then
     done <<< "$nm_entries"
     if [ "$mismatch" -eq 1 ]; then
         read -r -p "Overwrite NetworkManager profiles from archive? [y/N]: " ans
+        ans=$(_trim_reply "${ans:-}")
         case "${ans:-}" in
             [yY]|[yY][eE][sS]) ;;
             *) KEEP_NETWORK=1; echo "[INFO] Keeping current NetworkManager profiles (--keep-network)." ;;
@@ -589,6 +625,129 @@ fi
 [ -d /etc/xray ] && chmod 700 /etc/xray && chown root:root /etc/xray
 [ -f /etc/xray/config.json ] && chmod 600 /etc/xray/config.json && chown root:root /etc/xray/config.json
 [ -f /etc/xray/config.json.bak ] && chmod 600 /etc/xray/config.json.bak && chown root:root /etc/xray/config.json.bak
+if [ -f /etc/xray/config.json ] && [ ! -L /etc/xray/config.json ]; then
+    xray_mig_tmp="$STAGE_DIR/xray-config-migrated.json"
+    xray_mig_rc=0
+    xray_mig_state=$(python3 - /etc/xray/config.json "$xray_mig_tmp" <<'PY'
+import json, os, re, sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+PLACEHOLDER_RE = re.compile(r"(?:YOUR_[A-Z0-9_]+|CHANGE_ME|00000000-0000-0000-0000-000000000000|<[^>]+>)", re.I)
+PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
+
+def is_bad_addr(addr):
+    s = str(addr or "").strip().lower().strip("[]").rstrip(".")
+    return (not s) or s in PLACEHOLDER_DOMAINS or any(s.endswith("." + d) for d in PLACEHOLDER_DOMAINS)
+
+def migrate_vnext_to_flat(cfg):
+    if not isinstance(cfg, dict):
+        return False
+    outbounds = cfg.get("outbounds")
+    if not isinstance(outbounds, list):
+        return False
+    changed = False
+    for ob in outbounds:
+        if not isinstance(ob, dict):
+            continue
+        if str(ob.get("protocol") or "").strip().lower() != "vless":
+            continue
+        settings = ob.get("settings")
+        if not isinstance(settings, dict) or "vnext" not in settings:
+            continue
+        vnext = settings.get("vnext")
+        if not isinstance(vnext, list):
+            continue
+        new_s = {}
+        if vnext and isinstance(vnext[0], dict):
+            vn0 = vnext[0]
+            if "address" in vn0 and vn0.get("address") is not None:
+                new_s["address"] = vn0["address"]
+            if "port" in vn0 and vn0.get("port") is not None:
+                new_s["port"] = vn0["port"]
+            users = vn0.get("users")
+            if isinstance(users, list) and users and isinstance(users[0], dict):
+                u0 = users[0]
+                if "id" in u0 and u0.get("id") is not None:
+                    new_s["id"] = u0["id"]
+                enc = u0.get("encryption")
+                new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
+                flow = u0.get("flow")
+                if isinstance(flow, str) and flow:
+                    new_s["flow"] = flow
+                if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+                    new_s["level"] = u0["level"]
+            for k, v in settings.items():
+                if k != "vnext" and k not in new_s:
+                    new_s[k] = v
+            ob["settings"] = new_s
+            changed = True
+        elif not vnext:
+            for k, v in settings.items():
+                if k != "vnext":
+                    new_s[k] = v
+            ob["settings"] = new_s
+            changed = True
+    return changed
+
+def is_configured(raw_txt, cfg):
+    if not raw_txt.strip() or PLACEHOLDER_RE.search(raw_txt):
+        return False
+    if not isinstance(cfg, dict) or not cfg.get("inbounds") or not isinstance(cfg.get("outbounds"), list) or not cfg.get("outbounds"):
+        return False
+    vless_obs = [ob for ob in cfg["outbounds"] if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
+    if not vless_obs:
+        return True
+    for ob in vless_obs:
+        st = ob.get("settings")
+        if not isinstance(st, dict):
+            continue
+        if not is_bad_addr(st.get("address")) and str(st.get("id") or "").strip():
+            return True
+    return False
+
+with open(src_path, "r", encoding="utf-8") as f:
+    raw = f.read()
+data = json.loads(raw)
+migrated = migrate_vnext_to_flat(data)
+if migrated:
+    out_txt = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+        out.write(out_txt)
+    print("configured" if is_configured(out_txt, data) else "template")
+    raise SystemExit(10)
+print("configured" if is_configured(raw, data) else "template")
+PY
+) || xray_mig_rc=$?
+    if [ "$xray_mig_rc" -eq 10 ]; then
+        xray_dst_tmp=$(mktemp /etc/xray/.vpnpi-mig.XXXXXX)
+        if cp -- "$xray_mig_tmp" "$xray_dst_tmp" && chmod 600 "$xray_dst_tmp" && chown root:root "$xray_dst_tmp" && mv -f -- "$xray_dst_tmp" /etc/xray/config.json; then
+            echo "[MIGRATE] /etc/xray/config.json: VLESS settings.vnext -> flat settings"
+        else
+            rm -f -- "$xray_dst_tmp"
+            echo "[WARN] Failed to write migrated /etc/xray/config.json" >&2
+            exit 1
+        fi
+    elif [ "$xray_mig_rc" -ne 0 ]; then
+        echo "[WARN] Failed to inspect/migrate /etc/xray/config.json" >&2
+    fi
+    if [ -x "$XRAY_BIN" ] && [ "$xray_mig_state" = "configured" ]; then
+        xray_gomem="64MiB"
+        if [ -r /proc/meminfo ]; then
+            mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+            if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -le 1572864 ]; then
+                xray_gomem="24MiB"
+            fi
+        fi
+        xray_test_err=""
+        if ! xray_test_err=$(GOMEMLIMIT="$xray_gomem" "$XRAY_BIN" run -test -c /etc/xray/config.json 2>&1); then
+            echo "[WARN] xray run -test failed for /etc/xray/config.json" >&2
+            if [ -n "$xray_test_err" ]; then
+                printf '%s\n' "$xray_test_err" >&2
+            fi
+        fi
+    fi
+fi
 [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/ag-ipset.txt ] && touch /etc/wireguard/ag-ipset.txt
 [ -f /etc/wireguard/ag-ipset.txt ] && chmod 644 /etc/wireguard/ag-ipset.txt && chown root:root /etc/wireguard/ag-ipset.txt
 if [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/bypass-macs.txt ]; then

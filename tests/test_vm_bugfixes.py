@@ -121,13 +121,10 @@ class TestFastOutboundPlaceholderDetection(unittest.TestCase):
                     "tag": "fast",
                     "protocol": proto,
                     "settings": {
-                        "vnext": [
-                            {
-                                "address": address,
-                                "port": 443,
-                                "users": [{"id": uid, "encryption": "none"}],
-                            }
-                        ]
+                        "address": address,
+                        "port": 443,
+                        "id": uid,
+                        "encryption": "none",
                     },
                 }
             ]

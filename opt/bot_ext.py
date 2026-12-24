@@ -1470,6 +1470,8 @@ def rollback_xray():
                 return False, "config.json.bak не содержит валидной конфигурации Xray."
         except Exception:
             return False, "config.json.bak содержит некорректный JSON."
+        if migrate_xray_vnext_to_flat(parsed):
+            bak_cfg = json.dumps(parsed, indent=2, ensure_ascii=False) + N
         ok_val, err_val = _validate_xray_cfg_text(bak_cfg)
         if not ok_val:
             return False, f"config.json.bak не прошёл проверку xray -test: {_redact_sub_secrets(err_val)}"
@@ -3400,12 +3402,108 @@ def _sanitize_stream_settings(ob):
     return ss
 
 
+def _migrate_vless_outbound_vnext_to_flat(ob):
+    """Переводит один VLESS outbound из legacy settings.vnext в плоский settings (Xray-core v26.12.22)."""
+    if not isinstance(ob, dict):
+        return False
+    if str(ob.get("protocol") or "").strip().lower() != "vless":
+        return False
+    settings = ob.get("settings")
+    if not isinstance(settings, dict) or "vnext" not in settings:
+        return False
+    vnext = settings.get("vnext")
+    if not isinstance(vnext, list):
+        return False
+    new_s = {}
+    if vnext and isinstance(vnext[0], dict):
+        vn0 = vnext[0]
+        if "address" in vn0 and vn0.get("address") is not None:
+            new_s["address"] = vn0["address"]
+        if "port" in vn0 and vn0.get("port") is not None:
+            new_s["port"] = vn0["port"]
+        users = vn0.get("users")
+        if isinstance(users, list) and users and isinstance(users[0], dict):
+            u0 = users[0]
+            if "id" in u0 and u0.get("id") is not None:
+                new_s["id"] = u0["id"]
+            enc = u0.get("encryption")
+            new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
+            flow = u0.get("flow")
+            if isinstance(flow, str) and flow:
+                new_s["flow"] = flow
+            if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+                new_s["level"] = u0["level"]
+        for k, v in settings.items():
+            if k != "vnext" and k not in new_s:
+                new_s[k] = v
+        ob["settings"] = new_s
+        return True
+    if not vnext:
+        for k, v in settings.items():
+            if k != "vnext":
+                new_s[k] = v
+        ob["settings"] = new_s
+        return True
+    return False
+
+
+def migrate_xray_vnext_to_flat(cfg):
+    """Идемпотентно мигрирует все VLESS outbound'ы в cfg из settings.vnext в плоский settings; возвращает True при изменениях."""
+    if not isinstance(cfg, dict):
+        return False
+    outbounds = cfg.get("outbounds")
+    if not isinstance(outbounds, list):
+        return False
+    changed = False
+    for ob in outbounds:
+        if _migrate_vless_outbound_vnext_to_flat(ob):
+            changed = True
+    return changed
+
+
+def _read_vless_settings(ob):
+    """Читает поля VLESS outbound (плоский settings, с fallback на legacy settings.vnext[0])."""
+    if not isinstance(ob, dict):
+        return {}
+    settings = ob.get("settings")
+    if not isinstance(settings, dict):
+        return {}
+    if "vnext" in settings and not ("address" in settings or "id" in settings):
+        vnext = settings.get("vnext")
+        if not isinstance(vnext, list) or not vnext or not isinstance(vnext[0], dict):
+            return {}
+        vn0 = vnext[0]
+        users = vn0.get("users")
+        u0 = users[0] if (isinstance(users, list) and users and isinstance(users[0], dict)) else {}
+        out = {
+            "address": vn0.get("address"),
+            "port": vn0.get("port"),
+            "id": u0.get("id"),
+            "encryption": u0.get("encryption"),
+            "flow": u0.get("flow"),
+        }
+        if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+            out["level"] = u0["level"]
+        return out
+    out = {
+        "address": settings.get("address"),
+        "port": settings.get("port"),
+        "id": settings.get("id"),
+        "encryption": settings.get("encryption"),
+        "flow": settings.get("flow"),
+    }
+    if "level" in settings and settings["level"] is not None and not isinstance(settings["level"], bool):
+        out["level"] = settings["level"]
+    return out
+
+
 def _sanitize_outbound(ob, tag=None):
-    """Возвращает копию outbound Xray с sockopt.mark=255 и без allowInsecure/dsSettings/proxySettings/sendThrough."""
+    """Возвращает копию outbound Xray с плоским VLESS settings, sockopt.mark=255 и без allowInsecure/dsSettings/proxySettings/sendThrough."""
     raw = copy.deepcopy(ob)
     clean = {k: v for k, v in raw.items() if str(k).lower() not in ("streamsettings", "proxysettings", "sendthrough", "dssettings")}
     if tag:
         clean["tag"] = tag
+    _migrate_vless_outbound_vnext_to_flat(clean)
     clean["streamSettings"] = _sanitize_stream_settings(raw)
     return clean
 
@@ -3560,8 +3658,9 @@ def _is_managed_xray_rule(r, yt_domains):
 
 
 def _ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=None, xray_all=None):
-    """Гарантирует наличие wg-direct, tg-http-in, socks-fast-in, bal-tg, observatory и правил YouTube/AI/Telegram."""
+    """Гарантирует наличие wg-direct, tg-http-in, socks-fast-in, bal-tg, observatory, плоского VLESS settings и правил YouTube/AI/Telegram."""
     before = json.dumps(cfg, sort_keys=True, ensure_ascii=False)
+    migrate_xray_vnext_to_flat(cfg)
     is_xray_all = xray_all_get_mode() if xray_all is None else bool(xray_all)
 
     inbounds = list(cfg.get("inbounds") or [])
@@ -5245,9 +5344,8 @@ def _filter_stub_nodes(parsed):
         rem = (p.get("remark") or "").strip()
         rem_low = rem.lower()
         addr = (p.get("address") or "").strip().lower()
-        vnext = ((p.get("outbound") or {}).get("settings") or {}).get("vnext") or []
-        users = (vnext[0].get("users") or []) if (vnext and isinstance(vnext[0], dict)) else []
-        uid = users[0].get("id") if (users and isinstance(users[0], dict)) else ""
+        vs = _read_vless_settings(p.get("outbound"))
+        uid = vs.get("id") or ""
 
         is_stub = (
             any(w in rem_low for w in _SUB_STUB_WORDS)
@@ -5299,14 +5397,30 @@ def _extract_xray_json_nodes(raw):
             settings = ob.get("settings")
             if not isinstance(settings, dict):
                 continue
-            vnext = settings.get("vnext")
-            if not isinstance(vnext, list) or not vnext or not isinstance(vnext[0], dict):
-                continue
-            vn0 = vnext[0]
-            addr = str(vn0.get("address") or "").strip().rstrip(".")
+            if "vnext" in settings:
+                vnext = settings.get("vnext")
+                if not isinstance(vnext, list) or not vnext or not isinstance(vnext[0], dict):
+                    continue
+                vn0 = vnext[0]
+                addr = str(vn0.get("address") or "").strip().rstrip(".")
+                raw_port = vn0.get("port")
+                users = vn0.get("users")
+                if not isinstance(users, list) or not users or not isinstance(users[0], dict):
+                    continue
+                u0 = users[0]
+                uid = str(u0.get("id") or "").strip()
+                enc = str(u0.get("encryption") or "none")
+                raw_flow = u0.get("flow")
+                raw_level = u0.get("level")
+            else:
+                addr = str(settings.get("address") or "").strip().rstrip(".")
+                raw_port = settings.get("port")
+                uid = str(settings.get("id") or "").strip()
+                enc = str(settings.get("encryption") or "none")
+                raw_flow = settings.get("flow")
+                raw_level = settings.get("level")
             if not addr or _is_disallowed_vless_host(addr):
                 continue
-            raw_port = vn0.get("port")
             if isinstance(raw_port, bool):
                 continue
             try:
@@ -5315,15 +5429,18 @@ def _extract_xray_json_nodes(raw):
                 continue
             if not (1 <= port <= 65535):
                 continue
-            users = vn0.get("users")
-            if not isinstance(users, list) or not users or not isinstance(users[0], dict):
-                continue
-            uid = str(users[0].get("id") or "").strip()
             if not _is_valid_vless_uuid(uid):
                 continue
-            clean_user = {"id": uid, "encryption": str(users[0].get("encryption") or "none")}
-            if users[0].get("flow") is not None and isinstance(users[0].get("flow"), str):
-                clean_user["flow"] = users[0]["flow"]
+            flat_settings = {
+                "address": addr,
+                "port": port,
+                "id": uid,
+                "encryption": enc,
+            }
+            if isinstance(raw_flow, str) and raw_flow:
+                flat_settings["flow"] = raw_flow
+            if raw_level is not None and not isinstance(raw_level, bool) and isinstance(raw_level, int):
+                flat_settings["level"] = raw_level
             try:
                 ss = _sanitize_stream_settings(ob)
             except (ValueError, RecursionError):
@@ -5336,7 +5453,7 @@ def _extract_xray_json_nodes(raw):
             sni = str(rs.get("serverName") or ts.get("serverName") or addr)
             clean_ob = {
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": addr, "port": port, "users": [clean_user]}]},
+                "settings": flat_settings,
                 "streamSettings": ss,
             }
             safe_rem = remark or _sanitize_ctrl(ob.get("tag") or "", max_len=64) or "VLESS node"
@@ -5451,11 +5568,14 @@ def _parse_vless_uri(uri):
     if sec not in ("tls", "reality"):
         return None
 
-    user_obj = {"id": urllib.parse.unquote(u.username), "encryption": q.get("encryption", "none") or "none"}
+    flat_settings = {
+        "address": host_norm,
+        "port": int(port),
+        "id": urllib.parse.unquote(u.username),
+        "encryption": q.get("encryption", "none") or "none",
+    }
     if q.get("flow"):
-        user_obj["flow"] = q["flow"]
-    elif net == "tcp" and sec == "reality":
-        user_obj["flow"] = ""
+        flat_settings["flow"] = q["flow"]
 
     stream = {"network": net, "security": sec}
     sni = q.get("sni", "") or q.get("host", "") or host_norm
@@ -5513,7 +5633,7 @@ def _parse_vless_uri(uri):
     stream["sockopt"] = {"mark": 255}
     outbound = {
         "protocol": "vless",
-        "settings": {"vnext": [{"address": host_norm, "port": int(port), "users": [user_obj]}]},
+        "settings": flat_settings,
         "streamSettings": stream,
     }
     return {"remark": remark, "address": host_norm, "sni": sni, "outbound": outbound}
@@ -5521,22 +5641,20 @@ def _parse_vless_uri(uri):
 
 def _outbound_cmp_key(ob):
     data = copy.deepcopy(ob)
-    vnext = (data.get("settings") or {}).get("vnext") or []
-    if vnext and isinstance(vnext[0], dict):
-        for u in vnext[0].get("users", []):
-            if isinstance(u, dict) and u.get("flow") == "":
-                u.pop("flow", None)
+    _migrate_vless_outbound_vnext_to_flat(data)
+    settings = data.get("settings")
+    if isinstance(settings, dict) and settings.get("flow") == "":
+        settings.pop("flow", None)
     return data
 
 
 def _node_endpoint_key(node):
     """Возвращает ключ дедупликации эндпоинта (host, port, transport, path/serviceName)."""
     ob = node.get("outbound") or {}
-    vnext = (ob.get("settings") or {}).get("vnext") or []
-    vn = vnext[0] if (vnext and isinstance(vnext[0], dict)) else {}
-    host = str(vn.get("address") or node.get("address") or "").lower().strip()
+    vs = _read_vless_settings(ob)
+    host = str(vs.get("address") or node.get("address") or "").lower().strip()
     try:
-        port = int(vn.get("port") or 443)
+        port = int(vs.get("port") or 443)
     except (TypeError, ValueError):
         port = 443
     ss = ob.get("streamSettings") or {}
@@ -5840,25 +5958,28 @@ def _is_placeholder_xray_id(uid):
 
 
 def _is_xray_outbound_configured(ob):
-    """Возвращает True, если outbound задан и не содержит шаблонных плейсхолдеров."""
+    """Возвращает True, если outbound задан и не содержит шаблонных плейсхолдеров (flat settings или legacy vnext)."""
     if not isinstance(ob, dict):
         return False
     settings = ob.get("settings")
     if not isinstance(settings, dict):
         return False
-    vnext = settings.get("vnext")
-    if isinstance(vnext, list) and vnext:
-        first = vnext[0]
-        if not isinstance(first, dict) or _is_placeholder_xray_addr(first.get("address")):
+    proto = str(ob.get("protocol") or "").strip().lower()
+    if proto == "vless":
+        vs = _read_vless_settings(ob)
+        if _is_placeholder_xray_addr(vs.get("address")):
             return False
-        users = first.get("users")
-        if not isinstance(users, list) or not users or not isinstance(users[0], dict):
-            return False
-        if _is_placeholder_xray_id(users[0].get("id")):
+        if _is_placeholder_xray_id(vs.get("id")):
             return False
         return True
-    proto = str(ob.get("protocol") or "").strip().lower()
-    return bool(proto) and proto != "vless"
+    if "vnext" in settings and not ("address" in settings or "id" in settings):
+        vs = _read_vless_settings(ob)
+        if _is_placeholder_xray_addr(vs.get("address")):
+            return False
+        if _is_placeholder_xray_id(vs.get("id")):
+            return False
+        return True
+    return bool(proto)
 
 
 def ai_fast_exists():
@@ -6036,9 +6157,8 @@ def _select_tg_candidates(tg_pool, limit=2, avoid_hosts=None):
                 break
             host = str(cand.get("address") or "").strip().lower()
             if not host:
-                vnext = ((cand.get("outbound") or {}).get("settings") or {}).get("vnext") or []
-                if vnext and isinstance(vnext[0], dict):
-                    host = str(vnext[0].get("address") or "").strip().lower()
+                vs = _read_vless_settings(cand.get("outbound"))
+                host = str(vs.get("address") or "").strip().lower()
             if host and host in seen_hosts:
                 continue
             if pass_avoid and host and host in avoid:
@@ -6060,9 +6180,8 @@ def _cand_host(item_or_cand):
     node = item_or_cand.get("node") if isinstance(item_or_cand.get("node"), dict) else item_or_cand
     host = str(node.get("address") or "").strip().lower()
     if not host:
-        vnext = ((node.get("outbound") or {}).get("settings") or {}).get("vnext") or []
-        if vnext and isinstance(vnext[0], dict):
-            host = str(vnext[0].get("address") or "").strip().lower()
+        vs = _read_vless_settings(node.get("outbound"))
+        host = str(vs.get("address") or "").strip().lower()
     return host
 
 
@@ -7303,9 +7422,17 @@ def _ai_sub_update_inner(env, all_jobs):
 
                     new_cfg = copy.deepcopy(cfg)
                     new_cfg["outbounds"] = new_outbounds
+                    had_legacy_vnext = any(
+                        isinstance(ob, dict)
+                        and str(ob.get("protocol") or "").strip().lower() == "vless"
+                        and isinstance(ob.get("settings"), dict)
+                        and isinstance(ob["settings"].get("vnext"), list)
+                        for ob in outbounds
+                    )
+                    migrated_vnext = migrate_xray_vnext_to_flat(new_cfg) or had_legacy_vnext
                     healed_yt = _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=None)
 
-                    if not changed_tags and not healed_yt:
+                    if not changed_tags and not healed_yt and not migrated_vnext:
                         if fetch_errors:
                             res_tuple = (
                                 False,
@@ -7352,10 +7479,11 @@ def _ai_sub_update_inner(env, all_jobs):
                                     ),
                                 )
                             else:
+                                upd_lbl = ", ".join(changed_tags) if changed_tags else ("миграция VLESS -> flat" if migrated_vnext else "правила/routing")
                                 res_tuple = (
                                     True,
                                     True,
-                                    f"Обновлены узлы: {', '.join(changed_tags) if changed_tags else 'правила/routing'} (проверено {len(selected)} узлов)",
+                                    f"Обновлены узлы: {upd_lbl} (проверено {len(selected)} узлов)",
                                 )
 
         with _ai_sub_file_lock():

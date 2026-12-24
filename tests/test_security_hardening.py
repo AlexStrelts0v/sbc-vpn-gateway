@@ -310,8 +310,8 @@ class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
         base_cfg = _load_example_cfg()
         for ob in base_cfg["outbounds"]:
             if ob.get("tag") in ("best", "fast"):
-                ob["settings"]["vnext"][0]["address"] = "203.0.113.10"
-                ob["settings"]["vnext"][0]["users"][0]["id"] = "11111111-2222-3333-4444-555555555555"
+                ob["settings"]["address"] = "203.0.113.10"
+                ob["settings"]["id"] = "11111111-2222-3333-4444-555555555555"
         with tempfile.TemporaryDirectory() as tmpdir:
             flag_path = os.path.join(tmpdir, "xray-all.flag")
             auto_flag_path = os.path.join(tmpdir, "xray-all-auto.flag")
