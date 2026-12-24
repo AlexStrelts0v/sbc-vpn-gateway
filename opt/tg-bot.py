@@ -55,6 +55,7 @@ BOT_COMMANDS = [
     {"command": "manage", "description": "Управление, логи и бэкапы"},
     {"command": "diag", "description": "Диагностика и проверка связи"},
     {"command": "speed", "description": "IP, задержка и скорость"},
+    {"command": "updates", "description": "Обновления AdGuard Home и Xray-core"},
     {"command": "help", "description": "Справка и команды"},
 ]
 
@@ -851,7 +852,7 @@ def manage_menu_data():
     )
     btns = [
         [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "🛡 Профили WG", "callback_data": "wg:profiles"}],
-        [xall_btn],
+        [xall_btn, {"text": "🔄 Обновления", "callback_data": "act:updates"}],
         [p2p_btn, nd_btn],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
         [{"text": "📋 Логи", "callback_data": "sys:logs:all"}, {"text": "💾 Бэкап в чат", "callback_data": "sys:backup"}],
@@ -2257,6 +2258,8 @@ _TG_HEALTH_INTERVAL = 21600.0
 _TG_FAIL_ALERT_COOLDOWN = 21600.0
 _RU_ZONE_CHECK_INTERVAL = 43200.0
 _RU_ZONE_ALERT_COOLDOWN = 86400.0
+_BIN_UPDATES_FIRST_DELAY = 720.0
+_BIN_UPDATES_CHECK_INTERVAL = 86400.0
 _tg_fail_alert_ts = 0.0
 _ru_zone_alert_ts = 0.0
 
@@ -2318,6 +2321,7 @@ def ai_watchdog_loop():
     next_ai = now_m + _AI_WATCHDOG_INTERVAL
     next_tg = now_m + _TG_HEALTH_INTERVAL
     next_ru = now_m + _RU_ZONE_CHECK_INTERVAL
+    next_upd = now_m + _BIN_UPDATES_FIRST_DELAY
     while True:
         ran = False
         if time.monotonic() >= next_tg:
@@ -2342,8 +2346,17 @@ def ai_watchdog_loop():
                 _check_ru_zone_alert(send_alert)
             except Exception as e:
                 sys.stderr.write(f"[ru_zone] Ошибка проверки ru.zone: {e}\n")
+        if time.monotonic() >= next_upd:
+            next_upd = time.monotonic() + _BIN_UPDATES_CHECK_INTERVAL
+            ran = True
+            try:
+                alert_html = bot_ext.bin_updates_tick()
+                if alert_html:
+                    send_alert(alert_html, is_html=True)
+            except Exception as e:
+                sys.stderr.write(f"[bin_updates] Ошибка проверки обновлений: {_mask_tok(e)}\n")
         if not ran:
-            rem = min(next_ai, next_tg, next_ru) - time.monotonic()
+            rem = min(next_ai, next_tg, next_ru, next_upd) - time.monotonic()
             if rem > 0:
                 time.sleep(min(60.0, rem))
 
@@ -3035,6 +3048,33 @@ def handle_callback(cq):
                 {"text": "❌ Отмена", "callback_data": "wg:profiles"},
             ]],
         )
+    elif data in ("act:updates", "act:updates:force"):
+        is_force = (data == "act:updates:force")
+        if not _ctl_updates_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Проверка обновлений уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Проверяю обновления..."})
+            edit_msg(cq_mid, "⏳ Проверяю обновления AdGuard Home и Xray-core...")
+
+            def _upd_cb():
+                try:
+                    res = bot_ext.check_bin_updates(force=is_force)
+                    txt = bot_ext.format_bin_updates_html(res)
+                finally:
+                    _ctl_updates_lock.release()
+                kb = [
+                    [{"text": "🔄 Проверить снова", "callback_data": "act:updates:force"}],
+                    [{"text": "◀️ Управление", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+                ]
+                edit_msg(cq_mid, txt, inline_kb=kb)
+
+            if _heavy(_upd_cb) is False:
+                _ctl_updates_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ Управление", "callback_data": "sys:manage"}]])
+        except Exception:
+            _ctl_updates_lock.release()
+            raise
     elif data == "p2p:toggle":
         if not _ctl_p2p_lock.acquire(blocking=False):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Обновление P2P-правила уже выполняется..."})
@@ -3817,6 +3857,31 @@ def handle_text(t, mid=None):
         _ui(_l_txt)
     elif t_low in ("где vpn и тест", "🌍 где vpn и тест", "/speed"):
         _heavy(speed)
+    elif t_low in ("обновления", "🔄 обновления", "/updates"):
+        if not _ctl_updates_lock.acquire(blocking=False):
+            msg("⏳ Проверка обновлений уже выполняется, подожди...")
+        else:
+            try:
+                u_mid = msg("⏳ Проверяю обновления AdGuard Home и Xray-core...")
+
+                def _upd_txt():
+                    try:
+                        res = bot_ext.check_bin_updates(force=False)
+                        txt = bot_ext.format_bin_updates_html(res)
+                    finally:
+                        _ctl_updates_lock.release()
+                    kb = [
+                        [{"text": "🔄 Проверить снова", "callback_data": "act:updates:force"}],
+                        [{"text": "◀️ Управление", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+                    ]
+                    edit_msg(u_mid, txt, inline_kb=kb)
+
+                if _heavy(_upd_txt) is False:
+                    _ctl_updates_lock.release()
+                    edit_msg(u_mid, "⏳ Очередь задач переполнена, повтори чуть позже.")
+            except Exception:
+                _ctl_updates_lock.release()
+                raise
     elif t_low in ("пауза adguard", "⏸ пауза adguard"):
         ag_menu()
     elif t in (BTN_MANAGE,) or t_low in ("управление", "/manage"):
@@ -4023,6 +4088,7 @@ _ctl_svc_lock = threading.Lock()
 _ctl_rollback_lock = threading.Lock()
 _ctl_wg_profile_lock = threading.Lock()
 _ctl_p2p_lock = threading.Lock()
+_ctl_updates_lock = threading.Lock()
 _ctl_sem = threading.BoundedSemaphore(4)
 _ctl_sock_lock = threading.Lock()
 _ctl_sock_server = None

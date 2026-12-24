@@ -106,7 +106,7 @@ class TestHtmlEscapingAndChunking(unittest.TestCase):
         cmds = json.loads(calls[0][1]["commands"])
         self.assertEqual(
             [c["command"] for c in cmds],
-            ["status", "ai", "devices", "rules", "manage", "diag", "speed", "help"],
+            ["status", "ai", "devices", "rules", "manage", "diag", "speed", "updates", "help"],
         )
         # First start message removes bottom reply keyboard
         self.assertEqual(calls[1][0], "sendMessage")

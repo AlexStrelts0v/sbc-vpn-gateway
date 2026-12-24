@@ -120,7 +120,7 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         self.assertEqual(json.loads(tg_bot.REMOVE_KB), {"remove_keyboard": True})
         self.assertEqual(
             [c["command"] for c in tg_bot.BOT_COMMANDS],
-            ["status", "ai", "devices", "rules", "manage", "diag", "speed", "help"],
+            ["status", "ai", "devices", "rules", "manage", "diag", "speed", "updates", "help"],
         )
 
     def test_status_hides_wg_server_ip_and_formats_short_ru_handshake(self):

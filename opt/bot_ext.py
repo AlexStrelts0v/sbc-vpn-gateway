@@ -62,6 +62,32 @@ AG_IPSET_FILE = "/etc/wireguard/ag-ipset.txt"
 DEVICES_JSON = "/etc/devices.json"
 XRAY_CFG = "/etc/xray/config.json"
 XRAY_BIN = "/usr/local/bin/xray"
+AGH_BIN = "/opt/AdGuardHome/AdGuardHome"
+BIN_UPDATE_NOTIFIED_FILE = "/run/vpnpi-update-notified.json"
+_BIN_UPDATE_TARGETS = (
+    (
+        "adguard",
+        "AdGuard Home",
+        "https://api.github.com/repos/AdguardTeam/AdGuardHome/releases/latest",
+        "https://github.com/AdguardTeam/AdGuardHome/releases/",
+    ),
+    (
+        "xray",
+        "Xray-core",
+        "https://api.github.com/repos/XTLS/Xray-core/releases/latest",
+        "https://github.com/XTLS/Xray-core/releases/",
+    ),
+)
+_BIN_UPDATE_MAX_BYTES = 262144
+_BIN_UPDATE_CACHE_TTL = 900.0
+_BIN_UPDATE_FORCE_COOLDOWN = 60.0
+_BIN_UPDATE_VER_RE = re.compile(r"\bv?(\d+\.\d+\.\d+(?:[A-Za-z0-9._-]*)?)\b")
+_BIN_UPDATE_VER_NUM_RE = re.compile(r"^(\d+(?:\.\d+)*)")
+_bin_update_lock = threading.Lock()
+_bin_update_cache = None
+_bin_update_cache_ts = 0.0
+_bin_update_last_force_ts = 0.0
+_bin_update_notified_mem = {}
 TG_WG_FLAG = "/etc/wireguard/tg-via-wg"
 XRAY_ALL_FLAG = "/etc/wireguard/xray-all.flag"
 XRAY_ALL_AUTO_FLAG = "/etc/wireguard/xray-all-auto.flag"
@@ -7743,6 +7769,335 @@ def ai_sub_tick(msg):
         elif not (isinstance(info_f, dict) and info_f.get("busy")):
             err_f = info_f.get("err", str(info_f)) if isinstance(info_f, dict) else str(info_f)
             sys.stderr.write(f"[ai_sub_tick] fast скан не удался: {_redact_sub_secrets(err_f)}\n")
+
+
+def _esc_html(value):
+    """Экранирует строку для безопасной вставки в Telegram HTML."""
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def _parse_ver_tuple(tag):
+    """Парсит строку версии ('v1.0.10', '26.12.22-rc1') в кортеж целых чисел для сравнения."""
+    s = str(tag or "").strip()
+    if not s:
+        return None
+    if s[0] in ("v", "V"):
+        s = s[1:]
+    m = _BIN_UPDATE_VER_NUM_RE.match(s)
+    if not m:
+        return None
+    try:
+        return tuple(int(part) for part in m.group(1).split("."))
+    except ValueError:
+        return None
+
+
+def _cmp_ver_tuples(a, b):
+    """Сравнивает два кортежа версий с выравниванием длины нулями."""
+    n = max(len(a), len(b))
+    pa = a + (0,) * (n - len(a))
+    pb = b + (0,) * (n - len(b))
+    return (pa > pb) - (pa < pb)
+
+
+def _get_local_agh_version(bin_path=None):
+    """Возвращает установленную версию AdGuard Home ('vX.Y.Z') или None при ошибке."""
+    exe = bin_path or AGH_BIN
+    try:
+        res = sp.run([exe, "--version"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=5, check=False)
+    except (OSError, sp.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+    m = re.search(r"\bv(\d+\.\d+\.\d+(?:[A-Za-z0-9._-]*)?)\b", combined) or _BIN_UPDATE_VER_RE.search(combined)
+    if not m:
+        return None
+    ver = m.group(1).strip()
+    return f"v{ver}" if _parse_ver_tuple(ver) is not None else None
+
+
+def _get_local_xray_version(bin_path=None):
+    """Возвращает установленную версию Xray-core ('vX.Y.Z') из первой строки вывода или None при ошибке."""
+    exe = bin_path or XRAY_BIN
+    try:
+        res = sp.run([exe, "version"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=5, check=False)
+    except (OSError, sp.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    text = (res.stdout or "").strip() or (res.stderr or "").strip()
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if not first_line:
+        return None
+    m = _BIN_UPDATE_VER_RE.search(first_line)
+    if not m:
+        return None
+    ver = m.group(1).strip()
+    return f"v{ver}" if _parse_ver_tuple(ver) is not None else None
+
+
+def _validate_github_release_url(url, allowed_prefix):
+    """Допускает только HTTPS-ссылки GitHub Releases для ожидаемого репозитория."""
+    raw = str(url or "").strip()
+    if not raw or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in raw):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return ""
+    if (parsed.scheme or "").lower() != "https":
+        return ""
+    if (parsed.hostname or "").lower() != "github.com":
+        return ""
+    if parsed.username is not None or parsed.password is not None or parsed.port not in (None, 443):
+        return ""
+    if not raw.startswith(allowed_prefix):
+        return ""
+    return raw
+
+
+def _local_tcp_port_open(port, timeout=0.2):
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _bin_update_proxy_candidates():
+    """Возвращает упорядоченный список попыток прокси: прямой, затем Xray SOCKS5 при доступности."""
+    attempts = [None]
+    has_xall = False
+    try:
+        has_xall = bool(xray_all_get_mode())
+    except Exception:
+        has_xall = False
+    for port, proxy_url in ((FAST_SOCKS_PORT, AI_FAST_SOCKS), (10808, AI_SOCKS)):
+        if has_xall or _local_tcp_port_open(port):
+            if proxy_url not in attempts:
+                attempts.append(proxy_url)
+    return attempts
+
+
+def _fetch_github_latest_release(api_url, allowed_url_prefix, timeout=10):
+    """Запрашивает последний стабильный релиз через GitHub API с жёстким лимитом размера и fallback через Xray."""
+    last_err = ""
+    for proxy_url in _bin_update_proxy_candidates():
+        cmd = [
+            "curl", "-4sS", "-D", "-",
+            "--proto", "=https", "--proto-redir", "=https",
+            "--max-time", str(int(timeout)),
+            "--max-filesize", str(_BIN_UPDATE_MAX_BYTES),
+            "-H", "Accept: application/vnd.github+json",
+            "-A", "sbc-vpn-gateway",
+        ]
+        if proxy_url:
+            cmd.extend(["--proxy", proxy_url])
+        cmd.append(api_url)
+        try:
+            rc, stdout_txt, stderr_txt = _run_curl_sub_bounded(
+                cmd, "", max_bytes=_BIN_UPDATE_MAX_BYTES + 16384, timeout=float(timeout) + 2.0
+            )
+        except Exception as e:
+            last_err = _redact_sub_secrets(str(e)) or "ошибка запроса GitHub API"
+            continue
+        if rc != 0:
+            last_err = _redact_sub_secrets((stderr_txt or "").strip()) or f"curl код {rc}"
+            continue
+        code, _loc, body = _split_http_headers_and_body(stdout_txt)
+        if code in (403, 429):
+            return {"ok": False, "rate_limited": True, "error": f"Лимит запросов GitHub API (HTTP {code})"}
+        if code != 200:
+            return {"ok": False, "rate_limited": False, "error": f"GitHub API вернул HTTP {code}"}
+        if not body:
+            return {"ok": False, "rate_limited": False, "error": "Пустой ответ GitHub API"}
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return {"ok": False, "rate_limited": False, "error": "Некорректный JSON от GitHub API"}
+        if not isinstance(data, dict):
+            return {"ok": False, "rate_limited": False, "error": "Неожиданный формат ответа GitHub API"}
+        raw_tag = str(data.get("tag_name") or "").strip()
+        if _parse_ver_tuple(raw_tag) is None:
+            return {"ok": False, "rate_limited": False, "error": "Некорректный tag_name в ответе GitHub API"}
+        latest_tag = raw_tag if raw_tag[0] in ("v", "V") else f"v{raw_tag}"
+        rel_url = _validate_github_release_url(data.get("html_url"), allowed_url_prefix)
+        pub_at = str(data.get("published_at") or "").strip()[:32]
+        return {
+            "ok": True,
+            "rate_limited": False,
+            "latest": latest_tag,
+            "url": rel_url,
+            "published_at": pub_at,
+            "error": "",
+        }
+    return {"ok": False, "rate_limited": False, "error": last_err or "Не удалось подключиться к GitHub API"}
+
+
+def _eval_bin_update_item(name, installed, remote):
+    """Собирает итоговую запись статуса обновления для одного компонента."""
+    latest = remote.get("latest") if remote.get("ok") else None
+    err = "" if remote.get("ok") else str(remote.get("error") or "ошибка проверки")
+    cur_t = _parse_ver_tuple(installed)
+    lat_t = _parse_ver_tuple(latest)
+    if cur_t is None or lat_t is None:
+        status = "unknown"
+    elif _cmp_ver_tuples(lat_t, cur_t) > 0:
+        status = "update_available"
+    else:
+        status = "up_to_date"
+    return {
+        "name": name,
+        "installed": installed,
+        "latest": latest,
+        "status": status,
+        "url": str(remote.get("url") or "") if remote.get("ok") else "",
+        "published_at": str(remote.get("published_at") or "") if remote.get("ok") else "",
+        "error": err,
+    }
+
+
+def check_bin_updates(force=False):
+    """Read-only проверка обновлений AdGuard Home и Xray-core через GitHub Releases API с TTL-кэшем и cooldown."""
+    global _bin_update_cache, _bin_update_cache_ts, _bin_update_last_force_ts
+    with _bin_update_lock:
+        now_m = time.monotonic()
+        if not force and _bin_update_cache is not None and (now_m - _bin_update_cache_ts) < _BIN_UPDATE_CACHE_TTL:
+            res = copy.deepcopy(_bin_update_cache)
+            res["cached"] = True
+            res["cooldown"] = False
+            return res
+        if force and _bin_update_cache is not None and _bin_update_last_force_ts > 0.0 and (now_m - _bin_update_last_force_ts) < _BIN_UPDATE_FORCE_COOLDOWN:
+            res = copy.deepcopy(_bin_update_cache)
+            res["cached"] = True
+            res["cooldown"] = True
+            return res
+
+        local_versions = {
+            "adguard": _get_local_agh_version(),
+            "xray": _get_local_xray_version(),
+        }
+        result = {
+            "checked_at": int(time.time()),
+            "cached": False,
+            "cooldown": False,
+        }
+        for key, label, api_url, url_prefix in _BIN_UPDATE_TARGETS:
+            remote = _fetch_github_latest_release(api_url, url_prefix, timeout=10)
+            result[key] = _eval_bin_update_item(label, local_versions.get(key), remote)
+
+        _bin_update_cache = copy.deepcopy(result)
+        _bin_update_cache_ts = time.monotonic()
+        if force:
+            _bin_update_last_force_ts = _bin_update_cache_ts
+        return result
+
+
+def format_bin_updates_html(res, alert_only=False):
+    """Форматирует результат check_bin_updates() в безопасный Telegram HTML."""
+    data = res if isinstance(res, dict) else {}
+    header = "<b>🆕 Доступны обновления</b>" if alert_only else "<b>🔄 Обновления компонентов</b>"
+    lines = [header]
+    has_update = False
+    for key, default_name in (("adguard", "AdGuard Home"), ("xray", "Xray-core")):
+        item = data.get(key) if isinstance(data.get(key), dict) else {}
+        status = item.get("status") or "unknown"
+        if alert_only and status != "update_available":
+            continue
+        name = _esc_html(item.get("name") or default_name)
+        installed = _esc_html(item.get("installed") or "не определена")
+        latest = _esc_html(item.get("latest") or "не получена")
+        if status == "update_available":
+            has_update = True
+            block = [f"🆕 <b>{name}</b>: <code>{installed}</code> → <code>{latest}</code>"]
+            pub = str(item.get("published_at") or "").strip()[:10]
+            url = str(item.get("url") or "").strip()
+            meta = []
+            if pub:
+                meta.append(f"релиз {_esc_html(pub)}")
+            if url:
+                meta.append(f'<a href="{_esc_html(url)}">Release Notes</a>')
+            if meta:
+                block.append(" · ".join(meta))
+            lines.append("<blockquote>" + N.join(block) + "</blockquote>")
+        elif status == "up_to_date":
+            lines.append(f"<blockquote>✅ <b>{name}</b>: <code>{installed}</code> (актуальна)</blockquote>")
+        else:
+            err = str(item.get("error") or "").strip()
+            err_line = f"{N}{_esc_html(err)}" if err else ""
+            lines.append(f"<blockquote>⚠️ <b>{name}</b>: <code>{installed}</code> / <code>{latest}</code>{err_line}</blockquote>")
+
+    if has_update:
+        lines.append(
+            "Обновление ставится вручную: обновите пины и SHA-256 в <code>versions.env</code>, "
+            "затем выполните <code>sudo ./update.sh --upgrade-bins</code>."
+        )
+    if not alert_only:
+        if data.get("cooldown"):
+            lines.append("<i>⏳ Повторная проверка доступна раз в 60 с (показан кэш).</i>")
+        elif data.get("cached"):
+            lines.append("<i>💾 Показаны данные из кэша (TTL 15 мин).</i>")
+        elif data.get("checked_at"):
+            ts_str = time.strftime("%d.%m %H:%M", time.localtime(int(data["checked_at"])))
+            lines.append(f"<i>Проверено: {_esc_html(ts_str)}</i>")
+    return N.join(lines)
+
+
+def _load_bin_update_notified():
+    if os.path.exists(BIN_UPDATE_NOTIFIED_FILE):
+        try:
+            with open(BIN_UPDATE_NOTIFIED_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+        except (OSError, ValueError):
+            pass
+    return dict(_bin_update_notified_mem)
+
+
+def _save_bin_update_notified(state):
+    global _bin_update_notified_mem
+    clean = {str(k): str(v) for k, v in (state or {}).items() if isinstance(k, str) and isinstance(v, str)}
+    _bin_update_notified_mem = dict(clean)
+    try:
+        _atomic_write(
+            BIN_UPDATE_NOTIFIED_FILE,
+            json.dumps(clean, ensure_ascii=False, sort_keys=True) + N,
+            mode=0o600,
+            root_own=True,
+        )
+    except OSError as e:
+        sys.stderr.write(f"[bin_updates] Ошибка записи {BIN_UPDATE_NOTIFIED_FILE}: {e}\n")
+
+
+def bin_updates_tick():
+    """Фоновая проверка раз в 24 ч: возвращает HTML-алерт только для новых ещё не уведомлённых версий."""
+    res = check_bin_updates(force=False)
+    notified = _load_bin_update_notified()
+    new_keys = []
+    alert_res = {
+        "checked_at": res.get("checked_at"),
+        "cached": False,
+        "cooldown": False,
+    }
+    for key in ("adguard", "xray"):
+        item = res.get(key) if isinstance(res.get(key), dict) else {}
+        latest = str(item.get("latest") or "").strip()
+        if item.get("status") == "update_available" and latest:
+            if notified.get(key) != latest:
+                new_keys.append((key, latest))
+                alert_res[key] = dict(item)
+            else:
+                alert_res[key] = {"status": "up_to_date"}
+        else:
+            alert_res[key] = {"status": "up_to_date"}
+    if not new_keys:
+        return None
+    for key, latest in new_keys:
+        notified[key] = latest
+    _save_bin_update_notified(notified)
+    return format_bin_updates_html(alert_res, alert_only=True)
 
 
 def clean_wg(raw):
