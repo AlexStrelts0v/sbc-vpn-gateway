@@ -308,7 +308,7 @@ elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s "$RU_ZONE_FILE" ]; then
     RU_UPDATE_ATTEMPTED=1
     RU_TMP=$(mktemp /tmp/ru.XXXXXX)
     RU_CLEAN=$(mktemp /tmp/ru-clean.XXXXXX)
-    if curl -4fsSLm10 --proto '=https' --proto-redir '=https' --max-filesize 5M "$U" -o "$RU_TMP" || curl -4fsSLm10 --proto '=https' --proto-redir '=https' --max-filesize 5M --interface wg0 "$U" -o "$RU_TMP"; then
+    if curl -4fsSL --http1.1 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M "$U" -o "$RU_TMP" || curl -4fsSL --http1.1 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M --interface wg0 "$U" -o "$RU_TMP"; then
         filter_valid_cidrs < "$RU_TMP" > "$RU_CLEAN" || true
         cnt=$(wc -l < "$RU_CLEAN" | tr -d '[:space:]')
         if [ "${cnt:-0}" -gt 5000 ]; then
