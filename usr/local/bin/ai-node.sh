@@ -12,8 +12,15 @@ usage() {
 get_mode() {
     python3 - "$CFG" <<'PY'
 import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    cfg = json.load(f)
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        cfg = json.load(f)
+except (OSError, json.JSONDecodeError, ValueError) as e:
+    print(f"Ошибка чтения конфига {sys.argv[1]}: {e}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(cfg, dict):
+    print(f"Ошибка формата конфига {sys.argv[1]}: ожидался JSON-объект", file=sys.stderr)
+    sys.exit(1)
 socks_target = ""
 for rule in (cfg.get("routing") or {}).get("rules", []):
     if not isinstance(rule, dict):
@@ -36,8 +43,15 @@ PY
 get_redir_mode() {
     python3 - "$CFG" <<'PY'
 import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    cfg = json.load(f)
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        cfg = json.load(f)
+except (OSError, json.JSONDecodeError, ValueError) as e:
+    print(f"Ошибка чтения конфига {sys.argv[1]}: {e}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(cfg, dict):
+    print(f"Ошибка формата конфига {sys.argv[1]}: ожидался JSON-объект", file=sys.stderr)
+    sys.exit(1)
 for rule in (cfg.get("routing") or {}).get("rules", []):
     if not isinstance(rule, dict):
         continue
@@ -55,6 +69,7 @@ PY
 mode_label() {
     case "$1" in
         best) echo "Найденный (best)" ;;
+        fast) echo "Быстрый (fast)" ;;
         *)    echo "Неизвестно ($1)" ;;
     esac
 }

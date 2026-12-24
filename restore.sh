@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ==============================================================================
 # vpnpi: Скрипт аварийного восстановления из бэкапа
-# Использование: sudo ./restore.sh [путь_к_архиву.tar.gz]
+# Использование: sudo ./restore.sh [--keep-network] [путь_к_архиву.tar.gz]
 # ==============================================================================
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -11,10 +11,40 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-ARCHIVE="${1:-}"
+KEEP_NETWORK=0
+ARCHIVE=""
+for arg in "$@"; do
+    case "$arg" in
+        --keep-network)
+            KEEP_NETWORK=1
+            ;;
+        -h|--help)
+            echo "Использование: sudo ./restore.sh [--keep-network] [путь_к_архиву.tar.gz]"
+            exit 0
+            ;;
+        -*)
+            echo "❌ Неизвестный флаг: $arg" >&2
+            exit 1
+            ;;
+        *)
+            if [ -n "$ARCHIVE" ]; then
+                echo "❌ Укажите только один путь к архиву!" >&2
+                exit 1
+            fi
+            ARCHIVE="$arg"
+            ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "$ARCHIVE" ]; then
-    for candidate in ./vpnpi-backup.tar.gz /home/vpnpi/vpnpi-backup.tar.gz /tmp/vpnpi-backup.tar.gz; do
-        if [ -f "$candidate" ]; then
+    for candidate in \
+        "$SCRIPT_DIR/vpnpi-backup.tar.gz" \
+        "./vpnpi-backup.tar.gz" \
+        "${HOME:-}/vpnpi-backup.tar.gz" \
+        "/tmp/vpnpi-backup.tar.gz"
+    do
+        if [ -n "$candidate" ] && [ -f "$candidate" ]; then
             ARCHIVE="$candidate"
             break
         fi
@@ -23,14 +53,65 @@ fi
 
 if [ -z "$ARCHIVE" ] || [ ! -f "$ARCHIVE" ]; then
     echo "❌ Архив бэкапа не найден!" >&2
-    echo "Укажите путь к архиву: sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz" >&2
+    echo "Укажите путь к архиву: sudo ./restore.sh [--keep-network] /путь/к/vpnpi-backup.tar.gz" >&2
     exit 1
 fi
+
+STAGE_DIR=""
+WORK_ARCHIVE=""
+ROLLBACK_DIR=""
+ROLLBACK_NEW_LIST=""
+ROLLBACK_READY=0
+ROLLBACK_DONE=0
+SERVICES_STOPPED=0
+RESTORE_OK=0
+
+cleanup_tmp() {
+    local rc=$?
+    if [ "${RESTORE_OK:-0}" -ne 1 ] && [ "${ROLLBACK_READY:-0}" -eq 1 ] && [ "${ROLLBACK_DONE:-0}" -eq 0 ]; then
+        ROLLBACK_DONE=1
+        echo "⚠️ Сбой восстановления (код $rc) — выполняется откат файлов..." >&2
+        if [ -d "${ROLLBACK_DIR:-}" ]; then
+            (
+                cd "$ROLLBACK_DIR"
+                find . -mindepth 1 \( -type f -o -type l \) -print0 | while IFS= read -r -d '' f; do
+                    rel="${f#./}"
+                    mkdir -p "$(dirname "/$rel")"
+                    cp -a -- "$ROLLBACK_DIR/$rel" "/$rel" 2>/dev/null || true
+                done
+            )
+        fi
+        if [ -f "${ROLLBACK_NEW_LIST:-}" ]; then
+            while IFS= read -r rel; do
+                [ -n "$rel" ] && rm -f -- "/$rel" 2>/dev/null || true
+            done < "$ROLLBACK_NEW_LIST"
+        fi
+        if [ "${SERVICES_STOPPED:-0}" -eq 1 ]; then
+            systemctl daemon-reload 2>/dev/null || true
+            systemctl restart tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash 2>/dev/null || true
+        fi
+    fi
+    rm -f /etc/vpnpi-root.crontab
+    [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
+    return "$rc"
+}
+trap 'cleanup_tmp' EXIT
+trap 'cleanup_tmp; exit 130' INT
+trap 'cleanup_tmp; exit 143' TERM
+
+# Закрываем TOCTOU: копируем входной архив в изолированный root-каталог (0700) ДО любых проверок
+STAGE_DIR=$(mktemp -d /tmp/vpnpi-restore-XXXXXX)
+chmod 700 "$STAGE_DIR"
+WORK_ARCHIVE="$STAGE_DIR/archive.tar.gz"
+ROLLBACK_DIR="$STAGE_DIR/rollback"
+ROLLBACK_NEW_LIST="$STAGE_DIR/rollback-new.list"
+(umask 077 && cp -- "$ARCHIVE" "$WORK_ARCHIVE")
+chmod 600 "$WORK_ARCHIVE"
 
 echo "📦 Восстановление из архива: $ARCHIVE"
 
 echo "🔍 Проверка целостности и безопасности архива..."
-if ! tar_list=$(tar -tzf "$ARCHIVE" 2>/dev/null); then
+if ! tar_list=$(tar -tzf "$WORK_ARCHIVE" 2>/dev/null); then
     echo "❌ Ошибка: архив бэкапа повреждён или нечитаем!" >&2
     exit 1
 fi
@@ -42,7 +123,7 @@ if printf '%s\n' "$tar_list" | grep -qE '^/|(^|/)\.\.(/|$)'; then
     echo "❌ Ошибка: в архиве обнаружены небезопасные пути (абсолютный путь или ..)!" >&2
     exit 1
 fi
-if ! tar_verbose=$(tar -tvzf "$ARCHIVE" 2>/dev/null); then
+if ! tar_verbose=$(tar -tvzf "$WORK_ARCHIVE" 2>/dev/null); then
     echo "❌ Ошибка: не удалось проверить типы записей в архиве!" >&2
     exit 1
 fi
@@ -51,22 +132,145 @@ if printf '%s\n' "$tar_verbose" | awk '!/^[-d]/ { bad=1 } END { exit bad ? 0 : 1
     exit 1
 fi
 
-STAGE_DIR=""
-cleanup_tmp() {
-    rm -f /etc/vpnpi-root.crontab
-    [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
+# Строгий allowlist всех допустимых путей проекта (с нормализацией ведущего ./)
+if ! python3 - "$tar_list" "$tar_verbose" <<'PY'
+import re, sys
+
+raw_list = sys.argv[1].splitlines()
+raw_verbose = sys.argv[2].splitlines()
+
+EXACT_FILES = {
+    "etc/ssh/sshd_config.d/00-no-password.conf",
+    "etc/devices.json",
+    "etc/vpnpi-root.crontab",
+    "etc/systemd/system.conf",
+    "etc/systemd/journald.conf.d/00-volatile.conf",
+    "opt/bot_ext.py",
+    "opt/pi-dash.py",
+    "opt/tg-bot.py",
+    "opt/AdGuardHome/AdGuardHome.yaml",
+    "opt/AdGuardHome/data/leases.json",
+    "usr/local/bin/ai-node.sh",
+    "var/lib/tailscale/tailscaled.state",
 }
-trap 'cleanup_tmp' EXIT
-trap 'cleanup_tmp; exit 130' INT
-trap 'cleanup_tmp; exit 143' TERM
+
+ALLOWED_PREFIXES = (
+    "etc/wireguard/",
+    "etc/xray/",
+    "etc/default/",
+    "etc/ssl/vpnpi/",
+    "etc/systemd/",
+    "etc/sysctl.d/",
+    "etc/modules-load.d/",
+    "etc/vpnpi/",
+)
+
+ALLOWED_PATTERNS = (
+    re.compile(r"^etc/NetworkManager/system-connections/[A-Za-z0-9._ -]+\.nmconnection$"),
+    re.compile(r"^etc/bot-[A-Za-z0-9._-]+\.txt$"),
+)
+
+ALLOWED_DIRS = {
+    "",
+    "etc",
+    "etc/wireguard",
+    "etc/xray",
+    "etc/default",
+    "etc/ssl",
+    "etc/ssl/vpnpi",
+    "etc/systemd",
+    "etc/systemd/system",
+    "etc/systemd/journald.conf.d",
+    "etc/sysctl.d",
+    "etc/modules-load.d",
+    "etc/ssh",
+    "etc/ssh/sshd_config.d",
+    "etc/NetworkManager",
+    "etc/NetworkManager/system-connections",
+    "etc/vpnpi",
+    "opt",
+    "opt/AdGuardHome",
+    "opt/AdGuardHome/data",
+    "usr",
+    "usr/local",
+    "usr/local/bin",
+    "var",
+    "var/lib",
+    "var/lib/tailscale",
+}
+
+def norm_path(p):
+    if "\x00" in p or "\r" in p or "\\" in p:
+        return None
+    if p.startswith("/"):
+        return None
+    while p.startswith("./"):
+        p = p[2:]
+    if p == ".":
+        return ""
+    p = p.rstrip("/")
+    parts = p.split("/") if p else []
+    if any(seg in ("", ".", "..") for seg in parts):
+        return None
+    return "/".join(parts)
+
+def is_allowed_file(np):
+    if not np:
+        return False
+    if np in EXACT_FILES:
+        return True
+    if any(np.startswith(pref) for pref in ALLOWED_PREFIXES):
+        return True
+    if any(rx.match(np) for rx in ALLOWED_PATTERNS):
+        return True
+    return False
+
+def is_allowed_dir(np):
+    if np in ALLOWED_DIRS:
+        return True
+    if any(np.startswith(pref) for pref in ALLOWED_PREFIXES):
+        return True
+    return False
+
+if len(raw_list) != len(raw_verbose):
+    print("Несоответствие списков tar -tzf и tar -tvzf", file=sys.stderr)
+    sys.exit(1)
+
+for entry, vline in zip(raw_list, raw_verbose):
+    is_dir = vline.startswith("d")
+    np = norm_path(entry)
+    if np is None:
+        print(f"Недопустимый путь в архиве: {entry!r}", file=sys.stderr)
+        sys.exit(1)
+    if is_dir:
+        if not is_allowed_dir(np):
+            print(f"Каталог вне allowlist: {entry!r}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        if not is_allowed_file(np):
+            print(f"Файл вне allowlist: {entry!r}", file=sys.stderr)
+            sys.exit(1)
+PY
+then
+    echo "❌ Ошибка: архив содержит пути вне разрешённого списка (allowlist)!" >&2
+    exit 1
+fi
 
 echo "🔍 Предпроверка критичных конфигов в архиве до остановки служб..."
-STAGE_DIR=$(mktemp -d /tmp/vpnpi-restore-XXXXXX)
-chmod 700 "$STAGE_DIR"
 extract_staged() {
-    local member="$1"
-    if printf '%s\n' "$tar_list" | grep -qxF "$member"; then
-        (umask 077 && tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" -C "$STAGE_DIR" -- "$member")
+    local target="$1"
+    local raw_member
+    raw_member=$(printf '%s\n' "$tar_list" | awk -v t="$target" '{
+        n = $0
+        sub(/^(\.\/)+/, "", n)
+        if (n == t) { print $0; exit }
+    }')
+    if [ -n "$raw_member" ]; then
+        (umask 077 && tar --no-same-owner --no-same-permissions -xzf "$WORK_ARCHIVE" -C "$STAGE_DIR" -- "$raw_member")
+        if [ "$raw_member" != "$target" ] && [ -e "$STAGE_DIR/$raw_member" ] && [ ! -e "$STAGE_DIR/$target" ]; then
+            mkdir -p "$(dirname "$STAGE_DIR/$target")"
+            mv -f "$STAGE_DIR/$raw_member" "$STAGE_DIR/$target"
+        fi
         return 0
     fi
     return 1
@@ -123,12 +327,73 @@ PY
     fi
 fi
 
+# Защита сетевого профиля при переносе на другое железо
+nm_entries=$(printf '%s\n' "$tar_list" | awk '{
+    n = $0; sub(/^(\.\/)+/, "", n)
+    if (n ~ /^etc\/NetworkManager\/system-connections\/.*\.nmconnection$/) print n
+}' || true)
+if [ "$KEEP_NETWORK" -eq 0 ] && [ -n "$nm_entries" ] && [ -t 0 ]; then
+    mismatch=0
+    while IFS= read -r nm_rel; do
+        [ -z "$nm_rel" ] && continue
+        if extract_staged "$nm_rel" && [ -f "/$nm_rel" ]; then
+            arch_if=$(awk -F= '/^interface-name=/{print $2; exit}' "$STAGE_DIR/$nm_rel" 2>/dev/null || true)
+            curr_if=$(awk -F= '/^interface-name=/{print $2; exit}' "/$nm_rel" 2>/dev/null || true)
+            arch_ip=$(awk -F= '/^address1=/{print $2; exit}' "$STAGE_DIR/$nm_rel" 2>/dev/null || true)
+            curr_ip=$(awk -F= '/^address1=/{print $2; exit}' "/$nm_rel" 2>/dev/null || true)
+            if [ "$arch_if" != "$curr_if" ] || [ "$arch_ip" != "$curr_ip" ]; then
+                echo "⚠️ Сетевой профиль $nm_rel отличается: текущий (${curr_if:-?}, ${curr_ip:-?}) vs архив (${arch_if:-?}, ${arch_ip:-?})"
+                mismatch=1
+            fi
+        fi
+    done <<< "$nm_entries"
+    if [ "$mismatch" -eq 1 ]; then
+        read -r -p "Перезаписать сетевые профили NetworkManager из архива? [y/N]: " ans
+        case "${ans:-}" in
+            [yY]|[yY][eE][sS]) ;;
+            *) KEEP_NETWORK=1; echo "ℹ️ Текущие сетевые профили NetworkManager сохранены (--keep-network)." ;;
+        esac
+    fi
+fi
+
+# Сохраняем текущие версии перезаписываемых файлов для автоматического отката при сбое
+mkdir -p "$ROLLBACK_DIR"
+chmod 700 "$ROLLBACK_DIR"
+: > "$ROLLBACK_NEW_LIST"
+while IFS= read -r raw_entry; do
+    rel="$raw_entry"
+    while [[ "$rel" == ./* ]]; do rel="${rel#./}"; done
+    rel="${rel%/}"
+    [ -z "$rel" ] && continue
+    [ "$rel" = "." ] && continue
+    if [ "$KEEP_NETWORK" -eq 1 ] && [[ "$rel" == etc/NetworkManager/system-connections/* ]]; then
+        continue
+    fi
+    if [ -e "/$rel" ] && [ ! -d "/$rel" ]; then
+        mkdir -p "$(dirname "$ROLLBACK_DIR/$rel")"
+        cp -a -- "/$rel" "$ROLLBACK_DIR/$rel"
+    elif [ ! -e "/$rel" ]; then
+        # Пометим только файлы (не директории)
+        case "$raw_entry" in
+            */) ;;
+            *) printf '%s\n' "$rel" >> "$ROLLBACK_NEW_LIST" ;;
+        esac
+    fi
+done <<< "$tar_list"
+ROLLBACK_READY=1
+
 echo "⏹ Остановка служб перед распаковкой..."
 echo "⚠️ Внимание: остановка служб включает tailscaled и wg-quick@wg0 — при подключении по Tailscale SSH сессия оборвётся."
+SERVICES_STOPPED=1
 systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev/null || true
 
 # Распаковка файлов в корень файловой системы строго под umask 077 (без окна 0644 на секретах)
-(umask 077 && tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" -C /)
+TAR_EXCLUDES=()
+if [ "$KEEP_NETWORK" -eq 1 ]; then
+    echo "ℹ️ Флаг --keep-network: пропускаем etc/NetworkManager/system-connections/*"
+    TAR_EXCLUDES+=(--exclude='etc/NetworkManager/system-connections/*' --exclude='./etc/NetworkManager/system-connections/*')
+fi
+(umask 077 && tar --no-same-owner --no-same-permissions "${TAR_EXCLUDES[@]}" -xzf "$WORK_ARCHIVE" -C /)
 
 echo "🔒 Настройка прав доступа к файлам и секретам..."
 # Секреты и ключи
@@ -170,8 +435,10 @@ if [ -d /etc/ssl/vpnpi ]; then
     [ -f /etc/ssl/vpnpi/cert.pem ] && chmod 644 /etc/ssl/vpnpi/cert.pem && chown root:root /etc/ssl/vpnpi/cert.pem
     [ -f /etc/ssl/vpnpi/key.pem ] && chmod 600 /etc/ssl/vpnpi/key.pem && chown root:root /etc/ssl/vpnpi/key.pem
 fi
-[ -f "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" ] && chmod 600 "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" && chown root:root "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
-command -v nmcli >/dev/null 2>&1 && nmcli connection reload 2>/dev/null || true
+if [ "$KEEP_NETWORK" -eq 0 ]; then
+    [ -f "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" ] && chmod 600 "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" && chown root:root "/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
+    command -v nmcli >/dev/null 2>&1 && nmcli connection reload 2>/dev/null || true
+fi
 if [ -f /etc/ssh/sshd_config.d/00-no-password.conf ]; then
     chmod 644 /etc/ssh/sshd_config.d/00-no-password.conf && chown root:root /etc/ssh/sshd_config.d/00-no-password.conf
     rm -f /etc/ssh/sshd_config.d/99-no-password.conf
@@ -187,8 +454,12 @@ fi
 [ -f /opt/AdGuardHome/data/leases.json ] && chmod 600 /opt/AdGuardHome/data/leases.json && chown root:root /opt/AdGuardHome/data/leases.json
 
 # Скрипты, модули и службы
-chmod 644 /opt/*.py 2>/dev/null || true
-chown root:root /opt/*.py 2>/dev/null || true
+for pyf in /opt/bot_ext.py /opt/pi-dash.py /opt/tg-bot.py; do
+    if [ -f "$pyf" ]; then
+        chmod 644 "$pyf"
+        chown root:root "$pyf"
+    fi
+done
 chmod 644 /etc/bot-*.txt 2>/dev/null || true
 chown root:root /etc/bot-*.txt 2>/dev/null || true
 [ -f /etc/modules-load.d/nf_conntrack.conf ] && chmod 644 /etc/modules-load.d/nf_conntrack.conf && chown root:root /etc/modules-load.d/nf_conntrack.conf
@@ -208,7 +479,36 @@ chown root:root /etc/systemd/system/*.service.d/*.conf 2>/dev/null || true
 
 if [ -s /etc/vpnpi-root.crontab ]; then
     chmod 600 /etc/vpnpi-root.crontab && chown root:root /etc/vpnpi-root.crontab
-    crontab /etc/vpnpi-root.crontab || true
+    if python3 - /etc/vpnpi-root.crontab <<'PY'
+import re, sys
+
+ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+SPECIAL_RE = re.compile(r"^@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)\s+\S")
+CRON_RE = re.compile(r"^(\S+\s+){5}\S")
+BAD_RE = re.compile(r"(\b(curl|wget)\b.*\|\s*(sh|bash)\b|/dev/tcp/|\bnc\s+-|\bbase64\s+-d\b)", re.I)
+
+with open(sys.argv[1], "rb") as f:
+    raw = f.read()
+if b"\x00" in raw or b"\r" in raw:
+    print("crontab содержит недопустимые байты (NUL/CR)", file=sys.stderr)
+    sys.exit(1)
+for idx, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    if BAD_RE.search(s):
+        print(f"crontab строка {idx}: подозрительная команда", file=sys.stderr)
+        sys.exit(1)
+    if ENV_RE.match(s) or SPECIAL_RE.match(s) or CRON_RE.match(s):
+        continue
+    print(f"crontab строка {idx}: неверный синтаксис: {s}", file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+        crontab /etc/vpnpi-root.crontab || echo "⚠️ Не удалось установить crontab" >&2
+    else
+        echo "⚠️ Пропущена установка etc/vpnpi-root.crontab: не прошёл проверку безопасности/синтаксиса" >&2
+    fi
 fi
 rm -f /etc/vpnpi-root.crontab
 
@@ -223,6 +523,8 @@ systemctl enable tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash 2>/d
 systemctl restart tailscaled || true
 systemctl restart wg-quick@wg0 || true
 systemctl restart AdGuardHome xray-ai tg-bot pi-dash || true
+
+RESTORE_OK=1
 
 echo "✅ Проверка статуса служб:"
 for svc in wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled; do

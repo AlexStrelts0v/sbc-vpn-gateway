@@ -641,8 +641,8 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
         self.assertIn('m != "00:00:00:00:00:00"', vr)
         self.assertIn('m != "ff:ff:ff:ff:ff:ff"', vr)
         self.assertIn("substr(m, 2, 1) ~ /[02468ace]/", vr)
-        self.assertIn('ru_entries=$(ipset -t list ru_ips', vr)
-        self.assertIn('сохраняем текущий непустой ipset ru_ips', vr)
+        self.assertIn('ru_entries=$(ipset -t list ru_zone', vr)
+        self.assertIn('сохраняем текущий непустой ipset ru_zone', vr)
 
         bash_bin = shutil.which("bash") or r"C:\Program Files\Git\bin\bash.exe"
         if os.path.exists(bash_bin):

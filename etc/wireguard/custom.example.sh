@@ -7,21 +7,29 @@ LAN_IF="${LAN_IF:-eth0}"
 CLIENT_MAC="aa:bb:cc:dd:ee:ff"
 
 # Пример: прямой обход wg0 для игровых UDP-портов выбранного ПК по MAC
-# через отдельную идемпотентную цепочку CUSTOM_MANGLE строго ПОСЛЕ BYPASS_MAC и ДО MARK 100.
+# через отдельную идемпотентную цепочку CUSTOM_MANGLE строго ПОСЛЕ BYPASS_MAC, TG_DIRECT и AI_DIRECT и ДО MARK 100.
 # Метка 0x66/0xff сохраняет проход через VPN_FORWARD в режиме XRAY_ALL=1 (не конфликтует с 0x64 wg0 и 0xff Xray).
+# Порт 3478 (общий STUN) намеренно исключён, чтобы звонки/STUN Telegram не утекали мимо VPN/Xray.
+# if ! ipset restore <<'EOF'
+# add ru_ips 198.51.100.0/24 -exist
+# EOF
+# then
+#     echo "WARN: custom.sh: ipset restore failed" >&2
+# fi
 # iptables -w 5 -t mangle -N CUSTOM_MANGLE 2>/dev/null || true
 # iptables -w 5 -t mangle -F CUSTOM_MANGLE
-# iptables -w 5 -t mangle -A CUSTOM_MANGLE -m mac --mac-source "$CLIENT_MAC" -p udp -m multiport --dports 3478,4379:4380,27000:27100 -j MARK --set-xmark 0x66/0xff
-# iptables -w 5 -t mangle -A CUSTOM_MANGLE -m mac --mac-source "$CLIENT_MAC" -p udp -m multiport --dports 3478,4379:4380,27000:27100 -j ACCEPT
+# iptables -w 5 -t mangle -A CUSTOM_MANGLE -m mac --mac-source "$CLIENT_MAC" -p udp -m multiport --dports 4379:4380,27000:27100 -j MARK --set-xmark 0x66/0xff
+# iptables -w 5 -t mangle -A CUSTOM_MANGLE -m mac --mac-source "$CLIENT_MAC" -p udp -m multiport --dports 4379:4380,27000:27100 -j ACCEPT
 # while iptables -w 5 -t mangle -D PREROUTING -i "$LAN_IF" -j CUSTOM_MANGLE 2>/dev/null; do :; done
 # cm_pos=$(iptables -w 5 -t mangle -S PREROUTING | awk '
 #     /^-A PREROUTING / {
 #         idx++
-#         if ($0 ~ /-j BYPASS_MAC([[:space:]]|$)/) after = idx + 1
+#         if ($0 ~ /-j (BYPASS_MAC|TG_DIRECT|AI_DIRECT)([[:space:]]|$)/) after = idx + 1
 #         if (!first_mark && $0 ~ /-j MARK([[:space:]]|$)/) first_mark = idx
 #     }
 #     END {
-#         if (after) print after
+#         if (first_mark && after && after > first_mark) print first_mark
+#         else if (after) print after
 #         else if (first_mark) print first_mark
 #     }
 # ' || true)

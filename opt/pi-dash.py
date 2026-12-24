@@ -1181,11 +1181,18 @@ def refresh_cache():
         snap["xray_all"] = bool(ai_tg.get("xray_all"))
         snap["xray_all_auto"] = bool(ai_tg.get("xray_all_auto"))
 
-        ipset_out = bot_ext._run_out(["ipset", "-t", "list", "ru_ips"], timeout=5)
-        for line in ipset_out.splitlines():
-            if line.startswith("Number of entries:"):
-                snap["ru"] = line.split(":", 1)[1].strip()
+        for _set_name in ("ru_zone", "ru_ips"):
+            ipset_out = bot_ext._run_out(["ipset", "-t", "list", _set_name], timeout=5)
+            _val = ""
+            for line in ipset_out.splitlines():
+                if line.startswith("Number of entries:"):
+                    _val = line.split(":", 1)[1].strip()
+                    break
+            if _val and _val != "0":
+                snap["ru"] = _val
                 break
+            if _val == "0" and _set_name == "ru_ips":
+                snap["ru"] = "0"
         snap["ru_health"] = _collect_ru_health()
         snap["disk"] = _collect_disk_info("/")
 

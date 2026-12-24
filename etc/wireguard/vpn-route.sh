@@ -2,9 +2,28 @@
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-LAN_IF=$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i = 1; i <= NF; i++) if ($i == "dev") dev = $(i + 1)} END {if (dev) print dev}' || true)
+FLUSH_CONNTRACK="${FLUSH_CONNTRACK:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --flush-conntrack) FLUSH_CONNTRACK=1 ;;
+    esac
+done
+
+LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
+    {
+        dev = ""; has_via = 0
+        for (i = 1; i <= NF; i++) {
+            if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+            if ($i == "via") has_via = 1
+        }
+        if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+        if (has_via) { print dev; found = 1; exit }
+        if (!fallback) fallback = dev
+    }
+    END { if (!found && fallback) print fallback }
+' || true)
 LAN_IF=${LAN_IF:-eth0}
-GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via") gw = $(i + 1)} END {if (gw) print gw}' || true)
+GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true)
 GW_IP=${GW_IP:-192.168.0.1}
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0
@@ -25,6 +44,7 @@ filter_valid_cidrs() {
             if (p[2] !~ /^([89]|[12][0-9]|3[0-2])$/) next
             split(p[1], o, ".")
             if (valid_octet(o[1]) && valid_octet(o[2]) && valid_octet(o[3]) && valid_octet(o[4])) {
+                if (o[1] + 0 == 0 || o[1] + 0 >= 224) next
                 print $0
             }
         }
@@ -71,6 +91,111 @@ log_ru_zone() {
     fi
 }
 
+log_vpn_route() {
+    local msg="$1"
+    echo "$msg" >&2
+    if command -v logger >/dev/null 2>&1; then
+        logger -t vpn-route "$msg" || true
+    fi
+}
+
+flush_transit_conntrack() {
+    if ! command -v conntrack >/dev/null 2>&1; then
+        return 0
+    fi
+    local local_ips ct_plan ct_cmd="conntrack"
+    if command -v timeout >/dev/null 2>&1; then
+        ct_cmd="timeout 5 conntrack"
+    fi
+    local_ips=$(ip -4 -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' | tr '\n' ' ')
+    ct_plan=$($ct_cmd -L -f ipv4 2>/dev/null | awk -v lips="$local_ips" '
+        BEGIN {
+            n = split(lips, a, " ")
+            for (i = 1; i <= n; i++) if (a[i] != "") is_local[a[i]] = 1
+        }
+        {
+            proto = $1; src = ""; dst = ""; sport = ""; dport = ""
+            for (i = 1; i <= NF; i++) {
+                if (!src && $i ~ /^src=/) src = substr($i, 5)
+                else if (!dst && $i ~ /^dst=/) dst = substr($i, 5)
+                else if (!sport && $i ~ /^sport=/) sport = substr($i, 7)
+                else if (!dport && $i ~ /^dport=/) dport = substr($i, 7)
+            }
+            if (src == "" || dst == "") next
+            # Никогда не рвём локальные входящие сессии к самой Pi (включая SSH по LAN/Tailscale)
+            if (is_local[dst]) next
+            # Не трогаем loopback и link-local
+            if (dst ~ /^127\./ || dst ~ /^169\.254\./) next
+            # Защищаем исходящие SSH-сессии с самой Pi
+            if (is_local[src] && proto == "tcp" && dport == "22") {
+                prot_dst[dst] = 1
+                next
+            }
+            cnt++
+            protos[cnt] = proto; srcs[cnt] = src; dsts[cnt] = dst
+            sports[cnt] = sport; dports[cnt] = dport
+            seen_dst[dst] = 1
+        }
+        END {
+            for (d in seen_dst) {
+                if (!prot_dst[d]) {
+                    print "DST", d
+                }
+            }
+            for (i = 1; i <= cnt; i++) {
+                if (prot_dst[dsts[i]] && sports[i] != "" && dports[i] != "") {
+                    print "TUP", protos[i], srcs[i], dsts[i], sports[i], dports[i]
+                }
+            }
+        }
+    ' || true)
+    if [ -z "$ct_plan" ]; then
+        return 0
+    fi
+    local deadline=$(( $(date +%s) + 10 ))
+    local max_ops=500
+    local ops=0
+    local dst_batch=""
+    while IFS=' ' read -r kind a1 a2 a3 a4 a5; do
+        if [ "$ops" -ge "$max_ops" ] || [ "$(date +%s)" -ge "$deadline" ]; then
+            log_vpn_route "WARN: flush_transit_conntrack stopped at limit (ops=${ops})"
+            break
+        fi
+        case "$kind" in
+            DST)
+                if [ -n "$a1" ]; then
+                    dst_batch="${dst_batch}${a1}"$'\n'
+                    ops=$((ops + 1))
+                fi
+                ;;
+            TUP)
+                if [ -n "$a1" ] && [ -n "$a2" ] && [ -n "$a3" ] && [ -n "$a4" ] && [ -n "$a5" ]; then
+                    conntrack -D -f ipv4 -p "$a1" -s "$a2" -d "$a3" --sport "$a4" --dport "$a5" >/dev/null 2>&1 || true
+                    ops=$((ops + 1))
+                fi
+                ;;
+        esac
+    done <<< "$ct_plan"
+    if [ -n "$dst_batch" ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            printf '%s' "$dst_batch" | timeout 10 xargs -r -P 4 -n 1 conntrack -D -f ipv4 -d >/dev/null 2>&1 || true
+        else
+            printf '%s' "$dst_batch" | xargs -r -P 4 -n 1 conntrack -D -f ipv4 -d >/dev/null 2>&1 || true
+        fi
+    fi
+    return 0
+}
+
+if [ "${VPN_ROUTE_LOCK_HELD:-0}" != "1" ]; then
+    prev_umask=$(umask)
+    umask 077
+    exec 9>/run/vpn-route.lock
+    umask "$prev_umask"
+    chmod 600 /run/vpn-route.lock 2>/dev/null || true
+    flock -x 9
+    export VPN_ROUTE_LOCK_HELD=1
+fi
+
 if [ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]; then
     if [ ! -s "$RU_ZONE_FILE" ]; then
         log_ru_zone "WARN: SKIP_RU_DOWNLOAD=1 и $RU_ZONE_FILE отсутствует/пуст; пропуск загрузки"
@@ -95,17 +220,9 @@ elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s "$RU_ZONE_FILE" ]; then
     fi
 fi
 
-if [ "${VPN_ROUTE_LOCK_HELD:-0}" != "1" ]; then
-    prev_umask=$(umask)
-    umask 077
-    exec 9>/run/vpn-route.lock
-    umask "$prev_umask"
-    chmod 600 /run/vpn-route.lock 2>/dev/null || true
-    flock -x 9
-    export VPN_ROUTE_LOCK_HELD=1
-fi
 ipset create ai_ips hash:net maxelem 10000 -exist
-ipset create ru_ips hash:net maxelem 100000 -exist
+ipset create ru_zone hash:net maxelem 100000 -exist
+ipset create ru_ips hash:net maxelem 65536 -exist
 ipset create vpn_ips hash:net maxelem 10000 -exist
 ipset create tg_ips hash:net maxelem 1024 -exist
 
@@ -133,25 +250,27 @@ rm -f "${RU_TMP:-}" "${RU_CLEAN:-}"
 RU_TMP=""
 RU_CLEAN=""
 
-ru_entries=$(ipset -t list ru_ips 2>/dev/null | awk -F': ' '/^Number of entries:/ {print $2+0; exit}' || true)
+# ru_zone хранит RFC1918/CGNAT + ru.zone и атомарно обновляется через swap;
+# ru_ips не свайпается и не чистится, чтобы не терять динамические записи ag-ipset.txt и Valve из custom.sh.
+ru_entries=$(ipset -t list ru_zone 2>/dev/null | awk -F': ' '/^Number of entries:/ {print $2+0; exit}' || true)
 if [ ! -s "$RU_ZONE_FILE" ] && [ "${ru_entries:-0}" -gt 6 ]; then
-    log_ru_zone "WARN: ru.zone отсутствует/пуст, сохраняем текущий непустой ipset ru_ips (${ru_entries} записей)"
+    log_ru_zone "WARN: ru.zone отсутствует/пуст, сохраняем текущий непустой ipset ru_zone (${ru_entries} записей)"
 else
-    ipset destroy ru_ips_new 2>/dev/null || true
-    ipset create ru_ips_new hash:net maxelem 100000
+    ipset destroy ru_zone_new 2>/dev/null || true
+    ipset create ru_zone_new hash:net maxelem 100000
     {
-        echo "add ru_ips_new 10.0.0.0/8 -exist"
-        echo "add ru_ips_new 100.64.0.0/10 -exist"
-        echo "add ru_ips_new 172.16.0.0/12 -exist"
-        echo "add ru_ips_new 192.168.0.0/16 -exist"
-        echo "add ru_ips_new 169.254.0.0/16 -exist"
-        echo "add ru_ips_new 127.0.0.0/8 -exist"
+        echo "add ru_zone_new 10.0.0.0/8 -exist"
+        echo "add ru_zone_new 100.64.0.0/10 -exist"
+        echo "add ru_zone_new 172.16.0.0/12 -exist"
+        echo "add ru_zone_new 192.168.0.0/16 -exist"
+        echo "add ru_zone_new 169.254.0.0/16 -exist"
+        echo "add ru_zone_new 127.0.0.0/8 -exist"
         if [ -s /etc/wireguard/ru.zone ]; then
-            filter_valid_cidrs < /etc/wireguard/ru.zone | sed 's/^/add ru_ips_new /; s/$/ -exist/'
+            filter_valid_cidrs < /etc/wireguard/ru.zone | sed 's/^/add ru_zone_new /; s/$/ -exist/'
         fi
     } | ipset restore
-    ipset swap ru_ips_new ru_ips
-    ipset destroy ru_ips_new
+    ipset swap ru_zone_new ru_zone
+    ipset destroy ru_zone_new
 fi
 
 ipset destroy tg_ips_new 2>/dev/null || true
@@ -170,12 +289,14 @@ if [ -s /etc/wireguard/bypass-macs.txt ]; then
 fi
 
 AG_PAUSE_ACTIVE=0
-if [ -s /run/ag-pause.ts ]; then
+if [ -f /run/ag-pause.ts ]; then
     ag_until=$(cat /run/ag-pause.ts 2>/dev/null || true)
     ag_until=${ag_until%%.*}
     now_ts=$(date +%s)
     if [[ "$ag_until" =~ ^[0-9]{1,12}$ ]] && [ "$ag_until" -gt "$now_ts" ] 2>/dev/null; then
         AG_PAUSE_ACTIVE=1
+    else
+        rm -f /run/ag-pause.ts 2>/dev/null || true
     fi
 fi
 
@@ -205,14 +326,16 @@ IPT_RULES=$(
                 echo "-A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT"
             fi
             echo "-A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT"
-            echo "-A PREROUTING -i ${LAN_IF} -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
-            echo "-A PREROUTING -i tailscale+ -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
+            echo "-A PREROUTING -i ${LAN_IF} -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
+            echo "-A PREROUTING -i tailscale+ -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
             echo "-A PREROUTING -i ${LAN_IF} -m set --match-set vpn_ips dst -j MARK --set-xmark 0x64/0xff"
             echo "-A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-xmark 0x64/0xff"
-            for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do
+            for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112; do
                 echo "-A OUTPUT -m mark ! --mark 255/0xff -p tcp --dport 443 -d ${ip} -j MARK --set-xmark 0x64/0xff"
             done
         fi
+        # В XRAY_ALL=1 метка 0x64 для DoH-резолверов (Cloudflare/Google/Quad9) намеренно снимается,
+        # чтобы DNS самой Pi не попадал в blackhole table 100 при мёртвом wg0 (идёт напрямую через eth0).
         echo "-A OUTPUT -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j MARK --set-xmark 0x64/0xff"
         echo "-A POSTROUTING -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
         if [ -n "$BYPASS_MACS" ]; then
@@ -232,6 +355,9 @@ IPT_RULES=$(
         echo "-F BYPASS_MAC_DNS"
         echo "-F VPN_POSTROUTING"
         echo "-A PREROUTING -i ${LAN_IF} -j BYPASS_MAC_DNS"
+        # Примечание: в XRAY_ALL=1 при AG_PAUSE_ACTIVE=1 этот DNAT на 8.8.8.8:53
+        # будет заблокирован полным запретом не-РФ транзита в VPN_FORWARD (чтобы пауза AdGuard
+        # не открывала утечку DNS наружу при мёртвом wg0).
         if [ "$AG_PAUSE_ACTIVE" -eq 1 ]; then
             echo "-A PREROUTING -i ${LAN_IF} -p udp --dport 53 -j DNAT --to-destination 8.8.8.8:53"
             echo "-A PREROUTING -i ${LAN_IF} -p tcp --dport 53 -j DNAT --to-destination 8.8.8.8:53"
@@ -248,7 +374,7 @@ IPT_RULES=$(
                 echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345"
                 echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345"
                 echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set --match-set vpn_ips dst -j REDIRECT --to-ports 12345"
-                echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set ! --match-set ru_ips dst -j REDIRECT --to-ports 12345"
+                echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j REDIRECT --to-ports 12345"
             done
         else
             if [ ! -f /etc/wireguard/tg-via-wg ]; then
@@ -283,11 +409,15 @@ IPT_RULES=$(
         echo "-A VPN_INPUT -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset"
         echo "-A VPN_INPUT -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
         echo "-A VPN_INPUT -i wg0 -j DROP"
-        echo "-A TS_ISOLATE -i tailscale+ -p udp --dport 443 -m set ! --match-set ru_ips dst -j REJECT --reject-with icmp-port-unreachable"
+        # QUIC (udp/443) блокируется одинаково в TS_ISOLATE и VPN_FORWARD (до ESTABLISHED,RELATED -> RETURN),
+        # чтобы уже установленные QUIC-сессии с tailscale+ не обходили запрет.
+        echo "-A TS_ISOLATE -i tailscale+ -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable"
         echo "-A TS_ISOLATE -i tailscale+ -p tcp --dport 853 -j REJECT --reject-with tcp-reset"
         echo "-A TS_ISOLATE -i tailscale+ -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable"
         if [ "$XRAY_ALL" -eq 1 ]; then
-            echo "-A TS_ISOLATE -i tailscale+ -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable"
+            # В XRAY_ALL=1 весь легитимный зарубежный TCP перехватывается nat PREROUTING -> REDIRECT :12345 (INPUT),
+            # поэтому в FORWARD до ESTABLISHED,RELATED -> RETURN рубится ВЕСЬ не-РФ транзит (включая старые/обходные TCP).
+            echo "-A TS_ISOLATE -i tailscale+ -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable"
         fi
         echo "-A TS_ISOLATE -i tailscale+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
         for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 169.254.0.0/16; do
@@ -305,9 +435,14 @@ IPT_RULES=$(
         echo "-A VPN_FORWARD -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable"
         echo "-A VPN_FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
         if [ "$XRAY_ALL" -eq 1 ]; then
+            # В XRAY_ALL=1 весь легитимный зарубежный TCP уходит в REDIRECT :12345 (локальный INPUT),
+            # поэтому в FORWARD рубится ВЕСЬ не-РФ транзит (кроме BYPASS_MAC, mark 0x66/0xff и multicast):
+            # старые/обходные зарубежные TCP, UDP (включая 123), ICMP, GRE, ESP, SCTP.
+            # Общего ESTABLISHED,RELATED -> ACCEPT перед этим правилом нет (ответы РФ/BYPASS/0x66 идут на ru_zone).
+            # При AG_PAUSE_ACTIVE=1 открытый DNS DNAT (8.8.8.8:53) в XRAY_ALL=1 также блокируется.
             echo "-A VPN_FORWARD -i ${LAN_IF} -m mark --mark 0x66/0xff -j ACCEPT"
             for i in "$LAN_IF" tailscale+; do
-                echo "-A VPN_FORWARD -i ${i} -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable"
+                echo "-A VPN_FORWARD -i ${i} -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable"
             done
         fi
         if [ -n "$BYPASS_MACS" ]; then
@@ -371,35 +506,38 @@ if [ "${fwd_ok:-0}" -ne 1 ]; then
 fi
 
 if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1; then
-    IP6T_RULES=$(
-        cat <<EOF
+    if [ ! -e /proc/net/if_inet6 ] || ! ip6tables -w 5 -S >/dev/null 2>&1; then
+        log_vpn_route "WARN: IPv6 отключён в ядре или недоступен; пропуск IPv6-правил"
+    else
+        # VPN_FORWARD6 полностью блокирует транзитный IPv6 с LAN_IF и tailscale+ (включая tailscale+ -> LAN_IF),
+        # поэтому отдельный дубль TS_ISOLATE6 удалён.
+        IP6T_RULES=$(
+            cat <<EOF
 *filter
 :VPN_INPUT6 - [0:0]
 :VPN_FORWARD6 - [0:0]
-:TS_ISOLATE6 - [0:0]
 -F VPN_INPUT6
 -F VPN_FORWARD6
--F TS_ISOLATE6
 -A VPN_INPUT6 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset
 -A VPN_FORWARD6 -i ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
 -A VPN_FORWARD6 -i tailscale+ -j REJECT --reject-with icmp6-adm-prohibited
--A TS_ISOLATE6 -i tailscale+ -o ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
 COMMIT
 EOF
-    )
-    ip6tables-restore -w 5 --test --noflush <<< "$IP6T_RULES"
-    ip6tables-restore -w 5 --noflush <<< "$IP6T_RULES"
-    in6_ok=$(ip6tables -w 5 -S INPUT | awk '/^-A INPUT /{idx++; if ($0=="-A INPUT -j VPN_INPUT6"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
-    if [ "${in6_ok:-0}" -ne 1 ]; then
-        while ip6tables -w 5 -D INPUT -j VPN_INPUT6 2>/dev/null; do :; done
-        ip6tables -w 5 -I INPUT 1 -j VPN_INPUT6
-    fi
-    fwd6_ok=$(ip6tables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j VPN_FORWARD6"){c1++; p1=idx} if ($0=="-A FORWARD -j TS_ISOLATE6"){c2++; p2=idx}} END{print (c1==1 && p1==1 && c2==1 && p2==2) ? 1 : 0}' || true)
-    if [ "${fwd6_ok:-0}" -ne 1 ]; then
-        while ip6tables -w 5 -D FORWARD -j VPN_FORWARD6 2>/dev/null; do :; done
+        )
+        ip6tables-restore -w 5 --test --noflush <<< "$IP6T_RULES"
+        ip6tables-restore -w 5 --noflush <<< "$IP6T_RULES"
+        in6_ok=$(ip6tables -w 5 -S INPUT | awk '/^-A INPUT /{idx++; if ($0=="-A INPUT -j VPN_INPUT6"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
+        if [ "${in6_ok:-0}" -ne 1 ]; then
+            while ip6tables -w 5 -D INPUT -j VPN_INPUT6 2>/dev/null; do :; done
+            ip6tables -w 5 -I INPUT 1 -j VPN_INPUT6
+        fi
         while ip6tables -w 5 -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done
-        ip6tables -w 5 -I FORWARD 1 -j TS_ISOLATE6
-        ip6tables -w 5 -I FORWARD 1 -j VPN_FORWARD6
+        ip6tables -w 5 -X TS_ISOLATE6 2>/dev/null || true
+        fwd6_ok=$(ip6tables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j VPN_FORWARD6"){c1++; p1=idx}} END{print (c1==1 && p1==1) ? 1 : 0}' || true)
+        if [ "${fwd6_ok:-0}" -ne 1 ]; then
+            while ip6tables -w 5 -D FORWARD -j VPN_FORWARD6 2>/dev/null; do :; done
+            ip6tables -w 5 -I FORWARD 1 -j VPN_FORWARD6
+        fi
     fi
 fi
 
@@ -448,5 +586,8 @@ fi
 tc qdisc replace dev "$LAN_IF" root fq_codel 2>/dev/null || true
 echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null || true
 if [ -f /etc/wireguard/custom.sh ]; then
-    . /etc/wireguard/custom.sh
+    . /etc/wireguard/custom.sh || log_vpn_route "WARN: custom.sh exited with status $?"
+fi
+if [ "$FLUSH_CONNTRACK" = "1" ]; then
+    flush_transit_conntrack
 fi

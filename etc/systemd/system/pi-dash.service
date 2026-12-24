@@ -1,13 +1,14 @@
 [Unit]
 Description=Pi Web Dashboard
 Wants=network-online.target
-After=network-online.target
+After=network-online.target wg-quick@wg0.service AdGuardHome.service xray-ai.service tg-bot.service
 [Service]
 Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=-/etc/default/pi-dash
 ExecStart=/usr/bin/python3 /opt/pi-dash.py
 Restart=always
 RestartSec=5
+TimeoutStopSec=15s
 MemoryHigh=56M
 MemoryMax=72M
 [Install]

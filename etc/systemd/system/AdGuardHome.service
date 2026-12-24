@@ -2,12 +2,14 @@
 Description=AdGuard Home: Network-level blocker
 ConditionFileIsExecutable=/opt/AdGuardHome/AdGuardHome
 
+Wants=network-online.target
 After=network-online.target wg-quick@wg0.service
 
 [Service]
 Environment=GOMEMLIMIT=95MiB
 ExecStartPre=+/usr/sbin/ipset create ai_ips hash:net maxelem 10000 -exist
-ExecStartPre=+/usr/sbin/ipset create ru_ips hash:net maxelem 100000 -exist
+ExecStartPre=+/usr/sbin/ipset create ru_zone hash:net maxelem 100000 -exist
+ExecStartPre=+/usr/sbin/ipset create ru_ips hash:net maxelem 65536 -exist
 ExecStartPre=+/usr/sbin/ipset create vpn_ips hash:net maxelem 10000 -exist
 ExecStartPre=+/usr/sbin/ipset create tg_ips hash:net maxelem 1024 -exist
 ExecStart=/opt/AdGuardHome/AdGuardHome "-s" "run"

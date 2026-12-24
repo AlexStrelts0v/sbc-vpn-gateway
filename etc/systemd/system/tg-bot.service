@@ -9,6 +9,7 @@ EnvironmentFile=-/etc/default/tg-bot
 ExecStart=/usr/bin/python3 /opt/tg-bot.py
 Restart=always
 RestartSec=5
+TimeoutStopSec=15s
 MemoryHigh=96M
 MemoryMax=128M
 

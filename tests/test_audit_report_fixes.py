@@ -47,7 +47,7 @@ class TestVpnRouteAndXrayTemplateFixes(unittest.TestCase):
         self.assertLess(idx_bypass, idx_quic)
         # M2: mark 0x66/0xff allowed in XRAY_ALL=1 before non-RU UDP reject in VPN_FORWARD
         idx_mark = vr.index('-A VPN_FORWARD -i ${LAN_IF} -m mark --mark 0x66/0xff -j ACCEPT')
-        idx_nonru = vr.index('-p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst', idx_mark)
+        idx_nonru = vr.index('-m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst', idx_mark)
         self.assertLess(idx_mark, idx_nonru)
         # Low: lock perms 0600, atomic tg_ips swap, bounded ag-pause.ts regex
         self.assertIn("umask 077", vr)

@@ -820,7 +820,11 @@ def _check_route_world(timeout=0.18):
     if xray_all_get_mode():
         nat_out = _run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=max(0.15, timeout))
         ms = max(0, round((time.monotonic() - t0) * 1000))
-        ok = any("REDIRECT" in ln and "--to-ports 12345" in ln and "! --match-set ru_ips" in ln for ln in nat_out.splitlines())
+        ok = any(
+            "REDIRECT" in ln and "--to-ports 12345" in ln
+            and ("! --match-set ru_zone" in ln or "! --match-set ru_ips" in ln)
+            for ln in nat_out.splitlines()
+        )
         detail = "Xray-All REDIRECT :12345" if ok else "нет REDIRECT :12345"
         return {"id": "route_world", "name": "Маршрут мир", "label": "Маршрут мир", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
     rg = _run_out(["ip", "-4", "route", "get", "1.1.1.1", "mark", "0x64"], timeout=max(0.15, timeout))
@@ -2928,8 +2932,14 @@ _XRAY_PROXY_SSRF_BLOCK_RULE = {
         "127.0.0.0/8",
         "169.254.0.0/16",
         "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
         "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
         "224.0.0.0/4",
+        "240.0.0.0/4",
         "::/128",
         "::1/128",
         "fc00::/7",
@@ -3430,6 +3440,7 @@ def xray_all_set_mode(enable, auto=False):
                 env = dict(os.environ)
                 env["VPN_ROUTE_LOCK_HELD"] = "1"
                 env["SKIP_RU_DOWNLOAD"] = "1"
+                env["FLUSH_CONNTRACK"] = "1"
                 try:
                     res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=45, env=env)
                 except (sp.TimeoutExpired, OSError) as e:
@@ -8208,6 +8219,7 @@ def wg_switch_profile(name):
 
             env = dict(os.environ)
             env["SKIP_RU_DOWNLOAD"] = "1"
+            env["FLUSH_CONNTRACK"] = "1"
             try:
                 rr = sp.run(
                     ["/etc/wireguard/vpn-route.sh"],

@@ -244,8 +244,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             "-F PREROUTING",
             "-F OUTPUT",
             "-F POSTROUTING",
-            "-F TS_ISOLATE6",
-            "-j TS_ISOLATE6",
+            "-D FORWARD -j TS_ISOLATE6",
         ):
             self.assertIn(tok, vr)
         self.assertIn("/etc/wireguard/custom.sh", vr)

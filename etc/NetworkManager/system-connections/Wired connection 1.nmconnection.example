@@ -2,7 +2,7 @@
 id=Wired connection 1
 uuid=00000000-0000-0000-0000-000000000000
 type=ethernet
-autoconnect-priority=-999
+autoconnect-priority=100
 interface-name=eth0
 
 [ethernet]

@@ -9,6 +9,8 @@ http:
   pprof:
     port: 6060
     enabled: false
+  # Для доступа только из LAN можно указать LAN-IP (например, 192.168.0.2:80);
+  # при 0.0.0.0:80 работает и LAN, и Tailscale, а wg0 закрыт цепочкой VPN_INPUT.
   address: 0.0.0.0:80
   session_ttl: 30d
 users:
@@ -37,7 +39,12 @@ dns:
   trusted_proxies:
     - 127.0.0.0/8
     - ::1/128
-  allowed_clients: []
+  allowed_clients:
+    - 127.0.0.0/8
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
   blocked_hosts:
     - version.bind
     - id.server
@@ -50,10 +57,9 @@ dns:
     - 1.1.1.1
   disallowed_clients: []
   fallback_dns:
-    - 77.88.8.8
-    - 77.88.8.1
-    - 8.8.8.8
-    - 1.1.1.1
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+    - https://9.9.9.9/dns-query
   ipset: []
   local_ptr_upstreams: []
   upstream_dns:

@@ -1608,10 +1608,15 @@ def _read_wg_and_ru():
         w = ""
     ru = "0"
     try:
-        ipset_out = subprocess.run(["ipset", "-t", "list", "ru_ips"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5).stdout
-        for line in ipset_out.splitlines():
-            if line.startswith("Number of entries:"):
-                ru = line.split(":", 1)[1].strip()
+        for _set_name in ("ru_zone", "ru_ips"):
+            ipset_out = subprocess.run(["ipset", "-t", "list", _set_name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5).stdout
+            _val = ""
+            for line in ipset_out.splitlines():
+                if line.startswith("Number of entries:"):
+                    _val = line.split(":", 1)[1].strip()
+                    break
+            if _val and _val != "0":
+                ru = _val
                 break
     except Exception:
         pass
