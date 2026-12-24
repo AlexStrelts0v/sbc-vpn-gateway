@@ -13,7 +13,7 @@ fi
 
 ARCHIVE="${1:-}"
 if [ -z "$ARCHIVE" ]; then
-    for candidate in ./vpnpi-backup.tar.gz /tmp/vpnpi-backup.tar.gz; do
+    for candidate in ./vpnpi-backup.tar.gz /home/vpnpi/vpnpi-backup.tar.gz /tmp/vpnpi-backup.tar.gz; do
         if [ -f "$candidate" ]; then
             ARCHIVE="$candidate"
             break
@@ -135,6 +135,12 @@ echo "🔒 Настройка прав доступа к файлам и сек�
 [ -d /etc/wireguard ] && chmod 700 /etc/wireguard && chown root:root /etc/wireguard
 [ -f /etc/wireguard/wg0.conf ] && chmod 600 /etc/wireguard/wg0.conf && chown root:root /etc/wireguard/wg0.conf
 [ -f /etc/wireguard/wg0.conf.bak ] && chmod 600 /etc/wireguard/wg0.conf.bak && chown root:root /etc/wireguard/wg0.conf.bak
+if [ -d /etc/wireguard/profiles ]; then
+    chmod 700 /etc/wireguard/profiles && chown root:root /etc/wireguard/profiles
+    find /etc/wireguard/profiles -maxdepth 1 -type f -name '*.conf' -exec chmod 600 {} + -exec chown root:root {} +
+fi
+[ -f /etc/wireguard/wg-profile.name ] && chmod 600 /etc/wireguard/wg-profile.name && chown root:root /etc/wireguard/wg-profile.name
+[ -f /etc/wireguard/p2p-block.flag ] && chmod 600 /etc/wireguard/p2p-block.flag && chown root:root /etc/wireguard/p2p-block.flag
 [ -f /etc/wireguard/vpn-route.sh ] && chmod 700 /etc/wireguard/vpn-route.sh && chown root:root /etc/wireguard/vpn-route.sh
 [ -f /etc/wireguard/custom.sh ] && chmod 755 /etc/wireguard/custom.sh && chown root:root /etc/wireguard/custom.sh
 [ -f /usr/local/bin/ai-node.sh ] && chmod +x /usr/local/bin/ai-node.sh && chown root:root /usr/local/bin/ai-node.sh

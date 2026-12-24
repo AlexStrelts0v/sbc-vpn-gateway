@@ -31,6 +31,30 @@ except ImportError:
 
 N = chr(10)
 WG_CONF = "/etc/wireguard/wg0.conf"
+WG_PROFILES_DIR = "/etc/wireguard/profiles"
+WG_PROFILE_NAME_FILE = "/etc/wireguard/wg-profile.name"
+P2P_BLOCK_FLAG = "/etc/wireguard/p2p-block.flag"
+_WG_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+_ISP_CHECK_TARGETS = (("77.88.55.242", 443), ("77.88.8.8", 443), ("87.250.250.242", 443))
+_P2P_PORTS = frozenset((6969, 51413, 1337))
+_NONSTD_EXEMPT_PORTS = frozenset((53, 80, 443, 123))
+_SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
+_NETLINK_NETFILTER = 12
+_NFNL_SUBSYS_CTNETLINK = 1
+_IPCTNL_MSG_CT_NEW = 0
+_IPCTNL_MSG_CT_GET = 1
+_NLM_F_REQUEST = 1
+_NLM_F_DUMP = 0x300
+_NLMSG_ERROR = 2
+_NLMSG_DONE = 3
+_NLA_F_NESTED = 0x8000
+_NLA_TYPE_MASK = 0x3FFF
+_CTA_TUPLE_ORIG = 1
+_CTA_TUPLE_IP = 1
+_CTA_TUPLE_PROTO = 2
+_CTA_IP_V4_SRC = 1
+_CTA_PROTO_NUM = 1
+_CTA_PROTO_DST_PORT = 3
 BYPASS_MACS_FILE = "/etc/wireguard/bypass-macs.txt"
 AGH_YAML = "/opt/AdGuardHome/AdGuardHome.yaml"
 AGH_LEASES = "/opt/AdGuardHome/data/leases.json"
@@ -782,25 +806,149 @@ def _curl_smoke_probe(url, proxy_url=None, interface=None, timeout=3):
         return False, round((time.monotonic() - t0) * 1000), "000"
 
 
+def _check_route_ru(lan_if, timeout=0.18):
+    t0 = time.monotonic()
+    out = _run_out(["ip", "-4", "route", "get", "77.88.8.8"], timeout=max(0.15, timeout))
+    ms = max(0, round((time.monotonic() - t0) * 1000))
+    ok = (f"dev {lan_if}" in out and "dev wg0" not in out and "blackhole" not in out)
+    detail = f"via {lan_if}" if ok else (out.splitlines()[0][:64] if out else "нет маршрута")
+    return {"id": "route_ru", "name": "Маршрут РФ", "label": "Маршрут РФ", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
+
+
+def _check_route_world(timeout=0.18):
+    t0 = time.monotonic()
+    if xray_all_get_mode():
+        nat_out = _run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=max(0.15, timeout))
+        ms = max(0, round((time.monotonic() - t0) * 1000))
+        ok = any("REDIRECT" in ln and "--to-ports 12345" in ln and "! --match-set ru_ips" in ln for ln in nat_out.splitlines())
+        detail = "Xray-All REDIRECT :12345" if ok else "нет REDIRECT :12345"
+        return {"id": "route_world", "name": "Маршрут мир", "label": "Маршрут мир", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
+    rg = _run_out(["ip", "-4", "route", "get", "1.1.1.1", "mark", "0x64"], timeout=max(0.15, timeout))
+    t100 = _run_out(["ip", "-4", "route", "show", "table", "100"], timeout=max(0.15, timeout))
+    ms = max(0, round((time.monotonic() - t0) * 1000))
+    via_wg = "dev wg0" in rg
+    has_bh = "blackhole default" in t100
+    ok = via_wg and has_bh
+    if ok:
+        detail = "wg0 + blackhole"
+    elif not via_wg:
+        detail = "не через wg0"
+    else:
+        detail = "нет blackhole в table 100"
+    return {"id": "route_world", "name": "Маршрут мир", "label": "Маршрут мир", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
+
+
+def _check_route_ai(timeout=0.18):
+    t0 = time.monotonic()
+    ipset_out = _run_out(["ipset", "-t", "list", "ai_ips"], timeout=max(0.15, timeout))
+    nat_out = _run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=max(0.15, timeout))
+    ms = max(0, round((time.monotonic() - t0) * 1000))
+    entries = 0
+    for ln in ipset_out.splitlines():
+        if ln.startswith("Number of entries:"):
+            try:
+                entries = int(ln.split(":", 1)[1].strip())
+            except ValueError:
+                entries = 0
+            break
+    has_rule = any(
+        "ai_ips" in ln and "REDIRECT" in ln and "--to-ports 12345" in ln
+        for ln in nat_out.splitlines()
+    )
+    ok = (entries > 0 and has_rule)
+    if ok:
+        detail = f"ai_ips={entries} -> :12345"
+    elif entries <= 0:
+        detail = "ai_ips пустой"
+    else:
+        detail = "нет REDIRECT ai_ips :12345"
+    return {"id": "route_ai", "name": "Маршрут ИИ", "label": "Маршрут ИИ", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
+
+
+def _check_route_ipv6(lan_if, timeout=0.18):
+    t0 = time.monotonic()
+    fwd_val = ""
+    try:
+        with open("/proc/sys/net/ipv6/conf/all/forwarding", encoding="utf-8") as f:
+            fwd_val = f.read().strip()
+    except OSError:
+        fwd_val = ""
+    ip6_out = _run_out(["ip6tables", "-w", "5", "-S", "VPN_FORWARD6"], timeout=max(0.15, timeout))
+    ms = max(0, round((time.monotonic() - t0) * 1000))
+    fwd_off = (fwd_val == "0")
+    has_rej = any(
+        f"-i {lan_if}" in ln and "REJECT" in ln
+        for ln in ip6_out.splitlines()
+    )
+    ok = (fwd_off and has_rej)
+    if ok:
+        detail = f"fwd=0 + REJECT {lan_if}"
+    elif not fwd_off:
+        detail = f"ipv6.forwarding={fwd_val or 'н/д'}"
+    else:
+        detail = f"нет REJECT {lan_if} в VPN_FORWARD6"
+    return {"id": "route_ipv6", "name": "Защита IPv6", "label": "Защита IPv6", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
+
+
+def probe_routes(timeout=0.2):
+    """Быстрая read-only проверка 4 инвариантов маршрутизации (< 200 мс)."""
+    lan_if = _lan_if_name()
+    per = max(0.12, float(timeout))
+    tasks = (
+        lambda: _check_route_ru(lan_if, timeout=per),
+        lambda: _check_route_world(timeout=per),
+        lambda: _check_route_ai(timeout=per),
+        lambda: _check_route_ipv6(lan_if, timeout=per),
+    )
+    ids = ("route_ru", "route_world", "route_ai", "route_ipv6")
+    labels = ("Маршрут РФ", "Маршрут мир", "Маршрут ИИ", "Защита IPv6")
+    results = [None] * len(tasks)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="probert") as ex:
+        futs = {ex.submit(fn): idx for idx, fn in enumerate(tasks)}
+        done, not_done = concurrent.futures.wait(futs.keys(), timeout=max(0.2, float(timeout)))
+        for fut in done:
+            idx = futs[fut]
+            try:
+                results[idx] = fut.result()
+            except Exception:
+                results[idx] = {
+                    "id": ids[idx], "name": labels[idx], "label": labels[idx],
+                    "ok": False, "ms": 0, "code": "ERR", "detail": "ошибка",
+                }
+        for fut in not_done:
+            idx = futs[fut]
+            results[idx] = {
+                "id": ids[idx], "name": labels[idx], "label": labels[idx],
+                "ok": False, "ms": round(timeout * 1000), "code": "TO", "detail": "таймаут",
+            }
+    return results
+
+
 def smoke_probe():
-    """Проверяет 5 контуров (DNS :53, wg0, best :10808, fast :10810, TG :10809) параллельно с мс."""
+    """Проверяет 5 контуров (DNS :53, wg0, best :10808, fast :10810, TG :10809) и 4 проверки маршрутизации."""
     tasks = [
-        ("DNS :53", lambda: _dns_udp_probe("127.0.0.1", 53, "one.one.one.one", timeout=2.0)),
-        ("wg0", lambda: _curl_smoke_probe("https://dns.google", interface="wg0", timeout=3)),
-        ("best :10808", lambda: _curl_smoke_probe("https://www.gstatic.com/generate_204", proxy_url=AI_SOCKS, timeout=4)),
-        ("fast :10810", lambda: _curl_smoke_probe("https://www.gstatic.com/generate_204", proxy_url=AI_FAST_SOCKS, timeout=4)),
-        ("TG :10809", lambda: _curl_smoke_probe("https://api.telegram.org", proxy_url=f"http://{TG_PROXY_HOST}:{TG_HTTP_PORT}", timeout=4)),
+        ("dns", "DNS :53", lambda: _dns_udp_probe("127.0.0.1", 53, "one.one.one.one", timeout=2.0)),
+        ("wg0", "wg0", lambda: _curl_smoke_probe("https://dns.google", interface="wg0", timeout=3)),
+        ("best", "best :10808", lambda: _curl_smoke_probe("https://www.gstatic.com/generate_204", proxy_url=AI_SOCKS, timeout=4)),
+        ("fast", "fast :10810", lambda: _curl_smoke_probe("https://www.gstatic.com/generate_204", proxy_url=AI_FAST_SOCKS, timeout=4)),
+        ("tg", "TG :10809", lambda: _curl_smoke_probe("https://api.telegram.org", proxy_url=f"http://{TG_PROXY_HOST}:{TG_HTTP_PORT}", timeout=4)),
     ]
     results = [None] * len(tasks)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="smoke") as ex:
-        futs = {ex.submit(fn): (idx, name) for idx, (name, fn) in enumerate(tasks)}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="smoke") as ex:
+        route_fut = ex.submit(probe_routes, 0.2)
+        futs = {ex.submit(fn): (idx, cid, name) for idx, (cid, name, fn) in enumerate(tasks)}
         for fut in concurrent.futures.as_completed(futs):
-            idx, name = futs[fut]
+            idx, cid, name = futs[fut]
             try:
                 ok, ms, code = fut.result()
             except Exception:
                 ok, ms, code = False, 0, "ERR"
-            results[idx] = {"name": name, "ok": bool(ok), "ms": int(ms), "code": str(code)}
+            results[idx] = {"id": cid, "name": name, "ok": bool(ok), "ms": int(ms), "code": str(code)}
+        try:
+            route_results = route_fut.result(timeout=0.5)
+        except Exception:
+            route_results = []
+    results.extend(route_results)
     return results
 
 
@@ -1223,15 +1371,25 @@ def diag(msg, edit=None, mid=None, include_probe=False):
         f"Сессий NAT: {cn} | Питание: {pw}",
     ]
     if include_probe:
+        probe_items = smoke_probe()
+        circuits = [x for x in probe_items if not str(x.get("id", "")).startswith("route_")]
+        routes = [x for x in probe_items if str(x.get("id", "")).startswith("route_")]
         lines.append("")
-        lines.append("🧪 Smoke Probe (5 контуров):")
-        for item in smoke_probe():
+        lines.append(f"🧪 Smoke Probe ({len(circuits)} контуров):")
+        for item in circuits:
             icon = "🟢" if item["ok"] else "🔴"
             lines.append(f"{icon} {item['name']}: {item['ms']} мс ({item['code']})")
+        if routes:
+            lines.append("")
+            lines.append("🧭 Маршрутизация:")
+            for item in routes:
+                icon = "🟢" if item["ok"] else "🔴"
+                det = f" ({item['detail']})" if item.get("detail") else ""
+                lines.append(f"{icon} {item['name']}{det}")
     btns = [
         [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🧪 Smoke Probe", "callback_data": "st:probe"}],
-        [{"text": "🌍 Тест скорости", "callback_data": "st:speed"}, {"text": "🤖 ИИ-режим", "callback_data": "ai:node:status"}],
-        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "🌍 Тест скорости", "callback_data": "st:speed"}],
+        [{"text": "🤖 ИИ-режим", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     out = N.join(lines)
     (edit(mid, out, inline_kb=btns) if (edit and mid) else msg(out, inline_kb=btns))
@@ -1728,6 +1886,9 @@ def backup(tok=None, adm=None):
         return False
     candidates = [
         "/etc/wireguard",
+        "/etc/wireguard/profiles",
+        "/etc/wireguard/wg-profile.name",
+        "/etc/wireguard/p2p-block.flag",
         "/etc/xray",
         "/usr/local/bin/ai-node.sh",
         "/opt/AdGuardHome/AdGuardHome.yaml",
@@ -7758,3 +7919,442 @@ def get_lan_devices():
         d["mac"],
     ))
     return result
+
+
+def isp_direct_ok(timeout=3.0):
+    """Проверяет прямой доступ в РФ мимо wg0 (TCP/443 до российских IP из ru_ips, достаточно 1 ответа)."""
+    budget = max(0.3, float(timeout))
+    deadline = time.monotonic() + budget
+    lan_if = ""
+    if sys.platform.startswith("linux") and hasattr(socket, "SO_BINDTODEVICE"):
+        try:
+            lan_if = _lan_if_name()
+        except Exception:
+            lan_if = ""
+    for host, port in _ISP_CHECK_TARGETS:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            break
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(min(1.5, rem))
+            if lan_if and hasattr(socket, "SO_BINDTODEVICE") and sys.platform.startswith("linux"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, _SO_BINDTODEVICE, lan_if.encode("ascii") + b"\x00")
+                except OSError:
+                    pass
+            sock.connect((host, port))
+            return True
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return False
+
+
+def _is_valid_wg_profile_name(name):
+    """Строгая валидация имени профиля WireGuard (без /, .., ведущей точки и пробелов)."""
+    if not isinstance(name, str):
+        return False
+    if not _WG_PROFILE_NAME_RE.fullmatch(name):
+        return False
+    if ".." in name or name.startswith("."):
+        return False
+    return True
+
+
+def _validate_wg_profile_strict(raw):
+    """Строго проверяет профиль WG: обязательные секции/ключи и запрет IPv6 (::/0, : в Address/AllowedIPs)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return "Профиль пуст."
+    if "\x00" in raw:
+        return "Профиль содержит недопустимые нулевые байты."
+    lines = raw.lstrip("\ufeff").splitlines()
+    for line in lines:
+        s = line.split("#", 1)[0].strip()
+        if not s or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        kl = k.strip().lower()
+        val = v.strip()
+        if kl in ("address", "allowedips"):
+            if "::/0" in val or any(":" in item for item in val.split(",") if item.strip()):
+                return f"IPv6 запрещён в профиле WG (поле {k.strip()})."
+    missing = _validate_wg(raw)
+    if missing:
+        return f"Некорректный профиль WireGuard (нет {', '.join(missing)})."
+    return ""
+
+
+def wg_list_profiles():
+    """Возвращает словарь {'active': str, 'profiles': list[str]} с именами профилей WireGuard."""
+    active = ""
+    if os.path.isfile(WG_PROFILE_NAME_FILE) and not os.path.islink(WG_PROFILE_NAME_FILE):
+        try:
+            with open(WG_PROFILE_NAME_FILE, encoding="utf-8") as f:
+                cand = f.read().strip()
+            if _is_valid_wg_profile_name(cand):
+                active = cand
+        except OSError:
+            active = ""
+    names = []
+    if os.path.isdir(WG_PROFILES_DIR) and not os.path.islink(WG_PROFILES_DIR):
+        try:
+            for fn in os.listdir(WG_PROFILES_DIR):
+                if not fn.endswith(".conf"):
+                    continue
+                stem = fn[:-5]
+                if not _is_valid_wg_profile_name(stem):
+                    continue
+                fp = os.path.join(WG_PROFILES_DIR, fn)
+                if os.path.islink(fp) or not os.path.isfile(fp):
+                    continue
+                names.append(stem)
+        except OSError:
+            pass
+    names.sort()
+    return {"active": active, "profiles": names}
+
+
+def wg_switch_profile(name):
+    """Переключает активный профиль WG с валидацией, нормализацией копии и автооткатом при сбое."""
+    if not _is_valid_wg_profile_name(name):
+        return False, "Некорректное имя профиля WireGuard."
+    profiles_real = os.path.realpath(WG_PROFILES_DIR)
+    profile_path = os.path.join(WG_PROFILES_DIR, f"{name}.conf")
+    if os.path.islink(profile_path):
+        return False, "Профиль не может быть символической ссылкой."
+    if os.path.dirname(os.path.realpath(profile_path)) != profiles_real:
+        return False, "Недопустимый путь к профилю."
+    with _wg_file_lock():
+        if not os.path.isfile(profile_path):
+            return False, f"Профиль {name} не найден."
+        try:
+            with open(profile_path, encoding="utf-8") as f:
+                raw = f.read()
+        except OSError as e:
+            return False, f"Ошибка чтения профиля {name}: {e}"
+        err_val = _validate_wg_profile_strict(raw)
+        if err_val:
+            return False, err_val
+        normalized = clean_wg(raw)
+        missing_after = _validate_wg(normalized)
+        if missing_after:
+            return False, f"Ошибка нормализации профиля (нет {', '.join(missing_after)})."
+
+        wg_dir = os.path.dirname(WG_CONF) or "."
+        bak_path = None
+        has_old = os.path.isfile(WG_CONF)
+        old_bytes = None
+        try:
+            if has_old:
+                with open(WG_CONF, "r", encoding="utf-8") as f:
+                    old_bytes = f.read()
+                fd, bak_path = tempfile.mkstemp(prefix=".wg-prof-bak-", dir=wg_dir)
+                try:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0o600)
+                    if hasattr(os, "fchown") and hasattr(os, "geteuid") and os.geteuid() == 0:
+                        os.fchown(fd, 0, 0)
+                    with os.fdopen(fd, "w", encoding="utf-8") as bf:
+                        fd = None
+                        bf.write(old_bytes)
+                        bf.flush()
+                        os.fsync(bf.fileno())
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+
+            _atomic_write(WG_CONF, normalized, mode=0o600, root_own=True)
+
+            def _rollback(reason):
+                if bak_path and os.path.isfile(bak_path):
+                    try:
+                        with open(bak_path, "r", encoding="utf-8") as rf:
+                            _atomic_write(WG_CONF, rf.read(), mode=0o600, root_own=True)
+                    except Exception as rb_err:
+                        sys.stderr.write(f"[wg_switch_profile] Ошибка восстановления wg0.conf: {rb_err}\n")
+                elif old_bytes is not None:
+                    try:
+                        _atomic_write(WG_CONF, old_bytes, mode=0o600, root_own=True)
+                    except Exception as rb_err:
+                        sys.stderr.write(f"[wg_switch_profile] Ошибка восстановления wg0.conf: {rb_err}\n")
+                try:
+                    sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+                except Exception:
+                    pass
+                env_rb = dict(os.environ)
+                env_rb["SKIP_RU_DOWNLOAD"] = "1"
+                try:
+                    sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=45, env=env_rb)
+                except Exception:
+                    pass
+                return False, reason
+
+            try:
+                res = sp.run(
+                    ["systemctl", "restart", "wg-quick@wg0"],
+                    stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30,
+                )
+                if res.returncode != 0:
+                    err = (res.stderr or "").strip()[:200] or f"код {res.returncode}"
+                    return _rollback(f"Не удалось перезапустить wg-quick@wg0 ({err}) — выполнен откат.")
+            except (sp.TimeoutExpired, OSError) as e:
+                return _rollback(f"Ошибка перезапуска wg-quick@wg0 ({e}) — выполнен откат.")
+
+            env = dict(os.environ)
+            env["SKIP_RU_DOWNLOAD"] = "1"
+            try:
+                rr = sp.run(
+                    ["/etc/wireguard/vpn-route.sh"],
+                    stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=45, env=env,
+                )
+                if rr.returncode != 0:
+                    err = (rr.stderr or "").strip()[:200] or f"код {rr.returncode}"
+                    return _rollback(f"Ошибка vpn-route.sh ({err}) — выполнен откат.")
+            except (sp.TimeoutExpired, OSError) as e:
+                return _rollback(f"Ошибка запуска vpn-route.sh ({e}) — выполнен откат.")
+
+            _atomic_write(WG_PROFILE_NAME_FILE, name + N, mode=0o600, root_own=True)
+            return True, f"Профиль WireGuard переключён на {name}."
+        except Exception as e:
+            return False, f"Ошибка переключения профиля WireGuard: {e}"
+        finally:
+            if bak_path and os.path.exists(bak_path):
+                try:
+                    os.unlink(bak_path)
+                except OSError:
+                    pass
+
+
+def p2p_block_enabled():
+    """Возвращает True, если включён рубильник блокировки P2P-портов на wg0."""
+    return os.path.exists(P2P_BLOCK_FLAG)
+
+
+def p2p_block_set(enabled):
+    """Включает или выключает блокировку P2P на wg0 и применяет vpn-route.sh под локом."""
+    enable = bool(enabled)
+    with vpn_route_file_lock():
+        prev = os.path.exists(P2P_BLOCK_FLAG)
+        try:
+            if enable:
+                _atomic_write(P2P_BLOCK_FLAG, "1" + N, mode=0o600, root_own=True)
+            elif prev:
+                os.unlink(P2P_BLOCK_FLAG)
+                _fsync_dir(os.path.dirname(P2P_BLOCK_FLAG) or ".")
+        except OSError as e:
+            return False, f"Ошибка обновления p2p-block.flag: {e}"
+        env = dict(os.environ)
+        env["SKIP_RU_DOWNLOAD"] = "1"
+        env["VPN_ROUTE_LOCK_HELD"] = "1"
+        try:
+            res = sp.run(
+                ["/etc/wireguard/vpn-route.sh"],
+                stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=45, env=env,
+            )
+            ok = (res.returncode == 0)
+            err = (res.stderr or "").strip()[:200] or f"код {res.returncode}"
+        except (sp.TimeoutExpired, OSError) as e:
+            ok = False
+            err = str(e)[:200]
+        if not ok:
+            try:
+                if prev:
+                    _atomic_write(P2P_BLOCK_FLAG, "1" + N, mode=0o600, root_own=True)
+                elif os.path.exists(P2P_BLOCK_FLAG):
+                    os.unlink(P2P_BLOCK_FLAG)
+            except OSError:
+                pass
+            return False, f"Не удалось применить правило P2P: {err}"
+    return True, ("Блок P2P на wg0 включён." if enable else "Блок P2P на wg0 выключен.")
+
+
+def _iter_nla(buf, start, end):
+    pos = start
+    while pos + 4 <= end:
+        nla_len, nla_type = struct.unpack_from("=HH", buf, pos)
+        if nla_len < 4 or pos + nla_len > end:
+            break
+        yield (nla_type & _NLA_TYPE_MASK), pos + 4, pos + nla_len
+        pos += (nla_len + 3) & ~3
+
+
+def _parse_conntrack_netlink_msgs(data):
+    """Разбирает бинарный буфер netlink ctnetlink в список кортежей (src_ip, proto, dport)."""
+    flows = []
+    pos = 0
+    total_len = len(data)
+    done = False
+    while pos + 16 <= total_len:
+        nl_len, nl_type, _nl_flags, _nl_seq, _nl_pid = struct.unpack_from("=IHHII", data, pos)
+        if nl_len < 16 or pos + nl_len > total_len:
+            break
+        if nl_type == _NLMSG_DONE:
+            done = True
+            break
+        if nl_type == _NLMSG_ERROR:
+            done = True
+            break
+        subsys = (nl_type >> 8) & 0xFF
+        msg_type = nl_type & 0xFF
+        if subsys == _NFNL_SUBSYS_CTNETLINK and msg_type in (_IPCTNL_MSG_CT_NEW, _IPCTNL_MSG_CT_GET):
+            attr_start = pos + 16 + 4  # nlmsghdr (16) + nfgenmsg (4)
+            attr_end = pos + nl_len
+            if attr_start < attr_end and data[pos + 16] == socket.AF_INET:
+                src_ip = ""
+                proto = 0
+                dport = 0
+                for t_top, s_top, e_top in _iter_nla(data, attr_start, attr_end):
+                    if t_top != _CTA_TUPLE_ORIG:
+                        continue
+                    for t_tup, s_tup, e_tup in _iter_nla(data, s_top, e_top):
+                        if t_tup == _CTA_TUPLE_IP:
+                            for t_ip, s_ip, e_ip in _iter_nla(data, s_tup, e_tup):
+                                if t_ip == _CTA_IP_V4_SRC and (e_ip - s_ip) == 4:
+                                    src_ip = socket.inet_ntop(socket.AF_INET, data[s_ip:e_ip])
+                                    break
+                        elif t_tup == _CTA_TUPLE_PROTO:
+                            for t_pr, s_pr, e_pr in _iter_nla(data, s_tup, e_tup):
+                                if t_pr == _CTA_PROTO_NUM and (e_pr - s_pr) >= 1:
+                                    proto = data[s_pr]
+                                elif t_pr == _CTA_PROTO_DST_PORT and (e_pr - s_pr) >= 2:
+                                    dport = struct.unpack_from("!H", data, s_pr)[0]
+                    break
+                if src_ip:
+                    flows.append((src_ip, proto, dport))
+        pos += (nl_len + 3) & ~3
+    return flows, done
+
+
+def _dump_conntrack_flows(timeout=2.0):
+    """Снимает срез IPv4 conntrack через pure-Python NETLINK_NETFILTER (безопасный fallback -> [])."""
+    af_netlink = getattr(socket, "AF_NETLINK", None)
+    if af_netlink is None:
+        return []
+    sock = None
+    try:
+        sock = socket.socket(af_netlink, socket.SOCK_DGRAM, _NETLINK_NETFILTER)
+        sock.settimeout(timeout)
+        sock.bind((0, 0))
+        req_type = (_NFNL_SUBSYS_CTNETLINK << 8) | _IPCTNL_MSG_CT_GET
+        hdr = struct.pack("=IHHII", 20, req_type, _NLM_F_REQUEST | _NLM_F_DUMP, 1, 0)
+        nfgen = struct.pack("=BBH", socket.AF_INET, 0, 0)
+        sock.send(hdr + nfgen)
+        flows = []
+        deadline = time.monotonic() + float(timeout)
+        while time.monotonic() < deadline:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunk_flows, done = _parse_conntrack_netlink_msgs(data)
+            flows.extend(chunk_flows)
+            if done:
+                break
+        return flows
+    except Exception:
+        return []
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _lan_subnet_and_self_ips():
+    """Возвращает (IPv4Network LAN, set[str] собственных/шлюзовых IP для фильтрации)."""
+    lan_if, gw_ip = _lan_default_route()
+    exclude = {gw_ip} if gw_ip else set()
+    net = None
+    out = _run_out(["ip", "-4", "addr", "show", "dev", lan_if], timeout=2)
+    for line in out.splitlines():
+        parts = line.split()
+        if "inet" in parts:
+            idx = parts.index("inet")
+            if idx + 1 < len(parts):
+                try:
+                    iface = ipaddress.IPv4Interface(parts[idx + 1])
+                    exclude.add(str(iface.ip))
+                    if net is None:
+                        net = iface.network
+                except ValueError:
+                    pass
+    if net is None:
+        try:
+            net = ipaddress.IPv4Network(f"{gw_ip}/24", strict=False)
+        except ValueError:
+            net = ipaddress.IPv4Network("192.168.0.0/24", strict=False)
+    return net, exclude
+
+
+def _is_p2p_port(port):
+    return (6881 <= port <= 6889) or (port in _P2P_PORTS)
+
+
+def get_net_top(limit=10):
+    """Возвращает топ-N самых активных LAN-устройств по conntrack-потокам через pure-Python netlink."""
+    flows = _dump_conntrack_flows()
+    if not flows:
+        return []
+    lan_net, exclude_ips = _lan_subnet_and_self_ips()
+    stats = {}
+    for src_ip, proto, dport in flows:
+        if src_ip in exclude_ips:
+            continue
+        try:
+            addr = ipaddress.IPv4Address(src_ip)
+        except ValueError:
+            continue
+        if addr not in lan_net:
+            continue
+        rec = stats.get(src_ip)
+        if rec is None:
+            rec = {"ip": src_ip, "total": 0, "tcp": 0, "udp": 0, "nonstd": 0, "p2p": 0}
+            stats[src_ip] = rec
+        rec["total"] += 1
+        if proto == 6:
+            rec["tcp"] += 1
+        elif proto == 17:
+            rec["udp"] += 1
+        if dport > 0 and dport not in _NONSTD_EXEMPT_PORTS:
+            rec["nonstd"] += 1
+        if _is_p2p_port(dport):
+            rec["p2p"] += 1
+    if not stats:
+        return []
+
+    saved = load_devices()
+    leases = _read_agh_leases(include_gateway=False)
+    neighs = read_ip_neigh(include_gateway=False)
+    bypass_macs = get_bypass_macs()
+    ip_to_mac = {}
+    for n in neighs:
+        if n.get("ip") and n.get("mac"):
+            ip_to_mac[n["ip"]] = n["mac"]
+    for mac, ls in leases.items():
+        if ls.get("ip") and ls["ip"] not in ip_to_mac:
+            ip_to_mac[ls["ip"]] = mac
+    for mac, dv in saved.items():
+        if isinstance(dv, dict) and dv.get("ip") and dv["ip"] not in ip_to_mac:
+            ip_to_mac[dv["ip"]] = mac
+
+    out = []
+    for src_ip, rec in stats.items():
+        mac = ip_to_mac.get(src_ip, "")
+        hostname = leases.get(mac, {}).get("hostname", "") if mac else ""
+        name = get_device_display_name(saved, mac=mac, ip=src_ip, hostname=hostname, default=src_ip)
+        out.append({
+            **rec,
+            "mac": mac,
+            "name": name,
+            "bypass": bool(mac and mac in bypass_macs),
+        })
+    out.sort(key=lambda r: (-r["total"], -r["p2p"], -r["nonstd"], r["ip"]))
+    lim = max(1, min(50, int(limit or 10)))
+    return out[:lim]

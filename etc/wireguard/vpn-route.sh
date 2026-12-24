@@ -296,6 +296,10 @@ IPT_RULES=$(
         echo "-A VPN_FORWARD -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
         echo "-A VPN_FORWARD -i wg0 -j DROP"
         echo "-A VPN_FORWARD -i ${LAN_IF} -j BYPASS_MAC"
+        if [ -f /etc/wireguard/p2p-block.flag ]; then
+            echo "-A VPN_FORWARD -o wg0 -p tcp -m multiport --dports 6881:6889,6969,51413,1337 -j REJECT --reject-with tcp-reset"
+            echo "-A VPN_FORWARD -o wg0 -p udp -m multiport --dports 6881:6889,6969,51413,1337 -j REJECT --reject-with icmp-port-unreachable"
+        fi
         echo "-A VPN_FORWARD -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable"
         echo "-A VPN_FORWARD -p tcp --dport 853 -j REJECT --reject-with tcp-reset"
         echo "-A VPN_FORWARD -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable"

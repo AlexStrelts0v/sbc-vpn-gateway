@@ -306,6 +306,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "wg_ok", side_effect=lambda: env_state["wg_ok"]), \
              mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=240), \
              mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "isp_direct_ok", return_value=True), \
              mock.patch.object(bot_ext, "xray_all_candidate_ready", return_value=True), \
              mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
              mock.patch.object(bot_ext, "ai_fast_summary", return_value="KZ (22.0 Мбит/с)"), \
@@ -385,6 +386,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "wg_ok", return_value=False), \
              mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=None), \
              mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "isp_direct_ok", return_value=True), \
              mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
              mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_run:
             # First restart at fail==2 sends 1 alert
@@ -436,6 +438,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "xray_all_is_auto", return_value=False), \
              mock.patch.object(bot_ext, "wg_ok", return_value=False), \
              mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "isp_direct_ok", return_value=True), \
              mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=300), \
              mock.patch.object(tg_bot.subprocess, "run") as m_run:
             res = tg_bot._guard_wg_step(wg_state, 200.0, lambda *_: None)
@@ -450,6 +453,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(bot_ext, "xray_all_is_auto", return_value=False), \
              mock.patch.object(bot_ext, "wg_ok", return_value=False), \
              mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "isp_direct_ok", return_value=True), \
              mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=300), \
              mock.patch.object(bot_ext, "xray_all_candidate_ready", return_value=True), \
              mock.patch.object(bot_ext, "xray_all_set_mode") as m_set:

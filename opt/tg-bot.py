@@ -821,13 +821,17 @@ def manage_menu_data():
     muted = bot_ext.new_devices_muted()
     nd_line = f"🔔 Новые устройства: <code>{'ВЫКЛ' if muted else 'ВКЛ'}</code>"
     nd_btn = {"text": f"🔔 Новые устр.: {'ВЫКЛ' if muted else 'ВКЛ'}", "callback_data": "nd:mute:toggle"}
+    p2p_on = bot_ext.p2p_block_enabled()
+    p2p_line = f"🚫 Блок P2P (wg0): <code>{'ВКЛ' if p2p_on else 'ВЫКЛ'}</code>"
+    p2p_btn = {"text": f"🚫 P2P на wg0: {'ВКЛ' if p2p_on else 'ВЫКЛ'}", "callback_data": "p2p:toggle"}
     txt = (
         f"<b>{esc(BTN_MANAGE)} шлюзом</b>{N}"
-        f"<blockquote>{xall_line}{N}{fast_line}{N}{ag_line}{N}{nd_line}</blockquote>"
+        f"<blockquote>{xall_line}{N}{fast_line}{N}{ag_line}{N}{p2p_line}{N}{nd_line}</blockquote>"
     )
     btns = [
-        [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "📋 Логи", "callback_data": "sys:logs"}],
+        [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "🛡 Профили WG", "callback_data": "wg:profiles"}],
         [xall_btn],
+        [p2p_btn, {"text": "📋 Логи", "callback_data": "sys:logs"}],
         [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "↩️ Откатить конфиг", "callback_data": "rb:menu"}],
         [{"text": "🔄 xray-ai", "callback_data": "svc:ask:xray-ai"}, {"text": "🔄 pi-dash", "callback_data": "svc:ask:pi-dash"}],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
@@ -836,6 +840,70 @@ def manage_menu_data():
         [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     return txt, btns
+
+
+def wg_profiles_menu_data():
+    """Формирует HTML-список профилей WireGuard для переключения в 1 клик."""
+    info = bot_ext.wg_list_profiles()
+    active = str(info.get("active") or "")
+    profiles = list(info.get("profiles") or [])
+    if not profiles:
+        txt = (
+            f"<b>🛡 Профили WireGuard</b>{N}"
+            f"<blockquote>Профили не найдены.{N}Положите файлы <code>*.conf</code> в <code>/etc/wireguard/profiles/</code> (права 700/600).</blockquote>"
+        )
+        btns = [
+            [{"text": "🔄 Обновить", "callback_data": "wg:profiles"}],
+            [{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        ]
+        return txt, btns
+    act_lbl = active or "не выбран"
+    txt = (
+        f"<b>🛡 Профили WireGuard</b>{N}"
+        f"<blockquote>Активный профиль: <code>{esc(act_lbl)}</code>{N}"
+        f"Нажмите на профиль для переключения (с автооткатом при сбое).</blockquote>"
+    )
+    btns = []
+    for name in profiles:
+        is_act = (name == active)
+        cb = f"wg:prof:{name}"
+        if len(cb.encode("utf-8")) > 64:
+            continue
+        btns.append([{"text": f"{'✅ ' if is_act else '• '}{name}", "callback_data": cb}])
+    btns.append([{"text": "🔄 Обновить", "callback_data": "wg:profiles"}])
+    btns.append([{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}])
+    return txt, btns
+
+
+def net_top_data(limit=10):
+    """Формирует HTML-сводку самых активных устройств в сети (conntrack)."""
+    rows = bot_ext.get_net_top(limit=limit)
+    btns = [
+        [{"text": "🔄 Обновить", "callback_data": "st:nettop"}],
+        [{"text": "◀️ Диагностика", "callback_data": "st:diag"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+    ]
+    if not rows:
+        return (
+            f"<b>📊 Кто шумит в сети</b>{N}"
+            f"<blockquote>Активных LAN-сессий не обнаружено (или conntrack недоступен).</blockquote>",
+            btns,
+        )
+    lines = []
+    for idx, r in enumerate(rows, 1):
+        nm = esc(r.get("name") or r.get("ip") or "?")
+        ip = esc(r.get("ip") or "")
+        byp = " · <i>мимо VPN</i>" if r.get("bypass") else ""
+        p2p = int(r.get("p2p") or 0)
+        p2p_tag = f" · <b>P2P: {p2p}</b>" if p2p > 0 else ""
+        lines.append(
+            f"{idx}. <b>{nm}</b> (<code>{ip}</code>){byp}{N}"
+            f"   Всего: <code>{int(r.get('total') or 0)}</code> · TCP <code>{int(r.get('tcp') or 0)}</code> · UDP <code>{int(r.get('udp') or 0)}</code> · Нест.: <code>{int(r.get('nonstd') or 0)}</code>{p2p_tag}"
+        )
+    return (
+        f"<b>📊 Кто шумит в сети (топ-{len(rows)})</b>{N}"
+        f"<blockquote>{N.join(lines)}</blockquote>",
+        btns,
+    )
 
 
 def logs_menu_data():
@@ -906,22 +974,36 @@ def rollback_menu_data():
 
 
 def smoke_probe_data():
-    """Выполняет 5-контурный Smoke Probe и возвращает HTML-отчёт с задержками в мс."""
+    """Выполняет Smoke Probe (5 контуров + 4 проверки маршрутизации) и возвращает HTML-отчёт."""
     results = bot_ext.smoke_probe()
+    circuits = [x for x in results if not str(x.get("id", "")).startswith("route_")]
+    routes = [x for x in results if str(x.get("id", "")).startswith("route_")]
     lines = []
     ok_cnt = 0
-    for item in results:
+    for item in circuits:
         if item["ok"]:
             ok_cnt += 1
         icon = "🟢" if item["ok"] else "🔴"
         lines.append(f"{icon} {esc(item['name'])}: <code>{int(item['ms'])} мс</code> (<code>{esc(item['code'])}</code>)")
+    route_lines = []
+    r_ok = 0
+    for item in routes:
+        if item["ok"]:
+            r_ok += 1
+        icon = "🟢" if item["ok"] else "🔴"
+        det = f" — {esc(item['detail'])}" if item.get("detail") else ""
+        route_lines.append(f"{icon} {esc(item['name'])}{det}")
+    ok_total = ok_cnt + r_ok
     txt = (
-        f"<b>🧪 Smoke Probe</b> · <code>{ok_cnt}/{len(results)}</code>{N}"
+        f"<b>🧪 Smoke Probe</b> · <code>{ok_total}/{len(results)}</code>{N}"
         f"<blockquote>{N.join(lines)}</blockquote>"
     )
+    if route_lines:
+        txt += f"{N}<b>🧭 Маршрутизация</b> · <code>{r_ok}/{len(routes)}</code>{N}<blockquote>{N.join(route_lines)}</blockquote>"
     btns = [
         [{"text": "🔄 Повторить", "callback_data": "st:probe"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
-        [{"text": "◀️ Диагностика", "callback_data": "st:diag"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "◀️ Диагностика", "callback_data": "st:diag"}],
+        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     return txt, btns
 
@@ -1729,12 +1811,27 @@ _WG_HANDSHAKE_STALE_SEC = 180
 _WG_AUTO_RECOVER_ERR_COOLDOWN_SEC = 600.0
 
 
+def _format_downtime_ru(sec):
+    s = max(0, int(round(sec)))
+    hrs, rem = divmod(s, 3600)
+    mins, secs = divmod(rem, 60)
+    parts = []
+    if hrs:
+        parts.append(f"{hrs} ч")
+    if mins:
+        parts.append(f"{mins} мин")
+    if secs or not parts:
+        parts.append(f"{secs} сек")
+    return " ".join(parts)
+
+
 def _new_wg_guard_state():
     return {
         "fail": 0,
         "wg_ok_streak": 0,
         "auto_down_ticks": 0,
         "auto_since": 0.0,
+        "isp_down_since": 0.0,
         "last_restart_ts": -_WG_RESTART_COOLDOWN_SEC,
         "last_failover_try": -_WG_FAILOVER_COOLDOWN_SEC,
         "last_restart_alert": -_WG_RESTART_ALERT_COOLDOWN_SEC,
@@ -1795,6 +1892,7 @@ def _guard_wg_step(state, now_m, notify_fn=None):
 
     if xall and not xall_auto:
         _reset_wg_guard_auto_state(state)
+        state["isp_down_since"] = 0.0
         return "manual_xray_all"
 
     if xall and xall_auto:
@@ -1871,6 +1969,10 @@ def _guard_wg_step(state, now_m, notify_fn=None):
     state["auto_down_ticks"] = 0
     state["auto_since"] = 0.0
     if bot_ext.wg_ok():
+        if state.get("isp_down_since", 0.0) > 0.0:
+            dur = max(0.0, now_m - state["isp_down_since"])
+            state["isp_down_since"] = 0.0
+            notify_fn(f"🌐 Провайдер ожил (лежал {_format_downtime_ru(dur)}). Канал восстанавливается.")
         state["fail"] = max(0, state.get("fail", 0) - 2)
         hs_age = bot_ext.wg_handshake_age_sec()
         if hs_age is not None and hs_age > _WG_HANDSHAKE_STALE_SEC:
@@ -1881,6 +1983,17 @@ def _guard_wg_step(state, now_m, notify_fn=None):
     if not bot_ext.gateway_ok():
         state["fail"] = 0
         return "no_gateway"
+
+    if not bot_ext.isp_direct_ok():
+        if not state.get("isp_down_since"):
+            state["isp_down_since"] = now_m
+            print("[wg_guard] ISP direct check failed — pausing WG fail counter", flush=True)
+        return "isp_down"
+
+    if state.get("isp_down_since", 0.0) > 0.0:
+        dur = max(0.0, now_m - state["isp_down_since"])
+        state["isp_down_since"] = 0.0
+        notify_fn(f"🌐 Провайдер ожил (лежал {_format_downtime_ru(dur)}). Канал восстанавливается.")
 
     state["fail"] = state.get("fail", 0) + 1
     fail = state["fail"]
@@ -2572,15 +2685,15 @@ def handle_callback(cq):
         return
     _will_edit_cq_mid = (
         data in (
-            "vpn:ask", "vpn:restart", "vpn:xall:toggle", "pi:ask", "pi:reboot",
+            "vpn:ask", "vpn:restart", "vpn:xall:toggle", "wg:profiles", "p2p:toggle", "pi:ask", "pi:reboot",
             "sys:poweroff", "pi:off_ask", "pi:poweroff", "sys:poweroff:confirm", "ui:cancel",
             "sys:manage", "sys:logs", "rb:menu", "nav:help", "ag:menu", "ag:flush",
-            "nd:mute:toggle", "st:refresh", "st:diag", "st:probe", "st:speed",
+            "nd:mute:toggle", "st:refresh", "st:diag", "st:probe", "st:nettop", "st:speed",
             "ag:resume", "ag:resume:mgr", "who:refresh", "rule:list", "ai:scan:tg",
             "ai:test", "ai:ping", "ai:sub", "devmac:refresh",
             "info:guide", "info:features", "info:links",
         )
-        or data.startswith(("dev:", "ag:pause:", "rule:", "ai:node:", "tg:mode:", "ai:pick:", "devmac:", "nd:", "svc:", "rb:"))
+        or data.startswith(("dev:", "ag:pause:", "rule:", "ai:node:", "tg:mode:", "ai:pick:", "devmac:", "nd:", "svc:", "rb:", "wg:prof:"))
         or (data in ("ai:scan", "ai:scan:tgfast", "ai:scan:fast") and not bot_ext._ai_scan_lock.locked())
         or (data == bot_ext.AI_SUB_RETRY_CB and not _ai_sub_retry_lock.locked())
     )
@@ -2656,6 +2769,62 @@ def handle_callback(cq):
             edit_msg(cq_mid, f"{chr(0x2705)} VPN перезапущен!{N}<blockquote>{esc(get_wg())}</blockquote>{N}{txt}", inline_kb=kb)
 
         _heavy(_vpn_r)
+    elif data == "wg:profiles":
+        def _wgp_m():
+            api("answerCallbackQuery", {"callback_query_id": cq_id})
+            txt, kb = wg_profiles_menu_data()
+            edit_msg(cq_mid, txt, inline_kb=kb)
+
+        _ui(_wgp_m)
+    elif data.startswith("wg:prof:"):
+        prof_name = data[8:].strip()
+        if not bot_ext._is_valid_wg_profile_name(prof_name):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректное имя профиля"})
+            return
+        if not _ctl_wg_profile_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Переключение профиля уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Переключаю на {prof_name}..."})
+            edit_msg(cq_mid, f"⏳ Переключаю WireGuard на профиль <code>{esc(prof_name)}</code>...")
+
+            def _wgp_sw():
+                try:
+                    ok_p, info_p = bot_ext.wg_switch_profile(prof_name)
+                    if ok_p:
+                        reset_tg_conn_pool()
+                finally:
+                    _ctl_wg_profile_lock.release()
+                txt, kb = wg_profiles_menu_data()
+                prefix = f"{chr(0x2705)} {esc(info_p)}" if ok_p else f"❌ {esc(info_p)}"
+                edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+
+            _heavy(_wgp_sw)
+        except Exception:
+            _ctl_wg_profile_lock.release()
+            raise
+    elif data == "p2p:toggle":
+        if not _ctl_p2p_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Обновление P2P-правила уже выполняется..."})
+            return
+        try:
+            target_p2p = not bot_ext.p2p_block_enabled()
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Применяю правило P2P..."})
+            edit_msg(cq_mid, f"⏳ {'Включаю' if target_p2p else 'Выключаю'} блокировку P2P на wg0...")
+
+            def _p2p_cb():
+                try:
+                    ok_p2p, info_p2p = bot_ext.p2p_block_set(target_p2p)
+                finally:
+                    _ctl_p2p_lock.release()
+                txt, kb = manage_menu_data()
+                prefix = f"{chr(0x2705)} {esc(info_p2p)}" if ok_p2p else f"❌ {esc(info_p2p)}"
+                edit_msg(cq_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
+
+            _heavy(_p2p_cb)
+        except Exception:
+            _ctl_p2p_lock.release()
+            raise
     elif data == "vpn:xall:toggle":
         if not _ctl_xray_all_lock.acquire(blocking=False):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Переключение режима уже выполняется..."})
@@ -2856,13 +3025,21 @@ def handle_callback(cq):
         _heavy(bot_ext.diag, _safe_msg, _safe_edit, cq_mid, True)
     elif data == "st:probe":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Запускаю Smoke Probe..."})
-        edit_msg(cq_mid, "⏳ Проверяю 5 контуров (DNS, wg0, best, fast, TG)...")
+        edit_msg(cq_mid, "⏳ Проверяю 5 контуров и маршрутизацию...")
 
         def _pr_r():
             txt, kb = smoke_probe_data()
             edit_msg(cq_mid, txt, inline_kb=kb)
 
         _heavy(_pr_r)
+    elif data == "st:nettop":
+        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Собираю топ активности..."})
+
+        def _nt_r():
+            txt, kb = net_top_data()
+            edit_msg(cq_mid, txt, inline_kb=kb)
+
+        _heavy(_nt_r)
     elif data == "st:speed":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Замеряю скорость..."})
         _heavy(speed, cq_mid)
@@ -3286,6 +3463,18 @@ def handle_text(t, mid=None):
             _heavy(_del_dev)
     elif t_low in ("диагностика", "🩺 диагностика", "/diag"):
         _heavy(bot_ext.diag, _safe_msg, _safe_edit, None, True)
+    elif t_low in ("кто шумит", "📊 кто шумит", "/nettop"):
+        def _nt_txt():
+            txt, kb = net_top_data()
+            msg(txt, inline_kb=kb)
+
+        _heavy(_nt_txt)
+    elif t_low in ("профили wg", "🛡 профили wg", "🛡️ профили wg", "/wgprofiles"):
+        def _wgp_txt():
+            txt, kb = wg_profiles_menu_data()
+            msg(txt, inline_kb=kb)
+
+        _ui(_wgp_txt)
     elif t_low in ("бэкап в чат", "💾 бэкап в чат"):
         _run_backup_bg(notify_busy=msg)
     elif t_low.startswith(("впн ", "мимо ")):
@@ -3506,6 +3695,8 @@ _ctl_ag_pause_lock = threading.Lock()
 _ctl_backup_lock = threading.Lock()
 _ctl_svc_lock = threading.Lock()
 _ctl_rollback_lock = threading.Lock()
+_ctl_wg_profile_lock = threading.Lock()
+_ctl_p2p_lock = threading.Lock()
 _ctl_sem = threading.BoundedSemaphore(4)
 _ctl_sock_lock = threading.Lock()
 _ctl_sock_server = None
@@ -3651,6 +3842,50 @@ def _handle_ctl_payload(req):
             return 500, {"ok": False, "ag_pause_until": 0, "info": _ctl_clip_utf8(e, 500)}
         finally:
             _ctl_ag_pause_lock.release()
+
+    if action == "wg_profiles":
+        info = bot_ext.wg_list_profiles()
+        return 200, {
+            "ok": True,
+            "active": str(info.get("active") or ""),
+            "profiles": list(info.get("profiles") or []),
+        }
+
+    if action == "wg_switch":
+        name = req.get("name")
+        if not isinstance(name, str) or not bot_ext._is_valid_wg_profile_name(name):
+            return 400, {"ok": False, "info": "Некорректное поле name (ожидается имя профиля WG)."}
+        if not _ctl_wg_profile_lock.acquire(blocking=False):
+            return 409, {"ok": False, "info": "Переключение профиля уже выполняется..."}
+        try:
+            ok_p, info_p = bot_ext.wg_switch_profile(name)
+            if ok_p:
+                reset_tg_conn_pool()
+            cur = bot_ext.wg_list_profiles()
+            return (200 if ok_p else 500), {
+                "ok": bool(ok_p),
+                "active": str(cur.get("active") or ""),
+                "profiles": list(cur.get("profiles") or []),
+                "info": _ctl_clip_utf8(info_p, 1600),
+            }
+        finally:
+            _ctl_wg_profile_lock.release()
+
+    if action == "p2p_block":
+        if "enable" in req and not isinstance(req["enable"], bool):
+            return 400, {"ok": False, "info": "Некорректное поле enable (ожидается bool)."}
+        if not _ctl_p2p_lock.acquire(blocking=False):
+            return 409, {"ok": False, "info": "Обновление P2P-правила уже выполняется..."}
+        try:
+            target = req["enable"] if "enable" in req else (not bot_ext.p2p_block_enabled())
+            ok_p2p, info_p2p = bot_ext.p2p_block_set(target)
+            return (200 if ok_p2p else 500), {
+                "ok": bool(ok_p2p),
+                "p2p_block": bool(bot_ext.p2p_block_enabled()),
+                "info": _ctl_clip_utf8(info_p2p, 1600),
+            }
+        finally:
+            _ctl_p2p_lock.release()
 
     return 400, {"ok": False, "info": f"Неизвестное действие IPC: {_ctl_clip_utf8(action or '-', 120)}"}
 

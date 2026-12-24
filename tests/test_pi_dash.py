@@ -310,7 +310,7 @@ class TestPiDashEndpoints(unittest.TestCase):
     def _make_get_handler(self, path):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
-        h.client_address = ("192.168.0.100", 55555)
+        h.client_address = ("192.168.0.160", 55555)
         h.headers = {"Host": "192.168.0.2:8888"}
         h.wfile = io.BytesIO()
         h._status = None
@@ -320,7 +320,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         h.end_headers = lambda: None
         return h
 
-    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.100"):
+    def _make_post_handler(self, path, pin=None, body=b"", ip="192.168.0.160"):
         h = pi_dash.H.__new__(pi_dash.H)
         h.path = path
         h.client_address = (ip, 55556)
@@ -363,7 +363,7 @@ class TestPiDashEndpoints(unittest.TestCase):
 
         neigh_rows = [
             {"ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "state": "REACHABLE"},
-            {"ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
+            {"ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "state": "REACHABLE"},
             {"ip": "192.168.0.161", "mac": "aa:bb:cc:dd:ee:02", "state": "STALE"},
         ]
         vc_mock = mock.Mock(stdout="throttled=0x0\n")
@@ -429,7 +429,7 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(data["pgw"], 1.1)
         self.assertEqual(data["pext"], 44.5)
         self.assertEqual(len(data["devices"]), 3)
-        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.100", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
+        self.assertEqual(data["devices"][0], {"name": "PC", "ip": "192.168.0.160", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False})
         self.assertEqual(data["devices"][1], {"name": "Роутер", "ip": "192.168.0.1", "mac": "04:ba:d6:00:00:01", "online": True, "bypass": False, "is_gw": True})
         self.assertEqual(data["devices"][2]["mac"], "aa:bb:cc:dd:ee:02")
         self.assertTrue(data["devices"][2]["bypass"])
@@ -1153,17 +1153,27 @@ class TestPiDashEndpoints(unittest.TestCase):
                 return (True, 145.0, "HTTP OK")
             return (False, None, "порт закрыт")
 
+        fake_routes = [
+            {"id": "route_ru", "name": "Маршрут РФ", "label": "Маршрут РФ", "ok": True, "ms": 5, "code": "OK", "detail": "via eth0"},
+            {"id": "route_world", "name": "Маршрут мир", "label": "Маршрут мир", "ok": True, "ms": 6, "code": "OK", "detail": "wg0 + blackhole"},
+            {"id": "route_ai", "name": "Маршрут ИИ", "label": "Маршрут ИИ", "ok": True, "ms": 7, "code": "OK", "detail": "ai_ips=25 -> :12345"},
+            {"id": "route_ipv6", "name": "Защита IPv6", "label": "Защита IPv6", "ok": True, "ms": 4, "code": "OK", "detail": "fwd=0 + REJECT eth0"},
+        ]
         with mock.patch.object(pi_dash, "_probe_dns_udp", return_value=(True, 1.2, "OK")), \
              mock.patch.object(pi_dash, "_probe_wg0_circuit", return_value=(True, 22.5, "handshake 10 seconds ago")), \
              mock.patch.object(pi_dash, "_probe_socks_slot", side_effect=_fake_socks), \
-             mock.patch.object(pi_dash, "_probe_http_connect_rtt_ms", return_value=(True, 98.4, "HTTP 200")):
+             mock.patch.object(pi_dash, "_probe_http_connect_rtt_ms", return_value=(True, 98.4, "HTTP 200")), \
+             mock.patch.object(bot_ext, "probe_routes", return_value=fake_routes):
             h200 = self._make_post_handler("/probe", pin=pin)
             h200.do_POST()
         self.assertEqual(h200._status, 200)
         body = json.loads(h200.wfile.getvalue().decode("utf-8"))
         self.assertTrue(body["ok"])
         self.assertFalse(body["all_ok"])
-        self.assertEqual([r["id"] for r in body["results"]], ["dns", "wg0", "best", "fast", "tg"])
+        self.assertEqual(
+            [r["id"] for r in body["results"]],
+            ["dns", "wg0", "best", "fast", "tg", "route_ru", "route_world", "route_ai", "route_ipv6"],
+        )
         by_id = {r["id"]: r for r in body["results"]}
         self.assertTrue(by_id["best"]["ok"])
         self.assertFalse(by_id["fast"]["ok"])

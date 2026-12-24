@@ -37,6 +37,8 @@ _cache_bg_running = False
 _restart_wg_lock = threading.Lock()
 _routes_lock = threading.Lock()
 _xray_all_lock = threading.Lock()
+_wg_profile_lock = threading.Lock()
+_p2p_block_lock = threading.Lock()
 _dns_lock = threading.Lock()
 _bypass_lock = threading.Lock()
 _ag_pause_lock = threading.Lock()
@@ -864,7 +866,7 @@ def _probe_wg0_circuit():
 
 
 def run_smoke_probe():
-    """Параллельная быстрая проверка 5 контуров (без секретов и тяжёлых процессов, <= 3 с)."""
+    """Параллельная быстрая проверка 5 контуров и 4 инвариантов маршрутизации (без секретов, <= 3 с)."""
     fast_port = int(getattr(bot_ext, "FAST_SOCKS_PORT", 10810))
     specs = (
         ("dns", "DNS (AdGuard :53)", lambda: _probe_dns_udp("127.0.0.1", 53, timeout=2.0)),
@@ -875,6 +877,7 @@ def run_smoke_probe():
     )
     out = {}
     out_lock = threading.Lock()
+    route_box = {"items": []}
     threads = []
 
     def _run_one(cid, fn):
@@ -885,10 +888,19 @@ def run_smoke_probe():
         with out_lock:
             out[cid] = (bool(ok), ms, str(detail or ""))
 
+    def _run_routes():
+        try:
+            route_box["items"] = list(bot_ext.probe_routes(timeout=0.2))
+        except Exception:
+            route_box["items"] = []
+
     for cid, _lbl, fn in specs:
         t = threading.Thread(target=_run_one, args=(cid, fn), daemon=True)
         t.start()
         threads.append(t)
+    t_rt = threading.Thread(target=_run_routes, daemon=True)
+    t_rt.start()
+    threads.append(t_rt)
 
     deadline = time.monotonic() + 3.0
     for t in threads:
@@ -907,6 +919,15 @@ def run_smoke_probe():
             "ms": ms,
             "detail": detail,
         })
+    for r in route_box["items"]:
+        if isinstance(r, dict) and r.get("id"):
+            results.append({
+                "id": str(r["id"]),
+                "label": str(r.get("label") or r.get("name") or r["id"]),
+                "ok": bool(r.get("ok")),
+                "ms": r.get("ms"),
+                "detail": str(r.get("detail") or ""),
+            })
     return {
         "ok": True,
         "ts": int(time.time()),
@@ -1082,6 +1103,9 @@ _cache = {
     "fast": None,
     "xray_all": False,
     "xray_all_auto": False,
+    "wg_profile": "",
+    "wg_profiles": [],
+    "p2p_block": False,
     "services": {u: False for u, _ in _SERVICES},
     "ru": "0",
     "pw": "ОК",
@@ -1098,6 +1122,7 @@ def _clone_cache_snap(src):
         "ai": dict(src["ai"]),
         "tg": {**src["tg"], "nodes": list(src["tg"]["nodes"])},
         "fast": dict(src["fast"]) if isinstance(src["fast"], dict) else None,
+        "wg_profiles": list(src.get("wg_profiles") or []),
         "services": dict(src["services"]),
         "dl": list(src["dl"]),
         "devices": [dict(d) for d in src.get("devices", [])],
@@ -1132,6 +1157,17 @@ def refresh_cache():
 
         wg_val = bot_ext._run_out(["wg", "show", "wg0"], timeout=5)
         snap["wg_info"] = parse_wg_summary(wg_val)
+        try:
+            wp = bot_ext.wg_list_profiles()
+            snap["wg_profile"] = str(wp.get("active") or "")
+            snap["wg_profiles"] = list(wp.get("profiles") or [])
+        except Exception:
+            snap["wg_profile"] = ""
+            snap["wg_profiles"] = []
+        try:
+            snap["p2p_block"] = bool(bot_ext.p2p_block_enabled())
+        except Exception:
+            snap["p2p_block"] = False
 
         ai_tg = _collect_ai_tg_status()
         snap["ai"] = ai_tg["ai"]
@@ -1241,6 +1277,9 @@ def dat():
         "services": c["services"],
         "xray_all": bool(c.get("xray_all")),
         "xray_all_auto": bool(c.get("xray_all_auto")),
+        "wg_profile": str(c.get("wg_profile") or ""),
+        "wg_profiles": list(c.get("wg_profiles") or []),
+        "p2p_block": bool(c.get("p2p_block")),
         "net_mode": "Xray-All" if c.get("xray_all") else "WG",
         "ru": c["ru"], "cn": cn, "pw": c["pw"], "ag": c["ag"],
         "ag_pause_until": _read_ag_pause_until(),
@@ -1570,7 +1609,16 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .mini-btn.active{border-color:var(--warn-bd);background:var(--warn-bg);color:var(--warn)}
 .mini-btn.resume{border-color:var(--ok-bd);background:var(--ok-bg);color:var(--ok)}
 
-.probe-mini{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;margin-top:auto;padding-top:11px}
+.probe-mini{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px;margin-top:auto;padding-top:11px}
+.wgprof-row{display:flex;align-items:center;gap:6px;margin-top:7px;flex-wrap:wrap}
+.wgprof-sel{height:26px;max-width:100%;padding:0 8px;border-radius:7px;border:1px solid var(--glass-border);background:var(--ctrl-bg);color:var(--ctrl-text);font-size:11px;font-weight:600;font-family:inherit;outline:none;cursor:pointer}
+.wgprof-sel:focus-visible{box-shadow:var(--focus-ring)}
+[data-theme="dark"] .wgprof-sel option{background:#0f172a;color:#f1f5f9}
+[data-theme="light"] .wgprof-sel option{background:#ffffff;color:#0f172a}
+.nettop-list{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+.nettop-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px;padding:8px 11px;border-radius:10px;background:var(--glass-sub);border:1px solid var(--glass-border-soft);font-size:12px}
+.nettop-stats{display:flex;flex-wrap:wrap;gap:6px;font-size:11px;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.nettop-p2p{color:var(--err);font-weight:700}
 .pm-chip{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 4px;border-radius:9px;border:1px solid var(--glass-border-soft);background:var(--card-sub);color:var(--text-muted);font-size:10px;font-weight:600;cursor:pointer;font-family:inherit;font-variant-numeric:tabular-nums;transition:border-color .15s,background .15s}
 .pm-chip:hover{border-color:var(--glass-border-strong);background:var(--card-hover)}
 .pm-top{display:inline-flex;align-items:center;gap:4px;color:var(--text)}
@@ -1622,7 +1670,11 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .kv-k{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:var(--text-dim)}
 .kv-v{font-size:14px;font-weight:600;color:var(--text);margin-top:3px;font-variant-numeric:tabular-nums}
 
-.log-box{background:var(--glass-sub);border:1px solid var(--glass-border-soft);border-radius:11px;max-height:280px;overflow-y:auto;padding:4px 0;font-size:12px}
+.log-box{background:var(--glass-sub);border:1px solid var(--glass-border-soft);border-radius:11px;max-height:280px;overflow-y:auto;padding:4px 0;font-size:12px;scrollbar-width:thin;scrollbar-color:var(--glass-border-strong) transparent}
+.log-box::-webkit-scrollbar,.cmd-list::-webkit-scrollbar{width:7px;height:7px}
+.log-box::-webkit-scrollbar-track,.cmd-list::-webkit-scrollbar-track{background:transparent}
+.log-box::-webkit-scrollbar-thumb,.cmd-list::-webkit-scrollbar-thumb{background:var(--glass-border-strong);border-radius:999px;border:2px solid transparent;background-clip:padding-box}
+.log-box::-webkit-scrollbar-thumb:hover,.cmd-list::-webkit-scrollbar-thumb:hover{background:var(--text-dim);background-clip:padding-box}
 .log-row{display:flex;flex-wrap:wrap;gap:6px 8px;padding:6px 12px;border-bottom:1px solid var(--glass-border-soft);align-items:baseline}
 .log-row:last-child{border-bottom:none}
 .log-ts{font-size:11px;color:var(--text-dim);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;flex-shrink:0}
@@ -1661,7 +1713,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .cmd-inp-wrap{display:flex;align-items:center;gap:9px;padding:12px 15px;border-bottom:1px solid var(--glass-border)}
 .cmd-inp{flex:1;background:transparent;border:none;color:var(--text);font-size:14px;font-family:inherit;outline:none}
 .cmd-inp:focus-visible{box-shadow:none}
-.cmd-list{max-height:320px;overflow-y:auto;padding:6px}
+.cmd-list{max-height:320px;overflow-y:auto;padding:6px;scrollbar-width:thin;scrollbar-color:var(--glass-border-strong) transparent}
 .cmd-item{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:9px 11px;border:1px solid transparent;border-radius:9px;background:transparent;color:var(--text);font-size:13px;font-weight:500;cursor:pointer;font-family:inherit;text-align:left;transition:background .12s,border-color .12s}
 .cmd-item:hover,.cmd-item.sel{background:var(--accent-soft);color:var(--accent);border-color:var(--glass-border-soft)}
 .cmd-item-l{display:flex;align-items:center;gap:8px}
@@ -1818,6 +1870,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
             <div id=wgs class=sub>--</div>
             <div id=wgh class=sub></div>
             <div id=wgt class=sub></div>
+            <div id=wgprofwrap class=wgprof-row style="display:none"></div>
           </div>
           <div class=box>
             <div class=box-hd><span>ИИ-шлюз (best)</span><span id=aidot class="dot stale"></span></div>
@@ -1846,6 +1899,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
           </h2>
         </div>
         <button id=xallbtn type=button class="actbtn wide xall-off" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">Всё через Xray: ВЫКЛ</button>
+        <button id=p2pbtn type=button class="actbtn wide xall-off" style="margin-top:8px" title="Блокировка торрент-портов (TCP/UDP 6881-6889, 6969, 51413, 1337) на wg0">Блок P2P (wg0): ВЫКЛ</button>
         <div class=ctl-grid>
           <button id=rstbtn type=button class="actbtn prim">
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
@@ -1984,6 +2038,17 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
         </div>
       </div>
       <div id=devlist class=dev-list><div class=sub>Загрузка...</div></div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></svg>
+          <span>Кто шумит в сети</span>
+        </h2>
+        <button id=nettopbtn type=button class=mini-btn>Показать топ</button>
+      </div>
+      <div id=nettoplist class=nettop-list><div class=sub>Нажмите «Показать топ», чтобы снять срез активных сессий (требуется PIN и HTTPS).</div></div>
     </div>
   </section>
 
@@ -2553,7 +2618,7 @@ async function act(url,btn,opts){
   }finally{
     if(btn){
       btn.disabled=false;
-      if(btn.id==="xallbtn"&&lastApiData)renderGateway(lastApiData);
+      if((btn.id==="xallbtn"||btn.id==="p2pbtn")&&lastApiData)renderGateway(lastApiData);
       else if(savedNodes)restoreChildren(btn,savedNodes);
     }
   }
@@ -2581,8 +2646,12 @@ function renderProbeMini(){
   if(!mini)return;
   mini.textContent="";
   const byId={};
+  const routeItems=[];
   if(lastProbe&&Array.isArray(lastProbe.results)){
-    for(const r of lastProbe.results)byId[r.id]=r;
+    for(const r of lastProbe.results){
+      byId[r.id]=r;
+      if(String(r.id||"").startsWith("route_"))routeItems.push(r);
+    }
   }
   for(const cid of ["dns","wg0","best","fast","tg"]){
     const r=byId[cid];
@@ -2609,6 +2678,23 @@ function renderProbeMini(){
     chip.onclick=()=>setTab("telemetry");
     mini.appendChild(chip);
   }
+  const rOk=routeItems.filter(x=>x.ok).length;
+  const rTot=routeItems.length;
+  let rCls="pm-chip",rDot="dot stale",rTxt="—";
+  if(rTot>0){
+    rCls+=rOk===rTot?" ok":" err";
+    rDot="dot "+(rOk===rTot?"on":"off");
+    rTxt=rOk+"/"+rTot;
+  }
+  const rChip=mkEl("button",rCls);
+  rChip.type="button";
+  const rTop=mkEl("span","pm-top");
+  rTop.appendChild(mkEl("span",rDot));
+  rTop.appendChild(document.createTextNode("Маршр."));
+  rChip.appendChild(rTop);
+  rChip.appendChild(mkEl("span","pm-ms",rTxt));
+  rChip.onclick=()=>setTab("telemetry");
+  mini.appendChild(rChip);
 }
 function renderProbeMap(){
   renderProbeMini();
@@ -2808,6 +2894,126 @@ function setLimBadge(el,txt,limited,okTxt){
   }
 }
 
+let lastWgProfilesKey="";
+function renderWgProfiles(active,profiles){
+  const wrap=document.getElementById("wgprofwrap");
+  if(!wrap)return;
+  const list=Array.isArray(profiles)?profiles.filter(x=>typeof x==="string"&&x):[];
+  const act=typeof active==="string"?active:"";
+  const key=act+"|"+list.join(",");
+  if(key===lastWgProfilesKey)return;
+  lastWgProfilesKey=key;
+  wrap.textContent="";
+  if(!list.length){
+    wrap.style.display="none";
+    return;
+  }
+  wrap.style.display="flex";
+  if(list.length===1){
+    wrap.appendChild(mkEl("span","badge ok","Профиль: "+(act||list[0])));
+    return;
+  }
+  const lbl=mkEl("span","sub","Профиль:");
+  lbl.style.margin="0";
+  const sel=mkEl("select","wgprof-sel");
+  sel.id="wgprofsel";
+  sel.setAttribute("aria-label","Профиль WireGuard");
+  for(const name of list){
+    const opt=mkEl("option","",name);
+    opt.value=name;
+    if(name===act)opt.selected=true;
+    sel.appendChild(opt);
+  }
+  sel.onchange=()=>switchWgProfile(sel.value,sel,act);
+  wrap.appendChild(lbl);
+  wrap.appendChild(sel);
+}
+
+async function switchWgProfile(name,selEl,prevActive){
+  if(!name||name===prevActive)return;
+  const p=await getPin();
+  if(!p){if(selEl)selEl.value=prevActive;return}
+  if(selEl)selEl.disabled=true;
+  try{
+    const r=await fetchWithTimeout("/wg_profile",{
+      method:"POST",
+      headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
+      body:JSON.stringify({name:name})
+    },92000);
+    if(r.status===401){clearStoredPin();if(selEl)selEl.value=prevActive;toast("Неверный PIN","err");return}
+    let d=null;try{d=await r.json()}catch(_){}
+    if(r.ok&&d&&d.ok){
+      lastWgProfilesKey="";
+      toast((d&&d.info)||("Профиль: "+name),"ok");
+      u();
+    }else{
+      if(selEl)selEl.value=prevActive;
+      toast((d&&d.info)||("Ошибка переключения ("+r.status+")"),"err");
+    }
+  }catch(_){
+    if(selEl)selEl.value=prevActive;
+    toast("Сбой сети при смене профиля","err");
+  }finally{
+    if(selEl)selEl.disabled=false;
+  }
+}
+
+async function loadNetTop(btn){
+  const box=document.getElementById("nettoplist");
+  if(!box)return;
+  const p=await getPin();
+  if(!p)return;
+  if(btn)btn.disabled=true;
+  box.textContent="";
+  box.appendChild(mkEl("div","sub","Загружаю срез conntrack..."));
+  try{
+    const r=await fetchWithTimeout("/api/net_top",{
+      method:"POST",
+      headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
+      body:"{}"
+    },10000);
+    if(r.status===401){clearStoredPin();box.textContent="";box.appendChild(mkEl("div","sub","Неверный PIN."));return}
+    let d=null;try{d=await r.json()}catch(_){}
+    if(r.status===403){
+      box.textContent="";
+      box.appendChild(mkEl("div","sub",(d&&d.error==="HTTPS Required")?"Доступно только по HTTPS (:443).":((d&&d.info)||"Доступ запрещён.")));
+      return;
+    }
+    if(!r.ok||!d||!d.ok){
+      box.textContent="";
+      box.appendChild(mkEl("div","sub",(d&&d.info)||("Ошибка HTTP "+r.status)));
+      return;
+    }
+    const items=Array.isArray(d.items)?d.items:[];
+    box.textContent="";
+    if(!items.length){
+      box.appendChild(mkEl("div","sub","Активных LAN-сессий не обнаружено."));
+      return;
+    }
+    for(const it of items){
+      const row=mkEl("div","nettop-row");
+      const left=mkEl("div","dev-name");
+      left.appendChild(mkEl("span","",it.name||it.ip||"?"));
+      if(it.ip&&it.name!==it.ip)left.appendChild(mkEl("span","copy-chip",it.ip));
+      if(it.bypass)left.appendChild(mkEl("span","badge","Мимо VPN"));
+      const stats=mkEl("div","nettop-stats");
+      stats.appendChild(mkEl("span","","Всего: "+(it.total||0)));
+      stats.appendChild(mkEl("span","","TCP: "+(it.tcp||0)));
+      stats.appendChild(mkEl("span","","UDP: "+(it.udp||0)));
+      stats.appendChild(mkEl("span","","Нест.: "+(it.nonstd||0)));
+      if((it.p2p||0)>0)stats.appendChild(mkEl("span","nettop-p2p","P2P: "+it.p2p));
+      row.appendChild(left);
+      row.appendChild(stats);
+      box.appendChild(row);
+    }
+  }catch(_){
+    box.textContent="";
+    box.appendChild(mkEl("div","sub","Сбой сети при загрузке топа."));
+  }finally{
+    if(btn)btn.disabled=false;
+  }
+}
+
 function renderGateway(d){
   const wg=d.wg_info||{};
   const wgs=document.getElementById("wgs");
@@ -2817,6 +3023,14 @@ function renderGateway(d){
   if(wgdot)wgdot.className="dot "+(wg.active?"on":"off");
   document.getElementById("wgh").textContent="Handshake: "+(wg.handshake||"нет");
   document.getElementById("wgt").textContent="↓ "+(wg.rx_total||"0 B")+" · ↑ "+(wg.tx_total||"0 B");
+  renderWgProfiles(d.wg_profile,d.wg_profiles);
+
+  const p2pb=document.getElementById("p2pbtn");
+  if(p2pb){
+    const p2pOn=!!d.p2p_block;
+    p2pb.className="actbtn wide "+(p2pOn?"xall-on":"xall-off");
+    p2pb.textContent="Блок P2P (wg0): "+(p2pOn?"ВКЛ":"ВЫКЛ");
+  }
 
   const xall=!!d.xray_all,xauto=!!d.xray_all_auto;
   const pill=document.getElementById("modepill");
@@ -3368,6 +3582,8 @@ const CMD_ITEMS=[
   {id:"r-24h",label:"Диапазон графиков: 24ч",grp:"Графики",run:()=>setRange("24h")},
   {id:"probe",label:"Запустить проверку тракта (Smoke Probe)",grp:"Диагностика",run:()=>runProbe(document.getElementById("prbbtn2"))},
   {id:"xall",label:"Переключить режим Всё через Xray",grp:"Управление",run:()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"})},
+  {id:"p2p",label:"Переключить блок P2P на wg0",grp:"Управление",run:()=>act("/p2p_block",document.getElementById("p2pbtn"),{label:"Блок P2P"})},
+  {id:"nettop",label:"Показать кто шумит в сети",grp:"Устройства",run:()=>{setTab("devices");loadNetTop(document.getElementById("nettopbtn"))}},
   {id:"rst",label:"Рестарт VPN (wg0)",grp:"Управление",run:()=>act("/restart",document.getElementById("rstbtn"),{label:"Рестарт VPN",okText:"VPN перезапускается..."})},
   {id:"dns",label:"Сброс DNS (AdGuardHome)",grp:"Управление",run:()=>act("/dns",document.getElementById("dnsbtn"),{label:"Сброс DNS",okText:"AdGuard перезапускается..."})},
   {id:"rt",label:"Обновить маршруты (vpn-route.sh)",grp:"Управление",run:()=>act("/routes",document.getElementById("rtbtn"),{label:"Маршруты",okText:"Маршруты обновляются..."})},
@@ -3448,6 +3664,8 @@ document.querySelectorAll("[data-agp]").forEach(b=>{
 });
 document.getElementById("modepill").addEventListener("click",()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"}));
 document.getElementById("xallbtn").addEventListener("click",function(){act("/xray_all",this,{label:"Xray-All"})});
+document.getElementById("p2pbtn").addEventListener("click",function(){act("/p2p_block",this,{label:"Блок P2P"})});
+document.getElementById("nettopbtn").addEventListener("click",function(){loadNetTop(this)});
 document.getElementById("rstbtn").addEventListener("click",function(){act("/restart",this,{label:"Рестарт VPN",okText:"VPN перезапускается..."})});
 document.getElementById("dnsbtn").addEventListener("click",function(){act("/dns",this,{label:"Сброс DNS",okText:"AdGuard перезапускается..."})});
 document.getElementById("rtbtn").addEventListener("click",function(){act("/routes",this,{label:"Маршруты",okText:"Маршруты обновляются..."})});
@@ -4087,6 +4305,113 @@ class H(http.server.BaseHTTPRequestHandler):
         path = s.path.split("?", 1)[0]
         if path != "/change_pin":
             _clear_pin_failures(client_ip)
+        if path == "/api/net_top":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            if clen > 0:
+                _, ok_body = s._read_json_body_or_reply("Некорректный JSON.")
+                if not ok_body:
+                    return
+            try:
+                items = bot_ext.get_net_top(limit=10)
+                s._send_json({"ok": True, "items": items}, status=200)
+            except Exception as e:
+                s._send_json({"ok": False, "items": [], "info": f"Ошибка сбора conntrack ({type(e).__name__})."}, status=500)
+            return
+        if path == "/wg_profile":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается name).")
+            if not ok_body:
+                return
+            prof_name = body_obj.get("name")
+            if not isinstance(prof_name, str) or not bot_ext._is_valid_wg_profile_name(prof_name):
+                s._send_json({"ok": False, "info": "Некорректное имя профиля WireGuard."}, status=400)
+                return
+            if not _wg_profile_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Переключение профиля уже выполняется..."}, status=409)
+                return
+            try:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(90.0)
+                    except Exception:
+                        pass
+                try:
+                    st_c, body_c = bot_ext.ctl_request({"action": "wg_switch", "name": prof_name}, timeout=85.0)
+                    _invalidate_cache()
+                    s._send_json(body_c, status=st_c)
+                    return
+                except TimeoutError:
+                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (wg_switch)."}, status=504)
+                    return
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    return
+                except Exception as e:
+                    sys.stderr.write(f"[dash] ctl_sock wg_switch error ({type(e).__name__}: {e}) — без повтора\n")
+                    s._send_json({"ok": False, "info": f"Ошибка IPC при wg_switch ({type(e).__name__})."}, status=502)
+                    return
+            finally:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(5.0)
+                    except Exception:
+                        pass
+                _wg_profile_lock.release()
+            return
+        if path == "/p2p_block":
+            clen_val, cl_st, cl_err = s._parse_content_length()
+            if clen_val is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            if clen_val > 0:
+                body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается enable: bool).")
+                if not ok_body:
+                    return
+                if "enable" in body_obj and not isinstance(body_obj["enable"], bool):
+                    s._send_json({"ok": False, "info": "Некорректное поле enable (ожидается bool)."}, status=400)
+                    return
+            else:
+                body_obj = None
+            if not _p2p_block_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Обновление P2P-правила уже выполняется..."}, status=409)
+                return
+            try:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(55.0)
+                    except Exception:
+                        pass
+                has_explicit = (body_obj is not None and "enable" in body_obj)
+                ipc_payload = {"action": "p2p_block", "enable": body_obj["enable"]} if has_explicit else {"action": "p2p_block"}
+                try:
+                    st_c, body_c = bot_ext.ctl_request(ipc_payload, timeout=50.0)
+                    _invalidate_cache()
+                    s._send_json(body_c, status=st_c)
+                    return
+                except TimeoutError:
+                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (p2p_block)."}, status=504)
+                    return
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    return
+                except Exception as e:
+                    sys.stderr.write(f"[dash] ctl_sock p2p_block error ({type(e).__name__}: {e}) — без повтора\n")
+                    s._send_json({"ok": False, "info": f"Ошибка IPC при p2p_block ({type(e).__name__})."}, status=502)
+                    return
+            finally:
+                if getattr(s, "request", None) is not None:
+                    try:
+                        s.request.settimeout(5.0)
+                    except Exception:
+                        pass
+                _p2p_block_lock.release()
+            return
         if path == "/api/logs":
             clen, cl_st, cl_err = s._parse_content_length()
             if clen is None:
