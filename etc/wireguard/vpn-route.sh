@@ -37,7 +37,7 @@ _is_valid_ipv4_cidr() {
 
 _load_install_env() {
     local env_file="/etc/vpnpi/install.env"
-    local line k v
+    local k v
     [ -f "$env_file" ] || return 0
     while IFS='=' read -r k v || [ -n "${k:-}" ]; do
         k="${k%$'\r'}"
@@ -688,7 +688,7 @@ if [ -f /etc/sysctl.d/99-net-tune.conf ]; then
     sysctl -p /etc/sysctl.d/99-net-tune.conf >/dev/null 2>&1 || true
 fi
 tc qdisc replace dev "$LAN_IF" root fq_codel 2>/dev/null || true
-if readlink -f "/sys/class/net/${LAN_IF}/device" 2>/dev/null | grep -q '/usb'; then
+if grep -q '/usb' <<< "$(readlink -f "/sys/class/net/${LAN_IF}/device" 2>/dev/null || true)"; then
     echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null || true
 fi
 if [ -f /etc/wireguard/custom.sh ]; then

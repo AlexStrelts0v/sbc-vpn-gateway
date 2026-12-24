@@ -30,7 +30,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import subprocess, sys
-          exts = (".py", ".sh", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf", ".example", ".nmconnection")
+          exts = (".py", ".sh", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf", ".example", ".nmconnection", ".env")
           files = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
           bad = []
           for rel in files:
@@ -64,13 +64,57 @@ jobs:
           print(f"YAML syntax OK (PyYAML): {yml_path}")
           PY
 
+      - name: Validate versions.env
+        run: |
+          python3 - <<'PY'
+          import re, sys
+
+          required = {
+              "ADGUARD_VERSION",
+              "ADGUARD_SHA256_ARM64",
+              "ADGUARD_SHA256_AMD64",
+              "XRAY_VERSION",
+              "XRAY_SHA256_ARM64",
+              "XRAY_SHA256_AMD64",
+          }
+          ver_re = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*$")
+          sha_re = re.compile(r"^[0-9a-f]{64}$")
+          kv = {}
+          with open("versions.env", "rb") as f:
+              raw = f.read()
+          if b"\r" in raw:
+              sys.exit("CR found in versions.env")
+          for lineno, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+              s = line.strip()
+              if not s or s.startswith("#"):
+                  continue
+              if "=" not in s:
+                  sys.exit(f"Invalid line {lineno} in versions.env: {line!r}")
+              k, v = s.split("=", 1)
+              if not re.fullmatch(r"[A-Z0-9_]+", k):
+                  sys.exit(f"Invalid key on line {lineno} in versions.env: {k!r}")
+              if k in kv:
+                  sys.exit(f"Duplicate key in versions.env: {k}")
+              kv[k] = v
+          if set(kv) != required:
+              sys.exit(f"Unexpected keys in versions.env: got={sorted(kv)} expected={sorted(required)}")
+          for k in ("ADGUARD_VERSION", "XRAY_VERSION"):
+              if not ver_re.match(kv[k]):
+                  sys.exit(f"Invalid version for {k}: {kv[k]!r}")
+          for k in ("ADGUARD_SHA256_ARM64", "ADGUARD_SHA256_AMD64", "XRAY_SHA256_ARM64", "XRAY_SHA256_AMD64"):
+              if not sha_re.match(kv[k]) or len(set(kv[k])) == 1:
+                  sys.exit(f"Invalid SHA-256 for {k}: {kv[k]!r}")
+          print("versions.env validation OK")
+          PY
+
       - name: Bash syntax check
         run: |
           for f in \
             etc/wireguard/vpn-route.sh \
             etc/wireguard/custom.example.sh \
             usr/local/bin/ai-node.sh \
-            restore.sh; do
+            restore.sh \
+            update.sh; do
             bash -n "$f"
           done
 
@@ -83,7 +127,8 @@ jobs:
             etc/wireguard/vpn-route.sh \
             etc/wireguard/custom.example.sh \
             usr/local/bin/ai-node.sh \
-            restore.sh
+            restore.sh \
+            update.sh
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v

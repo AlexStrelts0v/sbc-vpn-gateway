@@ -341,7 +341,7 @@ class TestBatch4ConfigsAndScripts(unittest.TestCase):
         self.assertIn("/etc/vpnpi/install.env", sh)
         self.assertIn("while IFS='=' read -r k v", sh)
         self.assertIsNone(re.search(r"^\s*(source|\.)\s+.*install\.env", sh, re.M))
-        self.assertIn('readlink -f "/sys/class/net/${LAN_IF}/device" 2>/dev/null | grep -q \'/usb\'', sh)
+        self.assertIn('grep -q \'/usb\' <<< "$(readlink -f "/sys/class/net/${LAN_IF}/device" 2>/dev/null || true)"', sh)
         self.assertIn("autosuspend", sh)
 
     def test_watchdog_dropin_and_sysctl_split(self):

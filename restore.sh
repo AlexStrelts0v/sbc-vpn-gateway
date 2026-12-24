@@ -119,7 +119,7 @@ if [ -z "$tar_list" ]; then
     echo "❌ Ошибка: архив бэкапа пуст!" >&2
     exit 1
 fi
-if printf '%s\n' "$tar_list" | grep -qE '^/|(^|/)\.\.(/|$)'; then
+if grep -qE '^/|(^|/)\.\.(/|$)' <<< "$tar_list"; then
     echo "❌ Ошибка: в архиве обнаружены небезопасные пути (абсолютный путь или ..)!" >&2
     exit 1
 fi

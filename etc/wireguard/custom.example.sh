@@ -20,7 +20,7 @@ if [ -z "${LAN_IF:-}" ] && [ -f /etc/vpnpi/install.env ]; then
 fi
 LAN_IF="${LAN_IF:-$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)}"
 LAN_IF="${LAN_IF:-eth0}"
-CLIENT_MAC="aa:bb:cc:dd:ee:ff"
+# CLIENT_MAC="aa:bb:cc:dd:ee:ff"
 
 # Пример: прямой обход wg0 для игровых UDP-портов выбранного ПК по MAC
 # через отдельную идемпотентную цепочку CUSTOM_MANGLE строго ПОСЛЕ BYPASS_MAC, TG_DIRECT и AI_DIRECT и ДО MARK 100.
