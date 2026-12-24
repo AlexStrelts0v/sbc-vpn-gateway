@@ -114,7 +114,8 @@ jobs:
             etc/wireguard/custom.example.sh \
             usr/local/bin/ai-node.sh \
             restore.sh \
-            update.sh; do
+            update.sh \
+            install.sh; do
             bash -n "$f"
           done
 
@@ -128,7 +129,8 @@ jobs:
             etc/wireguard/custom.example.sh \
             usr/local/bin/ai-node.sh \
             restore.sh \
-            update.sh
+            update.sh \
+            install.sh
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v

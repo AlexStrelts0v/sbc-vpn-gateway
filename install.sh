@@ -1,0 +1,1942 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+
+# ==============================================================================
+# vpnpi: Универсальный идемпотентный установщик шлюза (ARM64 / AMD64).
+# Поддерживаются Debian 12-13, Raspberry Pi OS, Armbian, Ubuntu 22.04-24.04.
+# Использование:
+#   ./install.sh [опции]
+# ==============================================================================
+
+FROM_DIR=""
+DRY_RUN=0
+ASSUME_YES=0
+CLI_PROFILE=""
+CLI_PROFILE_SET=0
+CLI_LAN_IF=""
+CLI_LAN_IF_SET=0
+CLI_GW_IP=""
+CLI_GW_IP_SET=0
+CLI_LAN_IP=""
+CLI_LAN_IP_SET=0
+CLI_LAN_CIDR=""
+CLI_LAN_CIDR_SET=0
+SKIP_TAILSCALE=0
+WITH_TAILSCALE=0
+WITH_SSH_HARDENING=0
+
+usage() {
+    cat <<'EOF'
+Использование: ./install.sh [опции]
+
+Опции:
+  --from-dir <dir>              Каталог с исходными файлами (по умолчанию: каталог install.sh)
+  --dry-run                     Показать полный план установки без изменений (можно без root)
+  --yes, -y, --non-interactive  Без интерактивных вопросов (автодетект или переданные флаги)
+  --profile <auto|low-mem|standard>
+                                Профиль памяти (auto: MemTotal <= 1572864 KiB -> low-mem)
+  --lan-if <iface>              Переопределить LAN-интерфейс (например, eth0, end0, enp1s0)
+  --gw-ip <ip>                  Переопределить IPv4 шлюза/роутера (например, 192.168.0.1)
+  --lan-ip <ip>                 Переопределить статический IPv4 хоста (например, 192.168.0.2)
+  --lan-cidr <cidr>             Переопределить LAN-подсеть CIDR (например, 192.168.0.0/24)
+  --skip-tailscale              Не устанавливать Tailscale
+  --with-tailscale              Явно разрешить установку Tailscale в неинтерактивном режиме
+  --with-ssh-hardening          Установить 00-no-password.conf (только при непустом authorized_keys)
+  -h, --help                    Показать эту справку
+EOF
+}
+
+_is_valid_ipv4() {
+    local ip="$1" o1 o2 o3 o4 o
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    o1="${BASH_REMATCH[1]}"
+    o2="${BASH_REMATCH[2]}"
+    o3="${BASH_REMATCH[3]}"
+    o4="${BASH_REMATCH[4]}"
+    for o in "$o1" "$o2" "$o3" "$o4"; do
+        if [[ "$o" =~ ^0[0-9] ]] || [ "$o" -gt 255 ]; then
+            return 1
+        fi
+    done
+    [ "$ip" != "0.0.0.0" ] && [ "$ip" != "255.255.255.255" ]
+}
+
+_is_valid_ipv4_cidr() {
+    local cidr="$1" ip prefix
+    [[ "$cidr" == */* ]] || return 1
+    ip="${cidr%/*}"
+    prefix="${cidr#*/}"
+    [[ "$prefix" =~ ^([89]|[12][0-9]|3[0-2])$ ]] || return 1
+    _is_valid_ipv4 "$ip"
+}
+
+_is_valid_iface() {
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]
+}
+
+_require_opt_arg() {
+    local flag="$1"
+    local count="$2"
+    local val="${3:-}"
+    if [ "$count" -lt 2 ] || [ -z "$val" ]; then
+        echo "Ошибка: флаг ${flag} требует непустое значение" >&2
+        exit 1
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --from-dir)
+            _require_opt_arg "$1" "$#" "${2:-}"
+            FROM_DIR="$2"
+            shift 2
+            ;;
+        --from-dir=*)
+            FROM_DIR="${1#--from-dir=}"
+            [ -n "$FROM_DIR" ] || { echo "Ошибка: флаг --from-dir требует путь к каталогу" >&2; exit 1; }
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --yes|-y|--non-interactive)
+            ASSUME_YES=1
+            shift
+            ;;
+        --profile)
+            _require_opt_arg "$1" "$#" "${2:-}"
+            CLI_PROFILE="$2"
+            CLI_PROFILE_SET=1
+            shift 2
+            ;;
+        --profile=*)
+            CLI_PROFILE="${1#--profile=}"
+            CLI_PROFILE_SET=1
+            shift
+            ;;
+        --lan-if)
+            _require_opt_arg "$1" "$#" "${2:-}"
+            CLI_LAN_IF="$2"
+            CLI_LAN_IF_SET=1
+            shift 2
+            ;;
+        --lan-if=*)
+            CLI_LAN_IF="${1#--lan-if=}"
+            CLI_LAN_IF_SET=1
+            shift
+            ;;
+        --gw-ip)
+            _require_opt_arg "$1" "$#" "${2:-}"
+            CLI_GW_IP="$2"
+            CLI_GW_IP_SET=1
+            shift 2
+            ;;
+        --gw-ip=*)
+            CLI_GW_IP="${1#--gw-ip=}"
+            CLI_GW_IP_SET=1
+            shift
+            ;;
+        --lan-ip)
+            _require_opt_arg "$1" "$#" "${2:-}"
+            CLI_LAN_IP="$2"
+            CLI_LAN_IP_SET=1
+            shift 2
+            ;;
+        --lan-ip=*)
+            CLI_LAN_IP="${1#--lan-ip=}"
+            CLI_LAN_IP_SET=1
+            shift
+            ;;
+        --lan-cidr)
+            _require_opt_arg "$1" "$#" "${2:-}"
+            CLI_LAN_CIDR="$2"
+            CLI_LAN_CIDR_SET=1
+            shift 2
+            ;;
+        --lan-cidr=*)
+            CLI_LAN_CIDR="${1#--lan-cidr=}"
+            CLI_LAN_CIDR_SET=1
+            shift
+            ;;
+        --skip-tailscale)
+            SKIP_TAILSCALE=1
+            shift
+            ;;
+        --with-tailscale)
+            WITH_TAILSCALE=1
+            shift
+            ;;
+        --with-ssh-hardening)
+            WITH_SSH_HARDENING=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Ошибка: неизвестный флаг: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+# Валидация CLI-аргументов
+if [ "$CLI_PROFILE_SET" -eq 1 ]; then
+    case "$CLI_PROFILE" in
+        auto|low-mem|standard) ;;
+        *)
+            echo "Ошибка: недопустимый --profile: ${CLI_PROFILE} (ожидалось auto|low-mem|standard)" >&2
+            exit 1
+            ;;
+    esac
+fi
+if [ "$CLI_LAN_IF_SET" -eq 1 ] && ! _is_valid_iface "$CLI_LAN_IF"; then
+    echo "Ошибка: недопустимое имя интерфейса --lan-if: ${CLI_LAN_IF}" >&2
+    exit 1
+fi
+if [ "$CLI_GW_IP_SET" -eq 1 ] && ! _is_valid_ipv4 "$CLI_GW_IP"; then
+    echo "Ошибка: недопустимый IPv4 --gw-ip: ${CLI_GW_IP}" >&2
+    exit 1
+fi
+if [ "$CLI_LAN_IP_SET" -eq 1 ] && ! _is_valid_ipv4 "$CLI_LAN_IP"; then
+    echo "Ошибка: недопустимый IPv4 --lan-ip: ${CLI_LAN_IP}" >&2
+    exit 1
+fi
+if [ "$CLI_LAN_CIDR_SET" -eq 1 ] && ! _is_valid_ipv4_cidr "$CLI_LAN_CIDR"; then
+    echo "Ошибка: недопустимый CIDR --lan-cidr: ${CLI_LAN_CIDR}" >&2
+    exit 1
+fi
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd) || exit 1
+if [ -n "$FROM_DIR" ]; then
+    if [ ! -d "$FROM_DIR" ]; then
+        echo "Ошибка: каталог источника не найден: ${FROM_DIR}" >&2
+        exit 1
+    fi
+    SRC_DIR=$(cd "$FROM_DIR" && pwd) || exit 1
+else
+    SRC_DIR="$SCRIPT_DIR"
+fi
+
+if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+    echo "Ошибка: требуются права root (или используйте --dry-run)" >&2
+    exit 1
+fi
+
+TMP_DIR=""
+cleanup() {
+    local rc=$?
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf -- "$TMP_DIR"
+    fi
+    exit "$rc"
+}
+trap 'cleanup' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Безопасный построчный парсер KEY=VALUE (без source/eval)
+_read_env_value() {
+    local file="$1"
+    local target_key="$2"
+    local k="" v="" found=0 result=""
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+        k="${k%$'\r'}"
+        v="${v%$'\r'}"
+        k="${k#"${k%%[![:space:]]*}"}"
+        k="${k%"${k##*[![:space:]]}"}"
+        [ -n "$k" ] || continue
+        case "$k" in
+            \#*) continue ;;
+        esac
+        if [ "$k" = "$target_key" ]; then
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+            if [ "${#v}" -ge 2 ]; then
+                if [ "${v:0:1}" = '"' ] && [ "${v: -1}" = '"' ]; then
+                    v="${v:1:${#v}-2}"
+                elif [ "${v:0:1}" = "'" ] && [ "${v: -1}" = "'" ]; then
+                    v="${v:1:${#v}-2}"
+                fi
+            fi
+            result="$v"
+            found=1
+        fi
+    done < "$file"
+    [ "$found" -eq 1 ] || return 1
+    printf '%s' "$result"
+}
+
+_validate_versions_env() {
+    local file="$1"
+    local line="" k="" v="" lineno=0
+    local seen_keys=" "
+    local required=(ADGUARD_VERSION ADGUARD_SHA256_ARM64 ADGUARD_SHA256_AMD64 XRAY_VERSION XRAY_SHA256_ARM64 XRAY_SHA256_AMD64)
+    local ver_re='^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*$'
+    local sha_re='^[0-9a-f]{64}$'
+    local req=""
+
+    if [ ! -f "$file" ] || [ -L "$file" ]; then
+        echo "Ошибка: отсутствует файл версий (или это симлинк): ${file}" >&2
+        exit 1
+    fi
+    if LC_ALL=C grep -q $'\r' "$file"; then
+        echo "Ошибка: обнаружен символ CR в ${file} (ожидается LF)" >&2
+        exit 1
+    fi
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        case "$line" in
+            \#*) continue ;;
+        esac
+        if [[ "$line" != *=* ]]; then
+            echo "Ошибка: некорректная строка ${lineno} в versions.env" >&2
+            exit 1
+        fi
+        k="${line%%=*}"
+        v="${line#*=}"
+        if [[ ! "$k" =~ ^[A-Z0-9_]+$ ]]; then
+            echo "Ошибка: недопустимый ключ '${k}' (строка ${lineno}) в versions.env" >&2
+            exit 1
+        fi
+        case "$seen_keys" in
+            *" ${k} "*)
+                echo "Ошибка: дублирующийся ключ '${k}' в versions.env" >&2
+                exit 1
+                ;;
+        esac
+        seen_keys="${seen_keys}${k} "
+        if [[ "$v" == \"* || "$v" == \'* || "$v" == *'$('* || "$v" == *'`'* || "$v" == *';'* || "$v" =~ [[:space:]] ]]; then
+            echo "Ошибка: небезопасное значение для '${k}' в versions.env" >&2
+            exit 1
+        fi
+        case "$k" in
+            ADGUARD_VERSION|XRAY_VERSION)
+                if [[ ! "$v" =~ $ver_re ]]; then
+                    echo "Ошибка: некорректный формат версии '${k}' в versions.env" >&2
+                    exit 1
+                fi
+                ;;
+            ADGUARD_SHA256_ARM64|ADGUARD_SHA256_AMD64|XRAY_SHA256_ARM64|XRAY_SHA256_AMD64)
+                if [[ ! "$v" =~ $sha_re ]] || [ -z "${v//"${v:0:1}"/}" ]; then
+                    echo "Ошибка: некорректный SHA-256 для '${k}' в versions.env" >&2
+                    exit 1
+                fi
+                ;;
+            *)
+                echo "Ошибка: неизвестный ключ '${k}' в versions.env" >&2
+                exit 1
+                ;;
+        esac
+    done < "$file"
+
+    for req in "${required[@]}"; do
+        case "$seen_keys" in
+            *" ${req} "*) ;;
+            *)
+                echo "Ошибка: отсутствует обязательный ключ '${req}' в versions.env" >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+sha256_file() {
+    sha256sum -- "$1" | awk '{print tolower($1)}'
+}
+
+atomic_install_file() {
+    local src="$1"
+    local dst="$2"
+    local mode="$3"
+    local dir tmp src_sha dst_sha
+    dir=$(dirname "$dst")
+    mkdir -p "$dir"
+    tmp=$(mktemp "${dir}/.vpnpi-inst.XXXXXX")
+    if ! { cp -- "$src" "$tmp" && chmod "$mode" "$tmp" && chown root:root "$tmp" && mv -f -- "$tmp" "$dst"; }; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    src_sha=$(sha256_file "$src")
+    dst_sha=$(sha256_file "$dst")
+    if [ "$src_sha" != "$dst_sha" ]; then
+        echo "Ошибка: не совпал SHA-256 после установки ${dst}" >&2
+        return 1
+    fi
+}
+
+require_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "Ошибка: не найдена необходимая утилита: $1" >&2
+        exit 1
+    fi
+}
+
+check_os_and_init() {
+    local os_id="" os_like="" os_pretty="Linux" tok="" os_supported=0
+    local has_apt=0 has_systemctl=0
+    local os_tokens=()
+    if [ -f /etc/os-release ] && [ -r /etc/os-release ]; then
+        os_id=$(_read_env_value /etc/os-release "ID" || true)
+        os_like=$(_read_env_value /etc/os-release "ID_LIKE" || true)
+        os_pretty=$(_read_env_value /etc/os-release "PRETTY_NAME" || true)
+        os_id=$(printf '%s' "$os_id" | tr '[:upper:]' '[:lower:]')
+        os_like=$(printf '%s' "$os_like" | tr '[:upper:]' '[:lower:]')
+        read -r -a os_tokens <<< "${os_id} ${os_like}"
+        for tok in "${os_tokens[@]}"; do
+            case "$tok" in
+                debian|ubuntu|raspbian|armbian)
+                    os_supported=1
+                    break
+                    ;;
+            esac
+        done
+    fi
+    OS_PRETTY="${os_pretty:-${os_id:-неизвестно}}"
+    command -v apt-get >/dev/null 2>&1 && has_apt=1
+    command -v systemctl >/dev/null 2>&1 && has_systemctl=1
+
+    if [ "$has_apt" -eq 0 ] || [ "$has_systemctl" -eq 0 ]; then
+        echo "Ошибка: неподдерживаемая ОС (${OS_PRETTY}) — требуются apt-get и systemd" >&2
+        exit 1
+    fi
+    if [ "$os_supported" -eq 0 ]; then
+        echo "WARN: ОС '${OS_PRETTY}' не входит в проверенный список (Debian/Ubuntu/Raspbian/Armbian)" >&2
+    fi
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -d /run/systemd/system ]; then
+        echo "Ошибка: systemd не является активной системой инициализации (/run/systemd/system отсутствует)" >&2
+        exit 1
+    fi
+}
+
+detect_arch() {
+    local raw_arch=""
+    raw_arch=$(uname -m)
+    case "$raw_arch" in
+        aarch64|arm64)
+            ARCH="arm64"
+            AGH_ASSET="AdGuardHome_linux_arm64.tar.gz"
+            AGH_EXPECTED_SHA="$AGH_SHA_ARM64"
+            XRAY_ASSET="Xray-linux-arm64-v8a.zip"
+            XRAY_EXPECTED_SHA="$XRAY_SHA_ARM64"
+            ;;
+        x86_64|amd64)
+            ARCH="amd64"
+            AGH_ASSET="AdGuardHome_linux_amd64.tar.gz"
+            AGH_EXPECTED_SHA="$AGH_SHA_AMD64"
+            XRAY_ASSET="Xray-linux-64.zip"
+            XRAY_EXPECTED_SHA="$XRAY_SHA_AMD64"
+            ;;
+        *)
+            echo "Ошибка: неподдерживаемая архитектура: ${raw_arch} (ожидалось aarch64/arm64 или x86_64/amd64)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+detect_profile() {
+    local val="" mem_kb=""
+    if [ "$CLI_PROFILE_SET" -eq 1 ] && [ "$CLI_PROFILE" != "auto" ]; then
+        printf '%s' "$CLI_PROFILE"
+        return 0
+    fi
+    if [ "$CLI_PROFILE" != "auto" ] && [ -f "$INSTALL_ENV_FILE" ] && [ -r "$INSTALL_ENV_FILE" ]; then
+        val=$(_read_env_value "$INSTALL_ENV_FILE" "VPNPI_PROFILE" || true)
+        case "$val" in
+            low-mem|standard)
+                printf '%s' "$val"
+                return 0
+                ;;
+        esac
+    fi
+    if [ -r /proc/meminfo ]; then
+        mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+        if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -le 1572864 ]; then
+            printf 'low-mem'
+            return 0
+        fi
+    fi
+    printf 'standard'
+}
+
+detect_network() {
+    local env_if="" env_gw="" env_ip="" env_cidr=""
+    local route_line="" auto_if="" auto_gw="" addr_cidr="" auto_ip="" auto_net=""
+
+    if [ -f "$INSTALL_ENV_FILE" ] && [ -r "$INSTALL_ENV_FILE" ]; then
+        env_if=$(_read_env_value "$INSTALL_ENV_FILE" "LAN_IF" || true)
+        env_gw=$(_read_env_value "$INSTALL_ENV_FILE" "GW_IP" || true)
+        env_ip=$(_read_env_value "$INSTALL_ENV_FILE" "LAN_IP" || true)
+        env_cidr=$(_read_env_value "$INSTALL_ENV_FILE" "LAN_CIDR" || true)
+    fi
+
+    if command -v ip >/dev/null 2>&1; then
+        route_line=$(ip -4 route show default 2>/dev/null | awk '
+            {
+                dev = ""; via = ""
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                    if ($i == "via" && i + 1 <= NF) via = $(i + 1)
+                }
+                if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+                if (via != "") { print dev " " via; found = 1; exit }
+                if (!fallback) fallback = dev " "
+            }
+            END { if (!found && fallback) print fallback }
+        ' || true)
+        auto_if="${route_line%% *}"
+        if [ "$route_line" != "$auto_if" ]; then
+            auto_gw="${route_line#* }"
+        fi
+    fi
+
+    if [ "$CLI_LAN_IF_SET" -eq 1 ]; then
+        LAN_IF="$CLI_LAN_IF"
+    elif [ -n "$env_if" ] && _is_valid_iface "$env_if"; then
+        LAN_IF="$env_if"
+    elif [ -n "$auto_if" ] && _is_valid_iface "$auto_if"; then
+        LAN_IF="$auto_if"
+    else
+        LAN_IF="eth0"
+        echo "WARN: не удалось автоопределить LAN_IF, используется fallback: eth0" >&2
+    fi
+
+    if [ "$CLI_GW_IP_SET" -eq 1 ]; then
+        GW_IP="$CLI_GW_IP"
+    elif [ -n "$env_gw" ] && _is_valid_ipv4 "$env_gw"; then
+        GW_IP="$env_gw"
+    elif [ -n "$auto_gw" ] && _is_valid_ipv4 "$auto_gw"; then
+        GW_IP="$auto_gw"
+    else
+        GW_IP="192.168.0.1"
+        echo "WARN: не удалось автоопределить GW_IP, используется fallback: 192.168.0.1" >&2
+    fi
+
+    if command -v ip >/dev/null 2>&1; then
+        addr_cidr=$(ip -4 -o addr show dev "$LAN_IF" scope global 2>/dev/null | awk 'NR==1 {print $4; exit}' || true)
+        if [ -n "$addr_cidr" ] && _is_valid_ipv4_cidr "$addr_cidr"; then
+            auto_ip="${addr_cidr%/*}"
+            auto_net=$(python3 - "$addr_cidr" <<'PY' 2>/dev/null || true
+import ipaddress, sys
+print(str(ipaddress.IPv4Interface(sys.argv[1]).network))
+PY
+)
+        fi
+    fi
+
+    if [ "$CLI_LAN_IP_SET" -eq 1 ]; then
+        LAN_IP="$CLI_LAN_IP"
+    elif [ -n "$env_ip" ] && _is_valid_ipv4 "$env_ip"; then
+        LAN_IP="$env_ip"
+    elif [ -n "$auto_ip" ] && _is_valid_ipv4 "$auto_ip"; then
+        LAN_IP="$auto_ip"
+    else
+        LAN_IP=""
+    fi
+
+    if [ "$CLI_LAN_CIDR_SET" -eq 1 ]; then
+        LAN_CIDR="$CLI_LAN_CIDR"
+    elif [ -n "$env_cidr" ] && _is_valid_ipv4_cidr "$env_cidr"; then
+        LAN_CIDR="$env_cidr"
+    elif [ -n "$auto_net" ] && _is_valid_ipv4_cidr "$auto_net"; then
+        LAN_CIDR="$auto_net"
+    else
+        LAN_CIDR="192.168.0.0/24"
+    fi
+}
+
+resolve_template_src() {
+    local primary="$1"
+    local fallback="$2"
+    if [ -f "${SRC_DIR}/${primary}" ] && [ ! -L "${SRC_DIR}/${primary}" ]; then
+        printf '%s' "${SRC_DIR}/${primary}"
+        return 0
+    fi
+    if [ -n "$fallback" ] && [ -f "${SRC_DIR}/${fallback}" ] && [ ! -L "${SRC_DIR}/${fallback}" ]; then
+        printf '%s' "${SRC_DIR}/${fallback}"
+        return 0
+    fi
+    return 1
+}
+
+_pkg_installed() {
+    local pkg="$1"
+    local status=""
+    command -v dpkg-query >/dev/null 2>&1 || return 1
+    status=$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)
+    [ "$status" = "install ok installed" ]
+}
+
+_zram_active() {
+    if [ -r /proc/swaps ] && grep -q '/dev/zram' /proc/swaps 2>/dev/null; then
+        return 0
+    fi
+    if command -v swapon >/dev/null 2>&1 && swapon --show=NAME --noheadings 2>/dev/null | grep -q 'zram'; then
+        return 0
+    fi
+    return 1
+}
+
+is_resolved_listening_53() {
+    local out=""
+    command -v ss >/dev/null 2>&1 || return 1
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        return 1
+    fi
+    out=$(ss -H -lntup 2>/dev/null || true)
+    if printf '%s\n' "$out" | grep -Eq '((127\.0\.0\.5[34]):53([[:space:]]|$)|:53([[:space:]]|$).*systemd-resolve)'; then
+        return 0
+    fi
+    return 1
+}
+
+detect_other_dns_53() {
+    local out=""
+    command -v ss >/dev/null 2>&1 || return 1
+    out=$(ss -H -lntup 2>/dev/null | grep -E '[:.]53([[:space:]]|$)' | grep -Ev 'AdGuardHome|systemd-resolve|127\.0\.0\.5[34]:53' || true)
+    if [ -n "$out" ]; then
+        printf '%s' "$out"
+        return 0
+    fi
+    return 1
+}
+
+root_crontab_has_vpn_route() {
+    local ct=""
+    command -v crontab >/dev/null 2>&1 || return 1
+    ct=$(crontab -l 2>/dev/null || true)
+    [ -n "$ct" ] || return 1
+    printf '%s\n' "$ct" | awk '
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (line != "" && substr(line, 1, 1) != "#" && index(line, "vpn-route.sh") > 0) {
+                found = 1
+                exit
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
+_has_authorized_key_file() {
+    local keyfile="$1"
+    [ -f "$keyfile" ] && [ ! -L "$keyfile" ] && [ -s "$keyfile" ] || return 1
+    awk '
+        {
+            sub(/\r$/, "")
+            sub(/^[[:space:]]+/, "")
+            if ($0 != "" && substr($0, 1, 1) != "#") { found = 1; exit }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$keyfile"
+}
+
+find_ssh_authorized_keys() {
+    local sudo_user="${SUDO_USER:-}"
+    local passwd_entry="" user_home=""
+    if [ -n "$sudo_user" ] && [ "$sudo_user" != "root" ] && [[ "$sudo_user" =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]]; then
+        passwd_entry=$(getent passwd "$sudo_user" 2>/dev/null || true)
+        if [ -n "$passwd_entry" ]; then
+            user_home=$(printf '%s' "$passwd_entry" | cut -d: -f6)
+            if [ -n "$user_home" ] && [ -d "$user_home" ] && _has_authorized_key_file "${user_home}/.ssh/authorized_keys"; then
+                printf '%s' "${user_home}/.ssh/authorized_keys"
+                return 0
+            fi
+        fi
+    fi
+    if _has_authorized_key_file "/root/.ssh/authorized_keys"; then
+        printf '%s' "/root/.ssh/authorized_keys"
+        return 0
+    fi
+    return 1
+}
+
+wg0_is_configured() {
+    local conf="/etc/wireguard/wg0.conf"
+    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -s "$conf" ] || return 1
+    if grep -Eqi 'YOUR_PRIVATE_KEY|YOUR_PUBLIC_KEY|CHANGE_ME|<[^>]+>' "$conf"; then
+        return 1
+    fi
+    grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*$' "$conf" || return 1
+    grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*[^[:space:]]+' "$conf" || return 1
+    return 0
+}
+
+tg_bot_is_configured() {
+    local envf="/etc/default/tg-bot"
+    local tok="" adm=""
+    [ -f "$envf" ] && [ ! -L "$envf" ] || return 1
+    tok=$(_read_env_value "$envf" "TG_BOT_TOKEN" || true)
+    adm=$(_read_env_value "$envf" "TG_ADMIN_ID" || true)
+    [ -n "$tok" ] && [ -n "$adm" ] || return 1
+    case "$tok" in
+        your_bot_token_here|*CHANGE_ME*|*'<'*|*'>'*) return 1 ;;
+    esac
+    case "$adm" in
+        your_telegram_numeric_id_here|*CHANGE_ME*|*'<'*|*'>'*) return 1 ;;
+    esac
+    [[ "$adm" =~ ^-?[0-9]+$ ]] || return 1
+    return 0
+}
+
+xray_is_configured() {
+    local cfg="/etc/xray/config.json"
+    [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ -s "$cfg" ] || return 1
+    if grep -Eqi 'YOUR_[A-Z0-9_]+|CHANGE_ME|00000000-0000-0000-0000-000000000000|<[^>]+>' "$cfg"; then
+        return 1
+    fi
+    python3 - "$cfg" <<'PY' >/dev/null 2>&1 || return 1
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict) or not data.get("inbounds") or not data.get("outbounds"):
+    raise SystemExit(1)
+PY
+    if [ -x "$XRAY_BIN" ]; then
+        "$XRAY_BIN" run -test -c "$cfg" >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+# ==============================================================================
+# Pre-flight и обнаружение среды
+# ==============================================================================
+
+INSTALL_ENV_FILE="/etc/vpnpi/install.env"
+AGH_BIN="/opt/AdGuardHome/AdGuardHome"
+XRAY_BIN="/usr/local/bin/xray"
+VERSIONS_FILE="${SRC_DIR}/versions.env"
+CRON_FILE="/etc/cron.d/vpnpi"
+RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf"
+SSH_HARDENING_DST="/etc/ssh/sshd_config.d/00-no-password.conf"
+
+require_cmd sha256sum
+require_cmd python3
+require_cmd bash
+
+if [ "$DRY_RUN" -eq 0 ]; then
+    require_cmd flock
+    prev_umask=$(umask)
+    umask 077
+    exec 9>/run/vpnpi-install.lock
+    umask "$prev_umask"
+    if ! flock -n 9; then
+        echo "Ошибка: уже выполняется другой экземпляр install.sh" >&2
+        exit 1
+    fi
+fi
+
+check_os_and_init
+_validate_versions_env "$VERSIONS_FILE"
+
+ADGUARD_VERSION=$(_read_env_value "$VERSIONS_FILE" "ADGUARD_VERSION")
+AGH_SHA_ARM64=$(_read_env_value "$VERSIONS_FILE" "ADGUARD_SHA256_ARM64")
+AGH_SHA_AMD64=$(_read_env_value "$VERSIONS_FILE" "ADGUARD_SHA256_AMD64")
+XRAY_VERSION=$(_read_env_value "$VERSIONS_FILE" "XRAY_VERSION")
+XRAY_SHA_ARM64=$(_read_env_value "$VERSIONS_FILE" "XRAY_SHA256_ARM64")
+XRAY_SHA_AMD64=$(_read_env_value "$VERSIONS_FILE" "XRAY_SHA256_AMD64")
+
+ARCH=""
+AGH_ASSET=""
+AGH_EXPECTED_SHA=""
+XRAY_ASSET=""
+XRAY_EXPECTED_SHA=""
+detect_arch
+
+VPNPI_PROFILE=$(detect_profile)
+if [ "$VPNPI_PROFILE" = "low-mem" ]; then
+    XRAY_TEMP_GOMEMLIMIT="24MiB"
+else
+    XRAY_TEMP_GOMEMLIMIT="64MiB"
+fi
+
+LAN_IF=""
+GW_IP=""
+LAN_IP=""
+LAN_CIDR=""
+detect_network
+
+# Изолированный временный каталог (для py_compile-кеша и загрузки бинарников)
+prev_umask=$(umask)
+umask 077
+TMP_DIR=$(mktemp -d /tmp/vpnpi-install-XXXXXX)
+umask "$prev_umask"
+
+# Жёсткий манифест [CODE/SYSTEM] (синхронно с update.sh)
+MANIFEST=(
+    "opt/bot_ext.py:644"
+    "opt/pi-dash.py:644"
+    "opt/tg-bot.py:644"
+    "etc/wireguard/vpn-route.sh:755"
+    "usr/local/bin/ai-node.sh:755"
+    "etc/modules-load.d/nf_conntrack.conf:644"
+    "etc/sysctl.d/99-net-tune.conf:644"
+    "etc/systemd/system.conf.d/10-watchdog.conf:644"
+    "etc/systemd/system/AdGuardHome.service:644"
+    "etc/systemd/system/pi-dash.service:644"
+    "etc/systemd/system/tg-bot.service:644"
+    "etc/systemd/system/xray-ai.service:644"
+    "etc/systemd/system/AdGuardHome.service.d/respawn.conf:644"
+    "etc/systemd/system/pi-dash.service.d/respawn.conf:644"
+    "etc/systemd/system/tg-bot.service.d/respawn.conf:644"
+    "etc/systemd/system/xray-ai.service.d/respawn.conf:644"
+    "etc/systemd/system/tailscaled.service.d/vpn-route.conf:644"
+)
+if [ "$VPNPI_PROFILE" = "low-mem" ]; then
+    MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")
+fi
+
+# Разрешение шаблонов (совместимо с vpnpi-public и приватным vpnpi)
+AGH_TMPL_SRC=$(resolve_template_src "opt/AdGuardHome/AdGuardHome.example.yaml" "opt/AdGuardHome/AdGuardHome.yaml") || {
+    echo "Ошибка pre-flight: не найден шаблон AdGuardHome (example.yaml или .yaml) в ${SRC_DIR}" >&2
+    exit 1
+}
+CUSTOM_TMPL_SRC=$(resolve_template_src "etc/wireguard/custom.example.sh" "etc/wireguard/custom.sh") || {
+    echo "Ошибка pre-flight: не найден шаблон custom.sh (custom.example.sh или custom.sh) в ${SRC_DIR}" >&2
+    exit 1
+}
+AG_IPSET_TMPL_SRC=$(resolve_template_src "etc/wireguard/ag-ipset.example.txt" "etc/wireguard/ag-ipset.txt") || {
+    echo "Ошибка pre-flight: не найден шаблон ag-ipset.txt в ${SRC_DIR}" >&2
+    exit 1
+}
+BOT_LINKS_TMPL_SRC=$(resolve_template_src "etc/bot-links.example.txt" "etc/bot-links.txt") || {
+    echo "Ошибка pre-flight: не найден шаблон bot-links.txt в ${SRC_DIR}" >&2
+    exit 1
+}
+
+XRAY_TMPL_SRC="${SRC_DIR}/etc/xray/config.example.json"
+TG_BOT_TMPL_SRC="${SRC_DIR}/etc/default/tg-bot.example"
+PI_DASH_TMPL_SRC="${SRC_DIR}/etc/default/pi-dash.example"
+AI_SUB_TMPL_SRC="${SRC_DIR}/etc/default/ai-sub.example"
+BYPASS_MACS_SRC="${SRC_DIR}/etc/wireguard/bypass-macs.txt"
+BOT_GUIDE_SRC="${SRC_DIR}/etc/bot-guide.txt"
+BOT_FEATURES_SRC="${SRC_DIR}/etc/bot-features.txt"
+WG_DROPIN_SRC="${SRC_DIR}/etc/systemd/system/wg-quick@wg0.service.d/restart.conf"
+JOURNAL_DROPIN_SRC="${SRC_DIR}/etc/systemd/journald.conf.d/00-volatile.conf"
+SSH_HARDEN_SRC="${SRC_DIR}/etc/ssh/sshd_config.d/00-no-password.conf"
+
+# Pre-flight проверка наличия файлов манифеста, шаблонов и синтаксиса
+PY_FILES=()
+SH_FILES=("$CUSTOM_TMPL_SRC")
+for entry in "${MANIFEST[@]}"; do
+    rel="${entry%%:*}"
+    src="${SRC_DIR}/${rel}"
+    if [ ! -f "$src" ] || [ -L "$src" ]; then
+        echo "Ошибка pre-flight: отсутствует файл манифеста (или это симлинк): ${src}" >&2
+        exit 1
+    fi
+    case "$rel" in
+        *.py) PY_FILES+=("$src") ;;
+        *.sh) SH_FILES+=("$src") ;;
+    esac
+done
+
+for req_file in \
+    "$XRAY_TMPL_SRC" \
+    "$TG_BOT_TMPL_SRC" \
+    "$PI_DASH_TMPL_SRC" \
+    "$AI_SUB_TMPL_SRC" \
+    "$BYPASS_MACS_SRC" \
+    "$BOT_GUIDE_SRC" \
+    "$BOT_FEATURES_SRC" \
+    "$WG_DROPIN_SRC"; do
+    if [ ! -f "$req_file" ] || [ -L "$req_file" ]; then
+        echo "Ошибка pre-flight: отсутствует необходимый шаблон (или это симлинк): ${req_file}" >&2
+        exit 1
+    fi
+done
+if [ "$WITH_SSH_HARDENING" -eq 1 ] && { [ ! -f "$SSH_HARDEN_SRC" ] || [ -L "$SSH_HARDEN_SRC" ]; }; then
+    echo "Ошибка pre-flight: отсутствует ${SSH_HARDEN_SRC}" >&2
+    exit 1
+fi
+
+mkdir -p "${TMP_DIR}/pyc"
+python3 -B - "${TMP_DIR}/pyc" "${PY_FILES[@]}" <<'PY'
+import os, py_compile, sys
+
+pyc_dir = sys.argv[1]
+for idx, src in enumerate(sys.argv[2:]):
+    cfile = os.path.join(pyc_dir, f"{idx}.pyc")
+    py_compile.compile(src, cfile=cfile, doraise=True)
+PY
+
+for shf in "${SH_FILES[@]}"; do
+    bash -n "$shf"
+done
+
+python3 - "$XRAY_TMPL_SRC" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict) or "inbounds" not in data or "outbounds" not in data:
+    raise SystemExit("Некорректная структура JSON в шаблоне Xray")
+PY
+
+# План пакетов и бинарников
+BASE_PACKAGES=(
+    wireguard-tools
+    iptables
+    ipset
+    conntrack
+    curl
+    ca-certificates
+    python3
+    python3-bcrypt
+    unzip
+    tar
+    cron
+    openssl
+    iproute2
+    procps
+)
+MISSING_PACKAGES=()
+for pkg in "${BASE_PACKAGES[@]}"; do
+    if ! _pkg_installed "$pkg"; then
+        MISSING_PACKAGES+=("$pkg")
+    fi
+done
+
+NEED_ZRAM_TOOLS=0
+if [ "$VPNPI_PROFILE" = "low-mem" ] && ! _zram_active; then
+    if ! _pkg_installed "zram-tools"; then
+        NEED_ZRAM_TOOLS=1
+    fi
+fi
+
+AGH_CURR_VER=""
+XRAY_CURR_VER=""
+NEED_AGH_INSTALL=1
+NEED_XRAY_INSTALL=1
+if [ -x "$AGH_BIN" ]; then
+    agh_out=$("$AGH_BIN" --version 2>/dev/null || true)
+    AGH_CURR_VER=$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*' <<< "$agh_out" | awk 'NR==1{print; exit}' || true)
+    if [ "$AGH_CURR_VER" = "$ADGUARD_VERSION" ]; then
+        NEED_AGH_INSTALL=0
+    fi
+fi
+if [ -x "$XRAY_BIN" ]; then
+    xray_out=$("$XRAY_BIN" version 2>/dev/null || true)
+    raw_xver=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*' <<< "$xray_out" | awk 'NR==1{print; exit}' || true)
+    if [ -n "$raw_xver" ]; then
+        XRAY_CURR_VER="v${raw_xver}"
+    fi
+    if [ "$XRAY_CURR_VER" = "$XRAY_VERSION" ]; then
+        NEED_XRAY_INSTALL=0
+    fi
+fi
+
+TS_ALREADY_INSTALLED=0
+if command -v tailscale >/dev/null 2>&1; then
+    TS_ALREADY_INSTALLED=1
+fi
+
+RESOLVED_53=0
+if is_resolved_listening_53; then
+    RESOLVED_53=1
+fi
+OTHER_DNS_53=""
+OTHER_DNS_53=$(detect_other_dns_53 || true)
+
+CLI_NETWORK_OR_PROFILE_SET=0
+if [ "$CLI_PROFILE_SET" -eq 1 ] || [ "$CLI_LAN_IF_SET" -eq 1 ] || [ "$CLI_GW_IP_SET" -eq 1 ] || [ "$CLI_LAN_IP_SET" -eq 1 ] || [ "$CLI_LAN_CIDR_SET" -eq 1 ]; then
+    CLI_NETWORK_OR_PROFILE_SET=1
+fi
+
+# ==============================================================================
+# Вывод плана (--dry-run или подтверждение)
+# ==============================================================================
+
+print_plan() {
+    local entry rel mode dst action found_ak=""
+    echo "================================================================"
+    echo "vpnpi installer — план установки"
+    echo "================================================================"
+    echo "Источник:     ${SRC_DIR}"
+    echo "ОС:           ${OS_PRETTY}"
+    echo "Архитектура:  ${ARCH}"
+    echo "Профиль RAM:  ${VPNPI_PROFILE} (XRAY_TEMP_GOMEMLIMIT=${XRAY_TEMP_GOMEMLIMIT})"
+    echo "Сеть:         LAN_IF=${LAN_IF}, LAN_IP=${LAN_IP:-auto}, GW_IP=${GW_IP}, LAN_CIDR=${LAN_CIDR}"
+    echo ""
+    echo "Пакеты (apt):"
+    if [ "${#MISSING_PACKAGES[@]}" -gt 0 ]; then
+        echo "  [INSTALL] ${MISSING_PACKAGES[*]}"
+    else
+        echo "  [OK] все базовые пакеты уже установлены"
+    fi
+    if [ "$VPNPI_PROFILE" = "low-mem" ]; then
+        if _zram_active; then
+            echo "  [OK] zram уже активен"
+        elif [ "$NEED_ZRAM_TOOLS" -eq 1 ]; then
+            echo "  [INSTALL] zram-tools (если доступен в репозитории) + настройка zram"
+        else
+            echo "  [TRY] активация zramswap"
+        fi
+    fi
+    echo ""
+    echo "Бинарники (versions.env):"
+    if [ "$NEED_AGH_INSTALL" -eq 1 ]; then
+        echo "  [DOWNLOAD] AdGuardHome ${ADGUARD_VERSION} (${AGH_ASSET}, sha256=${AGH_EXPECTED_SHA:0:12}...) [текущий: ${AGH_CURR_VER:-нет}]"
+    else
+        echo "  [SKIP] AdGuardHome ${ADGUARD_VERSION} уже установлен"
+    fi
+    if [ "$NEED_XRAY_INSTALL" -eq 1 ]; then
+        echo "  [DOWNLOAD] Xray-core ${XRAY_VERSION} (${XRAY_ASSET}, sha256=${XRAY_EXPECTED_SHA:0:12}...) [текущий: ${XRAY_CURR_VER:-нет}]"
+    else
+        echo "  [SKIP] Xray-core ${XRAY_VERSION} уже установлен"
+    fi
+    if [ "$TS_ALREADY_INSTALLED" -eq 1 ]; then
+        echo "  [SKIP] Tailscale уже установлен"
+    elif [ "$SKIP_TAILSCALE" -eq 1 ]; then
+        echo "  [SKIP] Tailscale (--skip-tailscale)"
+    elif [ "$WITH_TAILSCALE" -eq 1 ]; then
+        echo "  [INSTALL] Tailscale (--with-tailscale, загрузка официального скрипта по HTTPS)"
+    elif [ "$ASSUME_YES" -eq 1 ]; then
+        echo "  [SKIP] Tailscale (неинтерактивный режим без --with-tailscale)"
+    else
+        echo "  [ASK] Tailscale (интерактивный запрос перед установкой)"
+    fi
+    echo ""
+    echo "Порт :53:"
+    if [ "$RESOLVED_53" -eq 1 ]; then
+        echo "  [FIX] systemd-resolved слушает :53 -> ${RESOLVED_DROPIN} (DNSStubListener=no) после загрузки пакетов/бинарников"
+    else
+        echo "  [OK] конфликт с systemd-resolved на :53 не обнаружен"
+    fi
+    if [ -n "$OTHER_DNS_53" ]; then
+        echo "  [WARN] порт :53 занят другим процессом (проверьте вручную перед запуском AdGuardHome):"
+        printf '    %s\n' "$OTHER_DNS_53"
+    fi
+    echo ""
+    echo "Системные файлы [CODE/SYSTEM]:"
+    for entry in "${MANIFEST[@]}"; do
+        rel="${entry%%:*}"
+        mode="${entry##*:}"
+        dst="/${rel}"
+        if [ -f "$dst" ] && [ ! -L "$dst" ] && [ -r "$dst" ]; then
+            if [ "$(sha256_file "${SRC_DIR}/${rel}")" = "$(sha256_file "$dst")" ]; then
+                action="[OK]"
+            else
+                action="[UPDATE]"
+            fi
+        else
+            action="[CREATE]"
+        fi
+        echo "  ${action} ${dst} (root:root ${mode})"
+    done
+    if [ -f "$WG_DROPIN_SRC" ]; then
+        if [ -e /etc/systemd/system/wg-quick@wg0.service.d/restart.conf ]; then
+            echo "  [SKIP] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf exists"
+        else
+            echo "  [CREATE] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf (root:root 644)"
+        fi
+    fi
+    if [ "$VPNPI_PROFILE" = "low-mem" ] && [ -f "$JOURNAL_DROPIN_SRC" ]; then
+        if [ -e /etc/systemd/journald.conf.d/00-volatile.conf ]; then
+            echo "  [SKIP] /etc/systemd/journald.conf.d/00-volatile.conf exists"
+        else
+            echo "  [CREATE] /etc/systemd/journald.conf.d/00-volatile.conf (root:root 644)"
+        fi
+    fi
+    echo ""
+    echo "Конфигурации и секреты (не перезаписываются при повторном запуске):"
+    if [ ! -e "$INSTALL_ENV_FILE" ]; then
+        echo "  [CREATE] ${INSTALL_ENV_FILE} (root:root 644)"
+    elif [ "$CLI_NETWORK_OR_PROFILE_SET" -eq 1 ]; then
+        echo "  [UPDATE] ${INSTALL_ENV_FILE} (с резервной копией старого файла)"
+    else
+        echo "  [SKIP] ${INSTALL_ENV_FILE} exists"
+    fi
+    for pair in \
+        "/opt/AdGuardHome/AdGuardHome.yaml:600" \
+        "/etc/xray/config.json:600" \
+        "/etc/wireguard/custom.sh:755" \
+        "/etc/wireguard/ag-ipset.txt:644" \
+        "/etc/wireguard/bypass-macs.txt:644" \
+        "/etc/devices.json:644" \
+        "/etc/bot-guide.txt:644" \
+        "/etc/bot-features.txt:644" \
+        "/etc/bot-links.txt:644" \
+        "/etc/default/ai-sub:600" \
+        "/etc/default/tg-bot:600" \
+        "/etc/default/pi-dash:600"; do
+        dst="${pair%%:*}"
+        mode="${pair##*:}"
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+            echo "  [SKIP] ${dst} exists"
+        else
+            echo "  [CREATE] ${dst} (root:root ${mode})"
+        fi
+    done
+    if root_crontab_has_vpn_route; then
+        echo "  [WARN] root crontab already has vpn-route.sh; skipping /etc/cron.d/vpnpi to avoid duplicates"
+    elif [ -e "$CRON_FILE" ] || [ -L "$CRON_FILE" ]; then
+        echo "  [CHECK] ${CRON_FILE} (идемпотентное обновление при отличии)"
+    else
+        echo "  [CREATE] ${CRON_FILE} (root:root 644)"
+    fi
+    if [ "$WITH_SSH_HARDENING" -eq 1 ]; then
+        found_ak=$(find_ssh_authorized_keys || true)
+        if [ -n "$found_ak" ]; then
+            echo "  [INSTALL] ${SSH_HARDENING_DST} (authorized_keys найден: ${found_ak}, с проверкой sshd -t)"
+        else
+            echo "  [REFUSE] ${SSH_HARDENING_DST} (не найден непустой authorized_keys у SUDO_USER/root)"
+        fi
+    else
+        echo "  [SKIP] SSH hardening не запрошен (по умолчанию SSH не трогается)"
+    fi
+    echo "================================================================"
+}
+
+print_plan
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "Режим --dry-run: изменения в системе не выполнены."
+    exit 0
+fi
+
+if [ "$ASSUME_YES" -eq 0 ]; then
+    if [ -t 0 ]; then
+        read -r -p "Продолжить установку? [y/N]: " ans
+        case "${ans:-}" in
+            [yY]|[yY][eE][sS]) ;;
+            *)
+                echo "Установка отменена."
+                exit 0
+                ;;
+        esac
+    else
+        echo "Ошибка: неинтерактивный режим; передайте --yes для подтверждения" >&2
+        exit 1
+    fi
+fi
+
+# ==============================================================================
+# Шаг 1: Пакеты и бинарники (ДО любых изменений DNS / :53)
+# ==============================================================================
+
+if [ "${#MISSING_PACKAGES[@]}" -gt 0 ]; then
+    echo "Обновление индексов apt и установка недостающих пакетов: ${MISSING_PACKAGES[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_PACKAGES[@]}"
+else
+    echo "[OK] Все базовые пакеты уже установлены."
+fi
+
+if [ "$VPNPI_PROFILE" = "low-mem" ] && ! _zram_active; then
+    if [ "$NEED_ZRAM_TOOLS" -eq 1 ]; then
+        if apt-cache show zram-tools >/dev/null 2>&1; then
+            echo "Установка zram-tools для профиля low-mem..."
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zram-tools || echo "WARN: не удалось установить zram-tools" >&2
+        else
+            echo "WARN: пакет zram-tools недоступен в репозитории; пропуск zram" >&2
+        fi
+    fi
+    if [ -f /etc/default/zramswap ] || command -v zramswap >/dev/null 2>&1; then
+        if [ ! -e /etc/default/zramswap ]; then
+            cat > "${TMP_DIR}/zramswap" <<'EOF'
+ALGO=zstd
+PERCENT=50
+EOF
+            atomic_install_file "${TMP_DIR}/zramswap" "/etc/default/zramswap" "644" || true
+        fi
+        systemctl enable --now zramswap.service >/dev/null 2>&1 || echo "WARN: не удалось активировать zramswap (возможно нет модуля zram в ядре/VM)" >&2
+    fi
+fi
+
+if ! command -v conntrack >/dev/null 2>&1; then
+    echo "WARN: утилита conntrack недоступна в PATH" >&2
+fi
+
+require_cmd curl
+require_cmd tar
+
+# Обновляем автоопределение сети, если iproute2 был доустановлен
+detect_network
+
+if [ "$NEED_AGH_INSTALL" -eq 1 ]; then
+    agh_url="https://github.com/AdguardTeam/AdGuardHome/releases/download/${ADGUARD_VERSION}/${AGH_ASSET}"
+    agh_tgz="${TMP_DIR}/${AGH_ASSET}"
+    echo "Загрузка AdGuardHome ${ADGUARD_VERSION} (${ARCH})..."
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 -o "$agh_tgz" "$agh_url"
+    agh_got_sha=$(sha256_file "$agh_tgz")
+    if [ "$agh_got_sha" != "$AGH_EXPECTED_SHA" ]; then
+        echo "Ошибка: SHA-256 архива AdGuardHome не совпал (ожидался ${AGH_EXPECTED_SHA}, получен ${agh_got_sha})" >&2
+        exit 1
+    fi
+    mkdir -p "${TMP_DIR}/agh"
+    NEW_AGH_BIN="${TMP_DIR}/agh/AdGuardHome"
+    python3 - "$agh_tgz" "$NEW_AGH_BIN" <<'PY'
+import os, sys, tarfile
+
+tgz_path, out_path = sys.argv[1], sys.argv[2]
+with tarfile.open(tgz_path, "r:gz") as tf:
+    target = None
+    for member in tf.getmembers():
+        norm = member.name.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if ".." in norm.split("/") or norm.startswith("/"):
+            raise SystemExit(f"Небезопасный путь в архиве AdGuardHome: {member.name}")
+        if norm == "AdGuardHome/AdGuardHome":
+            target = member
+            break
+    if target is None:
+        raise SystemExit("В архиве AdGuardHome отсутствует AdGuardHome/AdGuardHome")
+    if not target.isfile():
+        raise SystemExit("Недопустимый тип записи AdGuardHome/AdGuardHome (ожидался обычный файл)")
+    src = tf.extractfile(target)
+    if src is None:
+        raise SystemExit("Не удалось прочитать бинарник AdGuardHome из архива")
+    with src, open(out_path, "wb") as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+if os.path.getsize(out_path) == 0:
+    raise SystemExit("Извлечённый бинарник AdGuardHome пуст")
+PY
+    chmod 755 "$NEW_AGH_BIN"
+    if ! "$NEW_AGH_BIN" --version >/dev/null 2>&1; then
+        echo "Ошибка: скачанный бинарник AdGuardHome не прошёл проверку --version" >&2
+        exit 1
+    fi
+    mkdir -p /opt/AdGuardHome
+    atomic_install_file "$NEW_AGH_BIN" "$AGH_BIN" "755"
+    echo "  [OK] AdGuardHome ${ADGUARD_VERSION} установлен."
+else
+    echo "  [SKIP] AdGuardHome ${ADGUARD_VERSION} уже установлен."
+fi
+
+if [ "$NEED_XRAY_INSTALL" -eq 1 ]; then
+    xray_url="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${XRAY_ASSET}"
+    xray_zip="${TMP_DIR}/${XRAY_ASSET}"
+    echo "Загрузка Xray-core ${XRAY_VERSION} (${ARCH})..."
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 -o "$xray_zip" "$xray_url"
+    xray_got_sha=$(sha256_file "$xray_zip")
+    if [ "$xray_got_sha" != "$XRAY_EXPECTED_SHA" ]; then
+        echo "Ошибка: SHA-256 архива Xray-core не совпал (ожидался ${XRAY_EXPECTED_SHA}, получен ${xray_got_sha})" >&2
+        exit 1
+    fi
+    mkdir -p "${TMP_DIR}/xray"
+    NEW_XRAY_BIN="${TMP_DIR}/xray/xray"
+    python3 - "$xray_zip" "$NEW_XRAY_BIN" <<'PY'
+import os, stat, sys, zipfile
+
+zip_path, out_path = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_path, "r") as zf:
+    member = None
+    for info in zf.infolist():
+        norm = info.filename.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        parts = norm.split("/")
+        if ".." in parts or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+            raise SystemExit(f"Небезопасный путь в архиве Xray-core: {info.filename}")
+        if norm == "xray":
+            member = info
+            break
+    if member is None:
+        raise SystemExit("В архиве Xray-core отсутствует файл xray")
+    file_mode = member.external_attr >> 16
+    if stat.S_ISLNK(file_mode) or (file_mode != 0 and not stat.S_ISREG(file_mode)):
+        raise SystemExit("Запрещённый тип записи xray в архиве (симлинк/спецфайл)")
+    with zf.open(member, "r") as src, open(out_path, "wb") as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+if os.path.getsize(out_path) == 0:
+    raise SystemExit("Извлечённый файл xray пуст")
+PY
+    chmod 755 "$NEW_XRAY_BIN"
+    if ! "$NEW_XRAY_BIN" version >/dev/null 2>&1; then
+        echo "Ошибка: скачанный бинарник xray не прошёл проверку version" >&2
+        exit 1
+    fi
+    mkdir -p /usr/local/bin
+    atomic_install_file "$NEW_XRAY_BIN" "$XRAY_BIN" "755"
+    echo "  [OK] Xray-core ${XRAY_VERSION} установлен."
+else
+    echo "  [SKIP] Xray-core ${XRAY_VERSION} уже установлен."
+fi
+
+# Опциональная установка Tailscale (никогда не тянет curl|sh без явного согласия)
+INSTALL_TS_NOW=0
+if [ "$TS_ALREADY_INSTALLED" -eq 0 ] && [ "$SKIP_TAILSCALE" -eq 0 ]; then
+    if [ "$WITH_TAILSCALE" -eq 1 ]; then
+        INSTALL_TS_NOW=1
+    elif [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+        read -r -p "Установить Tailscale (официальный скрипт https://tailscale.com/install.sh)? [y/N]: " ts_ans
+        case "${ts_ans:-}" in
+            [yY]|[yY][eE][sS]) INSTALL_TS_NOW=1 ;;
+            *) echo "  [SKIP] Установка Tailscale пропущена." ;;
+        esac
+    else
+        echo "  [SKIP] Tailscale не установлен (передайте --with-tailscale или установите вручную)."
+    fi
+fi
+if [ "$INSTALL_TS_NOW" -eq 1 ]; then
+    ts_script="${TMP_DIR}/tailscale-install.sh"
+    echo "Загрузка официального установщика Tailscale по HTTPS..."
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 -o "$ts_script" "https://tailscale.com/install.sh"
+    sh "$ts_script"
+    TS_ALREADY_INSTALLED=1
+fi
+
+# ==============================================================================
+# Шаг 2: Установка /etc/vpnpi/install.env и [CODE/SYSTEM] файлов
+# ==============================================================================
+
+INSTALL_ENV_TMP="${TMP_DIR}/install.env"
+ts=$(date +%Y%m%d-%H%M%S)
+BACKUP_DIR=""
+
+_write_install_env_file() {
+    local base_file="$1"
+    local out_file="$2"
+    python3 - "$base_file" "$out_file" \
+        "$CLI_LAN_IF_SET" "$LAN_IF" \
+        "$CLI_GW_IP_SET" "$GW_IP" \
+        "$CLI_LAN_IP_SET" "$LAN_IP" \
+        "$CLI_LAN_CIDR_SET" "$LAN_CIDR" \
+        "$CLI_PROFILE_SET" "$VPNPI_PROFILE" \
+        "$XRAY_TEMP_GOMEMLIMIT" <<'PY'
+import sys
+
+base_path, out_path = sys.argv[1], sys.argv[2]
+updates = {}
+if sys.argv[3] == "1":
+    updates["LAN_IF"] = sys.argv[4]
+if sys.argv[5] == "1":
+    updates["GW_IP"] = sys.argv[6]
+if sys.argv[7] == "1":
+    updates["LAN_IP"] = sys.argv[8]
+if sys.argv[9] == "1":
+    updates["LAN_CIDR"] = sys.argv[10]
+if sys.argv[11] == "1":
+    updates["VPNPI_PROFILE"] = sys.argv[12]
+    updates["XRAY_TEMP_GOMEMLIMIT"] = sys.argv[13]
+
+all_defaults = {
+    "LAN_IF": sys.argv[4],
+    "GW_IP": sys.argv[6],
+    "LAN_IP": sys.argv[8],
+    "LAN_CIDR": sys.argv[10],
+    "VPNPI_PROFILE": sys.argv[12],
+    "XRAY_TEMP_GOMEMLIMIT": sys.argv[13],
+}
+
+create_mode = base_path == ""
+if create_mode:
+    lines = [
+        "# vpnpi environment configuration (created by install.sh)",
+        f"LAN_IF={all_defaults['LAN_IF']}",
+        f"GW_IP={all_defaults['GW_IP']}",
+        f"LAN_IP={all_defaults['LAN_IP']}",
+        f"LAN_CIDR={all_defaults['LAN_CIDR']}",
+        f"VPNPI_PROFILE={all_defaults['VPNPI_PROFILE']}",
+        f"XRAY_TEMP_GOMEMLIMIT={all_defaults['XRAY_TEMP_GOMEMLIMIT']}",
+        "DEVICE_MODEL=",
+    ]
+    out_text = "\n".join(lines) + "\n"
+else:
+    with open(base_path, "r", encoding="utf-8", newline="") as f:
+        raw = f.read().replace("\r\n", "\n").replace("\r", "\n")
+    seen = set()
+    new_lines = []
+    for line in raw.split("\n"):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in updates:
+                new_lines.append(f"{key}={updates[key]}")
+                seen.add(key)
+                continue
+        new_lines.append(line)
+    while new_lines and new_lines[-1] == "":
+        new_lines.pop()
+    for key, val in updates.items():
+        if key not in seen:
+            new_lines.append(f"{key}={val}")
+    out_text = "\n".join(new_lines) + "\n"
+
+with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write(out_text)
+PY
+}
+
+mkdir -p /etc/vpnpi
+chmod 755 /etc/vpnpi
+if [ ! -e "$INSTALL_ENV_FILE" ]; then
+    _write_install_env_file "" "$INSTALL_ENV_TMP"
+    atomic_install_file "$INSTALL_ENV_TMP" "$INSTALL_ENV_FILE" "644"
+    echo "  [CREATE] ${INSTALL_ENV_FILE}"
+elif [ "$CLI_NETWORK_OR_PROFILE_SET" -eq 1 ]; then
+    BACKUP_DIR="/var/backups/vpnpi-install-${ts}"
+    prev_umask=$(umask)
+    umask 077
+    mkdir -p "$BACKUP_DIR"
+    chmod 700 "$BACKUP_DIR"
+    chown root:root "$BACKUP_DIR"
+    cp -a -- "$INSTALL_ENV_FILE" "${BACKUP_DIR}/install.env"
+    umask "$prev_umask"
+    _write_install_env_file "$INSTALL_ENV_FILE" "$INSTALL_ENV_TMP"
+    atomic_install_file "$INSTALL_ENV_TMP" "$INSTALL_ENV_FILE" "644"
+    echo "  [UPDATE] ${INSTALL_ENV_FILE} (резервная копия: ${BACKUP_DIR}/install.env)"
+else
+    echo "  [SKIP] ${INSTALL_ENV_FILE} exists"
+fi
+
+# Безопасные каталоги
+mkdir -p /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome/data
+chmod 700 /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome/data
+chown root:root /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome/data
+
+# [CODE/SYSTEM] манифест (идентично update.sh)
+for entry in "${MANIFEST[@]}"; do
+    rel="${entry%%:*}"
+    mode="${entry##*:}"
+    src="${SRC_DIR}/${rel}"
+    dst="/${rel}"
+    if [ -f "$dst" ] && [ ! -L "$dst" ] && [ "$(sha256_file "$src")" = "$(sha256_file "$dst")" ]; then
+        chmod "$mode" "$dst"
+        chown root:root "$dst"
+        echo "  [OK] ${dst}"
+    else
+        atomic_install_file "$src" "$dst" "$mode"
+        echo "  [INSTALL] ${dst} (root:root ${mode})"
+    fi
+done
+
+if [ ! -e /etc/systemd/system/wg-quick@wg0.service.d/restart.conf ]; then
+    atomic_install_file "$WG_DROPIN_SRC" "/etc/systemd/system/wg-quick@wg0.service.d/restart.conf" "644"
+    echo "  [CREATE] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf"
+else
+    echo "  [SKIP] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf exists"
+fi
+
+if [ "$VPNPI_PROFILE" = "low-mem" ] && [ -f "$JOURNAL_DROPIN_SRC" ]; then
+    if [ ! -e /etc/systemd/journald.conf.d/00-volatile.conf ]; then
+        atomic_install_file "$JOURNAL_DROPIN_SRC" "/etc/systemd/journald.conf.d/00-volatile.conf" "644"
+        echo "  [CREATE] /etc/systemd/journald.conf.d/00-volatile.conf"
+    else
+        echo "  [SKIP] /etc/systemd/journald.conf.d/00-volatile.conf exists"
+    fi
+fi
+
+# ==============================================================================
+# Шаг 3: Идемпотентное создание пользовательских конфигов и секретов
+# ==============================================================================
+
+install_if_missing() {
+    local src="$1"
+    local dst="$2"
+    local mode="$3"
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        echo "  [SKIP] ${dst} exists"
+        return 0
+    fi
+    atomic_install_file "$src" "$dst" "$mode"
+    echo "  [CREATE] ${dst} (root:root ${mode})"
+}
+
+# AdGuardHome.yaml: dhcp.enabled=false, RFC1918 + 100.64.0.0/10 + 127.0.0.0/8, случайный bcrypt-пароль
+GENERATED_AGH_USER="admin"
+GENERATED_AGH_PASS=""
+AGH_BCRYPT_MISSING=0
+if [ ! -e /opt/AdGuardHome/AdGuardHome.yaml ] && [ ! -L /opt/AdGuardHome/AdGuardHome.yaml ]; then
+    agh_yaml_tmp="${TMP_DIR}/AdGuardHome.yaml"
+    agh_pw_tmp="${TMP_DIR}/agh-admin-pw"
+    agh_user_tmp="${TMP_DIR}/agh-admin-user"
+    rm -f -- "$agh_pw_tmp" "$agh_user_tmp"
+    agh_gen_rc=0
+    python3 - "$AGH_TMPL_SRC" "$agh_yaml_tmp" "$LAN_IF" "$LAN_IP" "$GW_IP" "$LAN_CIDR" "$agh_pw_tmp" "$agh_user_tmp" <<'PY' || agh_gen_rc=$?
+import ipaddress, os, secrets, sys
+
+src_path, dst_path, lan_if, lan_ip, gw_ip, lan_cidr, pw_path, user_path = sys.argv[1:9]
+required_allowed = [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+]
+if lan_cidr:
+    try:
+        net = ipaddress.IPv4Network(lan_cidr, strict=False)
+        if not any(net.subnet_of(ipaddress.IPv4Network(r)) for r in required_allowed):
+            required_allowed.append(str(net))
+    except ValueError:
+        pass
+
+with open(src_path, "r", encoding="utf-8", newline="") as f:
+    raw = f.read().replace("\r\n", "\n").replace("\r", "\n")
+
+lines = raw.split("\n")
+out = []
+top = ""
+sub = ""
+in_allowed = False
+allowed_seen = set()
+allowed_indent = "    "
+allowed_block_present = False
+in_bootstrap = False
+dhcp_seen = False
+dhcp_enabled_seen = False
+admin_user = "admin"
+bcrypt_missing = False
+generated_pw = None
+bcrypt_hash = None
+
+if "CHANGE_ME_BCRYPT_HASH" in raw:
+    try:
+        import bcrypt
+    except ImportError:
+        bcrypt_missing = True
+    else:
+        generated_pw = secrets.token_urlsafe(12)
+        bcrypt_hash = bcrypt.hashpw(generated_pw.encode("utf-8"), bcrypt.gensalt(rounds=10)).decode("ascii")
+
+def _flush_allowed():
+    for entry in required_allowed:
+        if entry not in allowed_seen:
+            out.append(f"{allowed_indent}- {entry}")
+            allowed_seen.add(entry)
+
+for line in lines:
+    stripped = line.strip()
+    indent = len(line) - len(line.lstrip(" "))
+    is_content = bool(stripped) and not stripped.startswith("#")
+
+    if is_content and indent == 0:
+        if in_allowed:
+            _flush_allowed()
+            in_allowed = False
+        if top == "dhcp" and dhcp_seen and not dhcp_enabled_seen:
+            out.append("  enabled: false")
+            dhcp_enabled_seen = True
+        in_bootstrap = False
+        if ":" in stripped:
+            top = stripped.split(":", 1)[0].strip()
+            sub = ""
+            if top == "dhcp":
+                dhcp_seen = True
+
+    elif is_content and indent == 2:
+        if in_allowed:
+            _flush_allowed()
+            in_allowed = False
+        in_bootstrap = False
+        if top == "users" and stripped.startswith("- name:"):
+            candidate = stripped.split(":", 1)[1].strip().strip("'\"")
+            if candidate:
+                admin_user = candidate
+        elif ":" in stripped and not stripped.startswith("- "):
+            sub = stripped.split(":", 1)[0].strip()
+            if top == "dns" and sub == "allowed_clients":
+                allowed_block_present = True
+                if stripped.endswith("[]"):
+                    out.append("  allowed_clients:")
+                    in_allowed = True
+                    continue
+                in_allowed = True
+            elif top == "dns" and sub == "bootstrap_dns":
+                in_bootstrap = True
+            elif top == "dhcp" and sub == "enabled":
+                dhcp_enabled_seen = True
+                out.append("  enabled: false")
+                continue
+            elif top == "dhcp" and sub == "interface_name" and lan_if:
+                out.append(f"  interface_name: {lan_if}")
+                continue
+
+    elif is_content and top == "users" and indent >= 4 and "CHANGE_ME_BCRYPT_HASH" in line and bcrypt_hash is not None:
+        out.append(line.replace("CHANGE_ME_BCRYPT_HASH", bcrypt_hash))
+        continue
+
+    elif is_content and in_allowed and indent >= 4 and stripped.startswith("- "):
+        allowed_indent = line[:indent]
+        val = stripped[2:].strip().strip("'\"")
+        allowed_seen.add(val)
+
+    elif is_content and in_bootstrap and indent >= 4 and stripped.startswith("- ") and gw_ip:
+        val = stripped[2:].strip().strip("'\"")
+        if val == "192.168.0.1" and gw_ip != "192.168.0.1":
+            out.append(f"{line[:indent]}- {gw_ip}")
+            continue
+
+    elif is_content and top == "dhcp" and sub == "dhcpv4" and indent == 4 and stripped.startswith("gateway_ip:") and lan_ip:
+        out.append(f"    gateway_ip: {lan_ip}")
+        continue
+
+    out.append(line)
+
+if in_allowed:
+    _flush_allowed()
+if top == "dhcp" and dhcp_seen and not dhcp_enabled_seen:
+    out.append("  enabled: false")
+
+if not allowed_block_present:
+    final_lines = []
+    inserted = False
+    for line in out:
+        final_lines.append(line)
+        if not inserted and line.strip() == "dns:":
+            final_lines.append("  allowed_clients:")
+            for entry in required_allowed:
+                final_lines.append(f"    - {entry}")
+            inserted = True
+    out = final_lines
+
+result = "\n".join(out)
+if not dhcp_seen:
+    result = result.rstrip("\n") + "\ndhcp:\n  enabled: false\n"
+if not result.endswith("\n"):
+    result += "\n"
+with open(dst_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write(result)
+if generated_pw is not None:
+    fd = os.open(pw_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(generated_pw)
+    ufd = os.open(user_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(ufd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(admin_user)
+if bcrypt_missing:
+    raise SystemExit(42)
+PY
+    if [ "$agh_gen_rc" -ne 0 ] && [ "$agh_gen_rc" -ne 42 ]; then
+        echo "Ошибка: не удалось подготовить /opt/AdGuardHome/AdGuardHome.yaml" >&2
+        exit 1
+    fi
+    if [ "$agh_gen_rc" -eq 42 ]; then
+        AGH_BCRYPT_MISSING=1
+        echo "WARN: python3-bcrypt недоступен — CHANGE_ME_BCRYPT_HASH не заменён. Замените его в /opt/AdGuardHome/AdGuardHome.yaml командой:" >&2
+        echo "  sudo sed -i \"s|CHANGE_ME_BCRYPT_HASH|\$(htpasswd -nbBC 10 \"\" 'ВАШ_ПАРОЛЬ' | cut -d: -f2)|\" /opt/AdGuardHome/AdGuardHome.yaml && sudo systemctl restart AdGuardHome" >&2
+    fi
+    if [ -s "$agh_pw_tmp" ]; then
+        GENERATED_AGH_PASS=$(cat "$agh_pw_tmp")
+        rm -f -- "$agh_pw_tmp"
+    fi
+    if [ -s "$agh_user_tmp" ]; then
+        GENERATED_AGH_USER=$(cat "$agh_user_tmp")
+        rm -f -- "$agh_user_tmp"
+    fi
+    atomic_install_file "$agh_yaml_tmp" "/opt/AdGuardHome/AdGuardHome.yaml" "600"
+    if [ -n "$GENERATED_AGH_PASS" ]; then
+        echo "  [CREATE] /opt/AdGuardHome/AdGuardHome.yaml (root:root 600, dhcp.enabled=false, пароль сгенерирован)"
+    else
+        echo "  [CREATE] /opt/AdGuardHome/AdGuardHome.yaml (root:root 600, dhcp.enabled=false)"
+    fi
+else
+    echo "  [SKIP] /opt/AdGuardHome/AdGuardHome.yaml exists"
+fi
+
+install_if_missing "$XRAY_TMPL_SRC" "/etc/xray/config.json" "600"
+install_if_missing "$CUSTOM_TMPL_SRC" "/etc/wireguard/custom.sh" "755"
+install_if_missing "$AG_IPSET_TMPL_SRC" "/etc/wireguard/ag-ipset.txt" "644"
+install_if_missing "$BYPASS_MACS_SRC" "/etc/wireguard/bypass-macs.txt" "644"
+install_if_missing "$BOT_GUIDE_SRC" "/etc/bot-guide.txt" "644"
+install_if_missing "$BOT_FEATURES_SRC" "/etc/bot-features.txt" "644"
+install_if_missing "$BOT_LINKS_TMPL_SRC" "/etc/bot-links.txt" "644"
+install_if_missing "$AI_SUB_TMPL_SRC" "/etc/default/ai-sub" "600"
+
+if [ ! -e /etc/devices.json ] && [ ! -L /etc/devices.json ]; then
+    printf '{}\n' > "${TMP_DIR}/devices.json"
+    atomic_install_file "${TMP_DIR}/devices.json" "/etc/devices.json" "644"
+    echo "  [CREATE] /etc/devices.json (root:root 644)"
+else
+    echo "  [SKIP] /etc/devices.json exists"
+fi
+
+if [ ! -e /etc/default/tg-bot ] && [ ! -L /etc/default/tg-bot ]; then
+    tg_env_tmp="${TMP_DIR}/tg-bot"
+    python3 - "$TG_BOT_TMPL_SRC" "$tg_env_tmp" <<'PY'
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with open(src_path, "r", encoding="utf-8", newline="") as f:
+    raw = f.read().replace("\r\n", "\n").replace("\r", "\n")
+seen_tok = False
+seen_adm = False
+out = []
+for line in raw.split("\n"):
+    s = line.strip()
+    if s and not s.startswith("#") and "=" in s:
+        k = s.split("=", 1)[0].strip()
+        if k == "TG_BOT_TOKEN":
+            out.append("TG_BOT_TOKEN=")
+            seen_tok = True
+            continue
+        if k == "TG_ADMIN_ID":
+            out.append("TG_ADMIN_ID=")
+            seen_adm = True
+            continue
+    out.append(line)
+while out and out[-1] == "":
+    out.pop()
+if not seen_tok:
+    out.append("TG_BOT_TOKEN=")
+if not seen_adm:
+    out.append("TG_ADMIN_ID=")
+with open(dst_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write("\n".join(out) + "\n")
+PY
+    atomic_install_file "$tg_env_tmp" "/etc/default/tg-bot" "600"
+    echo "  [CREATE] /etc/default/tg-bot (root:root 600, TG_BOT_TOKEN/TG_ADMIN_ID оставлены пустыми)"
+else
+    echo "  [SKIP] /etc/default/tg-bot exists"
+fi
+
+GENERATED_DASH_PIN=""
+if [ ! -e /etc/default/pi-dash ] && [ ! -L /etc/default/pi-dash ]; then
+    GENERATED_DASH_PIN=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
+    dash_env_tmp="${TMP_DIR}/pi-dash"
+    python3 - "$PI_DASH_TMPL_SRC" "$dash_env_tmp" "$GENERATED_DASH_PIN" <<'PY'
+import sys
+
+src_path, dst_path, pin = sys.argv[1:4]
+with open(src_path, "r", encoding="utf-8", newline="") as f:
+    raw = f.read().replace("\r\n", "\n").replace("\r", "\n")
+overrides = {
+    "DASH_PIN": pin,
+    "DASH_REQUIRE_AUTH_GET": "1",
+    "DASH_HTTP_DEMO": "0",
+}
+seen = set()
+out = []
+for line in raw.split("\n"):
+    s = line.strip()
+    if s and not s.startswith("#") and "=" in s:
+        k = s.split("=", 1)[0].strip()
+        if k in overrides:
+            out.append(f"{k}={overrides[k]}")
+            seen.add(k)
+            continue
+    out.append(line)
+while out and out[-1] == "":
+    out.pop()
+for k, v in overrides.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+with open(dst_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write("\n".join(out) + "\n")
+PY
+    atomic_install_file "$dash_env_tmp" "/etc/default/pi-dash" "600"
+    echo "  [CREATE] /etc/default/pi-dash (root:root 600, DASH_PIN сгенерирован)"
+else
+    echo "  [SKIP] /etc/default/pi-dash exists"
+fi
+
+# Идемпотентный cron (/etc/cron.d/vpnpi) с защитой от дубля в root crontab
+if root_crontab_has_vpn_route; then
+    echo "  [WARN] root crontab already has vpn-route.sh; skipping /etc/cron.d/vpnpi to avoid duplicates" >&2
+else
+    cron_tmp="${TMP_DIR}/vpnpi.cron"
+    cat > "$cron_tmp" <<'EOF'
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 4 * * * root UPDATE_RU_ZONE=1 /etc/wireguard/vpn-route.sh 2>&1 | /usr/bin/logger -t ru-zone
+0 12 * * 0 root /usr/bin/python3 -c "import sys; sys.path.append('/opt'); import bot_ext; bot_ext.backup()"
+EOF
+    if [ -f "$CRON_FILE" ] && [ ! -L "$CRON_FILE" ] && [ "$(sha256_file "$cron_tmp")" = "$(sha256_file "$CRON_FILE")" ]; then
+        chmod 644 "$CRON_FILE"
+        chown root:root "$CRON_FILE"
+        echo "  [OK] ${CRON_FILE}"
+    else
+        atomic_install_file "$cron_tmp" "$CRON_FILE" "644"
+        echo "  [INSTALL] ${CRON_FILE} (root:root 644)"
+    fi
+fi
+
+# Opt-in SSH hardening (только при наличии непустого authorized_keys и успешном sshd -t)
+if [ "$WITH_SSH_HARDENING" -eq 1 ]; then
+    ak_path=""
+    ak_path=$(find_ssh_authorized_keys || true)
+    if [ -z "$ak_path" ]; then
+        echo "WARN: --with-ssh-hardening пропущен — не найден непустой .ssh/authorized_keys у SUDO_USER/root" >&2
+    elif ! command -v sshd >/dev/null 2>&1; then
+        echo "WARN: --with-ssh-hardening пропущен — утилита sshd не найдена" >&2
+    else
+        ssh_bak=""
+        if [ -e "$SSH_HARDENING_DST" ] || [ -L "$SSH_HARDENING_DST" ]; then
+            ssh_bak="${TMP_DIR}/00-no-password.conf.bak"
+            cp -a -- "$SSH_HARDENING_DST" "$ssh_bak"
+        fi
+        atomic_install_file "$SSH_HARDEN_SRC" "$SSH_HARDENING_DST" "644"
+        if sshd -t; then
+            systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+            echo "  [OK] ${SSH_HARDENING_DST} установлен и проверен (sshd -t)"
+        else
+            if [ -n "$ssh_bak" ]; then
+                cp -a -- "$ssh_bak" "$SSH_HARDENING_DST" || rm -f -- "$SSH_HARDENING_DST"
+            else
+                rm -f -- "$SSH_HARDENING_DST"
+            fi
+            echo "WARN: sshd -t завершился с ошибкой — ${SSH_HARDENING_DST} откачен" >&2
+        fi
+    fi
+fi
+
+# ==============================================================================
+# Шаг 4: Освобождение порта :53 (systemd-resolved) — строго ПОСЛЕ загрузок
+# ==============================================================================
+
+if is_resolved_listening_53; then
+    echo "Освобождение порта :53 от systemd-resolved (DNSStubListener=no)..."
+    resolved_tmp="${TMP_DIR}/10-vpnpi-no-stub.conf"
+    cat > "$resolved_tmp" <<'EOF'
+[Resolve]
+DNSStubListener=no
+EOF
+    atomic_install_file "$resolved_tmp" "$RESOLVED_DROPIN" "644"
+    systemctl restart systemd-resolved
+    if [ -L /etc/resolv.conf ] && [ ! -e /etc/resolv.conf ]; then
+        if [ -s /run/systemd/resolve/resolv.conf ]; then
+            ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+            echo "  [OK] Исправлен битый симлинк /etc/resolv.conf -> /run/systemd/resolve/resolv.conf"
+        else
+            echo "WARN: /etc/resolv.conf является битым симлинком, проверьте DNS вручную" >&2
+        fi
+    fi
+fi
+
+OTHER_DNS_53=$(detect_other_dns_53 || true)
+if [ -n "$OTHER_DNS_53" ]; then
+    echo "WARN: порт :53 всё ещё занят другим процессом — AdGuardHome может не запуститься:" >&2
+    printf '  %s\n' "$OTHER_DNS_53" >&2
+fi
+
+# ==============================================================================
+# Шаг 5: Аккуратный запуск служб
+# ==============================================================================
+
+systemctl daemon-reload
+modprobe nf_conntrack 2>/dev/null || true
+modprobe tcp_bbr 2>/dev/null || true
+sysctl --system >/dev/null || echo "WARN: sysctl --system завершился с предупреждениями" >&2
+
+SVC_STATUS_AGH="inactive"
+SVC_STATUS_DASH="inactive"
+SVC_STATUS_WG="waiting for config"
+SVC_STATUS_BOT="waiting for config"
+SVC_STATUS_XRAY="waiting for config"
+SVC_STATUS_TS="not installed"
+
+if "$AGH_BIN" --check-config -c /opt/AdGuardHome/AdGuardHome.yaml >/dev/null 2>&1; then
+    if systemctl enable --now AdGuardHome >/dev/null 2>&1 && systemctl is-active --quiet AdGuardHome; then
+        SVC_STATUS_AGH="active"
+    else
+        SVC_STATUS_AGH="failed to start (проверьте journalctl -u AdGuardHome)"
+    fi
+else
+    echo "WARN: AdGuardHome --check-config не прошёл; служба не запущена" >&2
+    SVC_STATUS_AGH="waiting for valid config"
+fi
+
+if systemctl enable --now pi-dash >/dev/null 2>&1 && systemctl is-active --quiet pi-dash; then
+    SVC_STATUS_DASH="active"
+else
+    SVC_STATUS_DASH="failed to start (проверьте journalctl -u pi-dash)"
+fi
+
+if wg0_is_configured; then
+    if systemctl enable --now wg-quick@wg0 >/dev/null 2>&1 && systemctl is-active --quiet wg-quick@wg0; then
+        SVC_STATUS_WG="active"
+    else
+        SVC_STATUS_WG="failed to start (проверьте journalctl -u wg-quick@wg0)"
+    fi
+else
+    echo "  [WAIT] wg-quick@wg0: waiting for config (/etc/wireguard/wg0.conf)"
+fi
+
+if tg_bot_is_configured; then
+    if systemctl enable --now tg-bot >/dev/null 2>&1 && systemctl is-active --quiet tg-bot; then
+        SVC_STATUS_BOT="active"
+    else
+        SVC_STATUS_BOT="failed to start (проверьте journalctl -u tg-bot)"
+    fi
+else
+    echo "  [WAIT] tg-bot: waiting for config (/etc/default/tg-bot)"
+fi
+
+if xray_is_configured; then
+    if systemctl enable --now xray-ai >/dev/null 2>&1 && systemctl is-active --quiet xray-ai; then
+        SVC_STATUS_XRAY="active"
+    else
+        SVC_STATUS_XRAY="failed to start (проверьте journalctl -u xray-ai)"
+    fi
+else
+    echo "  [WAIT] xray-ai: waiting for config (/etc/xray/config.json)"
+fi
+
+if [ "$TS_ALREADY_INSTALLED" -eq 1 ]; then
+    if systemctl is-active --quiet tailscaled 2>/dev/null; then
+        SVC_STATUS_TS="active"
+    else
+        SVC_STATUS_TS="installed (inactive)"
+    fi
+fi
+
+# ==============================================================================
+# Финальная сводка и чек-лист следующих шагов
+# ==============================================================================
+
+echo ""
+echo "================================================================"
+echo "Установка vpnpi завершена"
+echo "================================================================"
+echo "Профиль:       ${VPNPI_PROFILE}"
+echo "Архитектура:   ${ARCH}"
+echo "ОС:            ${OS_PRETTY}"
+echo "Сеть:          LAN_IF=${LAN_IF}  LAN_IP=${LAN_IP:-auto}  GW_IP=${GW_IP}  LAN_CIDR=${LAN_CIDR}"
+echo ""
+echo "Статус служб:"
+echo "  AdGuardHome:   ${SVC_STATUS_AGH}"
+echo "  pi-dash:       ${SVC_STATUS_DASH}"
+echo "  wg-quick@wg0:  ${SVC_STATUS_WG}"
+echo "  tg-bot:        ${SVC_STATUS_BOT}"
+echo "  xray-ai:       ${SVC_STATUS_XRAY}"
+echo "  tailscaled:    ${SVC_STATUS_TS}"
+echo ""
+echo "Дашборд:       http://${LAN_IP:-<LAN_IP>}:8888"
+if [ -n "$GENERATED_DASH_PIN" ]; then
+    echo "Сгенерирован DASH_PIN (сохранён в /etc/default/pi-dash, запишите сейчас!): ${GENERATED_DASH_PIN}"
+fi
+echo "AdGuard Home:  http://${LAN_IP:-<LAN_IP>}"
+if [ -n "$GENERATED_AGH_PASS" ]; then
+    echo "Сгенерирован доступ в AdGuard Home (запишите сейчас!): логин=${GENERATED_AGH_USER}  пароль=${GENERATED_AGH_PASS}"
+elif [ "$AGH_BCRYPT_MISSING" -eq 1 ]; then
+    echo "WARN: пароль AdGuard Home не задан — python3-bcrypt отсутствовал, замените CHANGE_ME_BCRYPT_HASH вручную."
+fi
+echo ""
+echo "Следующие шаги:"
+echo "  1. Положите /etc/wireguard/wg0.conf (chmod 600, Table = off, MTU = 1280,"
+echo "     PostUp = /etc/wireguard/vpn-route.sh) и выполните:"
+echo "       sudo systemctl enable --now wg-quick@wg0"
+echo "  2. Заполните TG_BOT_TOKEN и TG_ADMIN_ID в /etc/default/tg-bot (chmod 600) и выполните:"
+echo "       sudo systemctl enable --now tg-bot"
+echo "  3. Заполните VLESS-узлы в /etc/xray/config.json (либо укажите AI_SUB_URL"
+echo "     в /etc/default/ai-sub и подберите узлы через бота) и выполните:"
+echo "       sudo systemctl enable --now xray-ai"
+echo "  4. Войдите в веб-интерфейс AdGuard Home (http://${LAN_IP:-<LAN_IP>}) с выданным паролем;"
+echo "     при необходимости включите DHCP в UI после отключения DHCP на роутере."
+echo "  5. При желании подключите Tailscale Exit Node:"
+echo "       sudo tailscale up --advertise-exit-node --accept-dns=false"
+echo "     и выпустите HTTPS-сертификат в /etc/ssl/vpnpi/ (tailscale cert)."
+echo "  6. После проверки входа по SSH-ключу в новой сессии при желании выполните:"
+echo "       sudo ./install.sh --with-ssh-hardening"
+echo "================================================================"
