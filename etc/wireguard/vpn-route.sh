@@ -324,11 +324,11 @@ elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s "$RU_ZONE_FILE" ]; then
     fi
 fi
 
-ipset create ai_ips hash:net maxelem 10000 -exist
-ipset create ru_zone hash:net maxelem 100000 -exist
-ipset create ru_ips hash:net maxelem 65536 -exist
-ipset create vpn_ips hash:net maxelem 10000 -exist
-ipset create tg_ips hash:net maxelem 1024 -exist
+ipset list -t ai_ips >/dev/null 2>&1 || ipset create ai_ips hash:net maxelem 10000 -exist
+ipset list -t ru_zone >/dev/null 2>&1 || ipset create ru_zone hash:net maxelem 100000 -exist
+ipset list -t ru_ips >/dev/null 2>&1 || ipset create ru_ips hash:net maxelem 100000 -exist
+ipset list -t vpn_ips >/dev/null 2>&1 || ipset create vpn_ips hash:net maxelem 10000 -exist
+ipset list -t tg_ips >/dev/null 2>&1 || ipset create tg_ips hash:net maxelem 1024 -exist
 
 if [ "$RU_READY" = "1" ] && [ -s "$RU_CLEAN" ]; then
     if [ ! -f "$RU_ZONE_FILE" ] || ! cmp -s "$RU_CLEAN" "$RU_ZONE_FILE"; then

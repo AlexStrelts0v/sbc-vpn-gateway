@@ -26,6 +26,7 @@ CLIENT_MAC="aa:bb:cc:dd:ee:ff"
 # через отдельную идемпотентную цепочку CUSTOM_MANGLE строго ПОСЛЕ BYPASS_MAC, TG_DIRECT и AI_DIRECT и ДО MARK 100.
 # Метка 0x66/0xff сохраняет проход через VPN_FORWARD в режиме XRAY_ALL=1 (не конфликтует с 0x64 wg0 и 0xff Xray).
 # Порт 3478 (общий STUN) намеренно исключён, чтобы звонки/STUN Telegram не утекали мимо VPN/Xray.
+# ipset list -t ru_ips >/dev/null 2>&1 || ipset create ru_ips hash:net maxelem 100000 -exist
 # if ! ipset restore <<'EOF'
 # add ru_ips 198.51.100.0/24 -exist
 # EOF

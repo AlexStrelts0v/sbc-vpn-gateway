@@ -172,9 +172,24 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
 
     def test_ru_zone_split_quad9_xray_all_nontcp_lock_order_and_guards(self):
         vr = self._read_vr()
-        # ru_zone + ru_ips split
-        self.assertIn("ipset create ru_zone hash:net maxelem 100000 -exist", vr)
-        self.assertIn("ipset create ru_ips hash:net maxelem 65536 -exist", vr)
+        # ru_zone + ru_ips split (guarded against maxelem mismatch on existing sets)
+        for set_name, maxelem in (("ai_ips", 10000), ("ru_zone", 100000), ("ru_ips", 100000), ("vpn_ips", 10000), ("tg_ips", 1024)):
+            self.assertIn(f"ipset list -t {set_name} >/dev/null 2>&1 || ipset create {set_name} hash:net maxelem {maxelem} -exist", vr)
+        self.assertNotIn("maxelem 65536", vr)
+        # custom.sh / custom.example.sh and systemd units use ipset list -t guard
+        custom_path = os.path.join(REPO_ROOT, "etc", "wireguard", "custom.sh")
+        if not os.path.isfile(custom_path):
+            custom_path = os.path.join(REPO_ROOT, "etc", "wireguard", "custom.example.sh")
+        with open(custom_path, encoding="utf-8", newline="") as f:
+            custom_txt = f.read()
+        self.assertIn("ipset list -t ru_ips >/dev/null 2>&1 || ipset create ru_ips hash:net maxelem 100000 -exist", custom_txt)
+        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "AdGuardHome.service"), encoding="utf-8", newline="") as f:
+            agh_txt = f.read()
+        for set_name, maxelem in (("ai_ips", 10000), ("ru_zone", 100000), ("ru_ips", 100000), ("vpn_ips", 10000), ("tg_ips", 1024)):
+            self.assertIn(f"ExecStartPre=+/bin/sh -c 'ipset list -t {set_name} >/dev/null 2>&1 || ipset create {set_name} hash:net maxelem {maxelem} -exist'", agh_txt)
+        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "xray-ai.service"), encoding="utf-8", newline="") as f:
+            xray_txt = f.read()
+        self.assertIn("ExecStartPre=+/bin/sh -c 'ipset list -t ai_ips >/dev/null 2>&1 || ipset create ai_ips hash:net maxelem 10000 -exist'", xray_txt)
         self.assertIn("ipset swap ru_zone_new ru_zone", vr)
         self.assertNotIn("ipset swap ru_ips_new ru_ips", vr)
         self.assertNotIn("ipset flush ru_ips", vr)

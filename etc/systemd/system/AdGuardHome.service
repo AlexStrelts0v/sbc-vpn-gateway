@@ -7,11 +7,11 @@ After=network-online.target wg-quick@wg0.service
 
 [Service]
 Environment=GOMEMLIMIT=95MiB
-ExecStartPre=+/usr/bin/env ipset create ai_ips hash:net maxelem 10000 -exist
-ExecStartPre=+/usr/bin/env ipset create ru_zone hash:net maxelem 100000 -exist
-ExecStartPre=+/usr/bin/env ipset create ru_ips hash:net maxelem 65536 -exist
-ExecStartPre=+/usr/bin/env ipset create vpn_ips hash:net maxelem 10000 -exist
-ExecStartPre=+/usr/bin/env ipset create tg_ips hash:net maxelem 1024 -exist
+ExecStartPre=+/bin/sh -c 'ipset list -t ai_ips >/dev/null 2>&1 || ipset create ai_ips hash:net maxelem 10000 -exist'
+ExecStartPre=+/bin/sh -c 'ipset list -t ru_zone >/dev/null 2>&1 || ipset create ru_zone hash:net maxelem 100000 -exist'
+ExecStartPre=+/bin/sh -c 'ipset list -t ru_ips >/dev/null 2>&1 || ipset create ru_ips hash:net maxelem 100000 -exist'
+ExecStartPre=+/bin/sh -c 'ipset list -t vpn_ips >/dev/null 2>&1 || ipset create vpn_ips hash:net maxelem 10000 -exist'
+ExecStartPre=+/bin/sh -c 'ipset list -t tg_ips >/dev/null 2>&1 || ipset create tg_ips hash:net maxelem 1024 -exist'
 ExecStart=/opt/AdGuardHome/AdGuardHome "-s" "run"
 
 WorkingDirectory=/opt/AdGuardHome

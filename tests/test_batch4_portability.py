@@ -387,7 +387,8 @@ class TestBatch4ConfigsAndScripts(unittest.TestCase):
             with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", svc), encoding="utf-8") as f:
                 txt = f.read()
             self.assertNotIn("/usr/sbin/ipset", txt)
-            self.assertIn("/usr/bin/env ipset", txt)
+            self.assertIn("/bin/sh -c 'ipset list -t ", txt)
+            self.assertIn(" || ipset create ", txt)
 
         with open(os.path.join(REPO_ROOT, "etc", "vpnpi", "install.env.example"), encoding="utf-8") as f:
             ex = f.read()

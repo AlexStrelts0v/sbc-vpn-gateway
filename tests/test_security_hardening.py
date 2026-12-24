@@ -100,8 +100,8 @@ class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
         self.assertIn("cmp -s", script)
         self.assertNotIn("ipset flush ru_ips\n", script)
         self.assertNotIn("ipset swap ru_ips_new ru_ips", script)
-        self.assertIn("ipset create ru_zone hash:net maxelem 100000 -exist", script)
-        self.assertIn("ipset create ru_ips hash:net maxelem 65536 -exist", script)
+        self.assertIn("ipset list -t ru_zone >/dev/null 2>&1 || ipset create ru_zone hash:net maxelem 100000 -exist", script)
+        self.assertIn("ipset list -t ru_ips >/dev/null 2>&1 || ipset create ru_ips hash:net maxelem 100000 -exist", script)
         self.assertIn("ipset swap ru_zone_new ru_zone", script)
         self.assertIn("ipset destroy ru_zone_new", script)
 
