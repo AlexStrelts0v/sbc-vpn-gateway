@@ -1768,7 +1768,8 @@ def _run_ai_sub_retry(cq_mid):
         now_ts = time.time()
         ts_str = time.strftime("%d.%m %H:%M:%S", time.localtime(now_ts))
         if ok:
-            bot_ext._ai_sub_err_ts = 0.0
+            with bot_ext._ai_state_lock:
+                bot_ext._ai_sub_err_ts = 0.0
             clean_info = bot_ext._redact_sub_secrets(info)
             edit_msg(cq_mid, f"{chr(0x2705)} Подписки ИИ обновлены (<code>{ts_str}</code>).{N}{esc(clean_info)}", inline_kb=[])
         else:

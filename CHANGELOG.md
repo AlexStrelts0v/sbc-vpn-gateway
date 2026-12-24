@@ -24,7 +24,7 @@
   - 4 быстрые проверки маршрутов `probe_routes()` (`route_ru`, `route_world`, `route_ai`, `route_ipv6`) в Smoke Probe бота и дашборда.
   - Живой просмотр системного журнала `journalctl` (`POST /api/logs`, HTTPS+PIN) в дашборде со стилизованным скроллбаром под тёмную/светлую тему.
   - Флаг `--flush-only` в [`etc/wireguard/vpn-route.sh`](etc/wireguard/vpn-route.sh) для сброса транзитного conntrack без пересоздания таблиц iptables.
-- **CI и тесты:** расширена проверка `.github/workflows/ci.yml` (ветки `feat/*`, валидация `versions.env`, `install.sh`, `update.sh`, ShellCheck `-S warning`); набор unit-тестов вырос до **381 теста** в 28 файлах (включая регрессионные тесты всех 5 багов Debian 13 VM).
+- **CI и тесты:** расширена проверка `.github/workflows/ci.yml` (ветки `feat/*`, валидация `versions.env`, `install.sh`, `update.sh`, ShellCheck `-S warning`); набор unit-тестов вырос до **393 тестов** в 29 файлах (включая регрессионные тесты совместимости и валидации служб).
 
 ### Changed
 - **Sysctl и systemd watchdog разделены для переносимости:** аппаратный watchdog вынесен в drop-in [`etc/systemd/system.conf.d/10-watchdog.conf`](etc/systemd/system.conf.d/10-watchdog.conf) (`RuntimeWatchdogSec=15s`) вместо полного файла `/etc/systemd/system.conf`; профиль памяти `low-mem` перенесён в [`etc/sysctl.d/98-low-mem.conf`](etc/sysctl.d/98-low-mem.conf) вместо устаревшего `98-rpi.conf` (`update.sh` автоматически удаляет старый файл в `low-mem` с предварительным бэкапом).
@@ -35,11 +35,11 @@
 - **Вечный хаб и PWA/HTTPS:** переработан вечный HTML inline-хаб «Статус» в `tg-bot`, добавлен опциональный `ThreadedTLSServer` на `:443` и PWA (`/manifest.webmanifest`, `/sw.js`, иконки).
 
 ### Fixed
-- **5 багов, найденных на чистой Debian 13 VM:**
+- **Исправления совместимости и валидации при чистой установке:**
   1. Пин `AdGuardHome v1.0.3` с актуальными SHA-256, `schema_version: 35`, запуск `--check-config` с `-w /opt/AdGuardHome` и выводом stderr в `install.sh`.
   2. Возврат `None` в `get_temp()` при отсутствии датчиков температуры и нейтральное отображение `н/д` в дашборде (вместо `0.0 °C`).
   3. Индикатор слота `fast` проверяет реальную настроенность outbound (отсекает шаблонные плейсхолдеры `example.com` / `00000000-...` / `CHANGE_ME`) и активность `xray-ai`.
-  4. Исправлена итоговая проверка статусов служб в `restore.sh` — ненастроенные службы (`wg-quick@wg0`, `tg-bot`, `xray-ai`) честно помечаются `[SKIP]` вместо ложного `[FAIL]`.
+  4. Исправлена итоговая проверка статусов служб в `restore.sh` — устранён ложный статус `not-found` и добавлен пропуск ненастроенных служб (`wg-quick@wg0`, `tg-bot`, `xray-ai`) как `[SKIP]` вместо `[FAIL]`.
   5. Устранены не-ASCII строки в CLI-выводе и справке `install.sh` / `update.sh` / `restore.sh`.
 - **Загрузка `ru.zone`:** добавлены `--http1.1` и `-m20` в `curl` для устойчивого скачивания `ru.zone`.
 - **IPv6 в окружениях без IPv6:** `vpn-route.sh` корректно пропускает `ip6tables` при отсутствии `/proc/net/if_inet6`; `usbcore.autosuspend` меняется только для USB NIC.

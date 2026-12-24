@@ -907,7 +907,7 @@ def _check_route_ru(lan_if, timeout=2.5):
     t0 = time.monotonic()
     out = _run_out(["ip", "-4", "route", "get", "77.88.8.8"], timeout=max(0.15, timeout))
     ms = max(0, round((time.monotonic() - t0) * 1000))
-    ok = (f"dev {lan_if}" in out and "dev wg0" not in out and "blackhole" not in out)
+    ok = (bool(re.search(rf"\bdev\s+{re.escape(lan_if)}(?:\s|$)", out)) and "dev wg0" not in out and "blackhole" not in out)
     detail = f"via {lan_if}" if ok else (out.splitlines()[0][:64] if out else "нет маршрута")
     return {"id": "route_ru", "name": "Маршрут РФ", "label": "Маршрут РФ", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
 
@@ -970,6 +970,9 @@ def _check_route_ai(timeout=2.5, nat_out=None):
 
 def _check_route_ipv6(lan_if, timeout=2.5):
     t0 = time.monotonic()
+    if not os.path.exists("/proc/net/if_inet6"):
+        ms = max(0, round((time.monotonic() - t0) * 1000))
+        return {"id": "route_ipv6", "name": "Защита IPv6", "label": "Защита IPv6", "ok": True, "ms": ms, "code": "OK", "detail": "IPv6 отключён в ядре"}
     fwd_val = ""
     try:
         with open("/proc/sys/net/ipv6/conf/all/forwarding", encoding="utf-8") as f:
@@ -1344,17 +1347,17 @@ def get_logs_tail(lines=20, extra_secrets=()):
     ]
     for svc in SERVICES_LIST:
         cmd.extend(["-u", svc])
+    env, secrets = _load_log_redact_context(extra_secrets=extra_secrets)
     try:
         res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True, errors="replace", timeout=6)
         raw = (res.stdout or "").strip()
         if res.returncode != 0 and not raw:
             err = (res.stderr or "").strip() or f"код {res.returncode}"
-            return False, _redact_sub_secrets(err)
+            return False, _mask_log_text(err, env=env, secrets=secrets)
     except Exception as e:
-        return False, _redact_sub_secrets(str(e))
+        return False, _mask_log_text(str(e), env=env, secrets=secrets)
     if not raw or raw == "-- No entries --":
         return True, ""
-    env, secrets = _load_log_redact_context(extra_secrets=extra_secrets)
     masked = _mask_log_text(raw, env=env, secrets=secrets)
     return True, masked
 
@@ -2337,6 +2340,8 @@ def backup(tok=None, adm=None):
         "/etc/sysctl.d/99-net-tune.conf",
         "/etc/systemd/system.conf.d/10-watchdog.conf",
         "/etc/systemd/journald.conf.d/00-volatile.conf",
+        "/etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf",
+        "/etc/cron.d/vpnpi",
         *glob.glob("/etc/systemd/system/tg-bot*"),
         *glob.glob("/etc/systemd/system/pi-dash*"),
         "/etc/systemd/system/xray-ai.service",
@@ -2697,7 +2702,7 @@ def xray(t, msg, edit=None):
         return _out(f"{chr(0x274c)} {d}: DNS не найден! Проверь адрес.")
     in_ai = _ipset_has("ai_ips", ip)
     in_vpn = _ipset_has("vpn_ips", ip)
-    in_ru = _ipset_has("ru_ips", ip)
+    in_ru = _ipset_has("ru_zone", ip) or _ipset_has("ru_ips", ip)
     xall = xray_all_get_mode()
     via_wg0 = False if xall else ("dev wg0" in _run_out(["ip", "route", "get", ip, "mark", "100"], timeout=5))
     vp = in_vpn or via_wg0 or not in_ru
@@ -3881,7 +3886,7 @@ def xray_all_set_mode(enable, auto=False):
                         sys.stderr.write(f"[xray_all] Ошибка отката vpn-route.sh: {rb_vr_exc}\n")
 
                 xray_cfg_corrupt = False
-                ob_tags = set()
+                configured_tags = set()
                 if enable:
                     if not os.path.exists(XRAY_CFG):
                         return False, f"Не найден {XRAY_CFG}"
@@ -3890,9 +3895,14 @@ def xray_all_set_mode(enable, auto=False):
                             cfg = json.load(f)
                     except Exception as e:
                         return False, f"Ошибка чтения {XRAY_CFG}: {e}"
-                    ob_tags = {ob.get("tag") for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag")}
-                    if FAST_NODE_TAG not in ob_tags and "best" not in ob_tags:
-                        return False, "Слоты fast и best пусты — сначала выбери узел."
+                    outbounds = cfg.get("outbounds", []) if isinstance(cfg, dict) else []
+                    configured_tags = {
+                        ob.get("tag")
+                        for ob in (outbounds if isinstance(outbounds, list) else [])
+                        if isinstance(ob, dict) and ob.get("tag") in (FAST_NODE_TAG, "best") and _is_xray_outbound_configured(ob)
+                    }
+                    if FAST_NODE_TAG not in configured_tags and "best" not in configured_tags:
+                        return False, "Слоты fast и best не настроены (пусты или шаблонные) — сначала выбери узел."
                     try:
                         # При auto=True сначала пишем auto-флаг, затем основной (чтобы читатели без лока не увидели ложный manual).
                         if auto:
@@ -3971,7 +3981,7 @@ def xray_all_set_mode(enable, auto=False):
                     return False, _redact_sub_secrets(res.stderr.strip()) or f"Ошибка vpn-route.sh (код {res.returncode})"
 
                 if enable:
-                    slot_note = f"fast: {ai_fast_label()}" if FAST_NODE_TAG in ob_tags else "fallback: best"
+                    slot_note = f"fast: {ai_fast_label()}" if FAST_NODE_TAG in configured_tags else "fallback: best"
                     kind = " (АВТО-failover)" if auto else ""
                     return True, f"{chr(0x1f6a8)} Режим «Всё через Xray»{kind} ВКЛЮЧЁН ({slot_note})."
                 if xray_cfg_corrupt:
@@ -4941,6 +4951,7 @@ _DISALLOWED_VLESS_NETS = (
     ipaddress.ip_network("224.0.0.0/4"),
     ipaddress.ip_network("::/128"),
     ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/96"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
     ipaddress.ip_network("ff00::/8"),
@@ -5727,13 +5738,21 @@ def _build_tg_meta_payload(tg_candidates):
 
 
 def ai_best_exists():
-    """Проверяет, есть ли outbound с тегом 'best' в /etc/xray/config.json."""
+    """Проверяет, есть ли настроенный (не шаблонный) outbound с тегом 'best' в /etc/xray/config.json."""
     if not os.path.exists(XRAY_CFG):
         return False
     try:
         with open(XRAY_CFG, encoding="utf-8") as f:
             cfg = json.load(f)
-        return any(isinstance(ob, dict) and ob.get("tag") == "best" for ob in cfg.get("outbounds", []))
+        if not isinstance(cfg, dict):
+            return False
+        outbounds = cfg.get("outbounds", [])
+        if not isinstance(outbounds, list):
+            return False
+        best_ob = next((ob for ob in outbounds if isinstance(ob, dict) and ob.get("tag") == "best"), None)
+        if best_ob is None:
+            return False
+        return _is_xray_outbound_configured(best_ob)
     except Exception:
         return False
 

@@ -480,17 +480,23 @@ def _should_start_http_server(tls_active=None, http_demo=None):
 
 
 def _sanitize_api_for_demo(payload):
-    """Скрывает чувствительные поля в /api для гостевой HTTP-витрины при активном TLS."""
+    """Скрывает чувствительные поля и список устройств в /api для гостевой HTTP-витрины при активном TLS."""
     out = dict(payload)
     out["http_demo"] = True
-    if isinstance(out.get("devices"), list):
-        clean_devs = []
-        for d in out["devices"]:
-            if isinstance(d, dict):
-                cd = dict(d)
-                cd["mac"] = ""
-                clean_devs.append(cd)
-        out["devices"] = clean_devs
+    raw_devs = out.get("devices") if isinstance(out.get("devices"), list) else []
+    total = 0
+    online = 0
+    bypass = 0
+    for d in raw_devs:
+        if isinstance(d, dict):
+            total += 1
+            if d.get("online"):
+                online += 1
+            if d.get("bypass"):
+                bypass += 1
+    out["devices"] = []
+    out["dl"] = []
+    out["devices_summary"] = {"online": online, "total": total, "bypass": bypass}
     out["wg_profile"] = ""
     out["wg_profiles"] = []
     if isinstance(out.get("ai"), dict):
@@ -3038,10 +3044,20 @@ function ensureAgTimerLoop(){
 }
 
 let allDevices=[],devFilter="all",devQuery="";
-function renderDevices(devs){
+function renderDevices(devs,summary){
   if(Array.isArray(devs))allDevices=devs;
   const box=document.getElementById("devlist"),cnt=document.getElementById("devcnt");
   if(!box)return;
+  const sum=(summary&&typeof summary==="object")?summary:(lastApiData&&lastApiData.devices_summary&&typeof lastApiData.devices_summary==="object"?lastApiData.devices_summary:null);
+  if(isHttpDemo()&&sum){
+    const tot=Math.max(0,Number(sum.total)||0);
+    const on=Math.max(0,Number(sum.online)||0);
+    const byp=Math.max(0,Number(sum.bypass)||0);
+    if(cnt)cnt.textContent=on+" онлайн / "+tot;
+    box.textContent="";
+    box.appendChild(mkEl("div","sub","Демо-режим: список устройств скрыт. Онлайн: "+on+", всего: "+tot+", мимо VPN: "+byp+"."));
+    return;
+  }
   const q=devQuery.trim().toLowerCase();
   const filtered=allDevices.filter(d=>{
     if(devFilter==="online"&&!d.online)return false;
@@ -3855,7 +3871,7 @@ async function u(){
     }
 
     renderGateway(d);
-    renderDevices(d.devices||[]);
+    renderDevices(d.devices||[],d.devices_summary);
   }catch(e){
     const msg=(e&&e.name==="AbortError")?"таймаут":(e&&e.message?e.message:"сбой сети");
     setConnState(false,msg);
@@ -5488,8 +5504,8 @@ def _start_tls_server_if_configured(cert_file=None, key_file=None, port=None, bi
     return srv
 
 
-def _wait_for_shutdown(tls_srv=None, stop_event=None):
-    """Ожидает SIGTERM/SIGINT и корректно останавливает TLS-сервер."""
+def _wait_for_shutdown(tls_srv=None, http_srv=None, stop_event=None):
+    """Ожидает SIGTERM/SIGINT и корректно останавливает TLS- и HTTP-серверы."""
     ev = threading.Event() if stop_event is None else stop_event
     prev_handlers = {}
 
@@ -5515,15 +5531,17 @@ def _wait_for_shutdown(tls_srv=None, stop_event=None):
                 signal.signal(sig, prev)
             except (ValueError, OSError):
                 pass
-    if tls_srv is not None:
+    for label, srv in (("tls", tls_srv), ("http", http_srv)):
+        if srv is None:
+            continue
         try:
-            tls_srv.shutdown()
+            srv.shutdown()
         except Exception as e:
-            _log_err_throttled("shutdown.tls_shutdown", e)
+            _log_err_throttled(f"shutdown.{label}_shutdown", e)
         try:
-            tls_srv.server_close()
+            srv.server_close()
         except Exception as e:
-            _log_err_throttled("shutdown.tls_close", e)
+            _log_err_throttled(f"shutdown.{label}_close", e)
     return ev
 
 
@@ -5532,8 +5550,10 @@ if __name__ == "__main__":
     threading.Thread(target=ping_loop, daemon=True).start()
     threading.Thread(target=mon, daemon=True).start()
     _tls_srv = _start_tls_server_if_configured()
+    _http_srv = None
     if _should_start_http_server():
-        ThreadedDashServer(("0.0.0.0", 8888), H).serve_forever()
+        _http_srv = ThreadedDashServer(("0.0.0.0", 8888), H)
+        threading.Thread(target=_http_srv.serve_forever, daemon=True).start()
     else:
         sys.stderr.write("[dash] HTTPS активен и DASH_HTTP_DEMO=0 — HTTP :8888 отключён.\n")
-        _wait_for_shutdown(_tls_srv)
+    _wait_for_shutdown(_tls_srv, _http_srv)

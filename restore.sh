@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # ==============================================================================
 # vpnpi: Скрипт аварийного восстановления из бэкапа
@@ -161,6 +162,7 @@ PY
 
 cleanup_tmp() {
     local rc=$?
+    local load_state="" svc=""
     if [ "${RESTORE_OK:-0}" -ne 1 ] && [ "${ROLLBACK_READY:-0}" -eq 1 ] && [ "${ROLLBACK_DONE:-0}" -eq 0 ]; then
         ROLLBACK_DONE=1
         echo "[WARN] Restore failed (code $rc) - rolling back files..." >&2
@@ -181,10 +183,26 @@ cleanup_tmp() {
         fi
         if [ "${SERVICES_STOPPED:-0}" -eq 1 ]; then
             systemctl daemon-reload 2>/dev/null || true
-            systemctl restart tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash 2>/dev/null || true
+            for svc in tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash; do
+                load_state=$(unit_load_state "$svc")
+                if [ "$load_state" = "not-found" ]; then
+                    continue
+                fi
+                case "$svc" in
+                    wg-quick@wg0) wg0_is_configured || continue ;;
+                    tg-bot) tg_bot_is_configured || continue ;;
+                    xray-ai) xray_is_configured || continue ;;
+                esac
+                systemctl restart "$svc" 2>/dev/null || true
+            done
+            if [ -x /etc/wireguard/vpn-route.sh ] && systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
+                SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh >/dev/null 2>&1 || true
+            fi
         fi
     fi
-    rm -f /etc/vpnpi-root.crontab
+    if [ "${SERVICES_STOPPED:-0}" -eq 1 ]; then
+        rm -f /etc/vpnpi-root.crontab
+    fi
     [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
     return "$rc"
 }
@@ -233,6 +251,7 @@ raw_list = sys.argv[1].splitlines()
 raw_verbose = sys.argv[2].splitlines()
 
 EXACT_FILES = {
+    "etc/cron.d/vpnpi",
     "etc/ssh/sshd_config.d/00-no-password.conf",
     "etc/devices.json",
     "etc/vpnpi-root.crontab",
@@ -243,6 +262,7 @@ EXACT_FILES = {
     "etc/systemd/system.conf",
     "etc/systemd/system.conf.d/10-watchdog.conf",
     "etc/systemd/journald.conf.d/00-volatile.conf",
+    "etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf",
     "opt/bot_ext.py",
     "opt/pi-dash.py",
     "opt/tg-bot.py",
@@ -257,7 +277,11 @@ ALLOWED_PREFIXES = (
     "etc/xray/",
     "etc/default/",
     "etc/ssl/vpnpi/",
-    "etc/systemd/",
+    "etc/systemd/system/",
+    "etc/systemd/system.conf.d/",
+    "etc/systemd/journald.conf.d/",
+    "etc/systemd/resolved.conf.d/",
+    "etc/systemd/network/",
     "etc/sysctl.d/",
     "etc/modules-load.d/",
     "etc/vpnpi/",
@@ -284,10 +308,12 @@ ALLOWED_DIRS = {
     "etc/systemd/system.conf.d",
     "etc/systemd/network",
     "etc/systemd/journald.conf.d",
+    "etc/systemd/resolved.conf.d",
     "etc/sysctl.d",
     "etc/modules-load.d",
     "etc/ssh",
     "etc/ssh/sshd_config.d",
+    "etc/cron.d",
     "etc/NetworkManager",
     "etc/NetworkManager/system-connections",
     "etc/netplan",
@@ -483,17 +509,21 @@ while IFS= read -r raw_entry; do
                 ;;
         esac
     fi
-    if [ -e "/$rel" ] && [ ! -d "/$rel" ]; then
+    if { [ -e "/$rel" ] || [ -L "/$rel" ]; } && [ ! -d "/$rel" ]; then
         mkdir -p "$(dirname "$ROLLBACK_DIR/$rel")"
         cp -a -- "/$rel" "$ROLLBACK_DIR/$rel"
-    elif [ ! -e "/$rel" ]; then
-        # Пометим только файлы (не директории)
+    elif [ ! -e "/$rel" ] && [ ! -L "/$rel" ]; then
+        # Mark files only (not directories)
         case "$raw_entry" in
             */) ;;
             *) printf '%s\n' "$rel" >> "$ROLLBACK_NEW_LIST" ;;
         esac
     fi
 done <<< "$tar_list"
+if [ -e /etc/ssh/sshd_config.d/99-no-password.conf ] || [ -L /etc/ssh/sshd_config.d/99-no-password.conf ]; then
+    mkdir -p "$ROLLBACK_DIR/etc/ssh/sshd_config.d"
+    cp -a -- /etc/ssh/sshd_config.d/99-no-password.conf "$ROLLBACK_DIR/etc/ssh/sshd_config.d/99-no-password.conf"
+fi
 ROLLBACK_READY=1
 
 echo "[INFO] Stopping services before extraction..."
@@ -516,6 +546,33 @@ fi
 (umask 077 && tar --no-same-owner --no-same-permissions "${TAR_EXCLUDES[@]}" -xzf "$WORK_ARCHIVE" -C /)
 
 echo "[INFO] Setting permissions on files and secrets..."
+# Non-secret system parent directories extracted under umask 077
+for sysdir in \
+    etc/systemd \
+    etc/systemd/network \
+    etc/systemd/system \
+    etc/systemd/system.conf.d \
+    etc/systemd/journald.conf.d \
+    etc/systemd/resolved.conf.d \
+    etc/sysctl.d \
+    etc/modules-load.d \
+    etc/ssh \
+    etc/ssh/sshd_config.d \
+    etc/network \
+    etc/network/interfaces.d \
+    etc/netplan \
+    etc/ssl \
+    etc/cron.d \
+    etc/vpnpi \
+    opt \
+    usr/local \
+    usr/local/bin \
+    var \
+    var/lib; do
+    if [ -d "/${sysdir}" ] && [ ! -L "/${sysdir}" ]; then
+        chmod 755 "/${sysdir}" && chown root:root "/${sysdir}"
+    fi
+done
 # Секреты и ключи
 [ -d /etc/wireguard ] && chmod 700 /etc/wireguard && chown root:root /etc/wireguard
 [ -f /etc/wireguard/wg0.conf ] && chmod 600 /etc/wireguard/wg0.conf && chown root:root /etc/wireguard/wg0.conf
@@ -526,9 +583,9 @@ if [ -d /etc/wireguard/profiles ]; then
 fi
 [ -f /etc/wireguard/wg-profile.name ] && chmod 600 /etc/wireguard/wg-profile.name && chown root:root /etc/wireguard/wg-profile.name
 [ -f /etc/wireguard/p2p-block.flag ] && chmod 600 /etc/wireguard/p2p-block.flag && chown root:root /etc/wireguard/p2p-block.flag
-[ -f /etc/wireguard/vpn-route.sh ] && chmod 700 /etc/wireguard/vpn-route.sh && chown root:root /etc/wireguard/vpn-route.sh
+[ -f /etc/wireguard/vpn-route.sh ] && chmod 755 /etc/wireguard/vpn-route.sh && chown root:root /etc/wireguard/vpn-route.sh
 [ -f /etc/wireguard/custom.sh ] && chmod 755 /etc/wireguard/custom.sh && chown root:root /etc/wireguard/custom.sh
-[ -f /usr/local/bin/ai-node.sh ] && chmod +x /usr/local/bin/ai-node.sh && chown root:root /usr/local/bin/ai-node.sh
+[ -f /usr/local/bin/ai-node.sh ] && chmod 755 /usr/local/bin/ai-node.sh && chown root:root /usr/local/bin/ai-node.sh
 [ -d /etc/xray ] && chmod 700 /etc/xray && chown root:root /etc/xray
 [ -f /etc/xray/config.json ] && chmod 600 /etc/xray/config.json && chown root:root /etc/xray/config.json
 [ -f /etc/xray/config.json.bak ] && chmod 600 /etc/xray/config.json.bak && chown root:root /etc/xray/config.json.bak
@@ -550,8 +607,8 @@ fi
 [ -f /etc/default/tg-bot ] && chmod 600 /etc/default/tg-bot && chown root:root /etc/default/tg-bot
 [ -f /etc/default/pi-dash ] && chmod 600 /etc/default/pi-dash && chown root:root /etc/default/pi-dash
 [ -f /etc/default/ai-sub ] && chmod 600 /etc/default/ai-sub && chown root:root /etc/default/ai-sub
-[ -d /etc/vpnpi ] && chmod 700 /etc/vpnpi && chown root:root /etc/vpnpi
-[ -f /etc/vpnpi/install.env ] && chmod 600 /etc/vpnpi/install.env && chown root:root /etc/vpnpi/install.env
+[ -d /etc/vpnpi ] && chmod 755 /etc/vpnpi && chown root:root /etc/vpnpi
+[ -f /etc/vpnpi/install.env ] && chmod 644 /etc/vpnpi/install.env && chown root:root /etc/vpnpi/install.env
 if [ -d /etc/ssl/vpnpi ]; then
     chmod 700 /etc/ssl/vpnpi && chown root:root /etc/ssl/vpnpi
     [ -f /etc/ssl/vpnpi/cert.pem ] && chmod 644 /etc/ssl/vpnpi/cert.pem && chown root:root /etc/ssl/vpnpi/cert.pem
@@ -573,7 +630,9 @@ if [ "$KEEP_NETWORK" -eq 0 ]; then
     fi
     command -v nmcli >/dev/null 2>&1 && nmcli connection reload 2>/dev/null || true
     if [ -d /etc/netplan ] && command -v netplan >/dev/null 2>&1; then
-        netplan generate 2>/dev/null && netplan apply 2>/dev/null || true
+        if ! systemctl is-active --quiet NetworkManager 2>/dev/null && [ -n "$(find /etc/netplan -maxdepth 1 -type f -name '*.yaml' -print -quit)" ]; then
+            netplan generate 2>/dev/null && netplan apply 2>/dev/null || true
+        fi
     fi
     command -v networkctl >/dev/null 2>&1 && networkctl reload 2>/dev/null || true
 fi
@@ -605,6 +664,8 @@ chown root:root /etc/bot-*.txt 2>/dev/null || true
 [ -f /etc/sysctl.d/98-rpi.conf ] && chmod 644 /etc/sysctl.d/98-rpi.conf && chown root:root /etc/sysctl.d/98-rpi.conf
 [ -f /etc/sysctl.d/99-net-tune.conf ] && chmod 644 /etc/sysctl.d/99-net-tune.conf && chown root:root /etc/sysctl.d/99-net-tune.conf
 [ -f /etc/systemd/journald.conf.d/00-volatile.conf ] && chmod 644 /etc/systemd/journald.conf.d/00-volatile.conf && chown root:root /etc/systemd/journald.conf.d/00-volatile.conf
+[ -f /etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf ] && chmod 644 /etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf && chown root:root /etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf
+[ -f /etc/cron.d/vpnpi ] && chmod 644 /etc/cron.d/vpnpi && chown root:root /etc/cron.d/vpnpi
 [ -d /etc/systemd/system.conf.d ] && chmod 755 /etc/systemd/system.conf.d && chown root:root /etc/systemd/system.conf.d
 [ -f /etc/systemd/system.conf.d/10-watchdog.conf ] && chmod 644 /etc/systemd/system.conf.d/10-watchdog.conf && chown root:root /etc/systemd/system.conf.d/10-watchdog.conf
 [ -f /etc/systemd/system.conf ] && chmod 644 /etc/systemd/system.conf && chown root:root /etc/systemd/system.conf
@@ -646,7 +707,56 @@ for idx, line in enumerate(raw.decode("utf-8").splitlines(), 1):
     sys.exit(1)
 PY
     then
-        crontab /etc/vpnpi-root.crontab || echo "[WARN] Failed to install crontab" >&2
+        filtered_cron="$STAGE_DIR/filtered.crontab"
+        cron_rc=0
+        python3 - /etc/vpnpi-root.crontab /etc/cron.d/vpnpi "$filtered_cron" <<'PY' || cron_rc=$?
+import os, re, sys
+
+ct_path, crond_path, out_path = sys.argv[1:4]
+ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+
+has_vr = False
+has_bk = False
+if os.path.isfile(crond_path) and not os.path.islink(crond_path):
+    with open(crond_path, "r", encoding="utf-8", errors="replace") as cf:
+        for raw in cf:
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            if "vpn-route.sh" in s:
+                has_vr = True
+            if "bot_ext.backup()" in s:
+                has_bk = True
+
+kept = []
+active_kept = 0
+with open(ct_path, "r", encoding="utf-8") as f:
+    for line in f.read().splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            if has_vr and "vpn-route.sh" in s:
+                print("[WARN] Skipping duplicate vpn-route.sh entry from etc/vpnpi-root.crontab (already in /etc/cron.d/vpnpi)", file=sys.stderr)
+                continue
+            if has_bk and "bot_ext.backup()" in s:
+                print("[WARN] Skipping duplicate bot_ext.backup() entry from etc/vpnpi-root.crontab (already in /etc/cron.d/vpnpi)", file=sys.stderr)
+                continue
+            if not ENV_RE.match(s):
+                active_kept += 1
+        kept.append(line)
+
+if active_kept == 0:
+    print("[WARN] Skipped etc/vpnpi-root.crontab: all cron jobs already present in /etc/cron.d/vpnpi", file=sys.stderr)
+    raise SystemExit(10)
+
+fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+    out.write("\n".join(kept).rstrip("\n") + "\n")
+PY
+        if [ "$cron_rc" -eq 0 ]; then
+            crontab "$filtered_cron" || echo "[WARN] Failed to install crontab" >&2
+        elif [ "$cron_rc" -ne 10 ]; then
+            echo "[WARN] Failed to filter etc/vpnpi-root.crontab against /etc/cron.d/vpnpi" >&2
+        fi
     else
         echo "[WARN] Skipped etc/vpnpi-root.crontab: failed safety/syntax validation" >&2
     fi

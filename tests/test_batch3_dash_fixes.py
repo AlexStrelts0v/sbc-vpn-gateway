@@ -137,7 +137,9 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertEqual(hg._status, 200)
         d = _resp_json(hg)
         self.assertTrue(d.get("http_demo"))
-        self.assertEqual(d["devices"][0]["mac"], "")
+        self.assertEqual(d["devices"], [])
+        self.assertEqual(d["dl"], [])
+        self.assertEqual(d["devices_summary"], {"online": 1, "total": 1, "bypass": 0})
         self.assertEqual(d["wg_profile"], "")
         self.assertEqual(d["wg_profiles"], [])
         self.assertEqual(d["ai"]["node"], "")
@@ -237,7 +239,8 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertIn("sha256-", pi_dash._CSP_HEADER)
 
     def test_wait_for_shutdown_sigterm_stops_tls_server(self):
-        fake_srv = mock.MagicMock()
+        fake_tls = mock.MagicMock()
+        fake_http = mock.MagicMock()
         ev = pi_dash.threading.Event()
         registered = {}
 
@@ -259,17 +262,19 @@ class TestBatch3DashSecurity(unittest.TestCase):
         t.start()
         with mock.patch.object(pi_dash.signal, "signal", side_effect=_fake_signal), \
              mock.patch.object(pi_dash.signal, "getsignal", side_effect=_fake_getsignal):
-            got_ev = pi_dash._wait_for_shutdown(tls_srv=fake_srv, stop_event=ev)
+            got_ev = pi_dash._wait_for_shutdown(tls_srv=fake_tls, http_srv=fake_http, stop_event=ev)
         t.join(timeout=1.0)
         self.assertIs(got_ev, ev)
         self.assertTrue(ev.is_set())
         self.assertIn(signal.SIGTERM, registered)
-        fake_srv.shutdown.assert_called_once_with()
-        fake_srv.server_close.assert_called_once_with()
+        fake_tls.shutdown.assert_called_once_with()
+        fake_tls.server_close.assert_called_once_with()
+        fake_http.shutdown.assert_called_once_with()
+        fake_http.server_close.assert_called_once_with()
 
         with open(os.path.join(OPT_DIR, "pi-dash.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("_wait_for_shutdown(_tls_srv)", src)
+        self.assertIn("_wait_for_shutdown(_tls_srv, _http_srv)", src)
 
     def test_require_auth_get_on_api_and_history_and_demo_combo(self):
         pi_dash._tls_active = True
@@ -321,7 +326,9 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertEqual(h_demo._status, 200)
         dd = _resp_json(h_demo)
         self.assertTrue(dd["http_demo"])
-        self.assertEqual(dd["devices"][0]["mac"], "")
+        self.assertEqual(dd["devices"], [])
+        self.assertEqual(dd["dl"], [])
+        self.assertEqual(dd["devices_summary"], {"online": 0, "total": 1, "bypass": 0})
         self.assertEqual(dd["wg_profiles"], [])
         self.assertEqual(dd["ai"]["node"], "")
         self.assertEqual(dd["tg"]["nodes"], [])

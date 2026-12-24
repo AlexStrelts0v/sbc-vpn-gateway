@@ -611,16 +611,17 @@ detect_other_dns_53() {
     return 1
 }
 
-root_crontab_has_vpn_route() {
+root_crontab_has_pattern() {
+    local pat="$1"
     local ct=""
     command -v crontab >/dev/null 2>&1 || return 1
     ct=$(crontab -l 2>/dev/null || true)
     [ -n "$ct" ] || return 1
-    printf '%s\n' "$ct" | awk '
+    printf '%s\n' "$ct" | awk -v pat="$pat" '
         {
             line = $0
             sub(/^[[:space:]]+/, "", line)
-            if (line != "" && substr(line, 1, 1) != "#" && index(line, "vpn-route.sh") > 0) {
+            if (line != "" && substr(line, 1, 1) != "#" && index(line, pat) > 0) {
                 found = 1
                 exit
             }
@@ -629,14 +630,30 @@ root_crontab_has_vpn_route() {
     '
 }
 
+root_crontab_has_vpn_route() {
+    root_crontab_has_pattern "vpn-route.sh"
+}
+
+root_crontab_has_backup() {
+    root_crontab_has_pattern "bot_ext.backup()"
+}
+
 _has_authorized_key_file() {
     local keyfile="$1"
     [ -f "$keyfile" ] && [ ! -L "$keyfile" ] && [ -s "$keyfile" ] || return 1
+    if command -v ssh-keygen >/dev/null 2>&1; then
+        ssh-keygen -l -f "$keyfile" >/dev/null 2>&1 && return 0
+        return 1
+    fi
     awk '
         {
             sub(/\r$/, "")
             sub(/^[[:space:]]+/, "")
-            if ($0 != "" && substr($0, 1, 1) != "#") { found = 1; exit }
+            if ($0 == "" || substr($0, 1, 1) == "#") next
+            if ($0 ~ /(^|[[:space:]])(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+\/=]{16,}/) {
+                found = 1
+                exit
+            }
         }
         END { exit(found ? 0 : 1) }
     ' "$keyfile"
@@ -792,12 +809,14 @@ MANIFEST=(
     "etc/systemd/system/tg-bot.service.d/respawn.conf:644"
     "etc/systemd/system/xray-ai.service.d/respawn.conf:644"
     "etc/systemd/system/tailscaled.service.d/vpn-route.conf:644"
+    "etc/systemd/system/wg-quick@wg0.service.d/restart.conf:644"
 )
 if [ "$VPNPI_PROFILE" = "low-mem" ]; then
     MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")
+    MANIFEST+=("etc/systemd/journald.conf.d/00-volatile.conf:644")
 fi
 
-# Разрешение шаблонов (совместимо с vpnpi-public и приватным vpnpi)
+# Resolve template files (example or local config)
 AGH_TMPL_SRC=$(resolve_template_src "opt/AdGuardHome/AdGuardHome.example.yaml" "opt/AdGuardHome/AdGuardHome.yaml") || {
     echo "[FAIL] pre-flight error: AdGuardHome template not found (example.yaml or .yaml) in ${SRC_DIR}" >&2
     exit 1
@@ -823,7 +842,6 @@ BYPASS_MACS_SRC="${SRC_DIR}/etc/wireguard/bypass-macs.txt"
 BOT_GUIDE_SRC="${SRC_DIR}/etc/bot-guide.txt"
 BOT_FEATURES_SRC="${SRC_DIR}/etc/bot-features.txt"
 WG_DROPIN_SRC="${SRC_DIR}/etc/systemd/system/wg-quick@wg0.service.d/restart.conf"
-JOURNAL_DROPIN_SRC="${SRC_DIR}/etc/systemd/journald.conf.d/00-volatile.conf"
 SSH_HARDEN_SRC="${SRC_DIR}/etc/ssh/sshd_config.d/00-no-password.conf"
 
 # Pre-flight проверка наличия файлов манифеста, шаблонов и синтаксиса
@@ -1078,8 +1096,12 @@ print_plan() {
             echo "  [CREATE] ${dst} (root:root ${mode})"
         fi
     done
-    if root_crontab_has_vpn_route; then
-        echo "  [WARN] root crontab already has vpn-route.sh; skipping /etc/cron.d/vpnpi to avoid duplicates"
+    if root_crontab_has_vpn_route && root_crontab_has_backup; then
+        echo "  [WARN] root crontab already has vpn-route.sh and bot_ext.backup(); skipping /etc/cron.d/vpnpi to avoid duplicates"
+    elif root_crontab_has_vpn_route; then
+        echo "  [WARN] root crontab already has vpn-route.sh; omitting it from /etc/cron.d/vpnpi to avoid duplicates"
+    elif root_crontab_has_backup; then
+        echo "  [WARN] root crontab already has bot_ext.backup(); omitting it from /etc/cron.d/vpnpi to avoid duplicates"
     elif [ -e "$CRON_FILE" ] || [ -L "$CRON_FILE" ]; then
         echo "  [CHECK] ${CRON_FILE} (idempotent update if changed)"
     else
@@ -1421,22 +1443,6 @@ for entry in "${MANIFEST[@]}"; do
     fi
 done
 
-if [ ! -e /etc/systemd/system/wg-quick@wg0.service.d/restart.conf ]; then
-    atomic_install_file "$WG_DROPIN_SRC" "/etc/systemd/system/wg-quick@wg0.service.d/restart.conf" "644"
-    echo "  [CREATE] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf"
-else
-    echo "  [SKIP] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf exists"
-fi
-
-if [ "$VPNPI_PROFILE" = "low-mem" ] && [ -f "$JOURNAL_DROPIN_SRC" ]; then
-    if [ ! -e /etc/systemd/journald.conf.d/00-volatile.conf ]; then
-        atomic_install_file "$JOURNAL_DROPIN_SRC" "/etc/systemd/journald.conf.d/00-volatile.conf" "644"
-        echo "  [CREATE] /etc/systemd/journald.conf.d/00-volatile.conf"
-    else
-        echo "  [SKIP] /etc/systemd/journald.conf.d/00-volatile.conf exists"
-    fi
-fi
-
 # ==============================================================================
 # Шаг 3: Идемпотентное создание пользовательских конфигов и секретов
 # ==============================================================================
@@ -1535,20 +1541,33 @@ for line in lines:
             if top == "dhcp":
                 dhcp_seen = True
 
+    elif is_content and in_allowed and indent >= 2 and stripped.startswith("- "):
+        allowed_indent = line[:indent]
+        val = stripped[2:].split("#", 1)[0].strip().strip("'\"")
+        allowed_seen.add(val)
+
+    elif is_content and in_bootstrap and indent >= 2 and stripped.startswith("- ") and gw_ip:
+        val = stripped[2:].split("#", 1)[0].strip().strip("'\"")
+        if val == "192.168.0.1" and gw_ip != "192.168.0.1":
+            out.append(f"{line[:indent]}- {gw_ip}")
+            continue
+
     elif is_content and indent == 2:
         if in_allowed:
             _flush_allowed()
             in_allowed = False
         in_bootstrap = False
         if top == "users" and stripped.startswith("- name:"):
-            candidate = stripped.split(":", 1)[1].strip().strip("'\"")
+            candidate = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"")
             if candidate:
                 admin_user = candidate
         elif ":" in stripped and not stripped.startswith("- "):
-            sub = stripped.split(":", 1)[0].strip()
+            sub_k, sub_v = stripped.split(":", 1)
+            sub = sub_k.strip()
+            sub_v_clean = sub_v.split("#", 1)[0].strip()
             if top == "dns" and sub == "allowed_clients":
                 allowed_block_present = True
-                if stripped.endswith("[]"):
+                if sub_v_clean.endswith("[]"):
                     out.append("  allowed_clients:")
                     in_allowed = True
                     continue
@@ -1566,17 +1585,6 @@ for line in lines:
     elif is_content and top == "users" and indent >= 4 and "CHANGE_ME_BCRYPT_HASH" in line and bcrypt_hash is not None:
         out.append(line.replace("CHANGE_ME_BCRYPT_HASH", bcrypt_hash))
         continue
-
-    elif is_content and in_allowed and indent >= 4 and stripped.startswith("- "):
-        allowed_indent = line[:indent]
-        val = stripped[2:].strip().strip("'\"")
-        allowed_seen.add(val)
-
-    elif is_content and in_bootstrap and indent >= 4 and stripped.startswith("- ") and gw_ip:
-        val = stripped[2:].strip().strip("'\"")
-        if val == "192.168.0.1" and gw_ip != "192.168.0.1":
-            out.append(f"{line[:indent]}- {gw_ip}")
-            continue
 
     elif is_content and top == "dhcp" and sub == "dhcpv4" and indent == 4 and stripped.startswith("gateway_ip:") and lan_ip:
         out.append(f"    gateway_ip: {lan_ip}")
@@ -1703,12 +1711,21 @@ fi
 
 GENERATED_DASH_PIN=""
 if [ ! -e /etc/default/pi-dash ] && [ ! -L /etc/default/pi-dash ]; then
-    GENERATED_DASH_PIN=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
+    dash_pin_tmp="${TMP_DIR}/dash-pin"
+    prev_umask=$(umask)
+    umask 077
+    python3 -c 'import secrets; print(secrets.token_hex(8), end="")' > "$dash_pin_tmp"
+    chmod 600 "$dash_pin_tmp"
+    umask "$prev_umask"
     dash_env_tmp="${TMP_DIR}/pi-dash"
-    python3 - "$PI_DASH_TMPL_SRC" "$dash_env_tmp" "$GENERATED_DASH_PIN" <<'PY'
+    python3 - "$PI_DASH_TMPL_SRC" "$dash_env_tmp" "$dash_pin_tmp" <<'PY'
 import sys
 
-src_path, dst_path, pin = sys.argv[1:4]
+src_path, dst_path, pin_path = sys.argv[1:4]
+with open(pin_path, "r", encoding="utf-8") as pf:
+    pin = pf.read().strip()
+if not pin:
+    raise SystemExit("Generated DASH_PIN is empty")
 with open(src_path, "r", encoding="utf-8", newline="") as f:
     raw = f.read().replace("\r\n", "\n").replace("\r", "\n")
 overrides = {
@@ -1735,23 +1752,37 @@ for k, v in overrides.items():
 with open(dst_path, "w", encoding="utf-8", newline="\n") as f:
     f.write("\n".join(out) + "\n")
 PY
+    GENERATED_DASH_PIN=$(cat "$dash_pin_tmp")
+    rm -f -- "$dash_pin_tmp"
     atomic_install_file "$dash_env_tmp" "/etc/default/pi-dash" "600"
     echo "  [CREATE] /etc/default/pi-dash (root:root 600, DASH_PIN generated)"
 else
     echo "  [SKIP] /etc/default/pi-dash exists"
 fi
 
-# Идемпотентный cron (/etc/cron.d/vpnpi) с защитой от дубля в root crontab
-if root_crontab_has_vpn_route; then
-    echo "  [WARN] root crontab already has vpn-route.sh; skipping /etc/cron.d/vpnpi to avoid duplicates" >&2
+# Idempotent cron (/etc/cron.d/vpnpi) built line-by-line to avoid duplicates with root crontab
+has_ct_vr=0
+has_ct_bk=0
+root_crontab_has_vpn_route && has_ct_vr=1
+root_crontab_has_backup && has_ct_bk=1
+if [ "$has_ct_vr" -eq 1 ] && [ "$has_ct_bk" -eq 1 ]; then
+    echo "  [WARN] root crontab already has vpn-route.sh and bot_ext.backup(); skipping /etc/cron.d/vpnpi to avoid duplicates" >&2
 else
     cron_tmp="${TMP_DIR}/vpnpi.cron"
-    cat > "$cron_tmp" <<'EOF'
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-0 4 * * * root UPDATE_RU_ZONE=1 /etc/wireguard/vpn-route.sh 2>&1 | /usr/bin/logger -t ru-zone
-0 12 * * 0 root /usr/bin/python3 -c "import sys; sys.path.append('/opt'); import bot_ext; bot_ext.backup()"
-EOF
+    {
+        echo "SHELL=/bin/bash"
+        echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        if [ "$has_ct_vr" -eq 1 ]; then
+            echo "  [WARN] root crontab already has vpn-route.sh; omitting it from /etc/cron.d/vpnpi to avoid duplicates" >&2
+        else
+            echo "0 4 * * * root UPDATE_RU_ZONE=1 /etc/wireguard/vpn-route.sh 2>&1 | /usr/bin/logger -t ru-zone"
+        fi
+        if [ "$has_ct_bk" -eq 1 ]; then
+            echo "  [WARN] root crontab already has bot_ext.backup(); omitting it from /etc/cron.d/vpnpi to avoid duplicates" >&2
+        else
+            echo '0 12 * * 0 root /usr/bin/python3 -c "import sys; sys.path.append('\''/opt'\''); import bot_ext; bot_ext.backup()"'
+        fi
+    } > "$cron_tmp"
     if [ -f "$CRON_FILE" ] && [ ! -L "$CRON_FILE" ] && [ "$(sha256_file "$cron_tmp")" = "$(sha256_file "$CRON_FILE")" ]; then
         chmod 644 "$CRON_FILE"
         chown root:root "$CRON_FILE"
@@ -1811,6 +1842,35 @@ EOF
         else
             echo "[WARN] /etc/resolv.conf is a broken symlink; check DNS manually" >&2
         fi
+    elif [ -L /etc/resolv.conf ]; then
+        resolv_tgt=$(readlink /etc/resolv.conf 2>/dev/null || true)
+        case "$resolv_tgt" in
+            *stub-resolv.conf)
+                if [ -s /run/systemd/resolve/resolv.conf ]; then
+                    python3 - <<'PY'
+import os, tempfile
+target = "/run/systemd/resolve/resolv.conf"
+link_path = "/etc/resolv.conf"
+fd, tmp_name = tempfile.mkstemp(prefix=".resolv-link-", dir="/etc")
+os.close(fd)
+os.unlink(tmp_name)
+try:
+    os.symlink(target, tmp_name)
+    os.replace(tmp_name, link_path)
+except Exception:
+    try:
+        if os.path.lexists(tmp_name):
+            os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+                    echo "  [OK] Switched /etc/resolv.conf from stub-resolv.conf -> /run/systemd/resolve/resolv.conf"
+                else
+                    echo "[WARN] /etc/resolv.conf points to stub-resolv.conf; check DNS manually" >&2
+                fi
+                ;;
+        esac
     fi
 fi
 

@@ -41,6 +41,10 @@ class TestBotExtAuditFixes(unittest.TestCase):
             cfg_path = os.path.join(tmpdir, "config.json")
             with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
                 cfg = json.load(f)
+            for ob in cfg["outbounds"]:
+                if ob.get("tag") in ("best", "fast"):
+                    ob["settings"]["vnext"][0]["address"] = "203.0.113.10"
+                    ob["settings"]["vnext"][0]["users"][0]["id"] = "11111111-2222-3333-4444-555555555555"
             with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump(cfg, f)
 

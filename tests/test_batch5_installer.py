@@ -207,8 +207,11 @@ class TestInstallShStaticAndContracts(unittest.TestCase):
             "GENERATED_AGH_PASS",
             "AGH_BCRYPT_MISSING",
             "root_crontab_has_vpn_route",
+            "root_crontab_has_backup",
             "crontab -l 2>/dev/null",
-            "[WARN] root crontab already has vpn-route.sh; skipping /etc/cron.d/vpnpi to avoid duplicates",
+            "[WARN] root crontab already has vpn-route.sh and bot_ext.backup(); skipping /etc/cron.d/vpnpi to avoid duplicates",
+            "[WARN] root crontab already has vpn-route.sh; omitting it from /etc/cron.d/vpnpi to avoid duplicates",
+            "[WARN] root crontab already has bot_ext.backup(); omitting it from /etc/cron.d/vpnpi to avoid duplicates",
             "/etc/cron.d/vpnpi",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "UPDATE_RU_ZONE=1 /etc/wireguard/vpn-route.sh 2>&1 | /usr/bin/logger -t ru-zone",
@@ -227,15 +230,27 @@ class TestInstallShStaticAndContracts(unittest.TestCase):
 
         self.assertNotIn(":3000", self.text)
         self.assertGreaterEqual(
-            self.text.count("[WARN] root crontab already has vpn-route.sh; skipping /etc/cron.d/vpnpi to avoid duplicates"),
+            self.text.count("[WARN] root crontab already has vpn-route.sh; omitting it from /etc/cron.d/vpnpi to avoid duplicates"),
+            2,
+        )
+        self.assertGreaterEqual(
+            self.text.count("[WARN] root crontab already has bot_ext.backup(); omitting it from /etc/cron.d/vpnpi to avoid duplicates"),
             2,
         )
 
-        # 98-low-mem.conf must NOT be in the unconditional base MANIFEST=(...)
+        # 98-low-mem.conf and 00-volatile.conf must NOT be in the unconditional base MANIFEST=(...)
         base_m = re.search(r"MANIFEST=\((.*?)\)", self.text, re.S)
         self.assertIsNotNone(base_m)
         self.assertNotIn("98-low-mem.conf", base_m.group(1))
-        self.assertIn('if [ "$VPNPI_PROFILE" = "low-mem" ]; then\n    MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")\nfi', self.text)
+        self.assertNotIn("00-volatile.conf", base_m.group(1))
+        self.assertIn("etc/systemd/system/wg-quick@wg0.service.d/restart.conf:644", base_m.group(1))
+        self.assertIn(
+            'if [ "$VPNPI_PROFILE" = "low-mem" ]; then\n'
+            '    MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")\n'
+            '    MANIFEST+=("etc/systemd/journald.conf.d/00-volatile.conf:644")\n'
+            'fi',
+            self.text,
+        )
 
         # Port :53 fix (systemd-resolved) must run strictly AFTER downloading packages and binaries
         apt_pos = self.text.index("apt-get install -y --no-install-recommends")
@@ -351,11 +366,14 @@ class TestInstallShStaticAndContracts(unittest.TestCase):
             self.assertNotIn("your_bot_token_here", tg_txt)
             self.assertNotIn("your_telegram_numeric_id_here", tg_txt)
 
-            # pi-dash env generator writes random PIN and strict auth flags
+            # pi-dash env generator reads PIN from a 0600 file and writes strict auth flags
             pin = secrets.token_hex(8)
+            pin_file = os.path.join(td, "dash.pin")
+            with open(pin_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write(pin)
             dash_out = os.path.join(td, "pi-dash")
             subprocess.run(
-                [sys.executable, "-c", dash_code, os.path.join(REPO_ROOT, "etc", "default", "pi-dash.example"), dash_out, pin],
+                [sys.executable, "-c", dash_code, os.path.join(REPO_ROOT, "etc", "default", "pi-dash.example"), dash_out, pin_file],
                 check=True,
                 timeout=15,
             )

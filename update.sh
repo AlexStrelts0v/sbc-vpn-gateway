@@ -299,9 +299,11 @@ MANIFEST=(
     "etc/systemd/system/tg-bot.service.d/respawn.conf:644"
     "etc/systemd/system/xray-ai.service.d/respawn.conf:644"
     "etc/systemd/system/tailscaled.service.d/vpn-route.conf:644"
+    "etc/systemd/system/wg-quick@wg0.service.d/restart.conf:644"
 )
 if [ "$VPNPI_PROFILE" = "low-mem" ]; then
     MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")
+    MANIFEST+=("etc/systemd/journald.conf.d/00-volatile.conf:644")
 fi
 
 # Изолированный временный каталог (для py_compile-кеша и загрузки бинарников)
@@ -357,30 +359,92 @@ XRAY_CURR_VER=""
 NEED_AGH_UPGRADE=0
 NEED_XRAY_UPGRADE=0
 
-if [ "$UPGRADE_BINS" -eq 1 ]; then
-    if [ ! -f "$VERSIONS_FILE" ] || [ -L "$VERSIONS_FILE" ]; then
-        echo "[FAIL] Error: versions file not found: $VERSIONS_FILE" >&2
+_validate_versions_env() {
+    local file="$1"
+    local line="" k="" v="" lineno=0
+    local seen_keys=" "
+    local required=(ADGUARD_VERSION ADGUARD_SHA256_ARM64 ADGUARD_SHA256_AMD64 XRAY_VERSION XRAY_SHA256_ARM64 XRAY_SHA256_AMD64)
+    local ver_re='^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*$'
+    local sha_re='^[0-9a-f]{64}$'
+    local req=""
+
+    if [ ! -f "$file" ] || [ -L "$file" ]; then
+        echo "[FAIL] Error: versions file missing (or symlink): ${file}" >&2
         exit 1
     fi
+    if LC_ALL=C grep -q $'\r' "$file"; then
+        echo "[FAIL] Error: CR byte detected in ${file} (expected LF)" >&2
+        exit 1
+    fi
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        case "$line" in
+            \#*) continue ;;
+        esac
+        if [[ "$line" != *=* ]]; then
+            echo "[FAIL] Error: malformed line ${lineno} in versions.env" >&2
+            exit 1
+        fi
+        k="${line%%=*}"
+        v="${line#*=}"
+        if [[ ! "$k" =~ ^[A-Z0-9_]+$ ]]; then
+            echo "[FAIL] Error: invalid key '${k}' (line ${lineno}) in versions.env" >&2
+            exit 1
+        fi
+        case "$seen_keys" in
+            *" ${k} "*)
+                echo "[FAIL] Error: duplicate key '${k}' in versions.env" >&2
+                exit 1
+                ;;
+        esac
+        seen_keys="${seen_keys}${k} "
+        if [[ "$v" == \"* || "$v" == \'* || "$v" == *'$('* || "$v" == *'`'* || "$v" == *';'* || "$v" =~ [[:space:]] ]]; then
+            echo "[FAIL] Error: unsafe value for '${k}' in versions.env" >&2
+            exit 1
+        fi
+        case "$k" in
+            ADGUARD_VERSION|XRAY_VERSION)
+                if [[ ! "$v" =~ $ver_re ]]; then
+                    echo "[FAIL] Error: invalid version format for '${k}' in versions.env" >&2
+                    exit 1
+                fi
+                ;;
+            ADGUARD_SHA256_ARM64|ADGUARD_SHA256_AMD64|XRAY_SHA256_ARM64|XRAY_SHA256_AMD64)
+                if [[ ! "$v" =~ $sha_re ]] || [ -z "${v//"${v:0:1}"/}" ]; then
+                    echo "[FAIL] Error: invalid SHA-256 for '${k}' in versions.env" >&2
+                    exit 1
+                fi
+                ;;
+            *)
+                echo "[FAIL] Error: unknown key '${k}' in versions.env" >&2
+                exit 1
+                ;;
+        esac
+    done < "$file"
+
+    for req in "${required[@]}"; do
+        case "$seen_keys" in
+            *" ${req} "*) ;;
+            *)
+                echo "[FAIL] Error: missing required key '${req}' in versions.env" >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+if [ "$UPGRADE_BINS" -eq 1 ]; then
+    _validate_versions_env "$VERSIONS_FILE"
     ADGUARD_VERSION=$(_read_env_value "$VERSIONS_FILE" "ADGUARD_VERSION" || true)
     agh_sha_arm64=$(_read_env_value "$VERSIONS_FILE" "ADGUARD_SHA256_ARM64" || true)
     agh_sha_amd64=$(_read_env_value "$VERSIONS_FILE" "ADGUARD_SHA256_AMD64" || true)
     XRAY_VERSION=$(_read_env_value "$VERSIONS_FILE" "XRAY_VERSION" || true)
     xray_sha_arm64=$(_read_env_value "$VERSIONS_FILE" "XRAY_SHA256_ARM64" || true)
     xray_sha_amd64=$(_read_env_value "$VERSIONS_FILE" "XRAY_SHA256_AMD64" || true)
-
-    ver_re='^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*$'
-    sha_re='^[0-9a-f]{64}$'
-    if [[ ! "$ADGUARD_VERSION" =~ $ver_re ]] || [[ ! "$XRAY_VERSION" =~ $ver_re ]]; then
-        echo "[FAIL] Error: invalid version format in versions.env" >&2
-        exit 1
-    fi
-    for s in "$agh_sha_arm64" "$agh_sha_amd64" "$xray_sha_arm64" "$xray_sha_amd64"; do
-        if [[ ! "$s" =~ $sha_re ]]; then
-            echo "[FAIL] Error: invalid SHA-256 in versions.env" >&2
-            exit 1
-        fi
-    done
 
     raw_arch=$(uname -m)
     case "$raw_arch" in
@@ -471,13 +535,24 @@ fi
 
 TOTAL_CHANGES=$(( ${#CHANGED_ENTRIES[@]} + REMOVE_LEGACY_98_RPI + NEED_AGH_UPGRADE + NEED_XRAY_UPGRADE ))
 
+SKIPPED_SVCS=()
+_maybe_add_restart_svc() {
+    local svc="$1"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$svc" 2>/dev/null; then
+        RESTART_SVCS+=("$svc")
+    else
+        SKIPPED_SVCS+=("$svc")
+    fi
+}
+
 if [ "$NO_RESTART" -eq 0 ] && [ "$TOTAL_CHANGES" -gt 0 ]; then
-    RESTART_SVCS=("tg-bot" "pi-dash")
+    _maybe_add_restart_svc "tg-bot"
+    _maybe_add_restart_svc "pi-dash"
     if [ "$AGH_UNIT_CHANGED" -eq 1 ] || [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
-        RESTART_SVCS+=("AdGuardHome")
+        _maybe_add_restart_svc "AdGuardHome"
     fi
     if [ "$XRAY_UNIT_CHANGED" -eq 1 ] || [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
-        RESTART_SVCS+=("xray-ai")
+        _maybe_add_restart_svc "xray-ai"
     fi
 fi
 
@@ -511,7 +586,16 @@ fi
 if [ "$NO_RESTART" -eq 1 ]; then
     echo "Service restart: disabled (--no-restart)"
 else
-    echo "Service restart: ${RESTART_SVCS[*]}"
+    if [ "${#SKIPPED_SVCS[@]}" -gt 0 ]; then
+        for svc in "${SKIPPED_SVCS[@]}"; do
+            echo "  [SKIP] ${svc}: inactive or not configured"
+        done
+    fi
+    if [ "${#RESTART_SVCS[@]}" -gt 0 ]; then
+        echo "Service restart: ${RESTART_SVCS[*]}"
+    else
+        echo "Service restart: none (no active affected services)"
+    fi
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -550,14 +634,38 @@ if [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
         exit 1
     fi
     mkdir -p "${TMP_DIR}/agh"
-    if ! tar -xzf "$agh_tgz" -C "${TMP_DIR}/agh" -- ./AdGuardHome/AdGuardHome 2>/dev/null; then
-        tar -xzf "$agh_tgz" -C "${TMP_DIR}/agh" -- AdGuardHome/AdGuardHome
-    fi
-    NEW_AGH_BIN="${TMP_DIR}/agh/AdGuardHome/AdGuardHome"
-    if [ ! -f "$NEW_AGH_BIN" ] || [ -L "$NEW_AGH_BIN" ]; then
-        echo "[FAIL] Error: valid binary not found in AdGuardHome archive" >&2
-        exit 1
-    fi
+    NEW_AGH_BIN="${TMP_DIR}/agh/AdGuardHome"
+    python3 - "$agh_tgz" "$NEW_AGH_BIN" <<'PY'
+import os, sys, tarfile
+
+tgz_path, out_path = sys.argv[1], sys.argv[2]
+with tarfile.open(tgz_path, "r:gz") as tf:
+    target = None
+    for member in tf.getmembers():
+        norm = member.name.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if ".." in norm.split("/") or norm.startswith("/"):
+            raise SystemExit(f"Unsafe path in AdGuardHome archive: {member.name}")
+        if norm == "AdGuardHome/AdGuardHome":
+            target = member
+            break
+    if target is None:
+        raise SystemExit("AdGuardHome/AdGuardHome missing from archive")
+    if not target.isfile():
+        raise SystemExit("Invalid entry type for AdGuardHome/AdGuardHome (expected regular file)")
+    src = tf.extractfile(target)
+    if src is None:
+        raise SystemExit("Failed to read AdGuardHome binary from archive")
+    with src, open(out_path, "wb") as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+if os.path.getsize(out_path) == 0:
+    raise SystemExit("Extracted AdGuardHome binary is empty")
+PY
     chmod 755 "$NEW_AGH_BIN"
     if ! "$NEW_AGH_BIN" --version >/dev/null 2>&1; then
         echo "[FAIL] Error: downloaded AdGuardHome binary failed --version check" >&2
@@ -665,7 +773,7 @@ fi
 
 systemctl daemon-reload
 modprobe tcp_bbr 2>/dev/null || true
-sysctl --system >/dev/null
+sysctl --system >/dev/null || echo "[WARN] sysctl --system finished with warnings" >&2
 SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh
 
 if [ "$NO_RESTART" -eq 0 ] && [ "${#RESTART_SVCS[@]}" -gt 0 ]; then

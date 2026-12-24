@@ -414,7 +414,26 @@ class TestBatch2BotExtCoreFixes(unittest.TestCase):
             with mock.patch.object(bot_ext, "XRAY_CFG", cfg_p):
                 self.assertIsNone(bot_ext.ai_fast_exists())
             with open(cfg_p, "w", encoding="utf-8") as f:
-                json.dump({"outbounds": [{"tag": "best"}]}, f)
+                json.dump(
+                    {
+                        "outbounds": [
+                            {
+                                "tag": "best",
+                                "protocol": "vless",
+                                "settings": {
+                                    "vnext": [
+                                        {
+                                            "address": "203.0.113.10",
+                                            "port": 443,
+                                            "users": [{"id": "11111111-2222-3333-4444-555555555555"}],
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                    f,
+                )
             with mock.patch.object(bot_ext, "XRAY_CFG", cfg_p):
                 self.assertIs(bot_ext.ai_fast_exists(), False)
 
@@ -499,7 +518,26 @@ class TestBatch2BotExtCoreFixes(unittest.TestCase):
             flag_p = os.path.join(td, "xray-all.flag")
             auto_p = os.path.join(td, "xray-all-auto.flag")
             with open(cfg_p, "w", encoding="utf-8") as f:
-                json.dump({"outbounds": [{"tag": "best"}]}, f)
+                json.dump(
+                    {
+                        "outbounds": [
+                            {
+                                "tag": "best",
+                                "protocol": "vless",
+                                "settings": {
+                                    "vnext": [
+                                        {
+                                            "address": "203.0.113.10",
+                                            "port": 443,
+                                            "users": [{"id": "11111111-2222-3333-4444-555555555555"}],
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                    f,
+                )
             with mock.patch.object(bot_ext, "XRAY_CFG", cfg_p), \
                  mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag_p), \
                  mock.patch.object(bot_ext, "XRAY_ALL_AUTO_FLAG", auto_p), \

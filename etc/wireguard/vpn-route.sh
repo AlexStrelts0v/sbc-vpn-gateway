@@ -59,7 +59,7 @@ _load_install_env() {
         fi
         case "$k" in
             LAN_IF)
-                if [ -n "$v" ] && [[ "$v" =~ ^[A-Za-z0-9._-]{1,15}$ ]]; then
+                if [ -n "$v" ] && [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
                     ENV_LAN_IF="$v"
                 fi
                 ;;
@@ -474,6 +474,9 @@ IPT_RULES=$(
         if [ "$XRAY_ALL" -eq 1 ]; then
             echo "-A PREROUTING -m addrtype --dst-type LOCAL -j ACCEPT"
             echo "-A PREROUTING -d 224.0.0.0/4 -j ACCEPT"
+            if [ -f /etc/wireguard/p2p-block.flag ]; then
+                echo "-A PREROUTING -p tcp -m multiport --dports 6881:6889,6969,51413,1337 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j RETURN"
+            fi
             for i in "$LAN_IF" tailscale+; do
                 echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345"
                 echo "-A PREROUTING -i ${i} -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345"
@@ -533,6 +536,10 @@ IPT_RULES=$(
         if [ -f /etc/wireguard/p2p-block.flag ]; then
             echo "-A VPN_FORWARD -o wg0 -p tcp -m multiport --dports 6881:6889,6969,51413,1337 -j REJECT --reject-with tcp-reset"
             echo "-A VPN_FORWARD -o wg0 -p udp -m multiport --dports 6881:6889,6969,51413,1337 -j REJECT --reject-with icmp-port-unreachable"
+            if [ "$XRAY_ALL" -eq 1 ]; then
+                echo "-A VPN_FORWARD -p tcp -m multiport --dports 6881:6889,6969,51413,1337 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j REJECT --reject-with tcp-reset"
+                echo "-A VPN_FORWARD -p udp -m multiport --dports 6881:6889,6969,51413,1337 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j REJECT --reject-with icmp-port-unreachable"
+            fi
         fi
         echo "-A VPN_FORWARD -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable"
         echo "-A VPN_FORWARD -p tcp --dport 853 -j REJECT --reject-with tcp-reset"
@@ -623,6 +630,10 @@ if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables >/dev/nu
 -F VPN_INPUT6
 -F VPN_FORWARD6
 -A VPN_INPUT6 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset
+-A VPN_INPUT6 -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A VPN_INPUT6 -i wg0 -j DROP
+-A VPN_FORWARD6 -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A VPN_FORWARD6 -i wg0 -j DROP
 -A VPN_FORWARD6 -i ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
 -A VPN_FORWARD6 -i tailscale+ -j REJECT --reject-with icmp6-adm-prohibited
 COMMIT

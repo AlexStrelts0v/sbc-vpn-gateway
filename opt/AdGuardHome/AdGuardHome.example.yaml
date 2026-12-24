@@ -218,7 +218,7 @@ dhcp:
     ra_allow_slaac: false
   interface_name: eth0
   local_domain_name: lan
-  enabled: true
+  enabled: false
 filtering:
   blocking_ipv4: ""
   blocking_ipv6: ""

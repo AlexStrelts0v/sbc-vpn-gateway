@@ -30,7 +30,7 @@
 | Параметр | Минимум (`low-mem`) | Стандарт (`standard`) |
 | --- | --- | --- |
 | **Архитектура** | ARM64 (`aarch64`): Raspberry Pi Zero 2 W / 3 / 4 / 5, Orange Pi Zero 2W / 3, NanoPi, Armbian | ARM64 или `x86_64` (`amd64`): мини-ПК и тонкие клиенты (например, HP t520), Proxmox / KVM VM |
-| **Оперативная память** | **512 МБ RAM** (`<= 1.5 GiB` + ZRAM `zstd`; рабочий расход ~290–300 МБ, 256 МБ не хватит) | **> 1.5 GiB RAM** (2 ГБ+ рекомендовано) |
+| **Оперативная память** | **512 МБ RAM** (`<= 1.5 GiB` + ZRAM (`lz4`/`zstd`); рабочий расход ~290–300 МБ, 256 МБ не хватит) | **> 1.5 GiB RAM** (2 ГБ+ рекомендовано) |
 | **ОС и ядро** | 64-bit **Debian 12–13**, **Ubuntu 22.04–24.04**, Raspberry Pi OS Lite, Armbian (`systemd`, `apt-get`, ядро с `wireguard` и `ipset`) | 64-bit **Debian 12–13**, **Ubuntu 22.04–24.04**, Armbian |
 | **Сеть** | Проводной Ethernet (в т.ч. USB-Ethernet; **кабель, не Wi-Fi**) | 1 Гбит/с Ethernet |
 | **Накопитель** | microSD 8–16 ГБ (Class 10 / A1) — volatile-журналы в RAM снижают износ | High Endurance microSD, eMMC, NVMe или SSD |
@@ -45,7 +45,7 @@
 ```text
 LAN-клиенты (Wi-Fi / Ethernet) ──► BYPASS_MAC_DNS (bypass-macs) ──► <GW_IP>:53 (чистый DNS провайдера)
        │                                                                  │
-       ├──► Шлюз (<LAN_IP>, порт 53 перехвачен) ◄── Tailscale-клиенты (tailscale+, TS_ISOLATE / TS_ISOLATE6)
+       ├──► Шлюз (<LAN_IP>, порт 53 перехвачен) ◄── Tailscale-клиенты (tailscale+, TS_ISOLATE / VPN_FORWARD6)
        │         │
        │         ▼
        │    AdGuard Home (3 DoH: Google + Cloudflare + Quad9; bootstrap: 77.88.8.8 первым)
@@ -74,7 +74,7 @@ BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все оста
 - **Аварийный режим `xray-all` и авто-failover `wg0` → `xray-all`:** включается вручную из дашборда/бота или отдельным сторожем `wg_watchdog_loop()` (тик 20 с, проверка `isp_direct_ok()` отличает обрыв провайдера от падения `wg0`, гистерезис `fail = max(0, fail - 2)`, cooldown авто-рестартов 120 с, маркер `/etc/wireguard/xray-all-auto.flag`). В `xray-all` весь не-РФ TCP идёт через Xray `:12345` на быстрый безлимитный слот `fast` (`:10810`, fallback на `best`), AI-домены (`ag-ipset.txt`, `routeOnly: true`) остаются на `best`, а лишний не-РФ UDP (кроме `53, 123`, `224.0.0.0/4`) отклоняется. Ручной режим сторож не сбрасывает; авто-failover возвращается на `wg0` после 18/18 подряд успехов `wg_ok()` и ≥ 10 мин работы.
 - **YouTube (`wg-direct`), ИИ (`best`) и Telegram (`bal-tg` + `:10809`):** YouTube отводится из `ai_ips` обратно в `wg0` (`routeOnly: true`, без рекламы). Нейросети идут через `best` (12-часовой сторож с авто-заменой из подписок), Telegram (9 подсетей `tg_ips` + HTTP CONNECT `:10809` самого бота) — через балансировщик `bal-tg` (`tg1`/`tg2`, 6-часовой сторож и быстрый TG-скан). Правило `block` выше `bal-tg`/`fast`/`best` защищает локальные прокси `:10808`/`:10809`/`:10810` от SSRF.
 - **Обход по MAC (`bypass-macs.txt`):** устройства из списка идут мимо `wg0` и Xray через `BYPASS_MAC` (`xt_mac`), а их DNS-запросы через `BYPASS_MAC_DNS` (первое правило `nat PREROUTING`) уходят напрямую на `<GW_IP>:53` без AdGuard Home и DoH.
-- **Периметр и Tailscale (`VPN_INPUT`, `TS_ISOLATE`, `VPN_FORWARD`, `VPN_INPUT6`, `VPN_FORWARD6`, `TS_ISOLATE6`):** таблицы применяются одной транзакцией `iptables-restore -w 5 --noflush` / `ip6tables-restore -w 5 --noflush` с предпроверкой `--test --noflush` без сброса встроенных цепочек и правил Tailscale. На системах без IPv6 (`/proc/net/if_inet6` отсутствует) IPv6-правила корректно пропускаются. Блокируются прямые не-DNAT подключения к `:12345`, QUIC (`udp/443`), DoT/DoQ (`tcp,udp/853`), форвардинг с `tailscale+` в LAN и транзитный IPv6. Drop-in [`tailscaled.service.d/vpn-route.conf`](etc/systemd/system/tailscaled.service.d/vpn-route.conf) восстанавливает порядок цепочек при каждом рестарте `tailscaled`.
+- **Периметр и Tailscale (`VPN_INPUT`, `TS_ISOLATE`, `VPN_FORWARD`, `VPN_INPUT6`, `VPN_FORWARD6`):** таблицы применяются одной транзакцией `iptables-restore -w 5 --noflush` / `ip6tables-restore -w 5 --noflush` с предпроверкой `--test --noflush` без сброса встроенных цепочек и правил Tailscale. На системах без IPv6 (`/proc/net/if_inet6` отсутствует) IPv6-правила корректно пропускаются. Блокируются прямые не-DNAT подключения к `:12345`, входящие пакеты с `wg0`, QUIC (`udp/443`), DoT/DoQ (`tcp,udp/853`), форвардинг с `tailscale+` в LAN и транзитный IPv6. Drop-in [`tailscaled.service.d/vpn-route.conf`](etc/systemd/system/tailscaled.service.d/vpn-route.conf) восстанавливает порядок цепочек при каждом рестарте `tailscaled`.
 
 > **Заметка по Tailscale ACL:** при совместном использовании Exit Node (`autogroup:shared`) ограничьте доступ в Tailscale ACL только до `autogroup:internet:*`, чтобы помимо изоляции LAN на уровне `TS_ISOLATE` клиенты не видели локальные порты самого шлюза (`:22`, `:80`, `:443`, `:8888`).
 
@@ -197,9 +197,9 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 - `LAN_IF`, `GW_IP`, `LAN_IP`, `LAN_CIDR` — сетевые параметры для `vpn-route.sh`, `bot_ext.py` и `pi-dash.py`.
 - `VPNPI_PROFILE` — профиль памяти:
-  - **`low-mem`** (`<= 1.5 GiB` RAM): применяет [`etc/sysctl.d/98-low-mem.conf`](etc/sysctl.d/98-low-mem.conf) (`vm.min_free_kbytes = 16384`, `vm.swappiness = 100`, `vm.page-cluster = 0`), настраивает `zram` (`zstd`) при наличии модуля/пакета, ставит volatile-журналы [`00-volatile.conf`](etc/systemd/journald.conf.d/00-volatile.conf) (`RuntimeMaxUse=16M`) и ограничивает временные процессы сканера/проб Xray значением **`XRAY_TEMP_GOMEMLIMIT=24MiB`**.
+  - **`low-mem`** (`<= 1.5 GiB` RAM): применяет [`etc/sysctl.d/98-low-mem.conf`](etc/sysctl.d/98-low-mem.conf) (`vm.min_free_kbytes = 16384`, `vm.swappiness = 100`, `vm.page-cluster = 0`), настраивает `zram` (`lz4`/`zstd`) при наличии модуля/пакета, ставит volatile-журналы [`00-volatile.conf`](etc/systemd/journald.conf.d/00-volatile.conf) (`RuntimeMaxUse=16M`) и ограничивает временные процессы сканера/проб Xray значением **`XRAY_TEMP_GOMEMLIMIT=24MiB`**.
   - **`standard`** (`> 1.5 GiB` RAM): пропускает `98-low-mem.conf` и ставит **`XRAY_TEMP_GOMEMLIMIT=64MiB`**.
-- `DEVICE_MODEL` — отображаемое имя в заголовке дашборда (по умолчанию автоопределение: `install.env` → `/proc/device-tree/model` → DMI `/sys/class/dmi/id/*` → `hostname` → `Linux Gateway`).
+- `DEVICE_MODEL` — отображаемое имя в заголовке дашборда (по умолчанию автоопределение: `install.env` → `/proc/device-tree/model` → DMI `/sys/devices/virtual/dmi/id/product_name` → `hostname` → `Linux Gateway`).
 
 ### Универсальная телеметрия и аппаратные особенности
 
@@ -213,7 +213,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 ## Ключевые возможности
 
-- **AdGuard Home:** `schema_version: 35`, `ratelimit: 120` (`ratelimit_subnet_len_ipv4: 32`), три DoH-апстрима (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`), `bootstrap_dns` с `77.88.8.8` первым, подавление `TYPE65 (HTTPS)` для ИИ-доменов (`$dnstype=HTTPS`), перехват `:53` (кроме `BYPASS_MAC_DNS`). В шаблоне [`AdGuardHome.example.yaml`](opt/AdGuardHome/AdGuardHome.example.yaml) `fallback_dns` содержит публичные DoH (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`), при необходимости его можно дополнить локальным или региональным DNS.
+- **AdGuard Home:** `schema_version: 35`, `ratelimit: 120` (`ratelimit_subnet_len_ipv4: 32`), три DoH-апстрима (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`), `bootstrap_dns` с `77.88.8.8` первым, подавление `TYPE65 (HTTPS)` для ИИ-доменов (`$dnstype=HTTPS`), перехват `:53` (кроме `BYPASS_MAC_DNS`). В шаблоне [`AdGuardHome.example.yaml`](opt/AdGuardHome/AdGuardHome.example.yaml) `fallback_dns` содержит публичные DNS (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`), при необходимости его можно дополнить локальным или региональным DNS.
 - **Xray-сканер и подписки:** параллельная загрузка VLESS-подписок (`curl -K -` через stdin, фильтр `RU/BY/CN/HK/IR`, защита от приватных редиректов), бинарный отбор `_filter_valid_xray_batch()`, пакетная проверка во временном `xray` (`XRAY_TEMP_GOMEMLIMIT`), приоритет безлимитных узлов, разделение `clean` (`NotebookLM 301 + Gemini 200`) и `partial` (`Gemini 200 + ChatGPT/Claude`), быстрый TG-скан (`tcp/reality` в приоритете), двухэтапный подбор `fast` (RTT + потоковый замер скорости с учётом no-YT-ads стран) и автообновление подписок каждые 12 ч. Индикатор `fast` в дашборде учитывает, что узел реально настроен (а не заглушка из шаблона) и что служба `xray-ai` активна.
 - **Telegram-пульт ([`opt/tg-bot.py`](opt/tg-bot.py)):** вечный HTML inline-хаб «Статус» (хранит `hub_mid` в `/run/tg-hub.mid`, команды через `setMyCommands`), автоудаление ответов и подтверждённых алертов через 5 мин:
   - **`📊 Статус`** — температура, RAM, аптайм, WireGuard (без утечки IP/ключей), ИИ-узел, TG-канал, база РФ (`ru.zone`), проверка связи и маршрутов, хвост логов, тест скорости.
@@ -312,7 +312,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 │   ├── bot_ext.py                           # Маршрутизация, Xray-сканеры, профили WG, телеметрия, бэкапы
 │   ├── pi-dash.py                           # Веб-дашборд (:443 / :8888), PWA и 24ч история в RAM
 │   └── tg-bot.py                            # Telegram-бот управления и IPC-сервер (/run/vpnpi-ctl.sock)
-├── tests/                                   # 28 тестовых модулей (381 unit-тест, stdlib unittest)
+├── tests/                                   # 29 тестовых модулей (393 unit-теста, stdlib unittest)
 └── usr/local/bin/ai-node.sh                 # CLI-управление режимом ИИ (best | status [--raw])
 ```
 
@@ -320,7 +320,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 ## Тесты и CI
 
-Запуск полного набора unit-тестов (**381 тест** в 28 файлах, без сторонних библиотек):
+Запуск полного набора unit-тестов (**393 теста** в 29 файлах, без сторонних библиотек):
 
 ```bash
 python3 -B -m unittest discover -s tests

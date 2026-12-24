@@ -182,8 +182,13 @@ class TestFastSlotRoutingAndScanner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = os.path.join(tmpdir, "config.json")
             meta_path = os.path.join(tmpdir, "ai-fast-meta.json")
+            cfg_data = _load_example_cfg()
+            for ob in cfg_data["outbounds"]:
+                if ob.get("tag") in ("best", "fast"):
+                    ob["settings"]["vnext"][0]["address"] = "203.0.113.10"
+                    ob["settings"]["vnext"][0]["users"][0]["id"] = "11111111-2222-3333-4444-555555555555"
             with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(_load_example_cfg(), f)
+                json.dump(cfg_data, f)
 
             def fake_atomic(path, content, mode=0o600, root_own=True):
                 with open(path, "w", encoding="utf-8", newline="\n") as fh:
@@ -226,8 +231,13 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
             flag_path = os.path.join(tmpdir, "xray-all.flag")
             auto_path = os.path.join(tmpdir, "xray-all-auto.flag")
             cfg_path = os.path.join(tmpdir, "config.json")
+            cfg_data = _load_example_cfg()
+            for ob in cfg_data["outbounds"]:
+                if ob.get("tag") in ("best", "fast"):
+                    ob["settings"]["vnext"][0]["address"] = "203.0.113.10"
+                    ob["settings"]["vnext"][0]["users"][0]["id"] = "11111111-2222-3333-4444-555555555555"
             with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(_load_example_cfg(), f)
+                json.dump(cfg_data, f)
 
             def fake_atomic(path, content, mode=0o600, root_own=True):
                 with open(path, "w", encoding="utf-8", newline="\n") as fh:

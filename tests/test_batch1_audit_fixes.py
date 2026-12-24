@@ -440,7 +440,9 @@ class TestBatch1AiNodeAndConfigs(unittest.TestCase):
         # sshd 00-no-password.conf
         with open(os.path.join(REPO_ROOT, "etc", "ssh", "sshd_config.d", "00-no-password.conf"), encoding="utf-8") as f:
             sshd = f.read()
-        self.assertIn("PermitRootLogin prohibit-password", sshd)
+        self.assertIn("PasswordAuthentication no", sshd)
+        self.assertIn("KbdInteractiveAuthentication no", sshd)
+        self.assertNotIn("PermitRootLogin", sshd)
 
         # nmconnection
         nm_path = os.path.join(REPO_ROOT, "etc", "NetworkManager", "system-connections", "Wired connection 1.nmconnection")

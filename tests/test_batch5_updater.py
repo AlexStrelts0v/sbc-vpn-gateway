@@ -194,14 +194,22 @@ class TestUpdateSh(unittest.TestCase):
             self.assertIn(token, self.text, token)
 
     def test_low_mem_conditional_and_legacy_98_rpi_removal(self):
-        self.assertIn('if [ "$VPNPI_PROFILE" = "low-mem" ]; then\n    MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")\nfi', self.text)
+        self.assertIn(
+            'if [ "$VPNPI_PROFILE" = "low-mem" ]; then\n'
+            '    MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")\n'
+            '    MANIFEST+=("etc/systemd/journald.conf.d/00-volatile.conf:644")\n'
+            'fi',
+            self.text,
+        )
         self.assertIn('1572864', self.text)
         self.assertIn('backup_target_if_present "etc/sysctl.d/98-rpi.conf"', self.text)
         self.assertIn('rm -f -- /etc/sysctl.d/98-rpi.conf', self.text)
-        # Ensure 98-low-mem.conf is NOT inside the unconditional base MANIFEST=(...)
+        # Ensure 98-low-mem.conf and 00-volatile.conf are NOT inside the unconditional base MANIFEST=(...)
         base_m = re.search(r"MANIFEST=\((.*?)\)", self.text, re.S)
         self.assertIsNotNone(base_m)
         self.assertNotIn("98-low-mem.conf", base_m.group(1))
+        self.assertNotIn("00-volatile.conf", base_m.group(1))
+        self.assertIn("etc/systemd/system/wg-quick@wg0.service.d/restart.conf:644", base_m.group(1))
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("sha256sum"), "POSIX shell tools required")
     def test_dry_run_and_missing_file_preflight(self):

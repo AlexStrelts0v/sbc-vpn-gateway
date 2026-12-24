@@ -120,7 +120,7 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
         self.assertIn("chmod 600 /etc/xray/config.json.bak", rsh)
         self.assertIn("/etc/systemd/system/tailscaled.service.d/vpn-route.conf", rsh)
         self.assertIn("/etc/systemd/system/wg-quick@wg0.service.d/restart.conf", rsh)
-        self.assertIn("chmod 700 /etc/wireguard/vpn-route.sh", rsh)
+        self.assertIn("chmod 755 /etc/wireguard/vpn-route.sh", rsh)
         self.assertIn("/etc/wireguard/mute-new-devices", rsh)
         self.assertIn("/etc/wireguard/ru.zone", rsh)
         self.assertIn("/etc/ssh/sshd_config.d/00-no-password.conf", rsh)

@@ -244,7 +244,27 @@ class TestBotExtAuditReportFixes(unittest.TestCase):
             aflag = os.path.join(td, "xray-all-auto.flag")
             xcfg = os.path.join(td, "config.json")
             with open(xcfg, "w", encoding="utf-8") as f:
-                json.dump({"outbounds": [{"tag": "best", "protocol": "vless"}], "routing": {"rules": []}}, f)
+                json.dump(
+                    {
+                        "outbounds": [
+                            {
+                                "tag": "best",
+                                "protocol": "vless",
+                                "settings": {
+                                    "vnext": [
+                                        {
+                                            "address": "203.0.113.10",
+                                            "port": 443,
+                                            "users": [{"id": "11111111-2222-3333-4444-555555555555"}],
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                        "routing": {"rules": []},
+                    },
+                    f,
+                )
             calls = []
 
             def fake_run(cmd, **kw):
