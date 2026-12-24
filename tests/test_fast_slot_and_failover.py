@@ -616,7 +616,7 @@ class TestRuZoneObservabilityAndCustomSh(unittest.TestCase):
                 self.assertTrue(h_ok["ok"])
                 self.assertEqual(h_ok["status"], "unchanged")
                 self.assertEqual(h_ok["count"], 11500)
-                self.assertEqual(bot_ext.format_ru_zone_age(h_ok), "3 дн.")
+                self.assertEqual(bot_ext.format_ru_zone_age(h_ok), "сегодня")
 
                 # status=error triggers alert with 24h cooldown
                 with open(st, "w", encoding="utf-8") as f:

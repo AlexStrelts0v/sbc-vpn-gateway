@@ -255,6 +255,88 @@ class TestBotPolish(unittest.TestCase):
         m_swap2.assert_not_called()
         self.assertTrue(any("Некорректное имя профиля" in s for s in sent))
 
+    def test_diag_callback_and_command_send_unescaped_html_parse_mode(self):
+        calls = []
+
+        def fake_api(method, data=None):
+            calls.append((method, dict(data or {})))
+            return {"ok": True, "result": {"message_id": 777}}
+
+        diag_mocks = [
+            mock.patch.object(tg_bot, "api", side_effect=fake_api),
+            mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)),
+            mock.patch.object(tg_bot, "_ack_alerts_on_interaction"),
+            mock.patch.object(bot_ext, "gateway_ok", return_value=True),
+            mock.patch.object(bot_ext, "wg_ok", return_value=True),
+            mock.patch.object(bot_ext, "isp_direct_ok", return_value=True),
+            mock.patch.object(bot_ext, "ai_get_mode", return_value="best"),
+            mock.patch.object(bot_ext, "ai_best_exists", return_value=True),
+            mock.patch.object(bot_ext, "ai_best_label", return_value="DE <1>"),
+            mock.patch.object(bot_ext, "ai_service_active", return_value=True),
+            mock.patch.object(bot_ext, "ru_zone_health", return_value={"ok": True, "status": "unchanged"}),
+            mock.patch.object(bot_ext, "format_ru_zone_age", return_value="сегодня"),
+            mock.patch.object(bot_ext, "smoke_probe", return_value=[]),
+            mock.patch.object(bot_ext, "_run_out", return_value="HTTP/2 200"),
+        ]
+        # st:diag callback edits message with parse_mode=HTML and real tags
+        with diag_mocks[0], diag_mocks[1], diag_mocks[2], diag_mocks[3], diag_mocks[4], diag_mocks[5], \
+             diag_mocks[6], diag_mocks[7], diag_mocks[8], diag_mocks[9], diag_mocks[10], diag_mocks[11], \
+             diag_mocks[12], diag_mocks[13]:
+            tg_bot.handle_callback(self._cq("st:diag", mid=701))
+        edit_calls = [c for c in calls if c[0] == "editMessageText"]
+        self.assertTrue(edit_calls)
+        final_edit = edit_calls[-1][1]
+        self.assertEqual(final_edit["parse_mode"], "HTML")
+        self.assertIn("<blockquote>", final_edit["text"])
+        self.assertNotIn("&lt;blockquote&gt;", final_edit["text"])
+        self.assertIn("DE &lt;1&gt;", final_edit["text"])
+
+        # /diag command sends/edits message with parse_mode=HTML and real tags
+        calls.clear()
+        with diag_mocks[0], diag_mocks[1], diag_mocks[2], diag_mocks[3], diag_mocks[4], diag_mocks[5], \
+             diag_mocks[6], diag_mocks[7], diag_mocks[8], diag_mocks[9], diag_mocks[10], diag_mocks[11], \
+             diag_mocks[12], diag_mocks[13]:
+            tg_bot.handle_text("/diag")
+        send_calls = [c for c in calls if c[0] == "sendMessage"]
+        edit_calls2 = [c for c in calls if c[0] == "editMessageText"]
+        self.assertTrue(send_calls)
+        self.assertTrue(edit_calls2)
+        self.assertEqual(send_calls[0][1]["parse_mode"], "HTML")
+        self.assertEqual(edit_calls2[-1][1]["parse_mode"], "HTML")
+        self.assertIn("<b>", edit_calls2[-1][1]["text"])
+        self.assertNotIn("&lt;b&gt;", edit_calls2[-1][1]["text"])
+
+    def test_ru_zone_health_parses_status_without_ts_and_fallbacks_when_missing(self):
+        now = 2_000_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            rz = os.path.join(td, "ru.zone")
+            st = os.path.join(td, "ru-zone.status")
+            with open(rz, "w", encoding="utf-8") as f:
+                f.write("198.51.100.0/24\n203.0.113.0/24\n")
+            os.utime(rz, (now - 10 * 86400, now - 10 * 86400))
+            with open(st, "w", encoding="utf-8") as f:
+                f.write("status=unchanged count=11482\n")
+            os.utime(st, (now - 3 * 3600, now - 3 * 3600))
+            with mock.patch.object(bot_ext, "RU_ZONE_FILE", rz), \
+                 mock.patch.object(bot_ext, "RU_ZONE_STATUS_FILE", st):
+                h = bot_ext.ru_zone_health(now_ts=now)
+                self.assertTrue(h["ok"])
+                self.assertFalse(h["stale"])
+                self.assertEqual(h["status"], "unchanged")
+                self.assertEqual(h["count"], 11482)
+                self.assertAlmostEqual(h["age_days"], 3.0 / 24.0, places=3)
+                self.assertEqual(bot_ext.format_ru_zone_age(h), "3 ч")
+
+            # Missing /run/ru-zone.status falls back to ru.zone mtime, line count, and status='cached'
+            with mock.patch.object(bot_ext, "RU_ZONE_FILE", rz), \
+                 mock.patch.object(bot_ext, "RU_ZONE_STATUS_FILE", os.path.join(td, "missing")):
+                hm = bot_ext.ru_zone_health(now_ts=now)
+                self.assertTrue(hm["ok"])
+                self.assertEqual(hm["status"], "cached")
+                self.assertEqual(hm["count"], 2)
+                self.assertAlmostEqual(hm["age_days"], 10.0, places=3)
+                self.assertEqual(bot_ext.format_ru_zone_age(hm), "10 дн.")
+
 
 if __name__ == "__main__":
     unittest.main()

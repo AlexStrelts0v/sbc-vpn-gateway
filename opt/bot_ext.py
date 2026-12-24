@@ -7737,10 +7737,10 @@ def get_device_display_name(devices, mac="", ip="", hostname="", default=""):
 
 
 def ru_zone_health(now_ts=None):
-    """Читает возраст /etc/wireguard/ru.zone и статус последнего ночного обновления из /run/ru-zone.status."""
+    """Читает возраст /etc/wireguard/ru.zone и статус последнего обновления из /run/ru-zone.status."""
     now = float(time.time() if now_ts is None else now_ts)
     exists = os.path.exists(RU_ZONE_FILE)
-    age_days = None
+    file_age_days = None
     file_mtime = 0.0
     file_size = 0
     if exists:
@@ -7748,21 +7748,24 @@ def ru_zone_health(now_ts=None):
             st = os.stat(RU_ZONE_FILE)
             file_mtime = float(st.st_mtime)
             file_size = int(st.st_size)
-            age_days = max(0.0, (now - file_mtime) / 86400.0)
+            file_age_days = max(0.0, (now - file_mtime) / 86400.0)
         except OSError:
             exists = False
     status = ""
     status_ts = 0
+    status_mtime = 0.0
+    status_exists = False
     count = 0
     if os.path.exists(RU_ZONE_STATUS_FILE):
         try:
+            status_mtime = float(os.stat(RU_ZONE_STATUS_FILE).st_mtime)
             with open(RU_ZONE_STATUS_FILE, encoding="utf-8") as f:
                 raw = f.read()
             kv = {}
             for tok in raw.replace(N, " ").split():
                 if "=" in tok:
                     k, v = tok.split("=", 1)
-                    kv[k.strip()] = v.strip()
+                    kv[k.strip().lower()] = v.strip().strip("\"'")
             status = kv.get("status", "")
             try:
                 status_ts = int(kv.get("ts") or 0)
@@ -7772,26 +7775,44 @@ def ru_zone_health(now_ts=None):
                 count = int(kv.get("count") or 0)
             except ValueError:
                 count = 0
+            status_exists = True
+        except OSError:
+            status_exists = False
+    if count <= 0 and exists and file_size > 0:
+        try:
+            with open(RU_ZONE_FILE, encoding="utf-8") as f:
+                count = sum(1 for ln in f if ln.strip() and not ln.lstrip().startswith("#"))
         except OSError:
             pass
+    if not status_exists and exists and file_size > 0:
+        status = "cached"
+    check_ts = float(status_ts) if status_ts > 0 else status_mtime
+    check_age_days = max(0.0, (now - check_ts) / 86400.0) if (status_exists and check_ts > 0) else None
     unchanged_fresh = (
         status == "unchanged"
-        and status_ts > 0
-        and float(status_ts) >= file_mtime
-        and ((now - float(status_ts)) / 86400.0) <= RU_ZONE_MAX_AGE_DAYS
+        and status_exists
+        and check_ts > 0
+        and check_ts >= file_mtime
+        and check_age_days is not None
+        and check_age_days <= RU_ZONE_MAX_AGE_DAYS
     )
     stale = (
         (not exists)
         or (file_size <= 0)
-        or (age_days is None)
-        or (age_days > RU_ZONE_MAX_AGE_DAYS and not unchanged_fresh)
+        or (file_age_days is None)
+        or (file_age_days > RU_ZONE_MAX_AGE_DAYS and not unchanged_fresh)
     )
+    if status_exists and status in ("unchanged", "updated") and check_age_days is not None and not stale:
+        age_days = check_age_days
+    else:
+        age_days = file_age_days
     is_empty = exists and file_size <= 0
     ok = exists and not is_empty and not stale and status != "error"
     return {
         "exists": exists,
         "empty": is_empty,
         "age_days": age_days,
+        "file_age_days": file_age_days,
         "stale": stale,
         "status": status,
         "status_ts": status_ts,
@@ -7808,7 +7829,8 @@ def format_ru_zone_age(health):
     if age is None:
         age_s = "н/д"
     elif age < 1.0:
-        age_s = "<1 дн."
+        hrs = int(age * 24.0)
+        age_s = "сегодня" if hrs < 1 else f"{hrs} ч"
     else:
         age_s = f"{int(age)} дн."
     if health.get("empty"):

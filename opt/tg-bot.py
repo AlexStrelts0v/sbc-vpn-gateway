@@ -761,7 +761,7 @@ def _send_or_replace_status_hub(remove_kb=False):
             pass
     if remove_kb:
         rm_mid = msg(
-            esc("✅ Пульт Малинки обновлён. Нижняя клавиатура отключена — всё управление в меню ниже."),
+            esc("✅ Пульт шлюза обновлён. Нижняя клавиатура отключена — всё управление в меню ниже."),
             k=False,
             remove_kb=True,
         )
@@ -3141,7 +3141,7 @@ def handle_callback(cq):
         _ui(_st_r)
     elif data == "st:diag":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Запускаю диагностику..."})
-        _heavy(bot_ext.diag, _safe_msg, _safe_edit, cq_mid, True)
+        _heavy(bot_ext.diag, msg, edit_msg, cq_mid, True)
     elif data == "st:probe":
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Проверяю связь..."})
         edit_msg(cq_mid, "⏳ Проверяю связь и маршруты...")
@@ -3581,7 +3581,7 @@ def handle_text(t, mid=None):
 
             _heavy(_del_dev)
     elif t_low in ("диагностика", "🩺 диагностика", "/diag"):
-        _heavy(bot_ext.diag, _safe_msg, _safe_edit, None, True)
+        _heavy(bot_ext.diag, msg, edit_msg, None, True)
     elif t_low in ("кто шумит", "📊 кто шумит", "/nettop"):
         def _nt_txt():
             txt, kb = net_top_data()
