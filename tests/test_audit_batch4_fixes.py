@@ -182,8 +182,8 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
         self.assertIn("&lt;ipt&gt;&amp;err", edits[0])
 
         # logs_menu_data never slices escaped HTML entity
-        huge_raw = "<>&\"" * 1500
-        with mock.patch.object(bot_ext, "get_logs_tail", return_value=(True, huge_raw)):
+        huge_entries = [{"ts": 1734940800, "unit": "tg-bot", "level": "warn", "msg": "<>&\"" * 1500}]
+        with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, huge_entries, "")):
             ltxt, _ = tg_bot.logs_menu_data()
         code_inner = ltxt.split("<code>", 1)[1].split("</code>", 1)[0]
         self.assertFalse(code_inner.startswith(("lt;", "gt;", "amp;", "quot;", ";")))

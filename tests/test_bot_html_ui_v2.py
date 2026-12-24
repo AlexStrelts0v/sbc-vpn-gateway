@@ -136,12 +136,22 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
         self.assertNotIn("12345678-1234-1234-1234-1234567890ab", masked)
         self.assertNotIn("https://example.com", masked)
 
-        with mock.patch.object(bot_ext, "get_logs_tail", return_value=(True, masked)):
-            txt, kb = tg_bot.logs_menu_data()
+        fake_entries = [
+            {"ts": 1734940801, "unit": "tg-bot", "level": "err", "msg": f"/bot987654:ABCDEFGH1234567890/getUpdates {tok} <tag>"},
+            {"ts": 1734940800, "unit": "tg-bot", "level": "warn", "msg": "err https://example.com/sub?t=abc uuid 12345678-1234-1234-1234-1234567890ab"},
+        ]
+        with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, fake_entries, "")):
+            txt, kb = tg_bot.logs_menu_data(unit="all")
         self.assertIn("<blockquote expandable><code>", txt)
         self.assertIn("</code></blockquote>", txt)
         self.assertIn("&lt;tag&gt;", txt)
-        self.assertTrue(any(b["callback_data"] == "sys:manage" for row in kb for b in row))
+        cbs = [b["callback_data"] for row in kb for b in row]
+        self.assertIn("sys:manage", cbs)
+        self.assertIn("sys:logs:wg-quick@wg0", cbs)
+        self.assertIn("sys:logs:AdGuardHome", cbs)
+        self.assertIn("sys:logs:xray-ai", cbs)
+        self.assertIn("sys:logs:tg-bot", cbs)
+        self.assertIn("sys:logs:pi-dash", cbs)
 
     def test_smoke_probe_and_diag_edit_in_place(self):
         fake_results = [

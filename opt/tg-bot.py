@@ -831,13 +831,25 @@ def manage_menu_data():
     btns = [
         [{"text": "🔄 Рестарт VPN", "callback_data": "vpn:ask"}, {"text": "🛡 Профили WG", "callback_data": "wg:profiles"}],
         [xall_btn],
-        [p2p_btn, {"text": "📋 Логи", "callback_data": "sys:logs"}],
-        [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "↩️ Откат конфига", "callback_data": "rb:menu"}],
-        [{"text": "🔄 xray-ai", "callback_data": "svc:ask:xray-ai"}, {"text": "🔄 pi-dash", "callback_data": "svc:ask:pi-dash"}],
+        [p2p_btn, nd_btn],
         [ag_btn, {"text": "🧹 Сброс DNS", "callback_data": "ag:flush"}],
-        [{"text": "💾 Бэкап в чат", "callback_data": "sys:backup"}, nd_btn],
+        [{"text": "📋 Логи", "callback_data": "sys:logs:all"}, {"text": "💾 Бэкап в чат", "callback_data": "sys:backup"}],
+        [{"text": "🔧 Службы и питание", "callback_data": "sys:svcmenu"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+    ]
+    return txt, btns
+
+
+def services_menu_data():
+    """Формирует подменю редких операций: рестарты служб, откат, перезагрузка и выключение."""
+    txt = (
+        f"<b>🔧 Службы и питание</b>{N}"
+        f"<blockquote>Точечный перезапуск служб, откат резервных конфигов и управление питанием шлюза.</blockquote>"
+    )
+    btns = [
+        [{"text": "🔄 xray-ai", "callback_data": "svc:ask:xray-ai"}, {"text": "🔄 pi-dash", "callback_data": "svc:ask:pi-dash"}],
+        [{"text": "↩️ Откат конфига", "callback_data": "rb:menu"}],
         [{"text": "♻️ Перезагрузить", "callback_data": "pi:ask"}, {"text": "⏻ Выключить", "callback_data": "sys:poweroff"}],
-        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        [{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     return txt, btns
 
@@ -867,7 +879,7 @@ def wg_profiles_menu_data():
     for name in profiles:
         is_act = (name == active)
         cb = f"wg:prof:{name}"
-        if len(cb.encode("utf-8")) > 64:
+        if len(f"wg:prof:go:{name}".encode("utf-8")) > 64:
             continue
         btns.append([{"text": f"{'✅ ' if is_act else '• '}{name}", "callback_data": cb}])
     btns.append([{"text": "🔄 Обновить", "callback_data": "wg:profiles"}])
@@ -906,18 +918,53 @@ def net_top_data(limit=10):
     )
 
 
-def logs_menu_data():
-    """Формирует HTML-хвост последних предупреждений/ошибок 6 служб с маскировкой секретов."""
-    ok, raw = bot_ext.get_logs_tail(lines=20, extra_secrets=(TOK,))
+_LOG_FILTERS = (
+    ("all", "Все"),
+    ("wg-quick@wg0", "wg0"),
+    ("AdGuardHome", "AdGuard"),
+    ("xray-ai", "xray-ai"),
+    ("tg-bot", "tg-bot"),
+    ("pi-dash", "pi-dash"),
+)
+_LOG_FILTER_SET = frozenset(u for u, _ in _LOG_FILTERS)
+_LOG_UNIT_SHORT = dict(_LOG_FILTERS)
+
+
+def _format_journal_entries_text(entries):
+    lines = []
+    for e in reversed(entries):
+        ts = int(e.get("ts") or 0)
+        ts_s = time.strftime("%d.%m %H:%M:%S", time.localtime(ts)) if ts > 0 else "--:--:--"
+        unit_s = _LOG_UNIT_SHORT.get(e.get("unit"), e.get("unit") or "sys")
+        lv_s = str(e.get("level") or "info").upper()
+        msg_s = str(e.get("msg") or "")
+        lines.append(f"{ts_s} [{unit_s}/{lv_s}] {msg_s}")
+    return N.join(lines)
+
+
+def logs_menu_data(unit="all"):
+    """Формирует HTML-хвост последних предупреждений/ошибок служб с фильтром по юниту и маскировкой секретов."""
+    unit_s = unit if unit in _LOG_FILTER_SET else "all"
+    ok, entries, err = bot_ext.get_journal_entries(unit=unit_s, level="warn", limit=20, extra_secrets=(TOK,))
+
+    def _fbtn(key, lbl):
+        mark = "✅ " if unit_s == key else ""
+        return {"text": f"{mark}{lbl}", "callback_data": f"sys:logs:{key}"}
+
     btns = [
-        [{"text": "🔄 Обновить", "callback_data": "sys:logs"}],
+        [_fbtn("all", "Все"), _fbtn("wg-quick@wg0", "wg0"), _fbtn("AdGuardHome", "AdGuard")],
+        [_fbtn("xray-ai", "xray-ai"), _fbtn("tg-bot", "tg-bot"), _fbtn("pi-dash", "pi-dash")],
+        [{"text": "🔄 Обновить", "callback_data": f"sys:logs:{unit_s}"}],
         [{"text": "◀️ Назад", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
+    unit_lbl = _LOG_UNIT_SHORT.get(unit_s, unit_s)
+    title = f"<b>📋 Логи ({esc(unit_lbl)}, warn+)</b>"
     if not ok:
-        return f"<b>📋 Логи (ошибки и предупреждения)</b>{N}<blockquote>❌ Не удалось прочитать журнал: <code>{esc(raw)}</code></blockquote>", btns
-    if not raw:
-        return f"<b>📋 Логи (ошибки и предупреждения)</b>{N}<blockquote>🟢 Ошибок и предупреждений нет.</blockquote>", btns
-    header = f"<b>📋 Логи (последние 20)</b>{N}"
+        return f"{title}{N}<blockquote>❌ Не удалось прочитать журнал: <code>{esc(err)}</code></blockquote>", btns
+    if not entries:
+        return f"{title}{N}<blockquote>🟢 Ошибок и предупреждений нет.</blockquote>", btns
+    raw = _format_journal_entries_text(entries)
+    header = f"<b>📋 Логи ({esc(unit_lbl)}, последние {len(entries)})</b>{N}"
     wrapper_overhead = len(header) + len("<blockquote expandable><code></code></blockquote>") + 32
     budget = max(200, 3950 - wrapper_overhead)
     lines = raw.splitlines()
@@ -1086,6 +1133,31 @@ def get_status_text():
         svc_note = f"{chr(0x1f534)} сбой: <code>{esc(', '.join(svc_down))}</code>"
     else:
         svc_note = f"{chr(0x1f7e2)} все работают"
+    extra_flags = []
+    ag_rem = _ag_pause_remaining_sec()
+    if ag_rem > 0:
+        ag_mins = max(1, (ag_rem + 59) // 60)
+        extra_flags.append(f"⏸ AdGuard на паузе (<code>~{ag_mins} мин</code>)")
+    if bot_ext.p2p_block_enabled():
+        extra_flags.append("🚫 Торренты (wg0): <code>БЛОК</code>")
+    try:
+        wp_info = bot_ext.wg_list_profiles()
+        wp_list = list(wp_info.get("profiles") or [])
+        wp_act = str(wp_info.get("active") or "")
+        if len(wp_list) > 1 and wp_act:
+            extra_flags.append(f"🛡 Профиль WG: <code>{esc(wp_act)}</code>")
+    except Exception:
+        pass
+    if bot_ext.new_devices_muted():
+        extra_flags.append("🔕 Новые устройства: <code>ВЫКЛ</code>")
+    disk_line = ""
+    try:
+        dk = bot_ext.get_disk_usage("/")
+        if isinstance(dk, dict) and float(dk.get("free_pct", 100.0)) < 15.0:
+            disk_line = f"{N}⚠️ Диск: свободно <code>{float(dk['free_pct']):.1f}%</code> (<code>{float(dk['free_gb']):.1f} ГБ</code>)"
+    except Exception:
+        pass
+    extra_block = (N + N.join(extra_flags)) if extra_flags else ""
     block_contours = (
         f"🌐 Сеть: {net_line}{N}"
         f"{wg_block}{N}"
@@ -1093,11 +1165,12 @@ def get_status_text():
         f"{fast_line}"
         f"✈️ Telegram: {esc(_format_tg_status_line())}{N}"
         f"🇷🇺 База РФ: <code>{esc(wg['ru'])}</code> сетей (<code>{esc(bot_ext.format_ru_zone_age(wg.get('ru_health')))}</code>)"
+        f"{extra_block}"
     )
     block_hw = (
         f"🧩 Службы: <code>{svc_active}/{svc_total}</code> ({svc_note}){N}"
         f"{chr(0x1f353)} CPU: <code>{esc(tp)} °C</code> · RAM: <code>{esc(mu)}/{esc(mt)} МБ</code>{N}"
-        f"{chr(0x23f1)} Аптайм: <code>{esc(up)}</code>"
+        f"{chr(0x23f1)} Аптайм: <code>{esc(up)}</code>{disk_line}"
     )
     return f"<b>{chr(0x1f4ca)} Статус шлюза vpnpi</b>{N}<blockquote>{block_contours}</blockquote>{N}<blockquote>{block_hw}</blockquote>"
 
@@ -1221,9 +1294,8 @@ def ai_menu_data():
         [tg_toggle_btn],
         [{"text": "🔎 Найти живой узел", "callback_data": "ai:scan"}],
         [{"text": "⚡ Найти fast", "callback_data": "ai:scan:fast"}, {"text": "✈️ Найти узлы TG", "callback_data": "ai:scan:tgfast"}],
-        [{"text": "🩺 Тест Gemini", "callback_data": "ai:test"}, {"text": "📡 Пинг узлов", "callback_data": "ai:ping"}],
-        [{"text": "🔄 Обновить подписку", "callback_data": "ai:sub"}, {"text": "🔄 Обновить", "callback_data": "ai:node:status"}],
-        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        [{"text": "📡 Проверить узлы", "callback_data": "ai:ping"}, {"text": "🔄 Обновить подписку", "callback_data": "ai:sub"}],
+        [{"text": "🔄 Обновить", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ])
     return txt, btns
 
@@ -2621,11 +2693,30 @@ def handle_document(doc, caption=""):
     except UnicodeDecodeError:
         msg("❌ Файл должен быть текстовым (.conf в UTF-8).")
         return
-    if "[interface]" in raw.lower():
-        sw_mid = msg(chr(0x23f3) + " Проверяю новый VPN...")
-        _heavy(bot_ext.swap_wg, raw, _safe_msg, get_wg, _safe_edit, sw_mid)
-    else:
+    if "[interface]" not in raw.lower():
         msg("❌ В файле не найдена секция [Interface].")
+        return
+    cap = (caption or "").strip()
+    m_prof = re.match(r"^(?:профиль|profile)(?:\s+(.*))?$", cap, re.I)
+    if m_prof:
+        prof_name = (m_prof.group(1) or "").strip()
+        if not bot_ext._is_valid_wg_profile_name(prof_name):
+            msg("❌ Некорректное имя профиля. Используй: <code>профиль &lt;имя&gt;</code> (латиница, цифры, ._- до 40 символов).")
+            return
+        save_mid = msg(f"⏳ Проверяю и сохраняю профиль <code>{esc(prof_name)}</code>...")
+
+        def _save_prof():
+            ok_p, info_p = bot_ext.wg_save_profile(prof_name, raw)
+            kb = [[{"text": "🛡 Профили WG", "callback_data": "wg:profiles"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
+            if ok_p:
+                edit_msg(save_mid, f"{chr(0x2705)} {esc(info_p)}{N}Активный <code>wg0.conf</code> не изменён.", inline_kb=kb)
+            else:
+                edit_msg(save_mid, f"❌ {esc(info_p)}", inline_kb=kb)
+
+        _heavy(_save_prof)
+        return
+    sw_mid = msg(chr(0x23f3) + " Проверяю новый VPN...")
+    _heavy(bot_ext.swap_wg, raw, _safe_msg, get_wg, _safe_edit, sw_mid)
 
 
 def _restart_agh_and_wait():
@@ -2776,8 +2867,8 @@ def handle_callback(cq):
             edit_msg(cq_mid, txt, inline_kb=kb)
 
         _ui(_wgp_m)
-    elif data.startswith("wg:prof:"):
-        prof_name = data[8:].strip()
+    elif data.startswith("wg:prof:go:"):
+        prof_name = data[11:].strip()
         if not bot_ext._is_valid_wg_profile_name(prof_name):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректное имя профиля"})
             return
@@ -2803,6 +2894,24 @@ def handle_callback(cq):
         except Exception:
             _ctl_wg_profile_lock.release()
             raise
+    elif data.startswith("wg:prof:"):
+        prof_name = data[8:].strip()
+        if not bot_ext._is_valid_wg_profile_name(prof_name):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректное имя профиля"})
+            return
+        if len(f"wg:prof:go:{prof_name}".encode("utf-8")) > 64:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Слишком длинное имя профиля"})
+            return
+        api("answerCallbackQuery", {"callback_query_id": cq_id})
+        edit_msg(
+            cq_mid,
+            f"<b>🛡 Переключить WireGuard на <code>{esc(prof_name)}</code>?</b>{N}"
+            f"<blockquote>Туннель кратковременно переподключится (~3–5 сек). При сбое вернётся прежний профиль.</blockquote>",
+            inline_kb=[[
+                {"text": "✅ Да, переключить", "callback_data": f"wg:prof:go:{prof_name}"},
+                {"text": "❌ Отмена", "callback_data": "wg:profiles"},
+            ]],
+        )
     elif data == "p2p:toggle":
         if not _ctl_p2p_lock.acquire(blocking=False):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Обновление P2P-правила уже выполняется..."})
@@ -2890,13 +2999,23 @@ def handle_callback(cq):
         except Exception:
             _ctl_svc_lock.release()
             raise
-    elif data == "sys:logs":
+    elif data == "sys:logs" or data.startswith("sys:logs:"):
+        raw_unit = data.split(":", 2)[2].strip() if data.startswith("sys:logs:") else "all"
+        log_unit = raw_unit if raw_unit in _LOG_FILTER_SET else "all"
+
         def _logs_r():
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Читаю логи..."})
-            txt, kb = logs_menu_data()
+            txt, kb = logs_menu_data(unit=log_unit)
             edit_msg(cq_mid, txt, inline_kb=kb)
 
         _ui(_logs_r)
+    elif data == "sys:svcmenu":
+        def _svc_m():
+            api("answerCallbackQuery", {"callback_query_id": cq_id})
+            txt, kb = services_menu_data()
+            edit_msg(cq_mid, txt, inline_kb=kb)
+
+        _ui(_svc_m)
     elif data == "rb:menu":
         def _rb_m():
             api("answerCallbackQuery", {"callback_query_id": cq_id})

@@ -1335,21 +1335,30 @@ def restart_service(svc_name):
 
 
 def diag(msg, edit=None, mid=None, include_probe=False):
-    """Проверяет роутер, VPN, ИИ-прокси, nf_conntrack, питание Pi и (опционально) 5-контурный Smoke Probe."""
+    """Проверяет роутер, провайдер, VPN, ИИ-прокси, базу РФ, NAT и питание в едином HTML-формате."""
     if mid and edit:
         edit(mid, chr(0x23f3) + " Проверяю связь...")
     else:
         mid = msg(chr(0x23f3) + " Проверяю связь...")
-    r1 = "ОК" if gateway_ok() else "СБОЙ"
-    r2 = "ОК" if wg_ok() else "СБОЙ"
+    r1 = "🟢 ОК" if gateway_ok() else "🔴 СБОЙ"
+    r2 = "🟢 ОК" if wg_ok() else "🔴 СБОЙ"
+    isp_ok = isp_direct_ok()
+    isp_s = "🟢 ОК" if isp_ok else "🔴 СБОЙ"
     mode = ai_get_mode()
-    mode_lbl = AI_MODES.get(mode, mode)
-    xray_ok = "ОК" if ai_service_active() else "СБОЙ"
+    if mode == "best" and ai_best_exists():
+        best_lbl = ai_best_label()
+        mode_lbl = best_lbl[:24] if best_lbl else AI_MODES.get(mode, mode)
+    else:
+        mode_lbl = AI_MODES.get(mode, mode)
+    xray_ok = "🟢 ОК" if ai_service_active() else "🔴 СБОЙ"
     ai_head = ""
-    if xray_ok == "ОК":
+    if ai_service_active():
         ai_out = _run_out(["curl", "-4", "-sI", "-m", "8", "--proxy", AI_SOCKS, "https://gemini.google.com/app"], timeout=10)
         ai_head = ai_out.splitlines()[0].strip() if ai_out else ""
-    ai_line = f"Xray ИИ ({mode_lbl}): {xray_ok} | Gemini: {ai_head or 'СБОЙ'}"
+    ai_line = f"Xray ИИ ({html.escape(str(mode_lbl), quote=True)}): {xray_ok} | Gemini: <code>{html.escape(ai_head or 'СБОЙ', quote=True)}</code>"
+    ru_h = ru_zone_health()
+    ru_age = html.escape(format_ru_zone_age(ru_h), quote=True)
+    ru_mark = "" if ru_h.get("ok") else " ⚠️"
     cn = "0"
     if os.path.exists("/proc/sys/net/netfilter/nf_conntrack_count"):
         try:
@@ -1363,29 +1372,39 @@ def diag(msg, edit=None, mid=None, include_probe=False):
         pw = "ОК" if int(m_thr.group(1), 16) == 0 else "ПРОСАДКА"
     else:
         pw = "Н/Д"
-    lines = [
-        f"{chr(0x1fa7a)} ДИАГНОСТИКА:",
-        "",
+    body_lines = [
         f"Роутер: {r1} | VPN: {r2}",
+        f"Провайдер (прямо): {isp_s}",
         ai_line,
-        f"Сессий NAT: {cn} | Питание: {pw}",
+        f"База РФ: <code>{ru_age}</code>{ru_mark}",
+        f"Сессий NAT: <code>{html.escape(cn, quote=True)}</code> | Питание: {pw}",
+    ]
+    lines = [
+        f"<b>{chr(0x1fa7a)} Диагностика</b>",
+        f"<blockquote>{N.join(body_lines)}</blockquote>",
     ]
     if include_probe:
         probe_items = smoke_probe()
         circuits = [x for x in probe_items if not str(x.get("id", "")).startswith("route_")]
         routes = [x for x in probe_items if str(x.get("id", "")).startswith("route_")]
-        lines.append("")
-        lines.append(f"🧪 Проверка связи ({len(circuits)}):")
+        c_lines = []
         for item in circuits:
             icon = "🟢" if item["ok"] else "🔴"
-            lines.append(f"{icon} {item['name']}: {item['ms']} мс ({item['code']})")
+            c_lines.append(
+                f"{icon} {html.escape(str(item['name']), quote=True)}: "
+                f"<code>{int(item['ms'])} мс</code> (<code>{html.escape(str(item['code']), quote=True)}</code>)"
+            )
+        if c_lines:
+            lines.append(f"{N}<b>🧪 Проверка связи ({len(circuits)})</b>")
+            lines.append(f"<blockquote>{N.join(c_lines)}</blockquote>")
         if routes:
-            lines.append("")
-            lines.append("🧭 Маршруты:")
+            r_lines = []
             for item in routes:
                 icon = "🟢" if item["ok"] else "🔴"
-                det = f" ({item['detail']})" if item.get("detail") else ""
-                lines.append(f"{icon} {item['name']}{det}")
+                det = f" — {html.escape(str(item['detail']), quote=True)}" if item.get("detail") else ""
+                r_lines.append(f"{icon} {html.escape(str(item['name']), quote=True)}{det}")
+            lines.append(f"{N}<b>🧭 Маршруты</b>")
+            lines.append(f"<blockquote>{N.join(r_lines)}</blockquote>")
     btns = [
         [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🧪 Проверка", "callback_data": "st:probe"}],
         [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
@@ -8019,6 +8038,64 @@ def wg_list_profiles():
             pass
     names.sort()
     return {"active": active, "profiles": names}
+
+
+def get_disk_usage(path="/"):
+    """Возвращает статистику использования диска для path или None при ошибке."""
+    try:
+        du = shutil.disk_usage(path)
+        total = int(du.total)
+        used = int(du.used)
+        free = int(du.free)
+        if total <= 0:
+            return None
+        gb = 1024 ** 3
+        return {
+            "total_gb": round(total / gb, 1),
+            "used_gb": round(used / gb, 1),
+            "free_gb": round(free / gb, 1),
+            "free_pct": round(free * 100.0 / total, 1),
+            "used_pct": round(used * 100.0 / total, 1),
+        }
+    except Exception:
+        return None
+
+
+def wg_save_profile(name, raw):
+    """Валидирует и атомарно сохраняет профиль WireGuard в WG_PROFILES_DIR без перезаписи wg0.conf."""
+    if not _is_valid_wg_profile_name(name):
+        return False, "Некорректное имя профиля (допустимы латиница, цифры, ._- до 40 символов, без .. и ведущей точки)."
+    err_val = _validate_wg_profile_strict(raw)
+    if err_val:
+        return False, err_val
+    normalized = clean_wg(raw)
+    missing_after = _validate_wg(normalized)
+    if missing_after:
+        return False, f"Ошибка нормализации профиля (нет {', '.join(missing_after)})."
+    if os.path.islink(WG_PROFILES_DIR):
+        return False, "Каталог профилей не может быть символической ссылкой."
+    with _wg_file_lock():
+        try:
+            os.makedirs(WG_PROFILES_DIR, mode=0o700, exist_ok=True)
+            if hasattr(os, "chmod"):
+                os.chmod(WG_PROFILES_DIR, 0o700)
+            if hasattr(os, "chown") and hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.chown(WG_PROFILES_DIR, 0, 0)
+        except OSError as e:
+            return False, f"Не удалось подготовить каталог профилей: {e}"
+        profiles_real = os.path.realpath(WG_PROFILES_DIR)
+        profile_path = os.path.join(WG_PROFILES_DIR, f"{name}.conf")
+        if os.path.islink(profile_path):
+            return False, "Профиль не может быть символической ссылкой."
+        if os.path.dirname(os.path.realpath(profile_path)) != profiles_real:
+            return False, "Недопустимый путь к профилю."
+        existed = os.path.isfile(profile_path)
+        try:
+            _atomic_write(profile_path, normalized, mode=0o600, root_own=True)
+        except Exception as e:
+            return False, f"Ошибка сохранения профиля {name}: {e}"
+    verb = "обновлён" if existed else "сохранён"
+    return True, f"Профиль WireGuard «{name}» {verb}."
 
 
 def wg_switch_profile(name):

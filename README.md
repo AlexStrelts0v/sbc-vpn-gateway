@@ -285,7 +285,7 @@ sudo systemctl enable --now tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot p
 
 - **Новые возможности (`feat/dash-ui`):**
   - **Разделение «лёг провайдер» vs «лёг VPN»:** `isp_direct_ok()` проверяет прямой TCP/443 до российских IP (`ru_ips`) мимо `wg0`; при обрыве провайдера сторож `wg_guard` ставит на паузу счётчик падений WG, не рестартит `wg-quick@wg0` и не переходит в `xray-all`, а при восстановлении шлёт одно короткое уведомление с длительностью простоя.
-  - **Переключатель профилей WireGuard:** профили хранятся в `/etc/wireguard/profiles/*.conf` (`700`/`600`), активный — в `/etc/wireguard/wg-profile.name`; поддерживаются `wg_list_profiles()`, `wg_switch_profile()` (валидация имени, запрет IPv6, нормализация копии `Table = off`/`PostUp`, автооткат при сбое), меню `🛡 Профили WG` в боте, IPC `wg_profiles`/`wg_switch`, `POST /wg_profile` (HTTPS+PIN+fail-closed IPC `503`) и селектор в веб-панели.
+  - **Переключатель профилей WireGuard:** профили хранятся в `/etc/wireguard/profiles/*.conf` (`700`/`600`), активный — в `/etc/wireguard/wg-profile.name`; поддерживаются `wg_list_profiles()`, `wg_switch_profile()` (валидация имени, запрет IPv6, нормализация копии `Table = off`/`PostUp`, автооткат при сбое), загрузка нового профиля через бота (`.conf` с подписью `профиль <имя>` без перезаписи `wg0.conf`), меню `🛡 Профили WG` в боте с подтверждением, IPC `wg_profiles`/`wg_switch`, `POST /wg_profile` (HTTPS+PIN+fail-closed IPC `503`) и селектор в веб-панели.
   - **«Кто шумит в сети» и блок P2P на `wg0`:** `get_net_top()` снимает срез активных IPv4 conntrack-потоков через pure-Python `AF_NETLINK` (`NETLINK_NETFILTER`, без внешних утилит и `/proc/net/nf_conntrack`), группирует по LAN-устройствам и считает TCP/UDP/нестандартные/торрент-порты (кнопка `📊 Кто шумит` в боте и `POST /api/net_top` строго за HTTPS+PIN по клику на вкладке «Устройства»); флаг `/etc/wireguard/p2p-block.flag` включает `REJECT` TCP/UDP `6881:6889,6969,51413,1337` на `-o wg0` (IPC `p2p_block`, `POST /p2p_block`, тумблеры в боте и дашборде).
   - **Проверка маршрутов в Smoke Probe и журнал `journalctl`:** `probe_routes()` добавляет 4 быстрые read-only проверки (`route_ru`, `route_world`, `route_ai`, `route_ipv6`, < 200 мс) в бота и дашборд; на вкладке «Система» работает живой системный журнал `journalctl` (`POST /api/logs`, HTTPS+PIN) со стилизованным скроллбаром под тёмную/светлую тему.
 
@@ -297,7 +297,7 @@ sudo systemctl enable --now tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot p
   sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz
   ```
   > **Внимание:** `restore.sh` останавливает `tailscaled` и `wg-quick@wg0` — запускайте его только по локальному LAN SSH или напрямую с консоли, иначе активная сессия через Tailscale/VPN оборвётся.
-- **Запуск unit-тестов (270 тестов в 20 файлах, без сторонних библиотек):**
+- **Запуск unit-тестов (279 тестов в 21 файле, без сторонних библиотек):**
   ```bash
   python3 -m unittest discover -s tests -v
   ```

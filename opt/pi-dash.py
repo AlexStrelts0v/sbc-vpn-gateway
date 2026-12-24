@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import ssl
 import struct
@@ -1108,6 +1109,8 @@ _cache = {
     "p2p_block": False,
     "services": {u: False for u, _ in _SERVICES},
     "ru": "0",
+    "ru_health": None,
+    "disk": None,
     "pw": "ОК",
     "ag": "Активен",
     "dl": [],
@@ -1124,6 +1127,8 @@ def _clone_cache_snap(src):
         "fast": dict(src["fast"]) if isinstance(src["fast"], dict) else None,
         "wg_profiles": list(src.get("wg_profiles") or []),
         "services": dict(src["services"]),
+        "ru_health": dict(src["ru_health"]) if isinstance(src.get("ru_health"), dict) else None,
+        "disk": dict(src["disk"]) if isinstance(src.get("disk"), dict) else None,
         "dl": list(src["dl"]),
         "devices": [dict(d) for d in src.get("devices", [])],
     }
@@ -1181,6 +1186,8 @@ def refresh_cache():
             if line.startswith("Number of entries:"):
                 snap["ru"] = line.split(":", 1)[1].strip()
                 break
+        snap["ru_health"] = _collect_ru_health()
+        snap["disk"] = _collect_disk_info("/")
 
         try:
             thr = sp.run(["vcgencmd", "get_throttled"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=3).stdout
@@ -1249,6 +1256,46 @@ def _trigger_cache_refresh_bg():
     return True
 
 
+def _collect_ru_health():
+    """Собирает компактный JSON-совместимый статус свежести ru.zone."""
+    try:
+        h = bot_ext.ru_zone_health()
+        if not isinstance(h, dict):
+            return None
+        return {
+            "ok": bool(h.get("ok")),
+            "status": str(h.get("status") or ""),
+            "age_days": h.get("age_days"),
+            "age_txt": str(bot_ext.format_ru_zone_age(h)),
+            "count": int(h.get("count") or 0),
+        }
+    except Exception:
+        return None
+
+
+def _collect_disk_info(path="/"):
+    """Возвращает статистику диска для path (total_gb, used_gb, free_gb, free_pct, used_pct)."""
+    try:
+        du = shutil.disk_usage(path)
+        total = int(du.total)
+        used = int(du.used)
+        free = int(du.free)
+        if total <= 0:
+            return None
+        gb = 1024 ** 3
+        free_pct = round(free * 100.0 / total, 1)
+        used_pct = round(used * 100.0 / total, 1)
+        return {
+            "total_gb": round(total / gb, 1),
+            "used_gb": round(used / gb, 1),
+            "free_gb": round(free / gb, 1),
+            "free_pct": free_pct,
+            "used_pct": used_pct,
+        }
+    except Exception:
+        return None
+
+
 def dat():
     """Мгновенно собирает JSON-снимок телеметрии дашборда из RAM и при устаревании запускает фоновое обновление кэша."""
     now = time.monotonic()
@@ -1281,7 +1328,8 @@ def dat():
         "wg_profiles": list(c.get("wg_profiles") or []),
         "p2p_block": bool(c.get("p2p_block")),
         "net_mode": "Xray-All" if c.get("xray_all") else "WG",
-        "ru": c["ru"], "cn": cn, "pw": c["pw"], "ag": c["ag"],
+        "ru": c["ru"], "ru_health": c.get("ru_health"), "disk": c.get("disk"),
+        "cn": cn, "pw": c["pw"], "ag": c["ag"],
         "ag_pause_until": _read_ag_pause_until(),
         "dl": c["dl"], "devices": c["devices"],
         **cur_st,
@@ -1590,6 +1638,8 @@ button.actbtn.xall-off{background:var(--ctrl-bg);color:var(--ctrl-text);border-c
 button.actbtn.xall-off:hover{border-color:var(--warn-bd);box-shadow:var(--glass-spec),0 0 18px rgba(251,191,36,.12)}
 button.actbtn.xall-on{background:var(--xall-on-bg);color:#fff;border-color:var(--xall-on-bd);box-shadow:var(--xall-on-glow)}
 [data-theme="light"] button.actbtn.xall-on{color:var(--err)}
+button.actbtn.p2p-on{background:var(--ok-bg);color:var(--ok);border-color:var(--ok-bd);box-shadow:var(--glass-spec-soft),0 0 16px rgba(52,211,153,.14)}
+button.actbtn.p2p-on:hover{filter:brightness(1.06);border-color:var(--ok-bd)}
 button.actbtn.prim .ico{color:var(--accent)}
 button.actbtn.prim:hover{border-color:rgba(56,189,248,.42);background:rgba(56,189,248,.10);box-shadow:var(--glass-spec-soft),0 0 16px rgba(56,189,248,.16)}
 button.actbtn.ok-tint .ico{color:var(--ok)}
@@ -2071,6 +2121,11 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
           <div class=mem-top><b>ZRAM / Swap</b><span id=mems>-- / -- МБ</span></div>
           <div class=bar><div id=memsb class="fill swap" style="width:0%"></div></div>
           <div class=mem-sub id=memss>Использовано: --%</div>
+        </div>
+        <div class=mem-item style="grid-column:1 / -1">
+          <div class=mem-top><b>Диск (/)</b><span id=diskv>-- / -- ГБ</span></div>
+          <div class=bar><div id=diskb class=fill style="width:0%"></div></div>
+          <div class=mem-sub id=disks>Свободно: -- ГБ (--%)</div>
         </div>
       </div>
       <div class=sys-kv>
@@ -2601,7 +2656,7 @@ async function act(url,btn,opts){
     let d=null;try{d=await r.json()}catch(_){}
     if(r.ok){
       const msgTxt=(d&&d.info)?d.info:(cfg.okText||"Готово");
-      toast(msgTxt,"ok");
+      if(!cfg.silentMsg)toast(msgTxt,"ok");
       if(cfg.onOk)cfg.onOk(d);
       u();
       return d||{ok:true};
@@ -2624,15 +2679,34 @@ async function act(url,btn,opts){
   }
 }
 
+const PROBE_STORAGE_KEY="vpnpi_last_probe";
+function saveLastProbe(res){
+  try{
+    if(res&&typeof res==="object"&&Array.isArray(res.results)){
+      sessionStorage.setItem(PROBE_STORAGE_KEY,JSON.stringify(res));
+    }
+  }catch(_){}
+}
+function loadLastProbe(){
+  try{
+    const raw=sessionStorage.getItem(PROBE_STORAGE_KEY);
+    if(!raw)return null;
+    const obj=JSON.parse(raw);
+    if(obj&&typeof obj==="object"&&Array.isArray(obj.results))return obj;
+  }catch(_){}
+  return null;
+}
+
 async function runProbe(triggerBtn){
   const b1=document.getElementById("prbbtn"),b2=document.getElementById("prbbtn2");
   const btn=triggerBtn||b1;
   const d=await act("/probe",btn,{label:"Проверка",okText:"Проверка завершена",timeout:12000,silentMsg:true,onOk:res=>{
     lastProbe=res;
+    saveLastProbe(res);
     renderProbeMap();
     const okCnt=(res.results||[]).filter(x=>x.ok).length;
     const tot=(res.results||[]).length;
-    if(activeTab!=="telemetry")toast("Связь: "+okCnt+"/"+tot+" ОК",res.all_ok?"ok":"warn");
+    toast("Связь: "+okCnt+"/"+tot+" ОК",res.all_ok?"ok":"warn");
   }});
   if(b1&&b1!==btn)b1.disabled=false;
   if(b2&&b2!==btn)b2.disabled=false;
@@ -2931,6 +3005,10 @@ function renderWgProfiles(active,profiles){
 
 async function switchWgProfile(name,selEl,prevActive){
   if(!name||name===prevActive)return;
+  if(!confirm("Переключить WireGuard на профиль «"+name+"»? Туннель кратковременно переподключится.")){
+    if(selEl)selEl.value=prevActive;
+    return;
+  }
   const p=await getPin();
   if(!p){if(selEl)selEl.value=prevActive;return}
   if(selEl)selEl.disabled=true;
@@ -3028,7 +3106,7 @@ function renderGateway(d){
   const p2pb=document.getElementById("p2pbtn");
   if(p2pb){
     const p2pOn=!!d.p2p_block;
-    p2pb.className="actbtn wide "+(p2pOn?"xall-on":"xall-off");
+    p2pb.className="actbtn wide "+(p2pOn?"p2p-on":"xall-off");
     p2pb.textContent="Торренты (wg0): "+(p2pOn?"БЛОК":"ОК");
   }
 
@@ -3468,7 +3546,38 @@ async function u(){
     if(mpEl)mpEl.textContent=Number(d.mp||0).toFixed(1)+"%";
     const upHdr=document.getElementById("uphdr");if(upHdr)upHdr.textContent=d.up||"--";
     const syspw=document.getElementById("syspw");if(syspw)syspw.textContent=d.pw||"--";
-    const sysru=document.getElementById("sysru");if(sysru)sysru.textContent=d.ru||"0";
+    const sysru=document.getElementById("sysru");
+    if(sysru){
+      const rh=d.ru_health;
+      if(rh&&typeof rh==="object"){
+        sysru.textContent=(d.ru||"0")+(rh.age_txt?" · "+rh.age_txt:"");
+        sysru.style.color=rh.ok?"":"var(--warn)";
+        sysru.title="Статус ru.zone: "+(rh.status||"—");
+      }else{
+        sysru.textContent=d.ru||"0";
+        sysru.style.color="";
+        sysru.title="";
+      }
+    }
+    const diskv=document.getElementById("diskv"),diskb=document.getElementById("diskb"),disks=document.getElementById("disks");
+    const dk=d.disk;
+    if(dk&&typeof dk==="object"&&isNumVal(dk.total_gb)&&isNumVal(dk.used_gb)){
+      const fp=isNumVal(dk.free_pct)?Number(dk.free_pct):0;
+      const up=isNumVal(dk.used_pct)?Number(dk.used_pct):Math.max(0,100-fp);
+      if(diskv)diskv.textContent=Number(dk.used_gb).toFixed(1)+" / "+Number(dk.total_gb).toFixed(1)+" ГБ";
+      if(diskb){
+        diskb.style.width=Math.min(100,Math.max(0,up))+"%";
+        diskb.className="fill"+(fp<15?" err":(fp<25?" warn":""));
+      }
+      if(disks){
+        disks.textContent="Свободно: "+Number(dk.free_gb).toFixed(1)+" ГБ ("+fp.toFixed(1)+"%)";
+        disks.style.color=fp<15?"var(--err)":(fp<25?"var(--warn)":"");
+      }
+    }else{
+      if(diskv)diskv.textContent="-- / -- ГБ";
+      if(diskb){diskb.style.width="0%";diskb.className="fill"}
+      if(disks){disks.textContent="Свободно: -- ГБ (--%)";disks.style.color=""}
+    }
     const syscn=document.getElementById("syscn");if(syscn)syscn.textContent=d.cn||"0";
     const ls=document.getElementById("lastsync");if(ls)ls.textContent=fmtTimeSec(new Date());
 
@@ -3634,7 +3743,7 @@ async function pauseAg(minutes,btn){
   const d=await act("/ag_pause",btn,{
     label:"Пауза AdGuard",
     body:{minutes:minutes},
-    timeout:25000,
+    timeout:42000,
     onOk:res=>{
       const u_ts=Number(res&&res.ag_pause_until)||0;
       agPauseUntil=(u_ts>Date.now()/1000)?u_ts:0;
@@ -3662,7 +3771,12 @@ document.querySelectorAll(".leg-btn[data-chart]").forEach(b=>{
 document.querySelectorAll("[data-agp]").forEach(b=>{
   b.addEventListener("click",()=>pauseAg(Number(b.dataset.agp),b));
 });
-document.getElementById("modepill").addEventListener("click",()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"}));
+document.getElementById("modepill").addEventListener("click",()=>{
+  const isXall=!!(lastApiData&&lastApiData.xray_all);
+  const q=isXall?"Вернуть штатный режим WireGuard?":"Включить аварийный режим «Всё через Xray»?";
+  if(!confirm(q))return;
+  act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"});
+});
 document.getElementById("xallbtn").addEventListener("click",function(){act("/xray_all",this,{label:"Xray-All"})});
 document.getElementById("p2pbtn").addEventListener("click",function(){act("/p2p_block",this,{label:"Блок P2P"})});
 document.getElementById("nettopbtn").addEventListener("click",function(){loadNetTop(this)});
@@ -3741,7 +3855,8 @@ bindChart("pchart","p",42,584,updatePingTip);
 
 sanitizeStoredPin();
 updateAuthUi();
-renderProbeMini();
+lastProbe=loadLastProbe();
+renderProbeMap();
 renderSystemLogs();
 applyTheme(document.documentElement.getAttribute("data-theme")||"dark");
 

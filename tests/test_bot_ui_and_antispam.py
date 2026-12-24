@@ -247,14 +247,24 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         mgr_flat = [b["text"] for row in mgr_kb for b in row]
         self.assertIn("🔔 Новые устр.: ВЫКЛ", mgr_flat)
         self.assertIn("📋 Логи", mgr_flat)
-        self.assertIn("↩️ Откат конфига", mgr_flat)
-        self.assertIn("🔄 xray-ai", mgr_flat)
-        self.assertIn("🔄 pi-dash", mgr_flat)
-        self.assertIn("♻️ Перезагрузить", mgr_flat)
-        self.assertIn("⏻ Выключить", mgr_flat)
+        self.assertIn("🔧 Службы и питание", mgr_flat)
+        self.assertNotIn("⚡ Найти fast", mgr_flat)
+        self.assertEqual(len(mgr_kb), 6)
         mgr_cb_map = {b["text"]: b.get("callback_data") for row in mgr_kb for b in row}
-        self.assertEqual(mgr_cb_map.get("⏻ Выключить"), "sys:poweroff")
+        self.assertEqual(mgr_cb_map.get("🔧 Службы и питание"), "sys:svcmenu")
         self.assertEqual(mgr_cb_map.get("◀️ Статус"), "st:refresh")
+
+        svc_txt, svc_kb = tg_bot.services_menu_data()
+        self.assertIn("Службы и питание", svc_txt)
+        svc_flat = [b["text"] for row in svc_kb for b in row]
+        self.assertIn("↩️ Откат конфига", svc_flat)
+        self.assertIn("🔄 xray-ai", svc_flat)
+        self.assertIn("🔄 pi-dash", svc_flat)
+        self.assertIn("♻️ Перезагрузить", svc_flat)
+        self.assertIn("⏻ Выключить", svc_flat)
+        svc_cb_map = {b["text"]: b.get("callback_data") for row in svc_kb for b in row}
+        self.assertEqual(svc_cb_map.get("⏻ Выключить"), "sys:poweroff")
+        self.assertEqual(svc_cb_map.get("◀️ Назад"), "sys:manage")
 
         help_txt, help_kb = tg_bot.help_menu_data()
         self.assertIn("Справка", help_txt)
