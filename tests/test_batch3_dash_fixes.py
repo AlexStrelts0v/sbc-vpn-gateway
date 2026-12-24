@@ -196,6 +196,57 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertEqual(html.count("httpDemoMode=false;\n        serverDemoChecked=true;"), 2)
         self.assertIn("applyHttpDemoUi(d.http_demo===true);", html)
 
+    def test_http_demo_ui_polish(self):
+        html = pi_dash.P
+        # 1) Charts placeholder on 403 / http_demo
+        self.assertIn('const HIST_DEMO_MSG="История доступна по HTTPS (:443)";', html)
+        self.assertIn("histBlocked=false;", html)
+        self.assertIn("const demoMsg=histBlocked||(isHttpDemo()&&n===0);", html)
+        self.assertIn("const demoMsg=histBlocked||(isHttpDemo()&&pts.length===0);", html)
+        self.assertIn('demoMsg?HIST_DEMO_MSG:"Собираем историю..."', html)
+        self.assertIn('demoMsg?HIST_DEMO_MSG:"Собираем скорость..."', html)
+        self.assertIn('demoMsg?HIST_DEMO_MSG:"Собираем пинг..."', html)
+        self.assertEqual(html.count("if(demoMsg){hs.textContent=HIST_DEMO_MSG}"), 1)
+        self.assertEqual(html.count("if(demoMsg){ps.textContent=HIST_DEMO_MSG}"), 1)
+        self.assertEqual(
+            html.count("tip.textContent=(histBlocked||isHttpDemo())?HIST_DEMO_MSG:\"Нет данных\";return"),
+            3,
+        )
+        m_uh = re.search(r"async function uh\(force\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_uh)
+        uh_body = m_uh.group(1)
+        self.assertIn("if(resp.status===403){", uh_body)
+        self.assertIn('if(d403&&d403.error==="HTTPS Required"){', uh_body)
+        self.assertIn("applyHttpDemoUi(true);", uh_body)
+        self.assertIn("histBlocked=true;", uh_body)
+        self.assertIn("histBlocked=false;", uh_body)
+
+        # 2) Access card badge shows Демо (read-only) without clearing localStorage
+        m_auth = re.search(r"function updateAuthUi\(\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_auth)
+        auth_body = m_auth.group(1)
+        self.assertIn("const demo=isHttpDemo();", auth_body)
+        self.assertIn('ps.textContent="Демо (read-only)";', auth_body)
+        self.assertNotIn("clearStoredPin", auth_body)
+        self.assertNotIn("removeItem", auth_body)
+
+        # 3) Control card hidden on overview and grid collapses cleanly to 1 column
+        self.assertIn(".ov-bottom.single{grid-template-columns:1fr}", html)
+        self.assertIn("<div id=ovbottom class=ov-bottom>", html)
+        self.assertIn("<div id=ctrlcard class=card>", html)
+        m_demo = re.search(r"function applyHttpDemoUi\(on\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_demo)
+        demo_body = m_demo.group(1)
+        self.assertIn('"ctrlcard"', demo_body)
+        self.assertIn('ovb.classList.toggle("single",next);', demo_body)
+        self.assertIn("updateAuthUi();", demo_body)
+        self.assertIn("renderAllCharts();", demo_body)
+        self.assertIn("histBlocked=false;", demo_body)
+
+        # Security invariants: strict CSP SHA-256 and zero innerHTML
+        self.assertNotIn("innerHTML", html)
+        self.assertIn("sha256-", pi_dash._CSP_HEADER)
+
     def test_wait_for_shutdown_sigterm_stops_tls_server(self):
         fake_srv = mock.MagicMock()
         ev = pi_dash.threading.Event()
