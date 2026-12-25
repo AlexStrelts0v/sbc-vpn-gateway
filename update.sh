@@ -564,9 +564,51 @@ if [ "$NO_RESTART" -eq 0 ] && [ "$TOTAL_CHANGES" -gt 0 ]; then
     fi
 fi
 
+_sanitize_env_val() {
+    printf '%s' "$1" | tr -d '\r\n"'\''\\$`' | sed 's/[^A-Za-z0-9._:\/+-]//g'
+}
+
+has_installed_meta() {
+    if [ -f "${SRC_DIR}/VERSION" ] && [ ! -L "${SRC_DIR}/VERSION" ]; then
+        return 0
+    fi
+    if [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ]; then
+        return 0
+    fi
+    return 1
+}
+
+write_installed_env() {
+    local ver sha ref ts tmp
+    ver=$(_sanitize_env_val "${VPNPI_INSTALL_VERSION:-}")
+    sha=$(_sanitize_env_val "${VPNPI_INSTALL_SHA:-}")
+    ref=$(_sanitize_env_val "${VPNPI_INSTALL_REF:-}")
+    if [ -z "$ver" ] && [ -f "${SRC_DIR}/VERSION" ] && [ ! -L "${SRC_DIR}/VERSION" ]; then
+        ver=$(_sanitize_env_val "$(head -n 1 "${SRC_DIR}/VERSION" 2>/dev/null || true)")
+    fi
+    if [ -z "$sha" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
+        sha=$(_sanitize_env_val "$(git -C "$SRC_DIR" rev-parse --short=12 HEAD 2>/dev/null || true)")
+    fi
+    if [ -z "$ver" ] && [ -z "$sha" ] && [ -z "$ref" ]; then
+        return 0
+    fi
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date +%s)
+    tmp="${TMP_DIR}/vpnpi-installed.env"
+    {
+        echo "VPNPI_INSTALLED_VERSION=${ver}"
+        echo "VPNPI_INSTALLED_SHA=${sha}"
+        echo "VPNPI_INSTALLED_REF=${ref}"
+        echo "VPNPI_UPDATED_AT=${ts}"
+    } > "$tmp"
+    atomic_install_file "$tmp" "/etc/vpnpi-installed.env" "644"
+}
+
 echo "Source:   $SRC_DIR"
 echo "Profile:  $VPNPI_PROFILE"
 if [ "$TOTAL_CHANGES" -eq 0 ]; then
+    if [ "$DRY_RUN" -eq 0 ] && { [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ]; }; then
+        write_installed_env
+    fi
     echo "[OK] No changes needed - system is already up to date."
     check_conntrack_warn
     exit 0
@@ -889,6 +931,9 @@ fi
 if [ "$NEED_XRAY_CFG_MIGRATE" -eq 1 ]; then
     backup_target_if_present "etc/xray/config.json"
 fi
+if has_installed_meta; then
+    backup_target_if_present "etc/vpnpi-installed.env"
+fi
 
 # Начинаем атомарное применение (с этого момента любая ошибка запускает автооткат)
 APPLY_STARTED=1
@@ -940,6 +985,10 @@ if [ "$NO_RESTART" -eq 0 ] && [ "${#RESTART_SVCS[@]}" -gt 0 ]; then
         fi
         echo "  [OK] ${svc}: active"
     done
+fi
+
+if has_installed_meta; then
+    write_installed_env
 fi
 
 UPDATE_OK=1

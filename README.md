@@ -188,6 +188,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 - **Закреплённые версии в [`versions.env`](versions.env)** (официальные SHA-256 для `arm64` и `amd64`):
   - `ADGUARD_VERSION=v1.0.3`
   - `XRAY_VERSION=v26.12.22`
+- **Проверка и самообновление проекта из GitHub (опционально):** задайте `VPNPI_GIT_REPO=owner/repo` (плюс `VPNPI_GIT_MODE=releases|branch`, `VPNPI_GIT_REF=main`, опциональный `VPNPI_GIT_TOKEN`) в `/etc/default/tg-bot` (поддерживается fallback `/etc/tg-bot.env`). Токен передаётся исключительно через stdin `curl -K -` (не попадает в `ps`/argv/логи). Установленная версия и SHA пишутся в `/etc/vpnpi-installed.env` (из [`VERSION`](VERSION) в `install.sh`/`update.sh`, с откатом при сбое). В Telegram-боте (`/updates`) работает двухшаговая установка: `update.sh --dry-run` → подтверждение → отвязанный запуск через `systemd-run` с отчётом после перезапуска; в веб-дашборде статус проекта отображается только для чтения.
 
 ---
 

@@ -2924,6 +2924,16 @@ function isSafeGithubReleaseUrl(url){
     return UPD_URL_PATHS.some(p=>uObj.pathname.startsWith(p));
   }catch(_){return false;}
 }
+function isSafeGithubProjectUrl(url,repo){
+  if(typeof url!=="string"||!url||typeof repo!=="string"||!repo)return false;
+  if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)||repo.includes(".."))return false;
+  try{
+    const uObj=new URL(url);
+    if(uObj.protocol!=="https:"||uObj.hostname.toLowerCase()!=="github.com")return false;
+    if(uObj.username||uObj.password||(uObj.port&&uObj.port!=="443"))return false;
+    return uObj.pathname.startsWith("/"+repo+"/");
+  }catch(_){return false;}
+}
 let updatesLoaded=false;
 function renderUpdates(data){
   const box=document.getElementById("updlist");
@@ -2934,6 +2944,43 @@ function renderUpdates(data){
   if(!data||typeof data!=="object"){
     box.appendChild(mkEl("div","sub","Не удалось получить информацию об обновлениях."));
     return;
+  }
+  if(data.project&&typeof data.project==="object"){
+    const pr=data.project;
+    const pst=String(pr.status||"unknown");
+    const row=mkEl("div","upd-row");
+    const main=mkEl("div","upd-main");
+    const nm=mkEl("div","upd-name");
+    nm.appendChild(mkEl("span","","Проект (Git)"));
+    let bCls="badge gw",bTxt="Неизвестно";
+    if(pst==="unconfigured"){bCls="badge gw";bTxt="Не настроен";}
+    else if(pst==="up_to_date"){bCls="badge ok";bTxt="Актуально";}
+    else if(pst==="update_available"){bCls="badge";bTxt="Есть обновление";}
+    nm.appendChild(mkEl("span",bCls,bTxt));
+    main.appendChild(nm);
+    if(!pr.configured){
+      main.appendChild(mkEl("div","sub",pr.error?String(pr.error):"Не задан VPNPI_GIT_REPO в конфиге бота."));
+    }else{
+      const isBr=pr.mode==="branch";
+      const inst=isBr?(pr.installed_sha||"не определён"):(pr.installed_version||"не определена");
+      const lat=isBr?(pr.latest_sha||"не получен"):(pr.latest_version||"не получена");
+      main.appendChild(mkEl("div","upd-ver",inst+" → "+lat));
+      if(pr.error)main.appendChild(mkEl("div","sub",String(pr.error)));
+    }
+    row.appendChild(main);
+    const right=mkEl("div","upd-right");
+    if(pr.published_at)right.appendChild(mkEl("span","sub",String(pr.published_at).slice(0,10)));
+    if(pr.configured&&isSafeGithubProjectUrl(pr.url,pr.repo)){
+      const a=document.createElement("a");
+      a.className="upd-link";
+      a.href=pr.url;
+      a.target="_blank";
+      a.rel="noopener noreferrer";
+      a.textContent=pr.mode==="branch"?"Коммит":"Релиз";
+      right.appendChild(a);
+    }
+    row.appendChild(right);
+    box.appendChild(row);
   }
   for(const [k,defName] of [["adguard","AdGuard Home"],["xray","Xray-core"]]){
     const it=(data[k]&&typeof data[k]==="object")?data[k]:{};
@@ -2967,11 +3014,14 @@ function renderUpdates(data){
     box.appendChild(row);
   }
   if(meta){
-    if(data.demo)meta.textContent="Демо-режим: сетевые запросы отключены.";
-    else if(data.cooldown)meta.textContent="Повторная проверка доступна раз в 60 с (показан кэш).";
-    else if(data.cached)meta.textContent="Данные из кэша (TTL 15 мин).";
+    const note=" Установка обновления проекта выполняется из Telegram-бота.";
+    if(data.demo)meta.textContent="Демо-режим: сетевые запросы отключены."+note;
+    else if(data.cooldown)meta.textContent="Повторная проверка доступна раз в 60 с (показан кэш)."+note;
+    else if(data.cached)meta.textContent="Данные из кэша (TTL 15 мин)."+note;
     else if(isNumVal(data.checked_at)&&Number(data.checked_at)>0){
-      meta.textContent="Проверено: "+fmtTimeSec(new Date(Number(data.checked_at)*1000));
+      meta.textContent="Проверено: "+fmtTimeSec(new Date(Number(data.checked_at)*1000))+"."+note;
+    }else{
+      meta.textContent=note.trim();
     }
   }
 }
@@ -4565,7 +4615,36 @@ def _schedule_delayed_systemctl(action, target=None, delay=_DELAYED_ACTION_SEC):
     return timer
 
 
-def _sanitize_updates_payload(res, demo=False):
+def _sanitize_project_update_payload(proj):
+    """Санитизирует ответ bot_ext.check_project_update() для отдачи в веб-дашборд (read-only)."""
+    raw = proj if isinstance(proj, dict) else {}
+    configured = bool(raw.get("configured"))
+    mode = str(raw.get("mode") or "releases")
+    if mode not in ("releases", "branch"):
+        mode = "releases"
+    repo = bot_ext._validate_project_repo(raw.get("repo") or "")
+    st_val = str(raw.get("status") or ("unconfigured" if not configured else "unknown"))
+    if st_val not in ("up_to_date", "update_available", "unknown", "unconfigured"):
+        st_val = "unknown"
+    raw_url = str(raw.get("url") or "").strip()
+    safe_url = bot_ext._validate_project_github_url(raw_url, repo) if (raw_url and repo) else ""
+    return {
+        "configured": configured and bool(repo),
+        "mode": mode,
+        "repo": repo,
+        "ref": str(raw.get("ref") or "")[:64],
+        "installed_version": str(raw["installed_version"])[:64] if raw.get("installed_version") else None,
+        "installed_sha": str(raw["installed_sha"])[:40] if raw.get("installed_sha") else None,
+        "latest_version": str(raw["latest_version"])[:64] if raw.get("latest_version") else None,
+        "latest_sha": str(raw["latest_sha"])[:40] if raw.get("latest_sha") else None,
+        "status": st_val,
+        "url": safe_url,
+        "published_at": str(raw.get("published_at") or "")[:32],
+        "error": str(raw.get("error") or "")[:240],
+    }
+
+
+def _sanitize_updates_payload(res, demo=False, project=None):
     """Санитизирует ответ bot_ext.check_bin_updates() для отдачи в веб-дашборд."""
     data = res if isinstance(res, dict) else {}
     out = {
@@ -4592,6 +4671,8 @@ def _sanitize_updates_payload(res, demo=False):
             "published_at": str(raw.get("published_at") or "")[:32],
             "error": str(raw.get("error") or "")[:240],
         }
+    proj_src = project if project is not None else data.get("project")
+    out["project"] = _sanitize_project_update_payload(proj_src)
     return out
 
 
@@ -4603,6 +4684,20 @@ def _demo_updates_payload():
         "cached": True,
         "cooldown": False,
         "checked_at": 0,
+        "project": {
+            "configured": False,
+            "mode": "releases",
+            "repo": "",
+            "ref": "",
+            "installed_version": None,
+            "installed_sha": None,
+            "latest_version": None,
+            "latest_sha": None,
+            "status": "unconfigured",
+            "url": "",
+            "published_at": "",
+            "error": "Проверка обновлений отключена в демо-режиме.",
+        },
         "adguard": {
             "name": "AdGuard Home",
             "installed": None,
@@ -5306,7 +5401,8 @@ class H(http.server.BaseHTTPRequestHandler):
                         except Exception:
                             pass
                     res = bot_ext.check_bin_updates(force=True)
-                    s._send_json(_sanitize_updates_payload(res, demo=False), status=200)
+                    proj = bot_ext.check_project_update(force=True)
+                    s._send_json(_sanitize_updates_payload(res, demo=False, project=proj), status=200)
                     return
                 except Exception as e:
                     s._send_json({"ok": False, "info": f"Ошибка проверки обновлений ({type(e).__name__})."}, status=500)
@@ -5867,7 +5963,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 res = bot_ext.check_bin_updates(force=False)
-                s._send_json(_sanitize_updates_payload(res, demo=False), status=200)
+                proj = bot_ext.check_project_update(force=False)
+                s._send_json(_sanitize_updates_payload(res, demo=False, project=proj), status=200)
             except Exception as e:
                 s._send_json({"ok": False, "info": f"Ошибка проверки обновлений ({type(e).__name__})."}, status=500)
         elif path == "/api/history":

@@ -1139,6 +1139,35 @@ print_plan() {
     echo "================================================================"
 }
 
+_sanitize_env_val() {
+    printf '%s' "$1" | tr -d '\r\n"'\''\\$`' | sed 's/[^A-Za-z0-9._:\/+-]//g'
+}
+
+write_installed_env() {
+    local ver sha ref ts tmp
+    ver=$(_sanitize_env_val "${VPNPI_INSTALL_VERSION:-}")
+    sha=$(_sanitize_env_val "${VPNPI_INSTALL_SHA:-}")
+    ref=$(_sanitize_env_val "${VPNPI_INSTALL_REF:-}")
+    if [ -z "$ver" ] && [ -f "${SRC_DIR}/VERSION" ] && [ ! -L "${SRC_DIR}/VERSION" ]; then
+        ver=$(_sanitize_env_val "$(head -n 1 "${SRC_DIR}/VERSION" 2>/dev/null || true)")
+    fi
+    if [ -z "$sha" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
+        sha=$(_sanitize_env_val "$(git -C "$SRC_DIR" rev-parse --short=12 HEAD 2>/dev/null || true)")
+    fi
+    if [ -z "$ver" ] && [ -z "$sha" ] && [ -z "$ref" ]; then
+        return 0
+    fi
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date +%s)
+    tmp="${TMP_DIR}/vpnpi-installed.env"
+    {
+        echo "VPNPI_INSTALLED_VERSION=${ver}"
+        echo "VPNPI_INSTALLED_SHA=${sha}"
+        echo "VPNPI_INSTALLED_REF=${ref}"
+        echo "VPNPI_UPDATED_AT=${ts}"
+    } > "$tmp"
+    atomic_install_file "$tmp" "/etc/vpnpi-installed.env" "644"
+}
+
 print_plan
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -1990,6 +2019,8 @@ if [ "$TS_ALREADY_INSTALLED" -eq 1 ]; then
         SVC_STATUS_TS="installed (inactive)"
     fi
 fi
+
+write_installed_env
 
 # ==============================================================================
 # Финальная сводка и чек-лист следующих шагов

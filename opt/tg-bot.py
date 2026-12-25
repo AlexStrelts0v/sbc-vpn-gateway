@@ -55,7 +55,7 @@ BOT_COMMANDS = [
     {"command": "manage", "description": "Управление, логи и бэкапы"},
     {"command": "diag", "description": "Диагностика и проверка связи"},
     {"command": "speed", "description": "IP, задержка и скорость"},
-    {"command": "updates", "description": "Обновления AdGuard Home и Xray-core"},
+    {"command": "updates", "description": "Обновления проекта, AdGuard Home и Xray-core"},
     {"command": "help", "description": "Справка и команды"},
 ]
 
@@ -2336,6 +2336,26 @@ def _run_tg_health_check():
     return status, info
 
 
+def _check_self_update_result():
+    """Отправляет итог отвязанного самообновления проекта, если он готов в /run."""
+    try:
+        report_html = bot_ext.pop_self_update_result()
+        if report_html:
+            send_alert(report_html, is_html=True)
+    except Exception as e:
+        sys.stderr.write(f"[self_update] Ошибка отправки итога обновления: {_mask_tok(e)}\n")
+
+
+def _updates_kb(proj_res=None):
+    """Клавиатура экрана обновлений: кнопка подготовки появляется при наличии обновления проекта."""
+    kb = []
+    if isinstance(proj_res, dict) and proj_res.get("configured") and proj_res.get("status") == "update_available":
+        kb.append([{"text": "⬇️ Подготовить обновление", "callback_data": "act:selfupd:prep"}])
+    kb.append([{"text": "🔄 Проверить снова", "callback_data": "act:updates:force"}])
+    kb.append([{"text": "◀️ Управление", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}])
+    return kb
+
+
 def ai_watchdog_loop():
     """Независимые монотонные циклы: 6 ч автолечение TG и 12 ч сторож ИИ-узла."""
     try:
@@ -2351,6 +2371,7 @@ def ai_watchdog_loop():
     next_ru = now_m + _RU_ZONE_CHECK_INTERVAL
     next_upd = now_m + _BIN_UPDATES_FIRST_DELAY
     while True:
+        _check_self_update_result()
         ran = False
         if time.monotonic() >= next_tg:
             next_tg = time.monotonic() + _TG_HEALTH_INTERVAL
@@ -3084,19 +3105,17 @@ def handle_callback(cq):
             return
         try:
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Проверяю обновления..."})
-            edit_msg(cq_mid, "⏳ Проверяю обновления AdGuard Home и Xray-core...")
+            edit_msg(cq_mid, "⏳ Проверяю обновления проекта, AdGuard Home и Xray-core...")
 
             def _upd_cb():
                 try:
-                    res = bot_ext.check_bin_updates(force=is_force)
+                    res = dict(bot_ext.check_bin_updates(force=is_force))
+                    proj = bot_ext.check_project_update(force=is_force)
+                    res["project"] = proj
                     txt = bot_ext.format_bin_updates_html(res)
                 finally:
                     _ctl_updates_lock.release()
-                kb = [
-                    [{"text": "🔄 Проверить снова", "callback_data": "act:updates:force"}],
-                    [{"text": "◀️ Управление", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
-                ]
-                edit_msg(cq_mid, txt, inline_kb=kb)
+                edit_msg(cq_mid, txt, inline_kb=_updates_kb(proj))
 
             if _heavy(_upd_cb) is False:
                 _ctl_updates_lock.release()
@@ -3104,6 +3123,100 @@ def handle_callback(cq):
         except Exception:
             _ctl_updates_lock.release()
             raise
+    elif data == "act:selfupd:prep":
+        if not _ctl_selfupd_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Подготовка обновления уже выполняется..."})
+            return
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Готовлю пакет обновления..."})
+            edit_msg(cq_mid, "⏳ Скачиваю обновление и запускаю <code>update.sh --dry-run</code>...")
+
+            def _prep_cb():
+                try:
+                    res = bot_ext.prepare_project_update()
+                finally:
+                    _ctl_selfupd_lock.release()
+                if not res.get("ok"):
+                    err_txt = esc(res.get("error") or "Ошибка подготовки обновления")
+                    prev = str(res.get("preview") or "").strip()
+                    body = f"<b>❌ Не удалось подготовить обновление</b>{N}<blockquote>{err_txt}</blockquote>"
+                    if prev:
+                        body += f"{N}<pre>{esc(prev[-1600:])}</pre>"
+                    edit_msg(cq_mid, body, inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}]])
+                    return
+                tgt = str(res.get("version") or res.get("sha") or res.get("ref") or "проект")
+                bins_note = (
+                    f"{N}⚠️ В <code>versions.env</code> есть изменения бинарников: <code>{esc(res.get('bins_summary') or 'см. лог')}</code>"
+                    if res.get("bins_changed")
+                    else f"{N}Бинарники AdGuard Home / Xray-core не изменились."
+                )
+                prev = str(res.get("preview") or "").strip()
+                txt = (
+                    f"<b>📦 План обновления: <code>{esc(tgt)}</code></b>{N}"
+                    f"<blockquote>Предпросмотр <code>update.sh --dry-run</code> выполнен успешно.{bins_note}{N}"
+                    f"Подтвердите установку (пакет хранится 15 мин):</blockquote>"
+                )
+                if prev:
+                    txt += f"{N}<pre>{esc(prev[-1800:])}</pre>"
+                kb = [
+                    [{"text": "✅ Установить (код)", "callback_data": "act:selfupd:apply:code"}],
+                    [{"text": "⚠️ Код + бинарники", "callback_data": "act:selfupd:apply:bins"}],
+                    [{"text": "❌ Отмена", "callback_data": "act:selfupd:cancel"}],
+                ]
+                edit_msg(cq_mid, txt, inline_kb=kb)
+
+            if _heavy(_prep_cb) is False:
+                _ctl_selfupd_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}]])
+        except Exception:
+            _ctl_selfupd_lock.release()
+            raise
+    elif data in ("act:selfupd:apply:code", "act:selfupd:apply:bins"):
+        if not _ctl_selfupd_lock.acquire(blocking=False):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Операция обновления уже выполняется..."})
+            return
+        upgrade_bins = (data == "act:selfupd:apply:bins")
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Запускаю установку..."})
+            edit_msg(cq_mid, "⏳ Передаю установку в фоновый юнит <code>systemd-run</code>...")
+
+            def _apply_cb():
+                try:
+                    res = bot_ext.apply_prepared_project_update(upgrade_bins=upgrade_bins)
+                finally:
+                    _ctl_selfupd_lock.release()
+                if not res.get("ok"):
+                    edit_msg(
+                        cq_mid,
+                        f"<b>❌ Не удалось запустить обновление</b>{N}<blockquote>{esc(res.get('error') or 'ошибка')}</blockquote>",
+                        inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}]],
+                    )
+                    return
+                mode_lbl = "код + бинарники" if upgrade_bins else "код"
+                tgt = str(res.get("version") or res.get("sha") or "проект")
+                edit_msg(
+                    cq_mid,
+                    f"<b>🚀 Обновление запущено</b>{N}"
+                    f"<blockquote>Цель: <code>{esc(tgt)}</code> ({esc(mode_lbl)}){N}"
+                    f"Юнит: <code>{esc(res.get('unit') or 'vpnpi-self-update')}</code>{N}"
+                    f"Бот может кратковременно перезапуститься — после завершения пришлю отчёт.</blockquote>",
+                    inline_kb=[[{"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+                )
+
+            if _heavy(_apply_cb) is False:
+                _ctl_selfupd_lock.release()
+                edit_msg(cq_mid, "⏳ Очередь задач переполнена, повтори чуть позже.", inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}]])
+        except Exception:
+            _ctl_selfupd_lock.release()
+            raise
+    elif data == "act:selfupd:cancel":
+        bot_ext.cancel_prepared_project_update()
+        api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Обновление отменено"})
+        edit_msg(
+            cq_mid,
+            "<b>❌ Подготовленное обновление отменено</b>" + N + "Временные файлы удалены.",
+            inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}], [{"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+        )
     elif data == "p2p:toggle":
         if not _ctl_p2p_lock.acquire(blocking=False):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Обновление P2P-правила уже выполняется..."})
@@ -3898,19 +4011,17 @@ def handle_text(t, mid=None):
             msg("⏳ Проверка обновлений уже выполняется, подожди...")
         else:
             try:
-                u_mid = msg("⏳ Проверяю обновления AdGuard Home и Xray-core...")
+                u_mid = msg("⏳ Проверяю обновления проекта, AdGuard Home и Xray-core...")
 
                 def _upd_txt():
                     try:
-                        res = bot_ext.check_bin_updates(force=False)
+                        res = dict(bot_ext.check_bin_updates(force=False))
+                        proj = bot_ext.check_project_update(force=False)
+                        res["project"] = proj
                         txt = bot_ext.format_bin_updates_html(res)
                     finally:
                         _ctl_updates_lock.release()
-                    kb = [
-                        [{"text": "🔄 Проверить снова", "callback_data": "act:updates:force"}],
-                        [{"text": "◀️ Управление", "callback_data": "sys:manage"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
-                    ]
-                    edit_msg(u_mid, txt, inline_kb=kb)
+                    edit_msg(u_mid, txt, inline_kb=_updates_kb(proj))
 
                 if _heavy(_upd_txt) is False:
                     _ctl_updates_lock.release()
@@ -4106,6 +4217,7 @@ _ctl_rollback_lock = threading.Lock()
 _ctl_wg_profile_lock = threading.Lock()
 _ctl_p2p_lock = threading.Lock()
 _ctl_updates_lock = threading.Lock()
+_ctl_selfupd_lock = threading.Lock()
 _ctl_sem = threading.BoundedSemaphore(4)
 _ctl_sock_lock = threading.Lock()
 _ctl_sock_server = None
@@ -4531,6 +4643,7 @@ def run_bot():
     threading.Thread(target=ai_watchdog_loop, daemon=True).start()
     _init_ag_pause()
     _ui(_register_bot_commands)
+    _ui(_check_self_update_result)
     _ui(_send_start_hub)
     off = 0
     err_delay = 3

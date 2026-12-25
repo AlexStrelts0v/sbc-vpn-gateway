@@ -18,6 +18,7 @@ import ssl
 import struct
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -88,6 +89,26 @@ _bin_update_cache = None
 _bin_update_cache_ts = 0.0
 _bin_update_last_force_ts = 0.0
 _bin_update_notified_mem = {}
+INSTALLED_ENV_FILE = "/etc/vpnpi-installed.env"
+PROJECT_UPDATE_ENV_ALT = "/etc/tg-bot.env"
+PROJECT_PREP_FILE = "/run/vpnpi-prepared-update.json"
+PROJECT_RESULT_FILE = "/run/vpnpi-self-update-result.json"
+PROJECT_UPD_TARBALL = "/tmp/vpnpi-bot-upd.tar.gz"
+PROJECT_UPD_DIR = "/tmp/vpnpi-bot-upd"
+_PROJECT_TARBALL_MAX_BYTES = 15728640
+_PROJECT_EXTRACT_MAX_BYTES = 67108864
+_PROJECT_EXTRACT_MAX_MEMBERS = 5000
+_PROJECT_PREP_TTL = 900.0
+_PROJECT_PREVIEW_MAX_CHARS = 2400
+_PROJECT_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_PROJECT_REF_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+_PROJECT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_project_update_lock = threading.Lock()
+_project_prep_lock = threading.Lock()
+_project_update_cache = None
+_project_update_cache_ts = 0.0
+_project_update_last_force_ts = 0.0
+_SELF_UPDATE_UNIT = "vpnpi-self-update"
 TG_WG_FLAG = "/etc/wireguard/tg-via-wg"
 XRAY_ALL_FLAG = "/etc/wireguard/xray-all.flag"
 XRAY_ALL_AUTO_FLAG = "/etc/wireguard/xray-all-auto.flag"
@@ -8028,6 +8049,10 @@ def format_bin_updates_html(res, alert_only=False):
     header = "<b>🆕 Доступны обновления</b>" if alert_only else "<b>🔄 Обновления компонентов</b>"
     lines = [header]
     has_update = False
+    if isinstance(data.get("project"), dict):
+        proj_html = format_project_update_html(data["project"], alert_only=alert_only)
+        if proj_html:
+            lines.append(proj_html)
     for key, default_name in (("adguard", "AdGuard Home"), ("xray", "Xray-core")):
         item = data.get(key) if isinstance(data.get(key), dict) else {}
         status = item.get("status") or "unknown"
@@ -8102,6 +8127,7 @@ def _save_bin_update_notified(state):
 def bin_updates_tick():
     """Фоновая проверка раз в 24 ч: возвращает HTML-алерт только для новых ещё не уведомлённых версий."""
     res = check_bin_updates(force=False)
+    proj = check_project_update(force=False)
     notified = _load_bin_update_notified()
     new_keys = []
     alert_res = {
@@ -8120,12 +8146,914 @@ def bin_updates_tick():
                 alert_res[key] = {"status": "up_to_date"}
         else:
             alert_res[key] = {"status": "up_to_date"}
+    proj_id = ""
+    if isinstance(proj, dict) and proj.get("configured") and proj.get("status") == "update_available":
+        proj_id = str(proj.get("latest_sha") if proj.get("mode") == "branch" else (proj.get("latest_version") or "")).strip()
+        if proj_id and notified.get("project") != proj_id:
+            new_keys.append(("project", proj_id))
+            alert_res["project"] = dict(proj)
     if not new_keys:
         return None
-    for key, latest in new_keys:
-        notified[key] = latest
+    for key, val in new_keys:
+        notified[key] = val
     _save_bin_update_notified(notified)
     return format_bin_updates_html(alert_res, alert_only=True)
+
+
+def _validate_project_repo(raw):
+    """Строго проверяет формат owner/repo для GitHub."""
+    s = str(raw or "").strip()
+    if not s or ".." in s or not _PROJECT_REPO_RE.fullmatch(s):
+        return ""
+    owner, name = s.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        return ""
+    return s
+
+
+def _validate_project_ref(raw):
+    """Строго проверяет имя ветки или тега Git (без .., ведущего/конечного /, пробелов)."""
+    s = str(raw or "").strip()
+    if (
+        not s
+        or s.startswith("/")
+        or s.endswith("/")
+        or "//" in s
+        or ".." in s
+        or "@{" in s
+        or s.endswith(".lock")
+        or not _PROJECT_REF_RE.fullmatch(s)
+    ):
+        return ""
+    return s
+
+
+def _validate_project_github_url(url, repo):
+    """Допускает только HTTPS-ссылки GitHub внутри конкретного репозитория owner/repo."""
+    valid_repo = _validate_project_repo(repo)
+    if not valid_repo:
+        return ""
+    return _validate_github_release_url(url, f"https://github.com/{valid_repo}/")
+
+
+def _redact_project_token(text, token=""):
+    """Вырезает GitHub PAT из любых текстов ошибок и логов."""
+    s = _redact_sub_secrets(str(text or ""))
+    tok = str(token or "").strip()
+    if tok and tok in s:
+        s = s.replace(tok, "***")
+    return s
+
+
+def _build_github_curl_stdin(token):
+    """Готовит stdin-конфиг curl (-K -) для безопасной передачи Bearer-токена без argv/ps."""
+    tok = str(token or "").strip()
+    if not tok:
+        return ""
+    if any(ch in tok for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Некорректные символы в VPNPI_GIT_TOKEN")
+    esc = tok.replace("\\", "\\\\").replace('"', '\\"')
+    return f'header = "Authorization: Bearer {esc}"\n'
+
+
+def _load_project_update_env():
+    """Читает переменные VPNPI_GIT_* из /etc/default/tg-bot (с fallback на /etc/tg-bot.env)."""
+    env = {}
+    for path in (PROJECT_UPDATE_ENV_ALT, TG_BOT_ENV):
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            loaded = load_env_file(path)
+        except Exception:
+            loaded = {}
+        if isinstance(loaded, dict):
+            for k, v in loaded.items():
+                if v or k not in env:
+                    env[k] = v
+    return env
+
+
+def _load_installed_env():
+    """Читает текущую установленную версию/SHA проекта из /etc/vpnpi-installed.env."""
+    if not os.path.isfile(INSTALLED_ENV_FILE):
+        return {}
+    try:
+        data = load_env_file(INSTALLED_ENV_FILE)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _load_project_update_config():
+    """Валидирует и возвращает конфигурацию проверки обновлений проекта."""
+    env = _load_project_update_env()
+    inst = _load_installed_env()
+    raw_repo = str(env.get("VPNPI_GIT_REPO") or "").strip()
+    raw_mode = str(env.get("VPNPI_GIT_MODE") or "releases").strip().lower()
+    raw_ref = str(env.get("VPNPI_GIT_REF") or "main").strip()
+    token = str(env.get("VPNPI_GIT_TOKEN") or "").strip()
+    base = {
+        "configured": False,
+        "repo": "",
+        "mode": raw_mode if raw_mode in ("releases", "branch") else "releases",
+        "ref": "",
+        "token": token,
+        "error": "",
+        "installed_version": str(inst.get("VPNPI_INSTALLED_VERSION") or "").strip() or None,
+        "installed_sha": str(inst.get("VPNPI_INSTALLED_SHA") or "").strip() or None,
+        "installed_ref": str(inst.get("VPNPI_INSTALLED_REF") or "").strip() or None,
+        "updated_at": str(inst.get("VPNPI_UPDATED_AT") or "").strip(),
+    }
+    if not raw_repo:
+        return base
+    repo = _validate_project_repo(raw_repo)
+    if not repo:
+        base["error"] = "Некорректный VPNPI_GIT_REPO (ожидается owner/repo)"
+        return base
+    if raw_mode not in ("releases", "branch"):
+        base["repo"] = repo
+        base["error"] = "Некорректный VPNPI_GIT_MODE (ожидается releases или branch)"
+        return base
+    if raw_mode == "branch":
+        ref = _validate_project_ref(raw_ref)
+        if not ref:
+            base["repo"] = repo
+            base["error"] = "Некорректный VPNPI_GIT_REF"
+            return base
+    else:
+        ref = _validate_project_ref(raw_ref) if raw_ref else "main"
+    if token and any(ch in token for ch in ("\r", "\n", "\x00")):
+        base["repo"] = repo
+        base["ref"] = ref
+        base["token"] = ""
+        base["error"] = "Некорректный VPNPI_GIT_TOKEN"
+        return base
+    base["configured"] = True
+    base["repo"] = repo
+    base["mode"] = raw_mode
+    base["ref"] = ref
+    return base
+
+
+def _fetch_github_json(api_url, token="", timeout=10):
+    """Запрашивает JSON у GitHub API (токен строго через stdin curl -K -, лимит 256 КБ)."""
+    try:
+        stdin_text = _build_github_curl_stdin(token)
+    except ValueError as e:
+        return {"ok": False, "status": 0, "error": str(e)}
+    last_err = ""
+    for proxy_url in _bin_update_proxy_candidates():
+        cmd = [
+            "curl", "-4sS", "-D", "-",
+            "--proto", "=https", "--proto-redir", "=https",
+            "--max-time", str(int(timeout)),
+            "--max-filesize", str(_BIN_UPDATE_MAX_BYTES),
+            "-H", "Accept: application/vnd.github+json",
+            "-A", "sbc-vpn-gateway",
+        ]
+        if stdin_text:
+            cmd.extend(["-K", "-"])
+        if proxy_url:
+            cmd.extend(["--proxy", proxy_url])
+        cmd.append(api_url)
+        try:
+            rc, stdout_txt, stderr_txt = _run_curl_sub_bounded(
+                cmd, stdin_text, max_bytes=_BIN_UPDATE_MAX_BYTES + 16384, timeout=float(timeout) + 2.0
+            )
+        except Exception as e:
+            last_err = _redact_project_token(str(e), token) or "ошибка запроса GitHub API"
+            continue
+        if rc != 0:
+            last_err = _redact_project_token((stderr_txt or "").strip(), token) or f"curl код {rc}"
+            continue
+        code, _loc, body = _split_http_headers_and_body(stdout_txt)
+        if code == 401:
+            return {"ok": False, "status": code, "error": "Ошибка авторизации GitHub API (HTTP 401)"}
+        if code in (403, 429):
+            return {"ok": False, "status": code, "error": f"Лимит или запрет запросов GitHub API (HTTP {code})"}
+        if code == 404:
+            return {"ok": False, "status": code, "error": "Репозиторий, релиз или ветка не найдены (HTTP 404)"}
+        if code != 200:
+            return {"ok": False, "status": code, "error": f"GitHub API вернул HTTP {code}"}
+        if not body:
+            return {"ok": False, "status": code, "error": "Пустой ответ GitHub API"}
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return {"ok": False, "status": code, "error": "Некорректный JSON от GitHub API"}
+        if not isinstance(data, dict):
+            return {"ok": False, "status": code, "error": "Неожиданный формат ответа GitHub API"}
+        return {"ok": True, "status": code, "data": data, "error": ""}
+    return {"ok": False, "status": 0, "error": last_err or "Не удалось подключиться к GitHub API"}
+
+
+def _shas_match(a, b):
+    sa = str(a or "").strip().lower()
+    sb = str(b or "").strip().lower()
+    if len(sa) < 7 or len(sb) < 7:
+        return False
+    return sa.startswith(sb) or sb.startswith(sa)
+
+
+def _norm_project_ver(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if _parse_ver_tuple(s) is None:
+        return None
+    return s if s[0] in ("v", "V") else f"v{s}"
+
+
+def _project_cache_matches(cache, cfg):
+    if not isinstance(cache, dict):
+        return False
+    if cache.get("repo") != cfg["repo"] or cache.get("mode") != cfg["mode"]:
+        return False
+    if cfg["mode"] == "branch" and cache.get("ref") != cfg["ref"]:
+        return False
+    return True
+
+
+def check_project_update(force=False):
+    """Read-only проверка обновлений самого проекта из GitHub (releases или branch) с TTL-кэшем."""
+    global _project_update_cache, _project_update_cache_ts, _project_update_last_force_ts
+    cfg = _load_project_update_config()
+    if not cfg["configured"]:
+        return {
+            "configured": False,
+            "mode": cfg["mode"],
+            "repo": cfg["repo"],
+            "ref": cfg["ref"],
+            "installed_version": cfg["installed_version"],
+            "installed_sha": cfg["installed_sha"],
+            "latest_version": None,
+            "latest_sha": None,
+            "status": "unknown" if cfg["error"] else "unconfigured",
+            "url": "",
+            "published_at": "",
+            "error": cfg["error"],
+            "checked_at": int(time.time()),
+            "cached": False,
+            "cooldown": False,
+        }
+
+    with _project_update_lock:
+        now_m = time.monotonic()
+        if (
+            not force
+            and _project_cache_matches(_project_update_cache, cfg)
+            and (now_m - _project_update_cache_ts) < _BIN_UPDATE_CACHE_TTL
+        ):
+            res = copy.deepcopy(_project_update_cache)
+            res["installed_version"] = cfg["installed_version"]
+            res["installed_sha"] = cfg["installed_sha"]
+            res["cached"] = True
+            res["cooldown"] = False
+            return res
+        if (
+            force
+            and _project_cache_matches(_project_update_cache, cfg)
+            and _project_update_last_force_ts > 0.0
+            and (now_m - _project_update_last_force_ts) < _BIN_UPDATE_FORCE_COOLDOWN
+        ):
+            res = copy.deepcopy(_project_update_cache)
+            res["installed_version"] = cfg["installed_version"]
+            res["installed_sha"] = cfg["installed_sha"]
+            res["cached"] = True
+            res["cooldown"] = True
+            return res
+
+        repo = cfg["repo"]
+        mode = cfg["mode"]
+        ref = cfg["ref"]
+        out = {
+            "configured": True,
+            "mode": mode,
+            "repo": repo,
+            "ref": ref,
+            "installed_version": cfg["installed_version"],
+            "installed_sha": cfg["installed_sha"],
+            "latest_version": None,
+            "latest_sha": None,
+            "status": "unknown",
+            "url": "",
+            "published_at": "",
+            "error": "",
+            "checked_at": int(time.time()),
+            "cached": False,
+            "cooldown": False,
+        }
+        if mode == "releases":
+            api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+            resp = _fetch_github_json(api_url, token=cfg["token"], timeout=10)
+            if not resp.get("ok"):
+                out["error"] = resp.get("error") or "ошибка проверки релиза"
+            else:
+                data = resp["data"]
+                raw_tag = str(data.get("tag_name") or "").strip()
+                lat_ver = _norm_project_ver(raw_tag)
+                if not lat_ver:
+                    out["error"] = "Некорректный tag_name в ответе GitHub API"
+                else:
+                    out["latest_version"] = lat_ver
+                    out["ref"] = _validate_project_ref(raw_tag) or ref
+                    out["url"] = _validate_project_github_url(data.get("html_url"), repo)
+                    out["published_at"] = str(data.get("published_at") or "").strip()[:32]
+                    cur_t = _parse_ver_tuple(cfg["installed_version"])
+                    lat_t = _parse_ver_tuple(lat_ver)
+                    if cur_t is None or lat_t is None:
+                        out["status"] = "unknown"
+                    elif _cmp_ver_tuples(lat_t, cur_t) > 0:
+                        out["status"] = "update_available"
+                    else:
+                        out["status"] = "up_to_date"
+        else:
+            quoted_ref = urllib.parse.quote(ref, safe="/")
+            api_url = f"https://api.github.com/repos/{repo}/commits/{quoted_ref}"
+            resp = _fetch_github_json(api_url, token=cfg["token"], timeout=10)
+            if not resp.get("ok"):
+                out["error"] = resp.get("error") or "ошибка проверки ветки"
+            else:
+                data = resp["data"]
+                raw_sha = str(data.get("sha") or "").strip()
+                if not _PROJECT_SHA_RE.fullmatch(raw_sha):
+                    out["error"] = "Некорректный SHA в ответе GitHub API"
+                else:
+                    out["latest_sha"] = raw_sha[:12]
+                    out["url"] = _validate_project_github_url(data.get("html_url"), repo)
+                    commit_obj = data.get("commit") if isinstance(data.get("commit"), dict) else {}
+                    committer = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
+                    author = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+                    out["published_at"] = str(committer.get("date") or author.get("date") or "").strip()[:32]
+                    if not cfg["installed_sha"]:
+                        out["status"] = "unknown"
+                    elif _shas_match(cfg["installed_sha"], raw_sha):
+                        out["status"] = "up_to_date"
+                    else:
+                        out["status"] = "update_available"
+
+        _project_update_cache = copy.deepcopy(out)
+        _project_update_cache_ts = time.monotonic()
+        if force:
+            _project_update_last_force_ts = _project_update_cache_ts
+        return out
+
+
+def format_project_update_html(proj, alert_only=False):
+    """Форматирует статус обновления самого проекта в безопасный Telegram HTML."""
+    p = proj if isinstance(proj, dict) else {}
+    status = str(p.get("status") or "unknown")
+    if alert_only and status != "update_available":
+        return ""
+    if not p.get("configured"):
+        err = str(p.get("error") or "").strip()
+        if err:
+            return f"<blockquote>⚠️ <b>Проект (Git)</b>: {_esc_html(err)}</blockquote>"
+        return "<blockquote>⚪ <b>Проект (Git)</b>: не настроен (<code>VPNPI_GIT_REPO</code> не задан)</blockquote>"
+    mode = str(p.get("mode") or "releases")
+    if mode == "branch":
+        cur_lbl = _esc_html(p.get("installed_sha") or "не определён")
+        lat_lbl = _esc_html(p.get("latest_sha") or "не получен")
+        link_lbl = "Commit"
+    else:
+        cur_lbl = _esc_html(p.get("installed_version") or "не определена")
+        lat_lbl = _esc_html(p.get("latest_version") or "не получена")
+        link_lbl = "Release Notes"
+    url = str(p.get("url") or "").strip()
+    pub = str(p.get("published_at") or "").strip()[:10]
+    if status == "update_available":
+        block = [f"🆕 <b>Проект (Git)</b>: <code>{cur_lbl}</code> → <code>{lat_lbl}</code>"]
+        meta = []
+        if pub:
+            meta.append(_esc_html(pub))
+        if url:
+            meta.append(f'<a href="{_esc_html(url)}">{link_lbl}</a>')
+        if meta:
+            block.append(" · ".join(meta))
+        return "<blockquote>" + N.join(block) + "</blockquote>"
+    if status == "up_to_date":
+        return f"<blockquote>✅ <b>Проект (Git)</b>: <code>{cur_lbl}</code> (актуальна)</blockquote>"
+    err = str(p.get("error") or "").strip()
+    err_line = f"{N}{_esc_html(err)}" if err else ""
+    return f"<blockquote>⚠️ <b>Проект (Git)</b>: <code>{cur_lbl}</code> / <code>{lat_lbl}</code>{err_line}</blockquote>"
+
+
+def _download_github_tarball(api_url, dest_path, token="", timeout=60):
+    """Скачивает GitHub tarball с жёстким лимитом 15 МБ и токеном строго через stdin curl -K -."""
+    try:
+        stdin_text = _build_github_curl_stdin(token)
+    except ValueError as e:
+        return False, str(e)
+    stdin_bytes = stdin_text.encode("utf-8") if stdin_text else None
+    last_err = ""
+    for proxy_url in _bin_update_proxy_candidates():
+        try:
+            if os.path.lexists(dest_path):
+                os.unlink(dest_path)
+        except OSError:
+            pass
+        cmd = [
+            "curl", "-4sSL",
+            "--proto", "=https", "--proto-redir", "=https",
+            "--max-time", str(int(timeout)),
+            "--max-filesize", str(_PROJECT_TARBALL_MAX_BYTES),
+            "-H", "Accept: application/vnd.github+json",
+            "-A", "sbc-vpn-gateway",
+            "-o", dest_path,
+            "-w", "%{http_code}",
+        ]
+        if stdin_text:
+            cmd.extend(["-K", "-"])
+        if proxy_url:
+            cmd.extend(["--proxy", proxy_url])
+        cmd.append(api_url)
+        try:
+            proc = sp.run(
+                cmd,
+                input=stdin_bytes,
+                stdout=sp.PIPE,
+                stderr=sp.PIPE,
+                timeout=float(timeout) + 5.0,
+                check=False,
+            )
+        except sp.TimeoutExpired:
+            last_err = "таймаут загрузки архива GitHub"
+            continue
+        except Exception as e:
+            last_err = _redact_project_token(str(e), token) or "ошибка запуска curl"
+            continue
+        http_raw = (proc.stdout or b"").decode("ascii", errors="ignore").strip()
+        http_code = int(http_raw) if http_raw.isdigit() else 0
+        if proc.returncode != 0:
+            err_s = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            last_err = _redact_project_token(err_s, token) or f"curl код {proc.returncode}"
+            continue
+        if http_code == 401:
+            return False, "Ошибка авторизации GitHub API (HTTP 401)"
+        if http_code in (403, 429):
+            return False, f"Лимит или запрет запросов GitHub API (HTTP {http_code})"
+        if http_code == 404:
+            return False, "Архив релиза или ветки не найден (HTTP 404)"
+        if http_code != 200:
+            return False, f"GitHub API вернул HTTP {http_code}"
+        try:
+            sz = os.path.getsize(dest_path)
+            if sz <= 0:
+                return False, "Скачанный архив пуст"
+            if sz > _PROJECT_TARBALL_MAX_BYTES:
+                return False, "Размер архива превышает лимит 15 МБ"
+            if hasattr(os, "chmod"):
+                os.chmod(dest_path, 0o600)
+        except OSError as e:
+            return False, _redact_project_token(str(e), token)
+        return True, ""
+    try:
+        if os.path.lexists(dest_path):
+            os.unlink(dest_path)
+    except OSError:
+        pass
+    return False, last_err or "Не удалось скачать архив из GitHub"
+
+
+def _remove_path_safe(path):
+    try:
+        if os.path.islink(path) or os.path.isfile(path):
+            os.unlink(path)
+        elif os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=False)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _ensure_within_dir(dest_abs, path):
+    rp = os.path.realpath(path)
+    if os.path.commonpath([dest_abs, rp]) != dest_abs:
+        raise ValueError("Обнаружен выход пути за пределы каталога распаковки")
+
+
+def _safe_extract_github_tarball(tar_path, dest_dir):
+    """Безопасно распаковывает GitHub tarball: без .., абсолютных путей, device/fifo и опасных ссылок."""
+    if not os.path.isfile(tar_path) or os.path.islink(tar_path):
+        raise ValueError("Архив обновления не найден или является симлинком")
+    _remove_path_safe(dest_dir)
+    os.makedirs(dest_dir, mode=0o700, exist_ok=False)
+    dest_abs = os.path.realpath(dest_dir)
+    root_prefix = None
+    total_bytes = 0
+    member_count = 0
+
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            member_count += 1
+            if member_count > _PROJECT_EXTRACT_MAX_MEMBERS:
+                raise ValueError("Слишком много файлов в архиве обновления")
+            if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                raise ValueError("Запрещённый тип файла (device/fifo) в архиве")
+            raw_name = member.name or ""
+            if "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
+                raise ValueError("Небезопасный путь в архиве обновления")
+            parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+            if not parts:
+                continue
+            if any(p == ".." for p in parts):
+                raise ValueError("Обнаружен path traversal (..) в архиве обновления")
+            if root_prefix is None:
+                root_prefix = parts[0]
+            elif parts[0] != root_prefix:
+                raise ValueError("Архив содержит несколько корневых каталогов")
+            rel_parts = parts[1:]
+            if not rel_parts:
+                if member.isdir():
+                    continue
+                raise ValueError("Неожиданный файл на верхнем уровне архива")
+
+            target = os.path.join(dest_abs, *rel_parts)
+            target_norm = os.path.normpath(target)
+            if os.path.commonpath([dest_abs, target_norm]) != dest_abs:
+                raise ValueError("Выход пути за пределы каталога распаковки")
+            parent_dir = os.path.dirname(target_norm)
+            if os.path.exists(parent_dir):
+                _ensure_within_dir(dest_abs, parent_dir)
+
+            if member.issym():
+                link_tgt = member.linkname or ""
+                if not link_tgt or "\x00" in link_tgt or "\\" in link_tgt or link_tgt.startswith("/"):
+                    raise ValueError("Запрещённый абсолютный или некорректный симлинк в архиве")
+                resolved_link = os.path.normpath(os.path.join(parent_dir, link_tgt))
+                if os.path.commonpath([dest_abs, resolved_link]) != dest_abs:
+                    raise ValueError("Обнаружен симлинк за пределы каталога распаковки")
+                os.makedirs(parent_dir, mode=0o755, exist_ok=True)
+                _ensure_within_dir(dest_abs, parent_dir)
+                _remove_path_safe(target_norm)
+                os.symlink(link_tgt, target_norm)
+            elif member.islnk():
+                link_tgt = member.linkname or ""
+                if not link_tgt or "\x00" in link_tgt or "\\" in link_tgt or link_tgt.startswith("/"):
+                    raise ValueError("Запрещённый хардлинк в архиве")
+                l_parts = [p for p in link_tgt.split("/") if p not in ("", ".")]
+                if not l_parts or any(p == ".." for p in l_parts) or l_parts[0] != root_prefix or len(l_parts) < 2:
+                    raise ValueError("Обнаружен хардлинк за пределы каталога распаковки")
+                src_link = os.path.normpath(os.path.join(dest_abs, *l_parts[1:]))
+                if os.path.commonpath([dest_abs, src_link]) != dest_abs:
+                    raise ValueError("Выход хардлинка за пределы каталога распаковки")
+                if not os.path.lexists(src_link) or os.path.islink(src_link):
+                    raise ValueError("Цель хардлинка отсутствует или является симлинком")
+                os.makedirs(parent_dir, mode=0o755, exist_ok=True)
+                _ensure_within_dir(dest_abs, parent_dir)
+                _remove_path_safe(target_norm)
+                os.link(src_link, target_norm)
+            elif member.isdir():
+                os.makedirs(target_norm, mode=0o755, exist_ok=True)
+                _ensure_within_dir(dest_abs, target_norm)
+            elif member.isreg():
+                if member.size < 0 or (total_bytes + member.size) > _PROJECT_EXTRACT_MAX_BYTES:
+                    raise ValueError("Распакованный архив превышает допустимый размер")
+                os.makedirs(parent_dir, mode=0o755, exist_ok=True)
+                _ensure_within_dir(dest_abs, parent_dir)
+                if os.path.islink(target_norm):
+                    raise ValueError("Запрещена перезапись через симлинк")
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    raise ValueError("Не удалось прочитать файл из архива")
+                with src_f, open(target_norm, "wb") as out_f:
+                    while True:
+                        chunk = src_f.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > _PROJECT_EXTRACT_MAX_BYTES:
+                            raise ValueError("Распакованный архив превышает допустимый размер")
+                        out_f.write(chunk)
+                if hasattr(os, "chmod"):
+                    safe_mode = 0o755 if (member.mode & 0o111) else 0o644
+                    os.chmod(target_norm, safe_mode)
+            else:
+                raise ValueError("Неподдерживаемый тип записи в архиве обновления")
+
+    update_sh = os.path.join(dest_abs, "update.sh")
+    if not os.path.isfile(update_sh) or os.path.islink(update_sh):
+        raise ValueError("В архиве обновления отсутствует update.sh")
+    _ensure_within_dir(dest_abs, update_sh)
+    if hasattr(os, "chmod"):
+        os.chmod(update_sh, 0o755)
+    return update_sh
+
+
+def _compare_candidate_versions_env(cand_dir):
+    """Сравнивает versions.env из подготовленного архива с установленными бинарниками."""
+    vf = os.path.join(cand_dir, "versions.env")
+    if not os.path.isfile(vf) or os.path.islink(vf):
+        return False, ""
+    try:
+        kv = load_env_file(vf)
+    except Exception:
+        return False, ""
+    diffs = []
+    cand_agh = _norm_project_ver(kv.get("ADGUARD_VERSION"))
+    cur_agh = _get_local_agh_version()
+    if cand_agh and cur_agh and cand_agh != cur_agh:
+        diffs.append(f"AdGuardHome: {cur_agh} -> {cand_agh}")
+    elif cand_agh and not cur_agh:
+        diffs.append(f"AdGuardHome: {cand_agh}")
+    cand_xr = _norm_project_ver(kv.get("XRAY_VERSION"))
+    cur_xr = _get_local_xray_version()
+    if cand_xr and cur_xr and cand_xr != cur_xr:
+        diffs.append(f"Xray-core: {cur_xr} -> {cand_xr}")
+    elif cand_xr and not cur_xr:
+        diffs.append(f"Xray-core: {cand_xr}")
+    return bool(diffs), "; ".join(diffs)
+
+
+def _read_candidate_version_file(cand_dir):
+    vf = os.path.join(cand_dir, "VERSION")
+    if not os.path.isfile(vf) or os.path.islink(vf):
+        return ""
+    try:
+        with open(vf, encoding="utf-8", errors="ignore") as f:
+            line = f.readline().strip()
+        return _norm_project_ver(line) or ""
+    except OSError:
+        return ""
+
+
+def cancel_prepared_project_update():
+    """Удаляет подготовленный архив, временный каталог и метаданные обновления."""
+    _remove_path_safe(PROJECT_PREP_FILE)
+    _remove_path_safe(PROJECT_UPD_DIR)
+    _remove_path_safe(PROJECT_UPD_TARBALL)
+    return True
+
+
+def prepare_project_update():
+    """Скачивает релиз/коммит, безопасно распаковывает и прогоняет update.sh --dry-run."""
+    if not _project_prep_lock.acquire(blocking=False):
+        return {"ok": False, "error": "Подготовка или установка обновления уже выполняется."}
+    try:
+        cfg = _load_project_update_config()
+        if not cfg["configured"]:
+            return {"ok": False, "error": cfg["error"] or "Обновление проекта не настроено."}
+        upd = check_project_update(force=False)
+        if not upd.get("configured"):
+            return {"ok": False, "error": upd.get("error") or "Обновление проекта не настроено."}
+        mode = cfg["mode"]
+        target_ref = ""
+        if mode == "releases":
+            target_ref = _validate_project_ref(upd.get("ref") or upd.get("latest_version") or "")
+        else:
+            target_ref = _validate_project_ref(upd.get("latest_sha") or cfg["ref"])
+        if not target_ref:
+            return {"ok": False, "error": upd.get("error") or "Не удалось определить целевую версию или коммит."}
+
+        repo = cfg["repo"]
+        tar_url = f"https://api.github.com/repos/{repo}/tarball/{urllib.parse.quote(target_ref, safe='/')}"
+        ok_dl, dl_err = _download_github_tarball(tar_url, PROJECT_UPD_TARBALL, token=cfg["token"], timeout=60)
+        if not ok_dl:
+            _remove_path_safe(PROJECT_UPD_TARBALL)
+            return {"ok": False, "error": dl_err}
+
+        try:
+            update_sh = _safe_extract_github_tarball(PROJECT_UPD_TARBALL, PROJECT_UPD_DIR)
+        except Exception as e:
+            cancel_prepared_project_update()
+            return {"ok": False, "error": f"Ошибка распаковки: {_redact_project_token(e, cfg['token'])}"}
+
+        try:
+            proc = sp.run(
+                [update_sh, "--dry-run"],
+                cwd=PROJECT_UPD_DIR,
+                stdout=sp.PIPE,
+                stderr=sp.STDOUT,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            raw_out = _redact_project_token(proc.stdout or "", cfg["token"]).strip()
+            rc = proc.returncode
+        except sp.TimeoutExpired:
+            cancel_prepared_project_update()
+            return {"ok": False, "error": "Таймаут выполнения update.sh --dry-run"}
+        except OSError as e:
+            cancel_prepared_project_update()
+            return {"ok": False, "error": f"Ошибка запуска update.sh --dry-run: {_redact_project_token(e, cfg['token'])}"}
+
+        preview = raw_out[-_PROJECT_PREVIEW_MAX_CHARS:] if len(raw_out) > _PROJECT_PREVIEW_MAX_CHARS else raw_out
+        if rc != 0:
+            cancel_prepared_project_update()
+            return {"ok": False, "error": f"update.sh --dry-run завершился с кодом {rc}", "preview": preview}
+
+        bins_changed, bins_summary = _compare_candidate_versions_env(PROJECT_UPD_DIR)
+        cand_ver = upd.get("latest_version") or _read_candidate_version_file(PROJECT_UPD_DIR) or ""
+        cand_sha = upd.get("latest_sha") or ""
+        meta = {
+            "repo": repo,
+            "mode": mode,
+            "ref": target_ref,
+            "version": cand_ver,
+            "sha": cand_sha,
+            "dir": os.path.realpath(PROJECT_UPD_DIR),
+            "tarball": PROJECT_UPD_TARBALL,
+            "bins_changed": bool(bins_changed),
+            "bins_summary": bins_summary,
+            "prepared_at": int(time.time()),
+        }
+        _atomic_write(
+            PROJECT_PREP_FILE,
+            json.dumps(meta, ensure_ascii=False, sort_keys=True) + N,
+            mode=0o600,
+            root_own=True,
+        )
+        return {
+            "ok": True,
+            "preview": preview,
+            "dry_run_rc": rc,
+            "version": cand_ver,
+            "sha": cand_sha,
+            "ref": target_ref,
+            "bins_changed": bool(bins_changed),
+            "bins_summary": bins_summary,
+            "prepared_at": meta["prepared_at"],
+        }
+    finally:
+        _project_prep_lock.release()
+
+
+def _sanitize_install_meta_val(raw, allow_sha=False):
+    s = str(raw or "").strip()
+    if not s or any(ch in s for ch in ("\r", "\n", "\x00")):
+        return ""
+    if allow_sha:
+        return s if _PROJECT_SHA_RE.fullmatch(s) else ""
+    return _validate_project_ref(s)
+
+
+def apply_prepared_project_update(upgrade_bins=False):
+    """Запускает подготовленный update.sh отвязанно через systemd-run с сохранением итога в /run."""
+    if not _project_prep_lock.acquire(blocking=False):
+        return {"ok": False, "error": "Подготовка или установка обновления уже выполняется."}
+    try:
+        if not os.path.isfile(PROJECT_PREP_FILE) or os.path.islink(PROJECT_PREP_FILE):
+            return {"ok": False, "error": "Нет подготовленного обновления. Сначала нажмите «Подготовить обновление»."}
+        try:
+            with open(PROJECT_PREP_FILE, encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            cancel_prepared_project_update()
+            return {"ok": False, "error": "Метаданные подготовленного обновления повреждены."}
+        if not isinstance(meta, dict):
+            cancel_prepared_project_update()
+            return {"ok": False, "error": "Некорректный формат метаданных обновления."}
+
+        prepared_at = int(meta.get("prepared_at") or 0)
+        if prepared_at <= 0 or (time.time() - prepared_at) > _PROJECT_PREP_TTL:
+            cancel_prepared_project_update()
+            return {"ok": False, "error": "Подготовленный пакет устарел (TTL 15 мин). Подготовьте обновление заново."}
+
+        expected_dir = os.path.realpath(PROJECT_UPD_DIR)
+        meta_dir = os.path.realpath(str(meta.get("dir") or ""))
+        if not meta_dir or meta_dir != expected_dir or not os.path.isdir(expected_dir):
+            cancel_prepared_project_update()
+            return {"ok": False, "error": "Каталог подготовленного обновления отсутствует или некорректен."}
+        update_sh = os.path.join(expected_dir, "update.sh")
+        if not os.path.isfile(update_sh) or os.path.islink(update_sh):
+            cancel_prepared_project_update()
+            return {"ok": False, "error": "В подготовленном каталоге отсутствует update.sh."}
+
+        systemd_run = shutil.which("systemd-run")
+        if not systemd_run:
+            return {"ok": False, "error": "systemd-run недоступен на этой системе."}
+
+        ver = _sanitize_install_meta_val(meta.get("version"))
+        sha = _sanitize_install_meta_val(meta.get("sha"), allow_sha=True)
+        ref = _sanitize_install_meta_val(meta.get("ref"))
+        upd_flag = "1" if upgrade_bins else "0"
+
+        runner_script = (
+            'set +e\n'
+            'UPD_DIR="$1"; TAR_PATH="$2"; PREP_FILE="$3"; RES_FILE="$4"; VER="$5"; SHA="$6"; UPB="$7"\n'
+            'LOG_FILE=$(mktemp /run/vpnpi-self-update-log.XXXXXX)\n'
+            'ARGS="--yes"\n'
+            'if [ "$UPB" = "1" ]; then ARGS="--yes --upgrade-bins"; fi\n'
+            '"${UPD_DIR}/update.sh" $ARGS >"$LOG_FILE" 2>&1\n'
+            'RC=$?\n'
+            'python3 - "$RES_FILE" "$RC" "$VER" "$SHA" "$UPB" "$LOG_FILE" <<\'PY\'\n'
+            'import json, os, sys, tempfile, time\n'
+            'res_file, rc_s, ver, sha, upb, log_file = sys.argv[1:7]\n'
+            'try:\n'
+            '    with open(log_file, "r", encoding="utf-8", errors="replace") as f:\n'
+            '        tail = f.read()[-2400:]\n'
+            'except OSError:\n'
+            '    tail = ""\n'
+            'rc = int(rc_s)\n'
+            'payload = {\n'
+            '    "ok": rc == 0,\n'
+            '    "rc": rc,\n'
+            '    "version": ver,\n'
+            '    "sha": sha,\n'
+            '    "upgrade_bins": upb == "1",\n'
+            '    "output_tail": tail,\n'
+            '    "finished_at": int(time.time()),\n'
+            '}\n'
+            'd = os.path.dirname(res_file) or "/run"\n'
+            'fd, tmp = tempfile.mkstemp(prefix=".selfupd-", dir=d)\n'
+            'try:\n'
+            '    with os.fdopen(fd, "w", encoding="utf-8") as out:\n'
+            '        out.write(json.dumps(payload, ensure_ascii=False) + "\\n")\n'
+            '    os.chmod(tmp, 0o600)\n'
+            '    os.replace(tmp, res_file)\n'
+            'except Exception:\n'
+            '    try:\n'
+            '        os.unlink(tmp)\n'
+            '    except OSError:\n'
+            '        pass\n'
+            '    raise\n'
+            'PY\n'
+            'rm -rf -- "$LOG_FILE" "$UPD_DIR" "$TAR_PATH" "$PREP_FILE"\n'
+        )
+        cmd = [
+            systemd_run,
+            f"--unit={_SELF_UPDATE_UNIT}",
+            "--collect",
+            "--no-block",
+            f"--setenv=VPNPI_INSTALL_SHA={sha}",
+            f"--setenv=VPNPI_INSTALL_REF={ref}",
+            f"--setenv=VPNPI_INSTALL_VERSION={ver}",
+            "/bin/bash", "-c", runner_script, "--",
+            expected_dir, PROJECT_UPD_TARBALL, PROJECT_PREP_FILE, PROJECT_RESULT_FILE,
+            ver, sha, upd_flag,
+        ]
+        try:
+            proc = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, check=False)
+        except (OSError, sp.TimeoutExpired) as e:
+            return {"ok": False, "error": f"Не удалось запустить systemd-run: {e}"}
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "").strip()[:300]
+            if "already loaded" in err_msg.lower() or "exists" in err_msg.lower():
+                return {"ok": False, "error": "Самообновление уже выполняется (юнит vpnpi-self-update активен)."}
+            return {"ok": False, "error": f"Ошибка systemd-run (код {proc.returncode}): {err_msg}"}
+        return {
+            "ok": True,
+            "unit": _SELF_UPDATE_UNIT,
+            "version": ver,
+            "sha": sha,
+            "upgrade_bins": bool(upgrade_bins),
+        }
+    finally:
+        _project_prep_lock.release()
+
+
+def pop_self_update_result():
+    """Атомарно забирает и удаляет итог самообновления, возвращая готовый HTML-отчёт или None."""
+    if not os.path.isfile(PROJECT_RESULT_FILE) or os.path.islink(PROJECT_RESULT_FILE):
+        return None
+    claim_path = f"{PROJECT_RESULT_FILE}.{os.getpid()}.{threading.get_ident()}.claim"
+    try:
+        os.replace(PROJECT_RESULT_FILE, claim_path)
+    except OSError:
+        return None
+    try:
+        with open(claim_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.unlink(claim_path)
+        except OSError:
+            pass
+    if not isinstance(data, dict):
+        return None
+    ok = bool(data.get("ok"))
+    rc = int(data.get("rc") if isinstance(data.get("rc"), int) else (0 if ok else 1))
+    ver = str(data.get("version") or "").strip()
+    sha = str(data.get("sha") or "").strip()
+    upb = bool(data.get("upgrade_bins"))
+    tail = str(data.get("output_tail") or "").strip()
+    if len(tail) > 1800:
+        tail = tail[-1800:]
+
+    target_parts = []
+    if ver:
+        target_parts.append(ver)
+    if sha:
+        target_parts.append(sha[:12])
+    target_lbl = " / ".join(target_parts) if target_parts else "проект"
+    mode_lbl = "код + бинарники" if upb else "код"
+
+    if ok:
+        lines = [
+            "<b>✅ Проект обновлён</b>",
+            f"<blockquote>Цель: <code>{_esc_html(target_lbl)}</code> ({_esc_html(mode_lbl)})</blockquote>",
+        ]
+    else:
+        lines = [
+            "<b>❌ Обновление не удалось — сработал автооткат</b>",
+            f"<blockquote>Цель: <code>{_esc_html(target_lbl)}</code> ({_esc_html(mode_lbl)}) · код <code>{rc}</code></blockquote>",
+        ]
+    if tail:
+        lines.append(f"<pre>{_esc_html(tail)}</pre>")
+    return N.join(lines)
 
 
 def clean_wg(raw):
