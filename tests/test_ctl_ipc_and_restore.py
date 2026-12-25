@@ -212,7 +212,8 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         self.assertEqual(h_fb._status, 503)
         body_fb = json.loads(h_fb.wfile.getvalue().decode("utf-8"))
         self.assertFalse(body_fb["ok"])
-        self.assertIn("/run/vpnpi-ctl.sock", body_fb["info"])
+        self.assertEqual(body_fb["info"], "Фоновый сервис управления (tg-bot) сейчас недоступен.")
+        self.assertNotIn("/run/vpnpi-ctl.sock", body_fb["info"])
         m_sp.assert_not_called()
 
         # 3) TimeoutError -> 504 without running duplicate local fallback
@@ -343,7 +344,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
                 m_xa.assert_not_called()
                 self.assertEqual(h._status, 503, msg=f"{path} on {type(pre_err).__name__}")
                 resp = json.loads(h.wfile.getvalue().decode("utf-8"))
-                self.assertEqual(resp, {"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."})
+                self.assertEqual(resp, {"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."})
 
         # Post-send / reply errors must NOT trigger fallback and must release locks cleanly
         post_cases = [

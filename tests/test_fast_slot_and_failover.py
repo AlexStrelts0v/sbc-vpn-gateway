@@ -598,7 +598,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(tg_bot.subprocess, "run", side_effect=fake_run):
             tg_bot.speed()
         self.assertIn("socks5h://127.0.0.1:10810", seen[0])
-        self.assertIn("Xray-All (fast)", edits[-1])
+        self.assertIn("Всё через Xray (fast)", edits[-1])
 
         seen.clear()
         edits.clear()
@@ -609,7 +609,7 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
              mock.patch.object(tg_bot.subprocess, "run", side_effect=fake_run):
             tg_bot.speed()
         self.assertIn("socks5h://127.0.0.1:10808", seen[0])
-        self.assertIn("Xray-All (fallback best)", edits[-1])
+        self.assertIn("Всё через Xray (fallback best)", edits[-1])
 
 
 class TestRuZoneObservabilityAndCustomSh(unittest.TestCase):

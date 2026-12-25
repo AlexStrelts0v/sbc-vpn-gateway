@@ -698,7 +698,7 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
         self.assertTrue(wg_item["ok"])
         self.assertEqual(wg_item["status"], "warn")
         self.assertEqual(wg_item["code"], "WARN")
-        self.assertIn("Xray-All", wg_item["detail"])
+        self.assertIn("Всё через Xray", wg_item["detail"])
 
         # swap_wg calls _validate_wg_profile_strict and rejects IPv6
         msgs = []

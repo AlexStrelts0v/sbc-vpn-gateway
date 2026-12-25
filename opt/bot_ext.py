@@ -971,7 +971,7 @@ def _check_route_world(timeout=2.5, nat_out=None):
             and ("! --match-set ru_zone" in ln or "! --match-set ru_ips" in ln)
             for ln in nat_out.splitlines()
         )
-        detail = "Xray-All REDIRECT :12345" if ok else "нет REDIRECT :12345"
+        detail = "Всё через Xray REDIRECT :12345" if ok else "нет REDIRECT :12345"
         return {"id": "route_world", "name": "Маршрут мир", "label": "Маршрут мир", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
     rg = _run_out(["ip", "-4", "route", "get", "1.1.1.1", "mark", "0x64"], timeout=max(0.15, timeout))
     t100 = _run_out(["ip", "-4", "route", "show", "table", "100"], timeout=max(0.15, timeout))
@@ -1156,7 +1156,7 @@ def smoke_probe():
                 if cid == "wg0" and not ok and xall_active:
                     results[idx] = {
                         "id": cid, "name": name, "ok": True, "status": "warn",
-                        "ms": int(ms), "code": "WARN", "detail": "ожидаемо в Xray-All",
+                        "ms": int(ms), "code": "WARN", "detail": "ожидаемо в «Всё через Xray»",
                     }
                 else:
                     results[idx] = {"id": cid, "name": name, "ok": bool(ok), "ms": int(ms), "code": str(code)}
@@ -3980,7 +3980,7 @@ def _switch_xray_node_unlocked(mode):
     cfg = json.loads(old_text)
     tags = {ob.get("tag") for ob in cfg.get("outbounds", []) if isinstance(ob, dict) and ob.get("tag")}
     if "best" not in tags:
-        return False, "Слот best пуст — запусти «🔎 Найти живой узел»."
+        return False, "Слот best пуст — нажмите «🔎 Найти ИИ»."
     updated = False
     for rule in cfg.get("routing", {}).get("rules", []):
         if not isinstance(rule, dict):
@@ -4215,8 +4215,8 @@ def xray_all_set_mode(enable, auto=False):
                     kind = " (АВТО-failover)" if auto else ""
                     return True, f"{chr(0x1f6a8)} Режим «Всё через Xray»{kind} ВКЛЮЧЁН ({slot_note})."
                 if xray_cfg_corrupt:
-                    return True, f"{chr(0x1f6e1)} Штатный режим (WireGuard + Xray) восстановлен (внимание: config.json Xray повреждён)."
-                return True, f"{chr(0x1f6e1)} Штатный режим (WireGuard + Xray) восстановлен."
+                    return True, f"{chr(0x1f6e1)}{chr(0xfe0f)} Режим «Штатный (WG)» восстановлен (внимание: config.json Xray повреждён)."
+                return True, f"{chr(0x1f6e1)}{chr(0xfe0f)} Режим «Штатный (WG)» восстановлен."
 
 
 def ai_probe(timeout=8):
@@ -6641,7 +6641,7 @@ def _install_fast_outbound(chosen):
 def ai_scan_fast_node(progress_cb=None, stage1_timeout=3, speed_timeout=_FAST_SPEED_MAX_SEC, batch_size=12, top_n=5, connect_timeout=2, max_workers=6):
     """Двухэтапный подбор быстрого безлимитного узла fast (RTT+YT -> потоковый тест скорости)."""
     if not _ai_scan_lock.acquire(blocking=False):
-        return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подожди..."}
+        return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подождите..."}
     t0 = time.monotonic()
     try:
         with _ai_probe_lock:
@@ -6790,7 +6790,7 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=3, speed_timeout=_FAST_SP
 def ai_scan_nodes(progress_cb=None, timeout=4, batch_size=12, connect_timeout=2, max_workers=6):
     """Сканирует уникальные валидные узлы подписок и сохраняет топ-5 ИИ (clean + partial fallback) и до 2 TG-кандидатов в /run."""
     if not _ai_scan_lock.acquire(blocking=False):
-        return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подожди..."}
+        return False, {"busy": True, "err": "Сканирование узлов уже выполняется, подождите..."}
     try:
         with _ai_probe_lock:
             cleanup_stale_probe_files(min_age_sec=300)
@@ -6989,7 +6989,7 @@ def ai_scan_tg_fast(progress_cb=None, timeout=3, batch_size=12, target_tags=None
     avoid_set = {str(h).strip().lower() for h in (avoid_hosts or ()) if str(h).strip()}
     is_partial = len(need_tags) < len(TG_NODE_TAGS)
     if not _ai_scan_lock.acquire(blocking=False):
-        return False, "Сканирование узлов уже выполняется, подожди...", [], 0.0
+        return False, "Сканирование узлов уже выполняется, подождите...", [], 0.0
     try:
         with _ai_probe_lock:
             cleanup_stale_probe_files(min_age_sec=300)
@@ -7137,13 +7137,13 @@ def ai_scan_tg_fast(progress_cb=None, timeout=3, batch_size=12, target_tags=None
 def ai_load_scan_payload():
     """Загружает сохранённые ИИ и TG-кандидаты из /run/ai-scan-candidates.json с проверкой TTL 30 мин."""
     if not os.path.exists(AI_SCAN_CANDIDATES_FILE):
-        return False, {}, "Список кандидатов не найден. Запусти «🔎 Найти живой узел»."
+        return False, {}, "Список кандидатов не найден. Нажмите «🔎 Найти ИИ»."
     try:
         with open(AI_SCAN_CANDIDATES_FILE, encoding="utf-8") as f:
             data = json.load(f)
         ts = int(data.get("ts") or 0)
         if not ts or (time.time() - ts > _AI_SCAN_TTL):
-            return False, {}, "Список кандидатов устарел (>30 мин). Запусти «🔎 Найти живой узел» заново."
+            return False, {}, "Список кандидатов устарел (>30 мин). Нажмите «🔎 Найти ИИ» заново."
         cands = data.get("candidates") or []
         tg_cands = data.get("tg_candidates") or []
         ok = bool(cands or tg_cands)
@@ -7410,7 +7410,7 @@ def ai_install_best_candidate(idx):
         return False, err_p
     cands = payload.get("candidates") or []
     if not cands:
-        return False, "Список ИИ-кандидатов пуст. Запусти «🔎 Найти живой узел»."
+        return False, "Список ИИ-кандидатов пуст. Нажмите «🔎 Найти ИИ»."
     try:
         idx_num = int(idx)
     except (TypeError, ValueError):
@@ -7733,7 +7733,7 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
             gpt_mark = "✅" if cand.get("chatgpt_ok") else ("CF" if cand.get("chatgpt_status") == "cf" else "❌")
             cl_mark = "✅" if cand.get("claude_ok") else "❌"
             notify_fn(
-                f"{chr(0x267b)} Автозамена ИИ-узла: {old_lbl} дважды провалил проверку ({reason}).{N}"
+                f"{chr(0x267b)}{chr(0xfe0f)} Автозамена ИИ-узла: {old_lbl} дважды провалил проверку ({reason}).{N}"
                 f"Установлен: {new_rem}{lim_s} ({g_mark}, GPT {gpt_mark}, Claude {cl_mark}, ~{cand.get('ms', 0)} мс).",
                 k=True,
                 inline_kb=scan_kb,
@@ -8160,7 +8160,7 @@ def format_bin_updates_html(res, alert_only=False):
             if pub:
                 meta.append(f"релиз {_esc_html(pub)}")
             if url:
-                meta.append(f'<a href="{_esc_html(url)}">Release Notes</a>')
+                meta.append(f'<a href="{_esc_html(url)}">О релизе</a>')
             if meta:
                 block.append(" · ".join(meta))
             lines.append("<blockquote>" + N.join(block) + "</blockquote>")
@@ -8172,10 +8172,17 @@ def format_bin_updates_html(res, alert_only=False):
             lines.append(f"<blockquote>⚠️ <b>{name}</b>: <code>{installed}</code> / <code>{latest}</code>{err_line}</blockquote>")
 
     if has_update:
-        lines.append(
-            "Обновление ставится вручную: обновите пины и SHA-256 в <code>versions.env</code>, "
-            "затем выполните <code>sudo ./update.sh --upgrade-bins</code>."
-        )
+        proj_cfg = bool((data.get("project") if isinstance(data.get("project"), dict) else {}).get("configured"))
+        if proj_cfg:
+            lines.append(
+                "Обновление бинарников доступно через самообновление проекта "
+                "(если изменился <code>versions.env</code>, выберите «Код + бинарники»)."
+            )
+        else:
+            lines.append(
+                "Обновление ставится вручную: обновите пины и SHA-256 в <code>versions.env</code>, "
+                "затем выполните <code>sudo ./update.sh --upgrade-bins</code>."
+            )
     if not alert_only:
         if data.get("cooldown"):
             lines.append("<i>⏳ Повторная проверка доступна раз в 60 с (показан кэш).</i>")
@@ -8637,11 +8644,11 @@ def format_project_update_html(proj, alert_only=False):
         lat_sha = str(p.get("latest_sha") or "").strip()
         cur_lbl = _esc_html(cur_sha[:12] if cur_sha else "не определён")
         lat_lbl = _esc_html(lat_sha[:12] if lat_sha else "не получен")
-        link_lbl = "Commit"
+        link_lbl = "Коммит"
     else:
         cur_lbl = _esc_html(p.get("installed_version") or "не определена")
         lat_lbl = _esc_html(p.get("latest_version") or "не получена")
-        link_lbl = "Release Notes"
+        link_lbl = "О релизе"
     url = str(p.get("url") or "").strip()
     pub = str(p.get("published_at") or "").strip()[:10]
     if status == "update_available":

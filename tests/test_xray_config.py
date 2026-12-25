@@ -159,7 +159,7 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
              mock.patch("builtins.open", mock.mock_open(read_data=json.dumps(cfg))):
             ok_sw, msg_sw = bot_ext._switch_xray_node_unlocked("best")
         self.assertFalse(ok_sw)
-        self.assertIn("Найти живой узел", msg_sw)
+        self.assertIn("Найти ИИ", msg_sw)
 
     def test_is_limited_node_detection(self):
         for rem in (

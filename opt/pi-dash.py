@@ -1442,7 +1442,7 @@ def refresh_cache():
                 thr = sp.run(["vcgencmd", "get_throttled"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=3).stdout
                 m_thr = re.search(r"0x([0-9a-fA-F]+)", thr)
                 if m_thr:
-                    snap["pw"] = "ОК" if int(m_thr.group(1), 16) == 0 else "СБОЙ"
+                    snap["pw"] = "ОК" if int(m_thr.group(1), 16) == 0 else "ПРОСАДКА"
                 else:
                     snap["pw"] = "Н/Д"
             except Exception:
@@ -1594,11 +1594,11 @@ def _validate_new_pin(pin):
     if not (4 <= len(pin) <= 32):
         return False, "Длина нового PIN должна быть от 4 до 32 символов."
     if pin.lower() in _INVALID_DASH_PINS:
-        return False, "Этот PIN является плейсхолдером и запрещён."
+        return False, "Этот шаблонный PIN запрещён — придумайте свой."
     for ch in pin:
         code = ord(ch)
         if code < 0x21 or code > 0x7E or ch in _PIN_FORBIDDEN_CHARS:
-            return False, "Допустимы только печатные ASCII без пробелов, переносов, кавычек, $, ` и \\."
+            return False, "Допустимы только латинские буквы, цифры и спецсимволы без пробелов, кавычек, $, ` и \\."
     return True, ""
 
 
@@ -1671,7 +1671,7 @@ P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewpo
   --card-hover:rgba(255,255,255,.075);
   --text:#f1f5f9;
   --text-muted:#9fb0c6;
-  --text-dim:#6f8098;
+  --text-dim:#8092aa;
   --accent:#38bdf8;
   --accent-soft:rgba(56,189,248,.14);
   --ok:#34d399;
@@ -1725,20 +1725,20 @@ P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewpo
   --card-hover:rgba(255,255,255,.75);
   --text:#0f172a;
   --text-muted:#475569;
-  --text-dim:#64748b;
-  --accent:#0284c7;
-  --accent-soft:rgba(2,132,199,.12);
-  --ok:#059669;
-  --ok-bg:rgba(5,150,105,.10);
-  --ok-bd:rgba(5,150,105,.30);
-  --warn:#b45309;
+  --text-dim:#475569;
+  --accent:#0369a1;
+  --accent-soft:rgba(3,105,161,.12);
+  --ok:#047857;
+  --ok-bg:rgba(4,120,87,.10);
+  --ok-bd:rgba(4,120,87,.30);
+  --warn:#92400e;
   --warn-bg:rgba(217,119,6,.10);
-  --warn-bd:rgba(217,119,6,.32);
-  --err:#dc2626;
-  --err-bg:rgba(220,38,38,.09);
-  --err-bd:rgba(220,38,38,.30);
+  --warn-bd:rgba(146,64,14,.32);
+  --err:#b91c1c;
+  --err-bg:rgba(185,28,28,.09);
+  --err-bd:rgba(185,28,28,.30);
   --purple:#7c3aed;
-  --orange:#ea580c;
+  --orange:#c2410c;
   --green-line:#059669;
   --grid-line:rgba(15,23,42,.06);
   --axis-txt:#475569;
@@ -1782,7 +1782,9 @@ button:focus-visible,input:focus-visible{outline:none;box-shadow:var(--focus-rin
 .mode-pill{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;letter-spacing:.03em;padding:4px 11px;border-radius:999px;border:1px solid var(--ok-bd);background:var(--ok-bg);box-shadow:var(--glass-spec-soft);color:var(--ok);white-space:nowrap;cursor:pointer;font-family:inherit;transition:filter .15s,box-shadow .15s}
 .mode-pill:hover{filter:brightness(1.08)}
 .mode-pill.xall{border-color:var(--warn-bd);background:var(--warn-bg);color:var(--warn)}
+.mode-pill.demo{border-color:var(--glass-border-strong);background:var(--card-sub);color:var(--text-muted)}
 .mode-pill:disabled{opacity:.6;cursor:not-allowed}
+.mp-short{display:none}
 
 .hdr-right{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .hdr-stat{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);padding:5px 9px;border-radius:9px;border:1px solid var(--glass-border-soft);background:var(--card-sub);box-shadow:var(--glass-spec-soft);white-space:nowrap}
@@ -2045,13 +2047,13 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
   .sys-kv{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (max-width:580px){
-  .hdr-stat{display:none}
+  #uphdr{display:none}
+  .hdr-stat{padding:5px 7px}
   .cmd-kbd-lbl{display:none}
   .gw-grid{grid-template-columns:1fr}
   .mem-grid{grid-template-columns:1fr}
   .live-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
   .probe-mini{grid-template-columns:repeat(3,minmax(0,1fr))}
-  .sw-lbl{display:none}
   .svc-mgr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .topbar-in{padding:9px 10px}
   .wrap{padding:10px 10px 30px}
@@ -2065,8 +2067,10 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
   .topbar-in{padding:8px 8px;gap:6px;flex-wrap:nowrap}
   .brand{gap:6px;min-width:0;flex:1 1 auto}
   .brand-mark{width:26px;height:26px;border-radius:8px}
-  .brand-name{display:none}
-  .mode-pill{font-size:10px;padding:3px 8px;max-width:100%;overflow:hidden;text-overflow:ellipsis;display:inline-block;line-height:1.4}
+  .brand-name{font-size:13px}
+  .mode-pill{font-size:10px;padding:3px 7px;display:inline-flex;align-items:center;line-height:1.2;white-space:nowrap;flex-shrink:0}
+  .mp-full{display:none}
+  .mp-short{display:inline}
   .hdr-right{gap:4px}
   .hdr-btn{min-width:28px;height:28px;padding:0 6px}
 }
@@ -2079,7 +2083,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
         <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
       </div>
       <span class=brand-name>vpnpi</span>
-      <button id=modepill type=button class=mode-pill title="Переключить режим маршрутизации">Штатный (WG)</button>
+      <button id=modepill type=button class=mode-pill title="Переключить режим маршрутизации"><span class=mp-full>Штатный (WG)</span><span class=mp-short>WG</span></button>
     </div>
     <div class=hdr-right>
       <span class=hdr-stat title="Аптайм системы">
@@ -2219,7 +2223,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
           </h2>
         </div>
         <button id=xallbtn type=button class="actbtn wide xall-off" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">Всё через Xray: ВЫКЛ</button>
-        <button id=p2pbtn type=button class="actbtn wide xall-off" style="margin-top:8px" title="Блокировка торрентов (TCP/UDP 6881-6889, 6969, 51413, 1337) на wg0">Торренты (wg0): ОК</button>
+        <button id=p2pbtn type=button class="actbtn wide xall-off" style="margin-top:8px" title="Блокировка торрентов (TCP/UDP 6881-6889, 6969, 51413, 1337) на wg0">Блок торрентов: ВЫКЛ</button>
         <div class=ctl-grid>
           <button id=dnsbtn type=button class="actbtn ok-tint">
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg>
@@ -2422,7 +2426,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
               <option value=tailscaled>tailscaled</option>
             </select>
             <div class=seg id=loglvl role=group aria-label="Уровень журнала">
-              <button type=button data-lv=warn class=active>Warn+</button>
+              <button type=button data-lv=warn class=active>Важные</button>
               <button type=button data-lv=info>Все</button>
             </div>
             <button type=button id=logrefbtn class=mini-btn>Обновить</button>
@@ -2440,7 +2444,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
           </h2>
           <span id=pinstate class="badge gw">PIN не сохранён</span>
         </div>
-        <div class=sub style="margin:0 0 14px">PIN хранится только в вашем браузере и отправляется в заголовке X-Auth-Token для управляющих действий.</div>
+        <div class=sub style="margin:0 0 14px">PIN хранится только в вашем браузере и используется для подтверждения управляющих действий.</div>
         <div class=pin-actions style="margin-top:auto">
           <button type=button id=openpinbtn class="actbtn prim" style="flex:1;min-width:120px">Сменить PIN</button>
           <button type=button id=logoutbtn class="actbtn" style="flex:1;min-width:100px">Выйти</button>
@@ -2456,7 +2460,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
         </h2>
         <button type=button id=updcheckbtn class=mini-btn>Проверить обновления</button>
       </div>
-      <div id=updlist class=upd-list><div class=sub>Откройте вкладку «Система» или нажмите «Проверить обновления».</div></div>
+      <div id=updlist class=upd-list><div class=sub>Нажмите «Проверить обновления».</div></div>
       <div id=updmeta class=upd-meta></div>
     </div>
 
@@ -2470,10 +2474,10 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
       </div>
       <div class=svc-mgr-grid>
         <button type=button class="actbtn prim svc-rst-btn" data-svc=AdGuardHome><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>AdGuard</span></button>
-        <button type=button class="actbtn prim svc-rst-btn" data-svc=xray-ai><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>xray-ai</span></button>
-        <button type=button class="actbtn prim svc-rst-btn" data-svc=wg-quick@wg0><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>wg-quick@wg0</span></button>
-        <button type=button class="actbtn prim svc-rst-btn" data-svc=tg-bot><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>tg-bot</span></button>
-        <button type=button class="actbtn warn-tint svc-rst-btn" data-svc=pi-dash><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>pi-dash</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=xray-ai><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>Xray</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=wg-quick@wg0><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>WireGuard (wg0)</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=tg-bot><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>Telegram-бот</span></button>
+        <button type=button class="actbtn warn-tint svc-rst-btn" data-svc=pi-dash><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>Веб-панель</span></button>
         <button type=button id=rebootbtn class="actbtn danger-tint"><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span>Перезагрузить шлюз</span></button>
       </div>
     </div>
@@ -2501,7 +2505,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
     </h3>
     <div class=mfld><label for=pincur>Текущий PIN</label><input id=pincur type=password autocomplete=current-password required></div>
     <div class=mfld><label for=pinnew>Новый PIN (4–32 символа)</label><input id=pinnew type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
-    <div class=mfld><label for=pinrep>Повтори новый PIN</label><input id=pinrep type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
+    <div class=mfld><label for=pinrep>Повторите новый PIN</label><input id=pinrep type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
     <div id=pinerr class=merr></div>
     <div class=mbtns>
       <button id=pinsave type=submit class=mbtn>Сохранить</button>
@@ -2517,7 +2521,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
       <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
       <span>Введите PIN</span>
     </h3>
-    <div class=mfld><label for=authinp>PIN доступа (только ASCII)</label><input id=authinp type=password autocomplete=current-password required></div>
+    <div class=mfld><label for=authinp>PIN доступа (латиница, цифры, символы)</label><input id=authinp type=password autocomplete=current-password required></div>
     <div id=autherr class=merr></div>
     <div class=mbtns>
       <button type=submit class=mbtn>Продолжить</button>
@@ -2591,18 +2595,18 @@ function applyHttpDemoUi(on){
   const next=!!on;
   const changed=(next!==httpDemoMode);
   httpDemoMode=next;
-  const hideIds=["authbtn","openpinbtn","logoutbtn","ctrlcard","xallbtn","p2pbtn","dnsbtn","rtbtn","prbbtn","prbbtn2","nettopbtn","wgprofwrap","agresbtn","svcmgrcard","updcheckbtn","rebootbtn","logunit","loglvl","logrefbtn"];
+  const hideIds=["authbtn","openpinbtn","logoutbtn","ctrlcard","xallbtn","p2pbtn","dnsbtn","rtbtn","prbbtn","prbbtn2","nettopbtn","wgprofwrap","agresbtn","svcmgrcard","updcheckbtn","rebootbtn","logunit","loglvl","logrefbtn","devsearch","devflt","expbtn"];
   for(const id of hideIds){
     const el=document.getElementById(id);
     if(!el)continue;
     if(next){
       if("disabled"in el)el.disabled=true;
       el.style.display="none";
-      if(id==="loglvl")el.querySelectorAll("button").forEach(b=>{b.disabled=true});
+      if(id==="loglvl"||id==="devflt")el.querySelectorAll("button").forEach(b=>{b.disabled=true});
     }else if(changed){
       el.style.display="";
       if(id!=="agresbtn"&&"disabled"in el)el.disabled=false;
-      if(id==="loglvl")el.querySelectorAll("button").forEach(b=>{b.disabled=false});
+      if(id==="loglvl"||id==="devflt")el.querySelectorAll("button").forEach(b=>{b.disabled=false});
     }
   }
   const ovb=document.getElementById("ovbottom");
@@ -2689,6 +2693,12 @@ function updateAuthUi(){
       ps.textContent=has?"PIN сохранён":"PIN не сохранён";
       ps.className="badge "+(has?"ok":"gw");
     }
+  }
+  const lb=document.getElementById("logoutbtn");
+  if(lb){
+    const showLogout=!demo&&has;
+    lb.style.display=showLogout?"":"none";
+    lb.disabled=!showLogout;
   }
 }
 
@@ -2838,7 +2848,7 @@ function toast(text,kind){
   el.appendChild(dot);
   el.appendChild(mkEl("span","",text));
   box.appendChild(el);
-  const dur=kind==="err"?5000:2800;
+  const dur=(kind==="err"||kind==="warn"||String(text||"").length>60)?5000:2800;
   setTimeout(()=>{if(el.parentNode)el.parentNode.removeChild(el)},dur);
 }
 
@@ -2967,7 +2977,7 @@ async function confirmToggleXrayAll(triggerBtn){
 function toggleP2pBlock(btn){
   if(isHttpDemo())return;
   const isP2p=!!(lastApiData&&lastApiData.p2p_block);
-  return act("/p2p_block",btn||document.getElementById("p2pbtn"),{label:"Торренты (wg0)",body:{enable:!isP2p}});
+  return act("/p2p_block",btn||document.getElementById("p2pbtn"),{label:"Блок торрентов",body:{enable:!isP2p}});
 }
 
 const SVC_RESTART_META={
@@ -2979,26 +2989,30 @@ const SVC_RESTART_META={
     tone:"warn"
   },
   "xray-ai":{
-    title:"Перезапустить xray-ai?",
+    label:"Xray",
+    title:"Перезапустить Xray?",
     text:"Прервутся активные ИИ- и Telegram-прокси (~1–3 сек).",
     confirmLabel:"Перезапустить",
     tone:"warn"
   },
   "wg-quick@wg0":{
-    title:"Перезапустить wg-quick@wg0?",
+    label:"WireGuard (wg0)",
+    title:"Перезапустить WireGuard (wg0)?",
     text:"Переподключится зарубежный туннель WireGuard (~2–5 сек).",
     confirmLabel:"Перезапустить",
     tone:"warn"
   },
   "tg-bot":{
-    title:"Перезапустить tg-bot?",
-    text:"Telegram-бот и IPC-канал кратковременно уйдут на перезапуск (~1–3 сек).",
+    label:"Telegram-бот",
+    title:"Перезапустить Telegram-бот?",
+    text:"Telegram-бот и связь панели с ботом кратковременно перезапустятся (~1–3 сек).",
     confirmLabel:"Перезапустить",
     tone:"warn"
   },
   "pi-dash":{
-    title:"Перезапустить pi-dash?",
-    text:"Веб-дашборд переподключится через пару секунд.",
+    label:"Веб-панель",
+    title:"Перезапустить веб-панель?",
+    text:"Веб-панель переподключится через пару секунд.",
     confirmLabel:"Перезапустить",
     tone:"warn"
   }
@@ -3099,7 +3113,7 @@ function renderUpdates(data){
     nm.appendChild(mkEl("span",bCls,bTxt));
     main.appendChild(nm);
     if(!pr.configured){
-      main.appendChild(mkEl("div","sub",pr.error?String(pr.error):"Не задан VPNPI_GIT_REPO в конфиге бота."));
+      main.appendChild(mkEl("div","sub",pr.error?String(pr.error):"Репозиторий проекта не настроен в параметрах бота."));
     }else{
       const isBr=pr.mode==="branch";
       const inst=isBr?(pr.installed_sha?String(pr.installed_sha).slice(0,12):"не определён"):(pr.installed_version||"не определена");
@@ -3147,7 +3161,7 @@ function renderUpdates(data){
       a.href=it.url;
       a.target="_blank";
       a.rel="noopener noreferrer";
-      a.textContent="Release Notes";
+      a.textContent="О релизе";
       right.appendChild(a);
     }
     row.appendChild(right);
@@ -3172,26 +3186,71 @@ async function loadUpdates(force,btn){
     if(isHttpDemo())return;
     const p=await getPin();
     if(!p)return;
-    if(btn)btn.disabled=true;
+    const savedBtnNodes=btn?cloneChildren(btn):null;
+    if(btn){
+      btn.disabled=true;
+      btn.textContent="";
+      btn.appendChild(makeSpinnerSvg());
+      btn.appendChild(mkEl("span","","Проверка..."));
+    }
+    const showUpdErr=(msg)=>{
+      box.textContent="";
+      const er=mkEl("div","sub",msg);
+      er.style.color="var(--err)";
+      box.appendChild(er);
+    };
+    box.textContent="";
+    const ldRow=mkEl("div","log-empty");
+    const ldWrap=mkEl("span","");
+    ldWrap.style.display="inline-flex";
+    ldWrap.style.alignItems="center";
+    ldWrap.style.gap="7px";
+    ldWrap.appendChild(makeSpinnerSvg());
+    ldWrap.appendChild(mkEl("span","","Проверяю обновления..."));
+    ldRow.appendChild(ldWrap);
+    box.appendChild(ldRow);
     try{
       const r=await fetchWithTimeout("/api/updates/check",{
         method:"POST",
         headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
         body:"{}"
       },35000);
-      if(r.status===401){clearStoredPin();updatesLoadedAt=0;toast("Неверный PIN","err");return;}
+      if(r.status===401){
+        clearStoredPin();
+        updatesLoadedAt=0;
+        const msg="Неверный PIN — введите его заново.";
+        box.textContent="";
+        const wrap=mkEl("div","log-empty");
+        const em=mkEl("span","",msg);
+        em.style.color="var(--err)";
+        wrap.appendChild(em);
+        const pb=mkEl("button","mini-btn","Ввести PIN");
+        pb.type="button";
+        pb.addEventListener("click",()=>{openAuthModal().then(np=>{if(np){setReauthBar(false);loadUpdates(false);u();uh(true)}})});
+        wrap.appendChild(pb);
+        box.appendChild(wrap);
+        toast("Неверный PIN","err");
+        return;
+      }
       let d=null;try{d=await r.json();}catch(_){}
       if(r.ok&&d&&d.ok){
         updatesLoadedAt=Date.now();
         renderUpdates(d);
-        toast(d.cooldown?"Показан кэш (cooldown 60 с)":"Проверка обновлений завершена",d.cooldown?"warn":"ok");
+        toast(d.cooldown?"Показан кэш (повтор через 60 с)":"Проверка обновлений завершена",d.cooldown?"warn":"ok");
       }else{
-        toast((d&&d.info)||("Ошибка HTTP "+r.status),r.status===409?"warn":"err");
+        const errMsg=(d&&d.info)||("Ошибка HTTP "+r.status);
+        showUpdErr(errMsg);
+        toast(errMsg,r.status===409?"warn":"err");
       }
     }catch(_){
-      toast("Сбой сети при проверке обновлений","err");
+      const netMsg="Сбой сети при проверке обновлений.";
+      showUpdErr(netMsg);
+      toast(netMsg,"err");
     }finally{
-      if(btn)btn.disabled=false;
+      if(btn){
+        btn.disabled=isHttpDemo();
+        if(savedBtnNodes)restoreChildren(btn,savedBtnNodes);
+      }
     }
     return;
   }
@@ -3266,6 +3325,15 @@ function logoutPin(){
   renderSystemLogs();
   toast("PIN удалён","ok");
 }
+function confirmLogoutPin(){
+  if(!readStoredPin())return;
+  openConfirmModal({
+    title:"Удалить сохранённый PIN?",
+    text:"PIN будет удалён из этого браузера. Для управляющих действий и журнала его потребуется ввести снова.",
+    confirmLabel:"Выйти",
+    tone:"warn"
+  }).then(ok=>{if(ok)logoutPin()});
+}
 let pinFocusTimer=null;
 function openPinModal(){
   if(isHttpDemo())return;
@@ -3286,8 +3354,8 @@ function closePinModal(){
 }
 function validatePinClient(v){
   if(typeof v!=="string"||v.length<4||v.length>32)return "Длина нового PIN должна быть от 4 до 32 символов.";
-  if(!/^[\x21-\x7e]{4,32}$/.test(v)||/['"$`\\]/.test(v))return "Допустимы только печатные ASCII без пробелов, переносов, кавычек, $, ` и \\.";
-  if(v.toLowerCase()==="your_pin_here")return "Этот PIN является плейсхолдером и запрещён.";
+  if(!/^[\x21-\x7e]{4,32}$/.test(v)||/['"$`\\]/.test(v))return "Допустимы только латинские буквы, цифры и спецсимволы без пробелов, кавычек, $, ` и \\.";
+  if(v.toLowerCase()==="your_pin_here")return "Этот шаблонный PIN запрещён — придумайте свой.";
   return "";
 }
 function submitPin(ev){
@@ -3297,7 +3365,7 @@ function submitPin(ev){
   const nw=document.getElementById("pinnew").value;
   const rep=document.getElementById("pinrep").value;
   const err=document.getElementById("pinerr"),btn=document.getElementById("pinsave");
-  if(!isAsciiPin(cur)){err.textContent="Текущий PIN должен содержать только печатные ASCII символы.";return}
+  if(!isAsciiPin(cur)){err.textContent="Текущий PIN должен содержать только латинские буквы, цифры и допустимые символы.";return}
   const vErr=validatePinClient(nw);
   if(vErr){err.textContent=vErr;return}
   if(nw!==rep){err.textContent="Новые PIN не совпадают.";return}
@@ -3634,7 +3702,7 @@ function renderDevices(devs,summary){
     if(d.mac&&!isHttpDemo()){
       const swWrap=mkEl("div","sw-wrap");
       const canDisableOnly=(d.is_gw&&!d.bypass);
-      swWrap.appendChild(mkEl("span","sw-lbl",d.is_gw&&d.bypass?"Снять":"Мимо VPN"));
+      swWrap.appendChild(mkEl("span","sw-lbl",d.is_gw&&d.bypass?"Снять":(d.bypass?"Мимо":"VPN")));
       const sw=mkEl("button","sw");
       sw.type="button";
       sw.setAttribute("role","switch");
@@ -3830,7 +3898,7 @@ async function loadNetTop(btn){
       stats.appendChild(mkEl("span","","Всего: "+(it.total||0)));
       stats.appendChild(mkEl("span","","TCP: "+(it.tcp||0)));
       stats.appendChild(mkEl("span","","UDP: "+(it.udp||0)));
-      stats.appendChild(mkEl("span","","Нест.: "+(it.nonstd||0)));
+      stats.appendChild(mkEl("span","","Прочие UDP: "+(it.nonstd||0)));
       if((it.p2p||0)>0)stats.appendChild(mkEl("span","nettop-p2p","P2P: "+it.p2p));
       row.appendChild(left);
       row.appendChild(stats);
@@ -3844,35 +3912,73 @@ async function loadNetTop(btn){
   }
 }
 
+function fmtWgHandshake(raw){
+  const s=String(raw||"").trim();
+  if(!s||s==="нет"||s.toLowerCase()==="(none)"||s.toLowerCase()==="none")return "нет данных";
+  if(s==="скрыто (демо)")return s;
+  if(s.toLowerCase()==="now")return "только что";
+  let out=s.replace(/\s+ago$/i,"");
+  out=out.replace(/(\d+)\s+years?/ig,"$1г")
+    .replace(/(\d+)\s+months?/ig,"$1мес")
+    .replace(/(\d+)\s+weeks?/ig,"$1нед")
+    .replace(/(\d+)\s+days?/ig,"$1д")
+    .replace(/(\d+)\s+hours?/ig,"$1ч")
+    .replace(/(\d+)\s+minutes?/ig,"$1м")
+    .replace(/(\d+)\s+seconds?/ig,"$1с")
+    .replace(/,\s*/g," ")
+    .trim();
+  return out.endsWith("назад")?out:out+" назад";
+}
+function fmtWgBytesRu(raw){
+  const s=String(raw||"").trim();
+  if(!s)return "0 Б";
+  return s.replace(/\bPiB\b/g,"ПБ").replace(/\bTiB\b/g,"ТБ").replace(/\bGiB\b/g,"ГБ")
+    .replace(/\bMiB\b/g,"МБ").replace(/\bKiB\b/g,"КБ")
+    .replace(/\bPB\b/g,"ПБ").replace(/\bTB\b/g,"ТБ").replace(/\bGB\b/g,"ГБ")
+    .replace(/\bMB\b/g,"МБ").replace(/\bKB\b/g,"КБ").replace(/\bB\b/g,"Б");
+}
 function renderGateway(d){
+  const demo=isHttpDemo();
   const wg=d.wg_info||{};
   const wgs=document.getElementById("wgs");
-  wgs.textContent=wg.active?"Активен":"Остановлен";
-  wgs.style.color=wg.active?"var(--ok)":"var(--err)";
   const wgdot=document.getElementById("wgdot");
-  if(wgdot)wgdot.className="dot "+(wg.active?"on":"off");
-  document.getElementById("wgh").textContent="Handshake: "+(wg.handshake||"нет");
-  document.getElementById("wgt").textContent="↓ "+(wg.rx_total||"0 B")+" · ↑ "+(wg.tx_total||"0 B");
+  if(demo){
+    wgs.textContent="скрыто (демо)";
+    wgs.style.color="var(--text-muted)";
+    if(wgdot)wgdot.className="dot stale";
+    document.getElementById("wgh").textContent="Обновление ключа: скрыто (демо)";
+    document.getElementById("wgt").textContent="Трафик: скрыто (демо)";
+  }else{
+    wgs.textContent=wg.active?"Активен":"Остановлен";
+    wgs.style.color=wg.active?"var(--ok)":"var(--err)";
+    if(wgdot)wgdot.className="dot "+(wg.active?"on":"off");
+    document.getElementById("wgh").textContent="Обновление ключа: "+fmtWgHandshake(wg.handshake);
+    document.getElementById("wgt").textContent="↓ "+fmtWgBytesRu(wg.rx_total||"0 B")+" · ↑ "+fmtWgBytesRu(wg.tx_total||"0 B");
+  }
   renderWgProfiles(d.wg_profile,d.wg_profiles);
 
   const p2pb=document.getElementById("p2pbtn");
   if(p2pb){
     const p2pOn=!!d.p2p_block;
     p2pb.className="actbtn wide "+(p2pOn?"p2p-on":"xall-off");
-    p2pb.textContent="Торренты (wg0): "+(p2pOn?"БЛОК":"ОК");
+    p2pb.textContent="Блок торрентов: "+(p2pOn?"ВКЛ":"ВЫКЛ");
   }
 
   const xall=!!d.xray_all,xauto=!!d.xray_all_auto;
-  const modeLabel=xall?(xauto?"Всё через Xray · АВТО":"Всё через Xray"):"Штатный (WG)";
+  const modeLabel=demo?"Демо":(xall?(xauto?"Всё через Xray · авто":"Всё через Xray"):"Штатный (WG)");
+  const modeShort=demo?"Демо":(xall?(xauto?"Xray · АВТО":"Xray"):"WG");
   const pill=document.getElementById("modepill");
   if(pill){
-    pill.textContent=modeLabel;
-    pill.className="mode-pill"+(xall?" xall":"");
+    pill.textContent="";
+    pill.appendChild(mkEl("span","mp-full",modeLabel));
+    pill.appendChild(mkEl("span","mp-short",modeShort));
+    pill.className="mode-pill"+(demo?" demo":(xall?" xall":""));
+    pill.setAttribute("aria-label",modeLabel);
   }
   const nm=document.getElementById("netmode");
   if(nm){
     nm.textContent=modeLabel;
-    nm.className="badge "+(xall?"":"ok");
+    nm.className="badge "+(demo?"gw":(xall?"":"ok"));
     nm.style.marginLeft="0";
   }
   const sysm=document.getElementById("sysmode");
@@ -3885,8 +3991,8 @@ function renderGateway(d){
 
   const ai=d.ai||{};
   const aidot=document.getElementById("aidot");
-  if(aidot)aidot.className="dot "+(ai.node?"on":"stale");
-  const aiModeTxt=ai.mode==="best"?"Найденный":(ai.mode||"—");
+  if(aidot)aidot.className="dot "+(demo?"stale":(ai.node?"on":"stale"));
+  const aiModeTxt=ai.mode==="best"?"Найденный":(ai.mode==="demo"?"демо":(ai.mode||"—"));
   document.getElementById("aim").textContent="Режим: "+aiModeTxt;
   setLimBadge(document.getElementById("ain"),"Узел: "+(ai.node||"—"),!!ai.limited);
 
@@ -3895,7 +4001,7 @@ function renderGateway(d){
   const fastdot=document.getElementById("fastdot");
   const fastReady=!!(fast&&fast.exists===true&&fast.remark);
   const fastActive=fastReady&&!!svcs["xray-ai"];
-  if(fastdot)fastdot.className="dot "+(fastActive?"on":(fastReady?"off":"stale"));
+  if(fastdot)fastdot.className="dot "+(demo?"stale":(fastActive?"on":(fastReady?"off":"stale")));
   const fastn=document.getElementById("fastn"),fasts=document.getElementById("fasts");
   if(fastReady){
     setLimBadge(fastn,fast.remark,!!fast.limited,fast.no_yt_ads?"без рекл. YT":"");
@@ -3904,14 +4010,14 @@ function renderGateway(d){
     if(isNumVal(fast.ms))parts.push(Math.round(Number(fast.ms))+" мс");
     fasts.textContent=parts.length?parts.join(" · "):"—";
   }else{
-    fastn.textContent="не выбран (fallback на best)";
+    fastn.textContent=demo?"скрыто (демо)":"не выбран (fallback на best)";
     fasts.textContent="—";
   }
 
   const tg=d.tg||{};
   const tgdot=document.getElementById("tgdot");
-  if(tgdot)tgdot.className="dot "+((tg.mode==="wg0"||(tg.nodes&&tg.nodes.length))?"on":"stale");
-  document.getElementById("tgm").textContent="Режим: "+(tg.mode==="wg0"?"Напрямую (wg0)":"Xray");
+  if(tgdot)tgdot.className="dot "+(demo?"stale":((tg.mode==="wg0"||(tg.nodes&&tg.nodes.length))?"on":"stale"));
+  document.getElementById("tgm").textContent="Режим: "+(tg.mode==="wg0"?"Напрямую (wg0)":(tg.mode==="demo"?"демо":"Xray"));
   const tgn=document.getElementById("tgn");
   const tgList=(tg.nodes&&tg.nodes.length)?tg.nodes.join(", "):"—";
   if(tg.mode==="wg0")setLimBadge(tgn,"Канал: wg0 напрямую",false);
@@ -3921,7 +4027,7 @@ function renderGateway(d){
   sc.textContent="";
   for(const [unit,lbl] of SVC_LIST){
     const item=mkEl("span","svc");
-    item.appendChild(mkEl("span","dot "+(svcs[unit]?"on":"off")));
+    item.appendChild(mkEl("span","dot "+(demo?"stale":(svcs[unit]?"on":"off"))));
     item.appendChild(document.createTextNode(lbl));
     sc.appendChild(item);
   }
@@ -4512,7 +4618,7 @@ const CMD_ITEMS=[
   {id:"xall",label:"Переключить «Всё через Xray»",grp:"Управление",run:()=>confirmToggleXrayAll(document.getElementById("xallbtn"))},
   {id:"p2p",label:"Блокировка торрентов на wg0",grp:"Управление",run:()=>toggleP2pBlock(document.getElementById("p2pbtn"))},
   {id:"nettop",label:"Показать кто шумит в сети",grp:"Устройства",run:()=>{setTab("devices");loadNetTop(document.getElementById("nettopbtn"))}},
-  {id:"rst",label:"Перезапустить wg0",grp:"Управление",run:()=>restartServiceConfirm("wg-quick@wg0",document.querySelector('.svc-rst-btn[data-svc="wg-quick@wg0"]'))},
+  {id:"rst",label:"Перезапустить WireGuard (wg0)",grp:"Управление",run:()=>restartServiceConfirm("wg-quick@wg0",document.querySelector('.svc-rst-btn[data-svc="wg-quick@wg0"]'))},
   {id:"dns",label:"Сброс DNS (AdGuard)",grp:"Управление",run:()=>act("/dns",document.getElementById("dnsbtn"),{label:"Сброс DNS",okText:"AdGuard перезапускается..."})},
   {id:"rt",label:"Обновить маршруты (vpn-route.sh)",grp:"Управление",run:()=>act("/routes",document.getElementById("rtbtn"),{label:"Маршруты",okText:"Маршруты обновляются..."})},
   {id:"upd",label:"Проверить обновления компонентов",grp:"Управление",run:()=>{setTab("system");loadUpdates(true,document.getElementById("updcheckbtn"))}},
@@ -4523,7 +4629,7 @@ const CMD_ITEMS=[
   {id:"ag0",label:"Возобновить защиту AdGuard",grp:"AdGuard",run:()=>pauseAg(0)},
   {id:"exp",label:"Экспорт снимка JSON",grp:"Система",run:exportSnapshot},
   {id:"pin",label:"Сменить PIN",grp:"Доступ",run:openPinModal},
-  {id:"out",label:"Выйти (удалить PIN из браузера)",grp:"Доступ",run:logoutPin}
+  {id:"out",label:"Выйти (удалить PIN из браузера)",grp:"Доступ",run:confirmLogoutPin}
 ];
 let cmdOpen=false,cmdFiltered=[],cmdSel=0,cmdFocusTimer=null;
 function openCmd(){
@@ -4619,18 +4725,13 @@ document.getElementById("cmdbtn").addEventListener("click",openCmd);
 document.getElementById("reauthbtn").addEventListener("click",()=>{setReauthBar(false);promptGetAuth(false)});
 document.getElementById("authbtn").addEventListener("click",()=>{
   if(readStoredPin()){
-    openConfirmModal({
-      title:"Удалить сохранённый PIN?",
-      text:"PIN будет удалён из этого браузера. Для управляющих действий и журнала его потребуется ввести снова.",
-      confirmLabel:"Выйти",
-      tone:"warn"
-    }).then(ok=>{if(ok)logoutPin()});
+    confirmLogoutPin();
   }else{
     openAuthModal().then(p=>{if(p){setReauthBar(false);if(activeTab==="system"){loadSystemLogs(false);loadUpdates(false)}u();uh(true)}});
   }
 });
 document.getElementById("openpinbtn").addEventListener("click",openPinModal);
-document.getElementById("logoutbtn").addEventListener("click",logoutPin);
+document.getElementById("logoutbtn").addEventListener("click",confirmLogoutPin);
 document.getElementById("expbtn").addEventListener("click",exportSnapshot);
 document.getElementById("logrefbtn").addEventListener("click",()=>{loadSystemLogs(true)});
 document.getElementById("logunit").addEventListener("change",e=>{logUnit=e.target.value||"all";loadSystemLogs(false)});
@@ -4649,7 +4750,7 @@ document.getElementById("authform").addEventListener("submit",e=>{
   if(isHttpDemo()){closeAuthModal(null);return}
   const inp=document.getElementById("authinp"),err=document.getElementById("autherr");
   const val=inp.value;
-  if(!isAsciiPin(val)){err.textContent="PIN должен содержать только печатные ASCII символы.";return}
+  if(!isAsciiPin(val)){err.textContent="PIN должен содержать только латинские буквы, цифры и допустимые символы.";return}
   saveStoredPin(val);
   closeAuthModal(val);
 });
@@ -5328,7 +5429,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if callable(get_all):
             tok_vals = get_all("X-Auth-Token") or []
             if len(tok_vals) > 1:
-                return "", 400, "Дублирующийся заголовок X-Auth-Token."
+                sys.stderr.write("[dash] 400 duplicate X-Auth-Token header\n")
+                return "", 400, "Некорректный заголовок авторизации."
             return (tok_vals[0] if tok_vals else "").strip(), 0, ""
         return (s.headers.get("X-Auth-Token", "") or "").strip(), 0, ""
 
@@ -5352,7 +5454,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if retry_after > 0:
             sys.stderr.write(f"[dash] 429 rate-limit PIN (GET) from {client_ip} (retry_after={retry_after}s)\n")
             s._send_json(
-                {"ok": False, "error": "Too Many Requests", "info": "Слишком много неверных попыток PIN. Повтори через 5 мин."},
+                {"ok": False, "error": "Too Many Requests", "info": "Слишком много неверных попыток PIN. Повторите через 5 мин."},
                 status=429,
                 extra_headers={"Retry-After": str(retry_after)},
             )
@@ -5374,7 +5476,7 @@ class H(http.server.BaseHTTPRequestHandler):
             ok = _mut_sem.acquire(blocking=False)
         if not ok:
             s._send_json(
-                {"ok": False, "error": "Server Busy", "info": "Сервер занят другой операцией. Повтори через пару секунд."},
+                {"ok": False, "error": "Server Busy", "info": "Сервер занят другой операцией. Повторите через пару секунд."},
                 status=503,
             )
             return False
@@ -5401,7 +5503,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def _acquire_read_slot(s):
         if not _read_sem.acquire(blocking=False):
             s._send_json(
-                {"ok": False, "error": "Server Busy", "info": "Сервер занят чтением данных. Повтори через пару секунд."},
+                {"ok": False, "error": "Server Busy", "info": "Сервер занят чтением данных. Повторите через пару секунд."},
                 status=503,
             )
             return False
@@ -5564,7 +5666,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 {
                     "ok": False,
                     "error": "HTTPS Required",
-                    "info": "При активном HTTPS (:443) управление по HTTP (:8888) отключено. Открой панель по HTTPS.",
+                    "info": "При активном HTTPS (:443) управление по HTTP (:8888) отключено. Откройте панель по HTTPS.",
                 },
                 status=403,
             )
@@ -5578,7 +5680,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if retry_after > 0:
             sys.stderr.write(f"[dash] 429 rate-limit PIN from {client_ip} (retry_after={retry_after}s)\n")
             s._send_json(
-                {"error": "Too Many Requests", "info": "Слишком много неверных попыток PIN. Повтори через 5 мин."},
+                {"error": "Too Many Requests", "info": "Слишком много неверных попыток PIN. Повторите через 5 мин."},
                 status=429,
                 extra_headers={"Retry-After": str(retry_after)},
             )
@@ -5617,10 +5719,10 @@ class H(http.server.BaseHTTPRequestHandler):
                         return
                     now_m = time.monotonic()
                     if _self_restart_last_ts > 0.0 and (now_m - _self_restart_last_ts) < _SELF_RESTART_COOLDOWN_SEC:
-                        s._send_json({"ok": False, "info": "Перезапуск pi-dash уже запланирован..."}, status=409)
+                        s._send_json({"ok": False, "info": "Перезапуск веб-панели уже запланирован..."}, status=409)
                         return
                     if not s._try_acquire_exclusive_mut():
-                        s._send_json({"ok": False, "info": "Выполняется другая операция — повтори через пару секунд."}, status=409)
+                        s._send_json({"ok": False, "info": "Выполняется другая операция — повторите через пару секунд."}, status=409)
                         return
                     try:
                         prev_ts = _self_restart_last_ts
@@ -5630,14 +5732,14 @@ class H(http.server.BaseHTTPRequestHandler):
                         except Exception as e:
                             _self_restart_last_ts = prev_ts
                             _log_err_throttled("service_restart.pi_dash_timer", e)
-                            s._send_json({"ok": False, "info": f"Не удалось запланировать рестарт pi-dash ({type(e).__name__})."}, status=500)
+                            s._send_json({"ok": False, "info": "Не удалось запланировать перезапуск веб-панели."}, status=500)
                             return
                         s._send_json(
                             {
                                 "ok": True,
                                 "service": "pi-dash",
                                 "delayed": True,
-                                "info": "Дашборд перезапускается (через ~1.5 с)...",
+                                "info": "Веб-панель перезапускается (через ~1.5 с)...",
                             },
                             status=200,
                         )
@@ -5660,15 +5762,17 @@ class H(http.server.BaseHTTPRequestHandler):
                         _invalidate_cache()
                         s._send_json(body_c, status=st_c)
                         return
-                    except TimeoutError:
-                        s._send_json({"ok": False, "info": f"Таймаут ожидания tg-bot (service_restart {svc_name})."}, status=504)
+                    except TimeoutError as e:
+                        sys.stderr.write(f"[dash] ctl_sock service_restart {svc_name} timeout: {e}\n")
+                        s._send_json({"ok": False, "info": "Превышено время ожидания ответа от службы управления."}, status=504)
                         return
-                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+                        sys.stderr.write(f"[dash] ctl_sock service_restart {svc_name} unavailable: {type(e).__name__}: {e}\n")
+                        s._send_json({"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."}, status=503)
                         return
                     except Exception as e:
                         sys.stderr.write(f"[dash] ctl_sock service_restart {svc_name} error ({type(e).__name__}: {e}) — без повтора\n")
-                        s._send_json({"ok": False, "info": f"Ошибка IPC при service_restart ({type(e).__name__})."}, status=502)
+                        s._send_json({"ok": False, "info": "Ошибка связи со службой управления."}, status=502)
                         return
                 finally:
                     if getattr(s, "request", None) is not None:
@@ -5702,7 +5806,7 @@ class H(http.server.BaseHTTPRequestHandler):
                         s._send_json({"ok": False, "info": "Перезагрузка уже запланирована..."}, status=409)
                         return
                     if not s._try_acquire_exclusive_mut():
-                        s._send_json({"ok": False, "info": "Выполняется другая операция — повтори через пару секунд."}, status=409)
+                        s._send_json({"ok": False, "info": "Выполняется другая операция — повторите через пару секунд."}, status=409)
                         return
                     try:
                         prev_ts = _sys_reboot_last_ts
@@ -5712,7 +5816,7 @@ class H(http.server.BaseHTTPRequestHandler):
                         except Exception as e:
                             _sys_reboot_last_ts = prev_ts
                             _log_err_throttled("system_reboot.timer", e)
-                            s._send_json({"ok": False, "info": f"Не удалось запланировать перезагрузку ({type(e).__name__})."}, status=500)
+                            s._send_json({"ok": False, "info": "Не удалось запланировать перезагрузку шлюза."}, status=500)
                             return
                         s._send_json(
                             {
@@ -5767,7 +5871,7 @@ class H(http.server.BaseHTTPRequestHandler):
                             "status": "unknown",
                             "url": "",
                             "published_at": "",
-                            "error": f"Ошибка проверки проекта ({type(e_proj).__name__}).",
+                            "error": "Не удалось проверить обновление проекта.",
                             "cooldown": False,
                         }
                     payload = _sanitize_updates_payload(res, demo=False, project=proj)
@@ -5775,7 +5879,8 @@ class H(http.server.BaseHTTPRequestHandler):
                     s._send_json(payload, status=200)
                     return
                 except Exception as e:
-                    s._send_json({"ok": False, "info": f"Ошибка проверки обновлений ({type(e).__name__})."}, status=500)
+                    _log_err_throttled("updates_check", e)
+                    s._send_json({"ok": False, "info": "Не удалось проверить обновления."}, status=500)
                     return
                 finally:
                     if getattr(s, "request", None) is not None:
@@ -5813,7 +5918,8 @@ class H(http.server.BaseHTTPRequestHandler):
                         _net_top_cache["items"] = list(items)
                     s._send_json({"ok": True, "items": items}, status=200)
                 except Exception as e:
-                    s._send_json({"ok": False, "items": [], "info": f"Ошибка сбора conntrack ({type(e).__name__})."}, status=500)
+                    _log_err_throttled("net_top", e)
+                    s._send_json({"ok": False, "items": [], "info": "Не удалось получить список активных устройств."}, status=500)
                 finally:
                     _read_sem.release()
             finally:
@@ -5848,15 +5954,17 @@ class H(http.server.BaseHTTPRequestHandler):
                         _invalidate_cache()
                         s._send_json(body_c, status=st_c)
                         return
-                    except TimeoutError:
-                        s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (wg_switch)."}, status=504)
+                    except TimeoutError as e:
+                        sys.stderr.write(f"[dash] ctl_sock wg_switch timeout: {e}\n")
+                        s._send_json({"ok": False, "info": "Превышено время ожидания ответа от службы управления."}, status=504)
                         return
-                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+                        sys.stderr.write(f"[dash] ctl_sock wg_switch unavailable: {type(e).__name__}: {e}\n")
+                        s._send_json({"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."}, status=503)
                         return
                     except Exception as e:
                         sys.stderr.write(f"[dash] ctl_sock wg_switch error ({type(e).__name__}: {e}) — без повтора\n")
-                        s._send_json({"ok": False, "info": f"Ошибка IPC при wg_switch ({type(e).__name__})."}, status=502)
+                        s._send_json({"ok": False, "info": "Ошибка связи со службой управления."}, status=502)
                         return
                 finally:
                     if getattr(s, "request", None) is not None:
@@ -5901,15 +6009,17 @@ class H(http.server.BaseHTTPRequestHandler):
                         _invalidate_cache()
                         s._send_json(body_c, status=st_c)
                         return
-                    except TimeoutError:
-                        s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (p2p_block)."}, status=504)
+                    except TimeoutError as e:
+                        sys.stderr.write(f"[dash] ctl_sock p2p_block timeout: {e}\n")
+                        s._send_json({"ok": False, "info": "Превышено время ожидания ответа от службы управления."}, status=504)
                         return
-                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+                        sys.stderr.write(f"[dash] ctl_sock p2p_block unavailable: {type(e).__name__}: {e}\n")
+                        s._send_json({"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."}, status=503)
                         return
                     except Exception as e:
                         sys.stderr.write(f"[dash] ctl_sock p2p_block error ({type(e).__name__}: {e}) — без повтора\n")
-                        s._send_json({"ok": False, "info": f"Ошибка IPC при p2p_block ({type(e).__name__})."}, status=502)
+                        s._send_json({"ok": False, "info": "Ошибка связи со службой управления."}, status=502)
                         return
                 finally:
                     if getattr(s, "request", None) is not None:
@@ -6058,11 +6168,11 @@ class H(http.server.BaseHTTPRequestHandler):
             raw_mac_val = body_obj.get("mac")
             enable = body_obj.get("enable")
             if not isinstance(raw_mac_val, str) or not isinstance(enable, bool):
-                s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается строка и bool)."}, status=400)
+                s._send_json({"ok": False, "info": "Некорректный MAC-адрес или параметр переключения."}, status=400)
                 return
             raw_mac = raw_mac_val.strip().lower()
             if not _MAC_RE.match(raw_mac) or not bot_ext.is_valid_unicast_mac(raw_mac):
-                s._send_json({"ok": False, "info": "Некорректный MAC или enable (ожидается bool)."}, status=400)
+                s._send_json({"ok": False, "info": "Некорректный MAC-адрес."}, status=400)
                 return
             if not _bypass_lock.acquire(blocking=False):
                 s._send_json({"ok": False, "info": "Обновление списка обхода уже выполняется..."}, status=409)
@@ -6118,15 +6228,17 @@ class H(http.server.BaseHTTPRequestHandler):
                         _invalidate_cache()
                         s._send_json(body_c, status=st_c)
                         return
-                    except TimeoutError:
-                        s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (ag_pause)."}, status=504)
+                    except TimeoutError as e:
+                        sys.stderr.write(f"[dash] ctl_sock ag_pause timeout: {e}\n")
+                        s._send_json({"ok": False, "info": "Превышено время ожидания ответа от службы управления."}, status=504)
                         return
-                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна для управления паузой AdGuard."}, status=503)
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+                        sys.stderr.write(f"[dash] ctl_sock ag_pause unavailable: {type(e).__name__}: {e}\n")
+                        s._send_json({"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."}, status=503)
                         return
                     except Exception as e:
                         sys.stderr.write(f"[dash] ctl_sock ag_pause error ({type(e).__name__}: {e})\n")
-                        s._send_json({"ok": False, "info": f"Ошибка IPC при ag_pause ({type(e).__name__})."}, status=502)
+                        s._send_json({"ok": False, "info": "Ошибка связи со службой управления."}, status=502)
                         return
                 finally:
                     if getattr(s, "request", None) is not None:
@@ -6191,15 +6303,17 @@ class H(http.server.BaseHTTPRequestHandler):
                     _invalidate_cache()
                     s._send_json(body_c, status=st_c)
                     return
-                except TimeoutError:
-                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (restart)."}, status=504)
+                except TimeoutError as e:
+                    sys.stderr.write(f"[dash] ctl_sock restart timeout: {e}\n")
+                    s._send_json({"ok": False, "info": "Превышено время ожидания ответа от службы управления."}, status=504)
                     return
-                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+                    sys.stderr.write(f"[dash] ctl_sock restart unavailable: {type(e).__name__}: {e}\n")
+                    s._send_json({"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."}, status=503)
                     return
                 except Exception as e:
                     sys.stderr.write(f"[dash] ctl_sock restart error ({type(e).__name__}: {e}) — без повтора\n")
-                    s._send_json({"ok": False, "info": f"Ошибка IPC при restart ({type(e).__name__})."}, status=502)
+                    s._send_json({"ok": False, "info": "Ошибка связи со службой управления."}, status=502)
                     return
                 finally:
                     if getattr(s, "request", None) is not None:
@@ -6231,15 +6345,17 @@ class H(http.server.BaseHTTPRequestHandler):
                     _invalidate_cache()
                     s._send_json(body_c, status=st_c)
                     return
-                except TimeoutError:
-                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (routes)."}, status=504)
+                except TimeoutError as e:
+                    sys.stderr.write(f"[dash] ctl_sock routes timeout: {e}\n")
+                    s._send_json({"ok": False, "info": "Превышено время ожидания ответа от службы управления."}, status=504)
                     return
-                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+                    sys.stderr.write(f"[dash] ctl_sock routes unavailable: {type(e).__name__}: {e}\n")
+                    s._send_json({"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."}, status=503)
                     return
                 except Exception as e:
                     sys.stderr.write(f"[dash] ctl_sock routes error ({type(e).__name__}: {e}) — без повтора\n")
-                    s._send_json({"ok": False, "info": f"Ошибка IPC при routes ({type(e).__name__})."}, status=502)
+                    s._send_json({"ok": False, "info": "Ошибка связи со службой управления."}, status=502)
                     return
                 finally:
                     if getattr(s, "request", None) is not None:
@@ -6284,15 +6400,17 @@ class H(http.server.BaseHTTPRequestHandler):
                         _invalidate_cache()
                         s._send_json(body_c, status=st_c)
                         return
-                    except TimeoutError:
-                        s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (xray_all)."}, status=504)
+                    except TimeoutError as e:
+                        sys.stderr.write(f"[dash] ctl_sock xray_all timeout: {e}\n")
+                        s._send_json({"ok": False, "info": "Превышено время ожидания ответа от службы управления."}, status=504)
                         return
-                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+                        sys.stderr.write(f"[dash] ctl_sock xray_all unavailable: {type(e).__name__}: {e}\n")
+                        s._send_json({"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."}, status=503)
                         return
                     except Exception as e:
                         sys.stderr.write(f"[dash] ctl_sock xray_all error ({type(e).__name__}: {e}) — без повтора\n")
-                        s._send_json({"ok": False, "info": f"Ошибка IPC при xray_all ({type(e).__name__})."}, status=502)
+                        s._send_json({"ok": False, "info": "Ошибка связи со службой управления."}, status=502)
                         return
                 finally:
                     if getattr(s, "request", None) is not None:
@@ -6325,15 +6443,17 @@ class H(http.server.BaseHTTPRequestHandler):
                     _invalidate_cache()
                     s._send_json(body_c, status=st_c)
                     return
-                except TimeoutError:
-                    s._send_json({"ok": False, "info": "Таймаут ожидания tg-bot (dns)."}, status=504)
+                except TimeoutError as e:
+                    sys.stderr.write(f"[dash] ctl_sock dns timeout: {e}\n")
+                    s._send_json({"ok": False, "info": "Превышено время ожидания ответа от службы управления."}, status=504)
                     return
-                except (FileNotFoundError, ConnectionRefusedError, PermissionError):
-                    s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                except (FileNotFoundError, ConnectionRefusedError, PermissionError) as e:
+                    sys.stderr.write(f"[dash] ctl_sock dns unavailable: {type(e).__name__}: {e}\n")
+                    s._send_json({"ok": False, "info": "Фоновый сервис управления (tg-bot) сейчас недоступен."}, status=503)
                     return
                 except Exception as e:
                     sys.stderr.write(f"[dash] ctl_sock dns error ({type(e).__name__}: {e}) — без повтора\n")
-                    s._send_json({"ok": False, "info": f"Ошибка IPC при dns ({type(e).__name__})."}, status=502)
+                    s._send_json({"ok": False, "info": "Ошибка связи со службой управления."}, status=502)
                     return
                 finally:
                     if getattr(s, "request", None) is not None:

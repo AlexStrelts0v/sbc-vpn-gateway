@@ -3135,7 +3135,8 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         iso_body = _b3_resp_json(h_iso)
         self.assertEqual(iso_body["adguard"]["latest"], "v1.0.4")
         self.assertEqual(iso_body["project"]["status"], "unknown")
-        self.assertIn("RuntimeError", iso_body["project"]["error"])
+        self.assertEqual(iso_body["project"]["error"], "Не удалось проверить обновление проекта.")
+        self.assertNotIn("RuntimeError", iso_body["project"]["error"])
 
         # _updates_lock held -> 409
         self.assertTrue(pi_dash._updates_lock.acquire(blocking=False))
@@ -3542,6 +3543,90 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertIn("renderDevices(d.devices||[],d.devices_summary)", pi_dash.P)
         self.assertIn("lastApiData.devices_summary", pi_dash.P)
         self.assertEqual(pi_dash._CSP_HEADER, pi_dash._build_csp_header(pi_dash.P))
+
+    def test_ui_polish_contrast_mobile_demo_copy_and_safety(self):
+        html = pi_dash.P
+        # Light/dark WCAG accent tokens
+        for token in (
+            "--ok:#047857;",
+            "--accent:#0369a1;",
+            "--err:#b91c1c;",
+            "--warn:#92400e;",
+            "--orange:#c2410c;",
+            "--text-dim:#475569;",
+            "--text-dim:#8092aa;",
+        ):
+            self.assertIn(token, html)
+
+        # Mobile CSS keeps #conndot, .brand-name, .sw-lbl, and inline-flex .mode-pill
+        self.assertIn("#uphdr{display:none}", html)
+        self.assertNotIn(".hdr-stat{display:none}", html)
+        self.assertNotIn(".sw-lbl{display:none}", html)
+        self.assertNotIn(".brand-name{display:none}", html)
+        self.assertIn("display:inline-flex;align-items:center", html)
+
+        # Demo mode hides devsearch, devflt, expbtn and shows neutral copy/dots
+        m_demo = re.search(r"function applyHttpDemoUi\(on\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_demo)
+        for dom_id in ('"devsearch"', '"devflt"', '"expbtn"'):
+            self.assertIn(dom_id, m_demo.group(1))
+        self.assertIn('wgs.textContent="скрыто (демо)";', html)
+        self.assertIn('demo?"Демо":', html)
+
+        # Unified human Russian copy & UX polish
+        for phrase in (
+            "Блок торрентов: ВЫКЛ",
+            "Обновление ключа: ",
+            "Прочие UDP: ",
+            'a.textContent="О релизе";',
+            ">Важные</button>",
+            "WireGuard (wg0)",
+            "Telegram-бот",
+            "Веб-панель",
+            "Нажмите «Проверить обновления».",
+            "Проверяю обновления...",
+            "confirmLogoutPin()",
+            'const dur=(kind==="err"||kind==="warn"||String(text||"").length>60)?5000:2800;',
+        ):
+            self.assertIn(phrase, html)
+        for banned_copy in (
+            "Откройте вкладку «Система» или нажмите",
+            "только ASCII",
+            "плейсхолдером",
+            "VPNPI_GIT_REPO",
+            "Повтори новый PIN",
+            "Торренты (wg0): ОК",
+            "Release Notes",
+            "Нест.: ",
+        ):
+            self.assertNotIn(banned_copy, html)
+
+        # Strict security invariants on opt/pi-dash.py source
+        src_path = os.path.join(REPO_ROOT, "opt", "pi-dash.py")
+        with open(src_path, encoding="utf-8") as f:
+            src = f.read()
+        for pat in (r"innerHTML", r"outerHTML", r"insertAdjacentHTML", r"\beval\(", r"\bconfirm\(", r"\balert\(", r'"https://', r"'https://"):
+            self.assertIsNone(re.search(pat, src), f"Forbidden pattern {pat} in opt/pi-dash.py")
+        self.assertIsNone(re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", src))
+        self.assertEqual(pi_dash._CSP_HEADER, pi_dash._build_csp_header(pi_dash.P))
+
+        # /bypass invalid MAC typo fixed
+        ok_p, msg_p = pi_dash._validate_new_pin("your_pin_here")
+        self.assertFalse(ok_p)
+        self.assertNotIn("плейсхолдер", msg_p)
+        h = object.__new__(pi_dash.H)
+        h._send_json = mock.MagicMock()
+        h._check_host = lambda: True
+        h._check_same_origin = lambda: True
+        h._is_demo_request = lambda: False
+        h._is_tls_request = lambda: True
+        h._extract_auth_token = lambda: (pi_dash._get_dash_pin(), 0, "")
+        h._parse_content_length = lambda max_bytes=4096: (20, 200, "")
+        h._read_json_body_or_reply = lambda _msg, max_bytes=4096: ({"mac": "bad", "enable": True}, True)
+        h.client_address = ("127.0.0.1", 12345)
+        h.path = "/bypass"
+        h.do_POST()
+        self.assertEqual(h._send_json.call_args[0][0]["info"], "Некорректный MAC-адрес.")
 
 
 if __name__ == "__main__":

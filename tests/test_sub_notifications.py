@@ -573,7 +573,7 @@ class TestDynamicTgAndMetaSubUpdate(unittest.TestCase):
         self.assertIn("1. <b>🇩🇪 Белые списки #1</b> ⚠️ лимит", txt)
         self.assertIn("✈️ TG-пул (безлимит): 🇪🇪 Эстония, 🇩🇪 Германия", txt)
         flat_btns = [b for row in btns for b in row]
-        self.assertTrue(any(b["text"] == "⚡ Поставить #1 ⚠️ лимит" and b["callback_data"] == "ai:pick:1" for b in flat_btns))
+        self.assertTrue(any(b["text"] == "⚡ #1 (лимит)" and b["callback_data"] == "ai:pick:1" for b in flat_btns))
         self.assertTrue(any(b["text"] == "✈️ Обновить только TG" and b["callback_data"] == "ai:scan:tg" for b in flat_btns))
 
     def test_sub_update_reports_routing_when_no_node_tag_changed(self):

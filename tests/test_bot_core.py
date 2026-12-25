@@ -311,7 +311,8 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
                 "message": {"message_id": 10, "chat": {"id": "111111"}},
             })
         m_ed.assert_not_called()
-        self.assertEqual(ans[-1][1]["text"], "Доступ запрещен")
+        self.assertEqual(ans[-1][1]["text"], "Доступ запрещён")
+        self.assertTrue(ans[-1][1].get("show_alert"))
 
         # подписка\t and /sub@bot delete immediately before putting task into _HEAVY_POOL
         for cmd in ("подписка\thttps://sub.example/a", "/sub@mybot https://sub.example/b", "/sub@mybot"):

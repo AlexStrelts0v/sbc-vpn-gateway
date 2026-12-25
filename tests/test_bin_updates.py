@@ -250,6 +250,24 @@ class TestBinUpdatesCore(unittest.TestCase):
         self.assertIn("versions.env", html_out)
         self.assertIn("update.sh --upgrade-bins", html_out)
 
+        # When project self-update is configured, do not advise manual sudo ./update.sh --upgrade-bins
+        cfg_res = dict(bad_res)
+        cfg_res["project"] = {
+            "configured": True,
+            "mode": "releases",
+            "repo": "owner/repo",
+            "installed_version": "v2.0.0",
+            "latest_version": "v2.1.0",
+            "status": "update_available",
+            "url": "https://github.com/owner/repo/releases/tag/v2.1.0",
+            "published_at": "2026-12-01T00:00:00Z",
+            "error": "",
+        }
+        html_cfg = bot_ext.format_bin_updates_html(cfg_res)
+        self.assertNotIn("sudo ./update.sh --upgrade-bins", html_cfg)
+        self.assertIn("О релизе", html_cfg)
+        self.assertNotIn("Release Notes", html_cfg)
+
         # Button in manage menu & command in BOT_COMMANDS
         _, mgr_kb = tg_bot.manage_menu_data()
         cbs = [b["callback_data"] for row in mgr_kb for b in row]
