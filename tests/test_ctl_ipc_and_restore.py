@@ -496,7 +496,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         # Once lock is free, confirmation callback runs and releases _ctl_xray_all_lock afterwards
         with mock.patch.object(tg_bot, "api"), \
              mock.patch.object(tg_bot, "edit_msg"), \
-             mock.patch.object(tg_bot, "manage_menu_data", return_value=("menu", [])), \
+             mock.patch.object(tg_bot, "net_menu_data", return_value=("menu", [])), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a, **kw: fn(*a, **kw)), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "ON")) as m_set2:

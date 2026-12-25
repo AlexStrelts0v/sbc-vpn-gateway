@@ -1737,9 +1737,9 @@ def diag(msg, edit=None, mid=None, include_probe=False):
             lines.append(f"{N}<b>🧭 Маршруты</b>")
             lines.append(f"<blockquote>{N.join(r_lines)}</blockquote>")
     btns = [
-        [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🧪 Проверка", "callback_data": "st:probe"}],
-        [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
-        [{"text": "⚡ Узлы Xray", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        [{"text": "🧪 Проверка связи", "callback_data": "st:probe"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
+        [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "🔄 Повторить", "callback_data": "st:diag"}],
+        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     out = N.join(lines)
     (edit(mid, out, inline_kb=btns) if (edit and mid) else msg(out, inline_kb=btns))

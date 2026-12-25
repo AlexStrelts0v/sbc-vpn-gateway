@@ -344,7 +344,7 @@ class TestFastTgScan(unittest.TestCase):
              mock.patch.object(bot_ext, "ai_tg_meta", return_value={}):
             _, kb = tg_bot.ai_menu_data()
         flat = [b for row in kb for b in row]
-        self.assertTrue(any(b["text"] == "✈️ Найти узлы TG" and b["callback_data"] == "ai:scan:tgfast" for b in flat))
+        self.assertTrue(any(b["text"] == "✈️ Найти TG" and b["callback_data"] == "ai:scan:tgfast" for b in flat))
 
         edits = []
         installed = [{"tag": "tg1", "remark": "🇩🇪 WL #1", "tg_ms": 60, "limited": True}]

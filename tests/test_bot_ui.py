@@ -119,7 +119,7 @@ class TestHtmlEscapingAndChunking(unittest.TestCase):
         cmds = json.loads(calls[0][1]["commands"])
         self.assertEqual(
             [c["command"] for c in cmds],
-            ["status", "ai", "devices", "rules", "manage", "diag", "speed", "updates", "help"],
+            ["status", "vpn", "ai", "devices", "rules", "diag", "system", "updates", "help"],
         )
         # First start message removes bottom reply keyboard
         self.assertEqual(calls[1][0], "sendMessage")
@@ -170,8 +170,8 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
         self.assertIn("DNS :53", txt)
         self.assertIn("<code>4 мс</code>", txt)
         self.assertIn("fast :10810", txt)
-        self.assertTrue(any(b["callback_data"] == "st:speed" for row in kb for b in row))
-        self.assertTrue(any(b["callback_data"] == "st:diag" for row in kb for b in row))
+        probe_cbs = [b["callback_data"] for row in kb for b in row]
+        self.assertEqual(probe_cbs, ["st:probe", "st:diag", "st:refresh"])
 
         # ag:menu synced to 15m / 30m / 1h and edits in place
         edits = []
@@ -186,7 +186,7 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
         self.assertIn("ag:pause:1800", cbs)
         self.assertIn("ag:pause:3600", cbs)
         self.assertNotIn("ag:pause:300", cbs)
-        self.assertIn("sys:manage", cbs)
+        self.assertIn("net:menu", cbs)
 
     def test_targeted_service_restart_allowlist_and_confirmation(self):
         ok, err = bot_ext.restart_service("ssh")
@@ -198,7 +198,7 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
              mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: edits.append((mid, t, inline_kb))), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
-             mock.patch.object(tg_bot, "manage_menu_data", return_value=("MGR", [])), \
+             mock.patch.object(tg_bot, "services_menu_data", return_value=("SVC", [])), \
              mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_reset, \
              mock.patch.object(bot_ext, "restart_service", return_value=(True, "Служба xray-ai перезапущена и активна.")) as m_rst:
             # Disallowed service rejected
@@ -213,6 +213,36 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
             m_rst.assert_called_once_with("xray-ai")
             m_reset.assert_called_once()
         self.assertTrue(m_api.called)
+
+        # wg-quick@wg0 uses _wg_file_lock and resets TG pool, returns to services_menu_data
+        wg_edits = []
+        with mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: wg_edits.append((mid, t, inline_kb))), \
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot, "services_menu_data", return_value=("SVC", [])), \
+             mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_wg_reset, \
+             mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()) as m_wg_lock, \
+             mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
+            tg_bot.handle_callback(self._cq("svc:restart:wg-quick@wg0"))
+            m_wg_lock.assert_called_once()
+            m_wg_reset.assert_called_once()
+        self.assertIn("SVC", wg_edits[-1][1])
+
+        # tg-bot edits message FIRST, then spawns delayed restart
+        order = []
+        try:
+            with mock.patch.object(tg_bot, "api"), \
+                 mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: order.append(("edit", t))), \
+                 mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+                 mock.patch.object(tg_bot, "_spawn_power_cmd", side_effect=lambda cmd: order.append(("spawn", cmd))):
+                tg_bot.handle_callback(self._cq("svc:restart:tg-bot"))
+        finally:
+            if tg_bot._ctl_svc_lock.locked():
+                tg_bot._ctl_svc_lock.release()
+        self.assertEqual([x[0] for x in order], ["edit", "spawn"])
+        self.assertIn("tg-bot", order[0][1])
+        self.assertEqual(order[1][1], "sleep 1 && systemctl restart tg-bot")
 
     def test_rollback_wg_and_xray_validation_and_restore_on_failure(self):
         with tempfile.TemporaryDirectory() as td:
@@ -411,7 +441,7 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         self.assertEqual(json.loads(tg_bot.REMOVE_KB), {"remove_keyboard": True})
         self.assertEqual(
             [c["command"] for c in tg_bot.BOT_COMMANDS],
-            ["status", "ai", "devices", "rules", "manage", "diag", "speed", "updates", "help"],
+            ["status", "vpn", "ai", "devices", "rules", "diag", "system", "updates", "help"],
         )
 
     def test_status_hides_wg_server_ip_and_formats_short_ru_handshake(self):
@@ -463,10 +493,11 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         self.assertEqual(txt.count("</blockquote>"), 2)
 
         kb = tg_bot.status_kb()
-        self.assertEqual(len(kb), 3)
-        self.assertEqual([b["text"] for b in kb[0]], ["⚙️ Управление", "🩺 Диагностика"])
-        self.assertEqual([b["text"] for b in kb[1]], ["⚡ Узлы Xray", "📱 Устройства"])
-        self.assertEqual([b["text"] for b in kb[2]], ["🔄 Обновить", "📜 Правила", "ℹ️ Справка"])
+        self.assertEqual(len(kb), 4)
+        self.assertEqual([b["text"] for b in kb[0]], ["🌐 VPN и DNS", "⚡ Узлы Xray"])
+        self.assertEqual([b["text"] for b in kb[1]], ["📱 Устройства", "📜 Правила"])
+        self.assertEqual([b["text"] for b in kb[2]], ["🩺 Диагностика", "🖥 Система"])
+        self.assertEqual([b["text"] for b in kb[3]], ["🔄 Обновить", "ℹ️ Справка"])
 
     def test_rules_pagination_8_per_page(self):
         rules = [(f"site{i}.example.com", "впн" if i % 2 else "мимо") for i in range(1, 20)]
@@ -513,10 +544,24 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         self.assertIn("🟢 Dev11 (<code>192.168.0.61</code>)", t1)
         self.assertIn("🟢 Dev12 (<code>192.168.0.62</code>)", t1)
         self.assertIn("Стр. <code>2/2</code>", t2)
-        self.assertEqual([b["text"] for b in kb1[-2]], ["◀️", "1/2", "▶️"])
+        self.assertEqual([b["text"] for b in kb1[-3]], ["◀️", "1/2", "▶️"])
+        self.assertEqual([b["callback_data"] for b in kb1[-2]], ["nd:mute:toggle"])
         self.assertEqual([b["text"] for b in kb1[-1]], ["🔄 Обновить", "◀️ Статус"])
 
     def test_ai_menu_has_no_duplicate_extra_subs_line_and_hubs_work(self):
+        # Status hub is a symmetric 4x2 grid
+        st_kb = tg_bot.status_kb()
+        self.assertEqual([len(r) for r in st_kb], [2, 2, 2, 2])
+        self.assertEqual(
+            [[b["callback_data"] for b in r] for r in st_kb],
+            [
+                ["net:menu", "ai:node:status"],
+                ["devmac:page:1", "rule:list:1"],
+                ["st:diag", "sys:manage"],
+                ["st:refresh", "nav:help"],
+            ],
+        )
+
         with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
              mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
              mock.patch.object(bot_ext, "ai_best_exists", return_value=True), \
@@ -527,35 +572,57 @@ class TestMenusStatusAndPagination(unittest.TestCase):
              mock.patch.object(bot_ext, "ai_sub_status", return_value={"ts": 1700000000}), \
              mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
              mock.patch.object(bot_ext, "ai_tg_meta", return_value={}):
-            ai_txt, _ = tg_bot.ai_menu_data()
+            ai_txt, ai_kb_act = tg_bot.ai_menu_data()
 
         self.assertIn("Настроена (3 источника)", ai_txt)
         self.assertNotIn("Доп. подписки:", ai_txt)
+        # When best IS active, conditional row 0 is hidden (4 rows total)
+        self.assertEqual(len(ai_kb_act), 4)
+        self.assertNotIn("ai:node:best", [b["callback_data"] for r in ai_kb_act for b in r])
 
-        with mock.patch.object(bot_ext, "new_devices_muted", return_value=True):
-            mgr_txt, mgr_kb = tg_bot.manage_menu_data()
-        self.assertIn("Новые устройства: <code>ВЫКЛ</code>", mgr_txt)
-        mgr_flat = [b["text"] for row in mgr_kb for b in row]
-        self.assertIn("🔔 Новые устр.: ВЫКЛ", mgr_flat)
-        self.assertIn("📋 Логи", mgr_flat)
-        self.assertIn("🔧 Службы и питание", mgr_flat)
-        self.assertNotIn("⚡ Найти fast", mgr_flat)
-        self.assertEqual(len(mgr_kb), 6)
-        mgr_cb_map = {b["text"]: b.get("callback_data") for row in mgr_kb for b in row}
-        self.assertEqual(mgr_cb_map.get("🔧 Службы и питание"), "sys:svcmenu")
-        self.assertEqual(mgr_cb_map.get("◀️ Статус"), "st:refresh")
+        # When best exists and is NOT active, conditional row 0 appears (5 rows total)
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="other"), \
+             mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+             mock.patch.object(bot_ext, "ai_best_exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="🇩🇪 DE"), \
+             mock.patch.object(bot_ext, "ai_best_is_limited", return_value=False), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
+             mock.patch.object(bot_ext, "ai_sub_status", return_value={}), \
+             mock.patch.object(bot_ext, "tg_get_mode", return_value="wg0"), \
+             mock.patch.object(bot_ext, "ai_tg_meta", return_value={}):
+            _, ai_kb_inact = tg_bot.ai_menu_data()
+        self.assertEqual(len(ai_kb_inact), 5)
+        self.assertEqual(ai_kb_inact[0][0]["callback_data"], "ai:node:best")
+
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "p2p_block_enabled", return_value=False), \
+             mock.patch.object(bot_ext, "ai_fast_summary", return_value="—"), \
+             mock.patch.object(tg_bot, "_ag_pause_remaining_sec", return_value=0):
+            net_txt, net_kb = tg_bot.net_menu_data()
+        self.assertIn("VPN и DNS", net_txt)
+        self.assertEqual(len(net_kb), 4)
+        self.assertEqual(
+            [[b["callback_data"] for b in r] for r in net_kb],
+            [["vpn:xall:toggle", "wg:profiles"], ["ag:menu", "ag:flush"], ["p2p:toggle", "vpn:ask"], ["st:refresh"]],
+        )
+
+        mgr_txt, mgr_kb = tg_bot.manage_menu_data()
+        self.assertIn("Система", mgr_txt)
+        self.assertEqual(len(mgr_kb), 4)
+        self.assertEqual(
+            [[b["callback_data"] for b in r] for r in mgr_kb],
+            [["sys:logs:all", "act:updates"], ["sys:backup", "rb:menu"], ["sys:svcmenu"], ["st:refresh"]],
+        )
 
         svc_txt, svc_kb = tg_bot.services_menu_data()
         self.assertIn("Службы и питание", svc_txt)
+        self.assertEqual(len(svc_kb), 4)
         svc_flat = [b["text"] for row in svc_kb for b in row]
-        self.assertIn("↩️ Откат конфига", svc_flat)
-        self.assertIn("🔄 xray-ai", svc_flat)
-        self.assertIn("🔄 pi-dash", svc_flat)
-        self.assertIn("♻️ Перезагрузить", svc_flat)
-        self.assertIn("⏻ Выключить", svc_flat)
+        for lbl in ("🔄 wg0", "🔄 AdGuard", "🔄 xray-ai", "🔄 tg-bot", "🔄 pi-dash", "♻️ Ребут", "🔌 Выключить"):
+            self.assertIn(lbl, svc_flat)
         svc_cb_map = {b["text"]: b.get("callback_data") for row in svc_kb for b in row}
-        self.assertEqual(svc_cb_map.get("⏻ Выключить"), "sys:poweroff")
-        self.assertEqual(svc_cb_map.get("◀️ Назад"), "sys:manage")
+        self.assertEqual(svc_cb_map.get("🔌 Выключить"), "sys:poweroff")
+        self.assertEqual(svc_cb_map.get("◀️ Система"), "sys:manage")
 
         help_txt, help_kb = tg_bot.help_menu_data()
         self.assertIn("Справка", help_txt)
@@ -581,24 +648,24 @@ class TestGuideAndFeaturesDocs(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "etc", "bot-features.txt"), encoding="utf-8") as f:
             feats = f.read()
 
-        for btn in ("📊 Статус", "🩺 Диагностика", "⚡ Узлы Xray", "📱 Устройства", "📜 Правила", "⚙️ Управление", "ℹ️ Справка"):
+        for btn in ("📊 Статус", "🌐 VPN и DNS", "⚡ Узлы Xray", "📱 Устройства", "📜 Правила", "🩺 Диагностика", "🖥 Система", "ℹ️ Справка"):
             self.assertIn(btn, guide)
         for cmd in (
-            "/status", "/ai", "/devices", "/rules", "/manage", "/diag", "/speed",
-            "/updates", "/help", "/poweroff", "/nettop", "/wgprofiles",
+            "/status", "/vpn", "/ai", "/devices", "/rules", "/diag", "/system",
+            "/updates", "/help", "/manage", "/speed", "/nettop", "/wgprofiles",
             "/aiscan", "/fastscan", "/tgscan", "/aiping", "/aisub",
-            "/tgxray", "/tgwg0", "/xrayall", "/wgmode", "/links", "/guide", "/features",
+            "/tgxray", "/tgwg0", "/xrayall", "/wgmode", "/links", "/guide", "/features", "/poweroff",
         ):
             self.assertIn(cmd, guide, f"Missing {cmd} in bot-guide.txt")
-        for phrase in ("подписка доп", "подписка сброс подтвердить", "имя MAC Название", "Службы и питание", "Новые устр.", "tailscaled", "Warn+"):
+        for phrase in ("подписка доп", "подписка сброс подтвердить", "имя MAC Название", "Службы и питание", "Новые устр.", "tailscaled", "Warn+", "🔌 Выключить"):
             self.assertIn(phrase, guide, f"Missing {phrase!r} in bot-guide.txt")
 
         feats_low = feats.lower()
         for token in (
-            "проверка связи", "откат", "лог", "xray-ai", "pi-dash", "tailscaled",
+            "проверка связи", "откат", "лог", "wg0", "adguard", "xray-ai", "tg-bot", "pi-dash", "tailscaled",
             "warn+", "15м / 30м / 1ч", "кто шумит", "профил", "торрент",
             "обновлен", "10 мин", "6 мин", "службы и питание", "новые устр.",
-            "штатный (wg)", "всё через xray", "adguard",
+            "штатный (wg)", "всё через xray", "vpn и dns", "система", "🔌 выключить",
         ):
             self.assertIn(token, feats_low, f"Missing {token!r} in bot-features.txt")
 
@@ -656,13 +723,13 @@ class TestPoweroffFlow(unittest.TestCase):
              mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, txt, inline_kb=None: edited.append((mid, txt, inline_kb))), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
              mock.patch.object(tg_bot.subprocess, "Popen") as m_popen:
-            # Button in manage menu -> confirmation screen edited in place, NO poweroff
+            # Button in services menu -> confirmation screen edited in place, NO poweroff
             tg_bot.handle_callback(self._make_cq("sys:poweroff"))
             # Text commands -> confirmation screen sent as new msg, NO poweroff
             tg_bot.handle_text("выключить")
             tg_bot.handle_text("/poweroff")
-            # Legacy heat alert callback -> confirmation screen edited in place, NO poweroff
-            tg_bot.handle_callback(self._make_cq("pi:off_ask"))
+            # Heat alert callback -> confirmation screen edited in place, Cancel closes alert (ui:cancel)
+            tg_bot.handle_callback(self._make_cq("sys:poweroff:alert"))
 
         m_popen.assert_not_called()
         self.assertEqual(len(sent), 2)
@@ -674,14 +741,16 @@ class TestPoweroffFlow(unittest.TestCase):
                 [(b["text"], b["callback_data"]) for b in kb[0]],
                 [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "ui:cancel")],
             )
-        for mid, txt, kb in edited:
-            self.assertEqual(mid, 555)
-            self.assertIn("DHCP", txt)
-            self.assertIn("питани", txt.lower())
-            self.assertEqual(
-                [(b["text"], b["callback_data"]) for b in kb[0]],
-                [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "sys:svcmenu")],
-            )
+        self.assertEqual(edited[0][0], 555)
+        self.assertEqual(
+            [(b["text"], b["callback_data"]) for b in edited[0][2][0]],
+            [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "sys:svcmenu")],
+        )
+        self.assertEqual(edited[1][0], 555)
+        self.assertEqual(
+            [(b["text"], b["callback_data"]) for b in edited[1][2][0]],
+            [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "ui:cancel")],
+        )
         self.assertEqual(m_api.call_count, 2)
 
     def test_poweroff_confirm_executes_systemctl_poweroff_after_notice(self):
@@ -739,14 +808,13 @@ class TestPoweroffFlow(unittest.TestCase):
 
 
 class TestTgBotXrayAllTwoStepConfirm(unittest.TestCase):
-    def test_manage_menu_stays_6_rows_and_toggle_requires_confirmation(self):
+    def test_net_menu_is_4_rows_and_toggle_requires_confirmation(self):
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
-             mock.patch.object(bot_ext, "new_devices_muted", return_value=False), \
              mock.patch.object(bot_ext, "p2p_block_enabled", return_value=False), \
              mock.patch.object(bot_ext, "ai_fast_summary", return_value="—"), \
              mock.patch.object(tg_bot, "_ag_pause_remaining_sec", return_value=0):
-            _, kb = tg_bot.manage_menu_data()
-        self.assertEqual(len(kb), 6)
+            _, kb = tg_bot.net_menu_data()
+        self.assertEqual(len(kb), 4)
 
         # Callback OFF -> asks to enable
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
@@ -760,7 +828,7 @@ class TestTgBotXrayAllTwoStepConfirm(unittest.TestCase):
         txt_on = m_edit.call_args.args[1]
         self.assertIn("Всё через Xray", txt_on)
         self.assertEqual(kb_on[0][0]["callback_data"], "vpn:xall:confirm:on")
-        self.assertEqual(kb_on[0][1]["callback_data"], "sys:manage")
+        self.assertEqual(kb_on[0][1]["callback_data"], "net:menu")
 
         # Callback ON -> asks to disable
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
@@ -774,7 +842,7 @@ class TestTgBotXrayAllTwoStepConfirm(unittest.TestCase):
         txt_off = m_edit.call_args.args[1]
         self.assertIn("WireGuard", txt_off)
         self.assertEqual(kb_off[0][0]["callback_data"], "vpn:xall:confirm:off")
-        self.assertEqual(kb_off[0][1]["callback_data"], "sys:manage")
+        self.assertEqual(kb_off[0][1]["callback_data"], "net:menu")
 
         # Text commands also require confirmation and never switch immediately
         for cmd, exp_cb in (("/xrayall", "vpn:xall:confirm:on"), ("/wgmode", "vpn:xall:confirm:off")):
@@ -789,7 +857,7 @@ class TestTgBotXrayAllTwoStepConfirm(unittest.TestCase):
         # Confirm callbacks perform switch and reset conn pool
         with mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "OK")) as m_set, \
              mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_rst, \
-             mock.patch.object(tg_bot, "manage_menu_data", return_value=("MGR", [])), \
+             mock.patch.object(tg_bot, "net_menu_data", return_value=("NET", [])), \
              mock.patch.object(tg_bot, "api"), \
              mock.patch.object(tg_bot, "edit_msg"), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
@@ -877,7 +945,7 @@ class TestBotPolish(unittest.TestCase):
         self.assertNotIn("ai:scan:fast", mgr_cbs)
         self.assertIn("sys:svcmenu", mgr_cbs)
         self.assertIn("sys:logs:all", mgr_cbs)
-        self.assertLessEqual(len(mgr_kb), 6)
+        self.assertEqual(len(mgr_kb), 4)
 
         with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
              mock.patch.object(bot_ext, "ai_service_active", return_value=True), \

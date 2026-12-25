@@ -725,9 +725,9 @@ class TestProjectSelfUpdate(unittest.TestCase):
         self.assertTrue(d2["cached"])
         self.assertEqual(d3["project"]["status"], "update_available")
 
-        # Manage menu remains 6 rows and bot callbacks handle prep/apply/cancel
+        # System menu is 4 rows and bot callbacks handle prep/apply/cancel
         _, mgr_kb = tg_bot.manage_menu_data()
-        self.assertEqual(len(mgr_kb), 6)
+        self.assertEqual(len(mgr_kb), 4)
 
         edits = []
         with mock.patch.object(tg_bot, "api"), \
@@ -776,12 +776,12 @@ class TestProjectSelfUpdate(unittest.TestCase):
         self.assertIn("ai:node:status", [b["callback_data"] for r in f_kb_ok for b in r])
         self.assertIn("ai:node:status", [b["callback_data"] for r in f_kb_err for b in r])
 
-        # net_top_data returns contextually to st:probe or st:diag
+        # net_top_data uses clean star topology (back to st:diag)
         with mock.patch.object(bot_ext, "get_net_top", return_value=[]):
             _, nt_probe = tg_bot.net_top_data(back="probe")
             _, nt_diag = tg_bot.net_top_data(back="diag")
-        self.assertIn("st:probe", [b["callback_data"] for r in nt_probe for b in r])
-        self.assertIn("st:diag", [b["callback_data"] for r in nt_diag for b in r])
+        self.assertEqual([b["callback_data"] for r in nt_probe for b in r], ["st:nettop", "st:diag", "st:refresh"])
+        self.assertEqual([b["callback_data"] for r in nt_diag for b in r], ["st:nettop", "st:diag", "st:refresh"])
 
         # ai_menu_data disambiguated labels
         with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
@@ -797,13 +797,13 @@ class TestProjectSelfUpdate(unittest.TestCase):
         labels = [b["text"] for r in ai_kb for b in r]
         self.assertIn("📡 Тест узлов", labels)
         self.assertIn("📥 Подписка", labels)
-        self.assertIn("🔄 Обновить экран", labels)
+        self.assertIn("🔄 Обновить", labels)
 
         # vpn:xall:confirm:on does NOT overwrite auto flag when xray-all is already active
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
              mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True), \
              mock.patch.object(bot_ext, "xray_all_set_mode") as m_set, \
-             mock.patch.object(tg_bot, "manage_menu_data", return_value=("MGR", [])), \
+             mock.patch.object(tg_bot, "net_menu_data", return_value=("NET", [])), \
              mock.patch.object(tg_bot, "api"), \
              mock.patch.object(tg_bot, "edit_msg") as m_ed, \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):

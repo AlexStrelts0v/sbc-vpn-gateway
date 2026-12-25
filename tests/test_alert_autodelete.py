@@ -402,7 +402,7 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
                 tg_bot.handle_callback({
                     "id": "cq-heat",
                     "from": {"id": 99999999},
-                    "data": "pi:ask",
+                    "data": "pi:ask:alert",
                     "message": {"message_id": m_heat},
                 })
         self.assertIn(m_heat, tg_bot.del_deadlines)
@@ -410,7 +410,7 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
         self.assertEqual(len(edited), 1)
         self.assertEqual(edited[0]["message_id"], m_heat)
         self.assertEqual(edited[0]["parse_mode"], "HTML")
-        self.assertEqual([b["callback_data"] for b in json.loads(edited[0]["reply_markup"])["inline_keyboard"][0]], ["pi:reboot", "sys:svcmenu"])
+        self.assertEqual([b["callback_data"] for b in json.loads(edited[0]["reply_markup"])["inline_keyboard"][0]], ["pi:reboot", "ui:cancel"])
         stripped = [d for m, d in api_calls if m == "editMessageReplyMarkup"]
         self.assertEqual(len(stripped), 0)
 

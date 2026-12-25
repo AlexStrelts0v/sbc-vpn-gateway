@@ -334,7 +334,7 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
              mock.patch.object(tg_bot, "edit_msg", side_effect=fake_edit), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
-             mock.patch.object(tg_bot, "manage_menu_data", return_value=("MGR", [])), \
+             mock.patch.object(tg_bot, "net_menu_data", return_value=("NET", [])), \
              mock.patch.object(tg_bot, "reset_tg_conn_pool"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "OK_XALL")):
@@ -346,7 +346,7 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
              mock.patch.object(tg_bot, "edit_msg"), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
-             mock.patch.object(tg_bot, "manage_menu_data", return_value=("MGR", [])), \
+             mock.patch.object(tg_bot, "net_menu_data", return_value=("NET", [])), \
              mock.patch.object(tg_bot, "get_wg", return_value="WG"), \
              mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_rst, \
              mock.patch.object(tg_bot.time, "sleep"), \
@@ -1797,18 +1797,19 @@ class TestTgBotAuditReportFixes(unittest.TestCase):
             tg_bot._guard_wg_step(st, 1605.0, notify_fn=alerts.append)
         self.assertEqual(len(alerts), 2)
 
-    def test_m19_dev_callback_supports_colon_mac(self):
+    def test_m19_dead_dev_callback_removed(self):
         with mock.patch.object(tg_bot, "api") as m_api, \
              mock.patch.object(tg_bot, "edit_msg") as m_edit, \
-             mock.patch.object(tg_bot, "save_device", return_value={"ip": "192.168.0.55"}) as m_save:
+             mock.patch.object(tg_bot, "save_device") as m_save:
             tg_bot.handle_callback({
                 "id": "cb",
                 "from": {"id": tg_bot.ADM},
                 "data": "dev:aa:bb:cc:dd:ee:ff:Phone",
                 "message": {"message_id": 12},
             })
-        m_save.assert_called_once_with("aa:bb:cc:dd:ee:ff", "Phone")
-        self.assertTrue(m_api.called and m_edit.called)
+        m_save.assert_not_called()
+        m_edit.assert_not_called()
+        m_api.assert_not_called()
 
     def test_m21_speed_ignores_failed_curl(self):
         fake_fail = mock.Mock(returncode=7, stdout="000 0.000", stderr="")
@@ -1847,12 +1848,13 @@ class TestBatch2TgBotCoreFixes(unittest.TestCase):
                 ("vpn:xall:confirm:on", tg_bot._ctl_xray_all_lock),
                 ("vpn:xall:confirm:off", tg_bot._ctl_xray_all_lock),
                 ("svc:restart:xray-ai", tg_bot._ctl_svc_lock),
+                ("svc:restart:wg-quick@wg0", tg_bot._ctl_restart_lock),
+                ("svc:restart:AdGuardHome", tg_bot._ctl_dns_lock),
                 ("rb:do:wg", tg_bot._ctl_rollback_lock),
                 ("vpn:restart", tg_bot._ctl_restart_lock),
                 ("ag:flush", tg_bot._ctl_dns_lock),
                 ("ag:pause:900", tg_bot._ctl_ag_pause_lock),
                 ("ag:resume", tg_bot._ctl_ag_pause_lock),
-                ("ag:resume:mgr", tg_bot._ctl_ag_pause_lock),
             ]
             for cb, lock in cases:
                 tg_bot.handle_callback(self._cq(cb))
@@ -1891,12 +1893,12 @@ class TestBatch2TgBotCoreFixes(unittest.TestCase):
     def test_resume_ag_false_handled_in_callback_and_ipc(self):
         edits = []
         with mock.patch.object(tg_bot, "resume_ag", return_value=False), \
-             mock.patch.object(tg_bot, "manage_menu_data", return_value=("MGR", [])), \
+             mock.patch.object(tg_bot, "net_menu_data", return_value=("NET", [])), \
              mock.patch.object(tg_bot, "api"), \
              mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, **_k: edits.append(t)), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a) or True), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
-            tg_bot.handle_callback(self._cq("ag:resume:mgr"))
+            tg_bot.handle_callback(self._cq("ag:resume"))
         self.assertTrue(edits)
         self.assertNotIn("снова включена", edits[-1])
         self.assertIn("Не удалось снять", edits[-1])
@@ -2715,19 +2717,27 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
             self.assertTrue(any("Некорректный путь" in s for s in sent), msg=(bad_fp, sent))
             m_dl.assert_not_called()
 
-    def test_dev_callback_rejects_empty_name_and_rename_handles_multispaces(self):
-        cb_answers = []
-        with mock.patch.object(tg_bot, "api", side_effect=lambda m, d=None: cb_answers.append((m, d))), \
-             mock.patch.object(tg_bot, "save_device") as m_save, \
-             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
-            tg_bot.handle_callback({
-                "id": "cq1",
-                "from": {"id": tg_bot.ADM},
-                "message": {"message_id": 55},
-                "data": "dev:192.168.0.50:   ",
-            })
-        m_save.assert_not_called()
-        self.assertEqual(cb_answers[-1][1]["text"], "Пустое имя")
+    def test_dead_callbacks_ignored_and_rename_handles_multispaces(self):
+        for dead_cb in ("dev:192.168.0.50:   ", "nd:hn:aabbccddeeff", "ag:resume:mgr", "devmac:refresh", "pi:off_ask"):
+            with mock.patch.object(tg_bot, "api") as m_api, \
+                 mock.patch.object(tg_bot, "edit_msg") as m_edit, \
+                 mock.patch.object(tg_bot, "save_device") as m_save, \
+                 mock.patch.object(tg_bot, "resume_ag") as m_res, \
+                 mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
+                tg_bot.handle_callback({
+                    "id": "cq1",
+                    "from": {"id": tg_bot.ADM},
+                    "message": {"message_id": 55},
+                    "data": dead_cb,
+                })
+            m_save.assert_not_called()
+            m_res.assert_not_called()
+            m_edit.assert_not_called()
+            # nd:hn: answers invalid params toast; others are silently ignored
+            if dead_cb.startswith("nd:hn:"):
+                self.assertEqual(m_api.call_args[0][1]["text"], "Некорректные параметры")
+            else:
+                m_api.assert_not_called()
 
         saved_args = []
         with mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \

@@ -291,12 +291,12 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
         self.assertIn("/xray_all", pi_dash.P)
         self.assertIn("xallbtn", pi_dash.P)
 
-    def test_tg_bot_status_manage_menu_and_callback_reflect_xray_all(self):
+    def test_tg_bot_status_net_menu_and_callback_reflect_xray_all(self):
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
-             mock.patch.object(bot_ext, "new_devices_muted", return_value=False):
-            mgr_txt, mgr_kb = tg_bot.manage_menu_data()
-        self.assertIn("Всё через Xray", mgr_txt)
-        flat = [b for row in mgr_kb for b in row]
+             mock.patch.object(bot_ext, "p2p_block_enabled", return_value=False):
+            net_txt, net_kb = tg_bot.net_menu_data()
+        self.assertIn("Всё через Xray", net_txt)
+        flat = [b for row in net_kb for b in row]
         self.assertTrue(any(b["callback_data"] == "vpn:xall:toggle" and "Вернуть WG" in b["text"] for b in flat))
 
         # First click asks for confirmation without switching immediately
