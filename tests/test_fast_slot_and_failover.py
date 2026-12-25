@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import importlib.util
 import io
@@ -194,22 +195,26 @@ class TestFastSlotRoutingAndScanner(unittest.TestCase):
                 with open(path, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(content)
 
-            with mock.patch.object(bot_ext, "XRAY_CFG", cfg_path), \
-                 mock.patch.object(bot_ext, "AI_FAST_META_FILE", meta_path), \
-                 mock.patch.object(bot_ext, "load_env_file", return_value={"AI_SUB_URL": "https://sub.example/1"}), \
-                 mock.patch.object(bot_ext, "cleanup_stale_probe_files"), \
-                 mock.patch.object(bot_ext, "_fetch_sub_nodes", return_value=(True, nodes, "")), \
-                 mock.patch.object(bot_ext, "_save_sub_fingerprint"), \
-                 mock.patch.object(bot_ext, "_filter_valid_xray_batch", side_effect=lambda b: b), \
-                 mock.patch.object(bot_ext, "_start_temp_xray", side_effect=fake_start), \
-                 mock.patch.object(bot_ext, "_stop_temp_xray"), \
-                 mock.patch.object(bot_ext, "_curl_head_probe", side_effect=fake_head), \
-                 mock.patch.object(bot_ext, "_curl_speed_probe", side_effect=fake_speed), \
-                 mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
-                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
-                 mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_atomic), \
-                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+            with contextlib.ExitStack() as stack:
+                for p in (
+                    mock.patch.object(bot_ext, "XRAY_CFG", cfg_path),
+                    mock.patch.object(bot_ext, "AI_FAST_META_FILE", meta_path),
+                    mock.patch.object(bot_ext, "load_env_file", return_value={"AI_SUB_URL": "https://sub.example/1"}),
+                    mock.patch.object(bot_ext, "cleanup_stale_probe_files"),
+                    mock.patch.object(bot_ext, "_fetch_sub_nodes", return_value=(True, nodes, "")),
+                    mock.patch.object(bot_ext, "_save_sub_fingerprint"),
+                    mock.patch.object(bot_ext, "_filter_valid_xray_batch", side_effect=lambda b: b),
+                    mock.patch.object(bot_ext, "_start_temp_xray", side_effect=fake_start),
+                    mock.patch.object(bot_ext, "_stop_temp_xray"),
+                    mock.patch.object(bot_ext, "_curl_head_probe", side_effect=fake_head),
+                    mock.patch.object(bot_ext, "_curl_speed_probe", side_effect=fake_speed),
+                    mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")),
+                    mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()),
+                    mock.patch.object(bot_ext, "ai_service_active", return_value=True),
+                    mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_atomic),
+                    mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")),
+                ):
+                    stack.enter_context(p)
                 ok, info = bot_ext.ai_scan_fast_node()
 
             self.assertTrue(ok, msg=info)

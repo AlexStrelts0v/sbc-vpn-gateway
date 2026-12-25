@@ -1,3 +1,4 @@
+import contextlib
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -322,9 +323,9 @@ class TestAuditedBugfixes(unittest.TestCase):
 class TestNewDeviceAntispamAndCard(unittest.TestCase):
     def test_random_mac_suppressed_from_push_but_visible_in_devices(self):
         # 02:11:22:33:44:55 has locally administered bit (0x02) -> random MAC
-        # d8:bb:c1:11:22:33 is a normal hardware MAC
+        # 00:11:22:11:22:33 is a normal globally-administered hardware MAC (bit 0x02 clear)
         rand_mac = "02:11:22:33:44:55"
-        real_mac = "d8:bb:c1:11:22:33"
+        real_mac = "00:11:22:11:22:33"
         leases = {
             rand_mac: {"mac": rand_mac, "ip": "192.168.0.77", "hostname": "iPhone"},
             real_mac: {"mac": real_mac, "ip": "192.168.0.88", "hostname": "192-168-0-88"},
@@ -375,7 +376,7 @@ class TestNewDeviceAntispamAndCard(unittest.TestCase):
         self.assertIn("192.168.0.77", dev_txt)
 
     def test_mute_new_devices_flag_suppresses_all_push_alerts(self):
-        real_mac = "d8:bb:c1:11:22:33"
+        real_mac = "00:11:22:11:22:33"
         leases = {real_mac: {"mac": real_mac, "ip": "192.168.0.88", "hostname": "Laptop"}}
         sent = []
 
@@ -836,12 +837,15 @@ class TestBotPolish(unittest.TestCase):
             mock.patch.object(bot_ext, "tg_get_mode", return_value="wg0"),
         ]
         # Normal state: no deviation lines
-        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], common[11], \
-             mock.patch.object(tg_bot, "_ag_pause_remaining_sec", return_value=0), \
-             mock.patch.object(bot_ext, "p2p_block_enabled", return_value=False), \
-             mock.patch.object(bot_ext, "wg_list_profiles", return_value={"active": "home", "profiles": ["home"]}), \
-             mock.patch.object(bot_ext, "new_devices_muted", return_value=False), \
-             mock.patch.object(bot_ext, "get_disk_usage", return_value={"free_pct": 60.0, "free_gb": 18.0}):
+        with contextlib.ExitStack() as stack:
+            for p in common + [
+                mock.patch.object(tg_bot, "_ag_pause_remaining_sec", return_value=0),
+                mock.patch.object(bot_ext, "p2p_block_enabled", return_value=False),
+                mock.patch.object(bot_ext, "wg_list_profiles", return_value={"active": "home", "profiles": ["home"]}),
+                mock.patch.object(bot_ext, "new_devices_muted", return_value=False),
+                mock.patch.object(bot_ext, "get_disk_usage", return_value={"free_pct": 60.0, "free_gb": 18.0}),
+            ]:
+                stack.enter_context(p)
             txt_norm = tg_bot.get_status_text()
         self.assertNotIn("AdGuard на паузе", txt_norm)
         self.assertNotIn("Торренты", txt_norm)
@@ -850,12 +854,15 @@ class TestBotPolish(unittest.TestCase):
         self.assertNotIn("Диск:", txt_norm)
 
         # Deviation state: all 5 compact lines appear
-        with common[0], common[1], common[2], common[3], common[4], common[5], common[6], common[7], common[8], common[9], common[10], common[11], \
-             mock.patch.object(tg_bot, "_ag_pause_remaining_sec", return_value=610), \
-             mock.patch.object(bot_ext, "p2p_block_enabled", return_value=True), \
-             mock.patch.object(bot_ext, "wg_list_profiles", return_value={"active": "de-fast", "profiles": ["home", "de-fast"]}), \
-             mock.patch.object(bot_ext, "new_devices_muted", return_value=True), \
-             mock.patch.object(bot_ext, "get_disk_usage", return_value={"free_pct": 11.2, "free_gb": 3.2}):
+        with contextlib.ExitStack() as stack:
+            for p in common + [
+                mock.patch.object(tg_bot, "_ag_pause_remaining_sec", return_value=610),
+                mock.patch.object(bot_ext, "p2p_block_enabled", return_value=True),
+                mock.patch.object(bot_ext, "wg_list_profiles", return_value={"active": "de-fast", "profiles": ["home", "de-fast"]}),
+                mock.patch.object(bot_ext, "new_devices_muted", return_value=True),
+                mock.patch.object(bot_ext, "get_disk_usage", return_value={"free_pct": 11.2, "free_gb": 3.2}),
+            ]:
+                stack.enter_context(p)
             txt_dev = tg_bot.get_status_text()
         self.assertIn("AdGuard на паузе", txt_dev)
         self.assertIn("Торренты (wg0): <code>БЛОК</code>", txt_dev)

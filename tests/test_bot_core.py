@@ -778,21 +778,25 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
                     raise OSError("disk full")
                 _win_write(p, c)
 
-            with mock.patch.object(bot_ext, "XRAY_CFG", cfg_p), \
-                 mock.patch.object(bot_ext, "AI_BEST_META_FILE", best_m), \
-                 mock.patch.object(bot_ext, "AI_TG_META_FILE", tg_m), \
-                 mock.patch.object(bot_ext, "AI_SCAN_CANDIDATES_FILE", scan_p), \
-                 mock.patch.object(bot_ext.time, "time", return_value=9999999999), \
-                 mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()), \
-                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
-                 mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
-                 mock.patch.object(bot_ext, "_sync_ai_mangle_direct", return_value=(True, "")), \
-                 mock.patch.object(bot_ext, "_sync_ai_nat_redirect", return_value=(True, "")), \
-                 mock.patch.object(bot_ext, "_validate_xray_cfg_text", side_effect=lambda t: (val_calls.append(1), (True, ""))[1]), \
-                 mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_write), \
-                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+            with contextlib.ExitStack() as stack:
+                for p in (
+                    mock.patch.object(bot_ext, "XRAY_CFG", cfg_p),
+                    mock.patch.object(bot_ext, "AI_BEST_META_FILE", best_m),
+                    mock.patch.object(bot_ext, "AI_TG_META_FILE", tg_m),
+                    mock.patch.object(bot_ext, "AI_SCAN_CANDIDATES_FILE", scan_p),
+                    mock.patch.object(bot_ext.time, "time", return_value=9999999999),
+                    mock.patch.object(bot_ext, "ai_node_file_lock", mock.MagicMock()),
+                    mock.patch.object(bot_ext, "agh_file_lock", mock.MagicMock()),
+                    mock.patch.object(bot_ext, "vpn_route_file_lock", mock.MagicMock()),
+                    mock.patch.object(bot_ext, "ai_service_active", return_value=True),
+                    mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False),
+                    mock.patch.object(bot_ext, "_sync_ai_mangle_direct", return_value=(True, "")),
+                    mock.patch.object(bot_ext, "_sync_ai_nat_redirect", return_value=(True, "")),
+                    mock.patch.object(bot_ext, "_validate_xray_cfg_text", side_effect=lambda t: (val_calls.append(1), (True, ""))[1]),
+                    mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_write),
+                    mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")),
+                ):
+                    stack.enter_context(p)
                 ok_i, info_i = bot_ext.ai_install_best_candidate(1)
             self.assertFalse(ok_i)
             self.assertIn("откат", info_i)

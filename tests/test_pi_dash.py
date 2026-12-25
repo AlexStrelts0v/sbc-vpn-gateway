@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import http.client
 import importlib.util
@@ -384,25 +385,29 @@ class TestPiDashEndpoints(unittest.TestCase):
             pi_dash.st.update({"pgw": 1.1, "pext": 44.5})
 
         try:
-            with mock.patch.object(bot_ext, "_run_out", side_effect=fake_run_out), \
-                 mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
-                 mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
-                 mock.patch.object(bot_ext, "ai_best_meta", return_value={"remark": "DE-1", "limited": False}), \
-                 mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
-                 mock.patch.object(bot_ext, "ai_fast_meta", return_value={"remark": "PL-Fast", "country": "PL", "limited": False, "no_yt_ads": False, "ms": 205, "mbps": 42.5}), \
-                 mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
-                 mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True), \
-                 mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
-                 mock.patch.object(bot_ext, "ai_tg_meta", return_value={"tg1": {"remark": "NL-1", "limited": False}, "tg2": {"remark": "FI-WL", "limited": True}}), \
-                 mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}, "04:ba:d6:00:00:01": {"name": "Роутер"}}), \
-                 mock.patch.object(bot_ext, "get_bypass_macs", return_value={"aa:bb:cc:dd:ee:02"}), \
-                 mock.patch.object(bot_ext, "read_ip_neigh", return_value=neigh_rows), \
-                 mock.patch.object(pi_dash.sp, "run", return_value=vc_mock), \
-                 mock.patch.object(pi_dash, "get_temp", return_value=51.4), \
-                 mock.patch.object(pi_dash, "get_uptime", return_value="5 д 1 ч"), \
-                 mock.patch.object(pi_dash, "get_mem", return_value=("MEM", "200", "415", 48.2)), \
-                 mock.patch.object(pi_dash, "_read_mem_metrics", return_value=(415, 50, 215, 130, 200, 414, 102, 312, 48.2)), \
-                 mock.patch.object(pi_dash, "get_conntrack", return_value="77"):
+            with contextlib.ExitStack() as stack:
+                for p in (
+                    mock.patch.object(bot_ext, "_run_out", side_effect=fake_run_out),
+                    mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"),
+                    mock.patch.object(bot_ext, "ai_get_mode", return_value="best"),
+                    mock.patch.object(bot_ext, "ai_best_meta", return_value={"remark": "DE-1", "limited": False}),
+                    mock.patch.object(bot_ext, "ai_fast_exists", return_value=True),
+                    mock.patch.object(bot_ext, "ai_fast_meta", return_value={"remark": "PL-Fast", "country": "PL", "limited": False, "no_yt_ads": False, "ms": 205, "mbps": 42.5}),
+                    mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True),
+                    mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True),
+                    mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"),
+                    mock.patch.object(bot_ext, "ai_tg_meta", return_value={"tg1": {"remark": "NL-1", "limited": False}, "tg2": {"remark": "FI-WL", "limited": True}}),
+                    mock.patch.object(bot_ext, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "PC"}, "04:ba:d6:00:00:01": {"name": "Роутер"}}),
+                    mock.patch.object(bot_ext, "get_bypass_macs", return_value={"aa:bb:cc:dd:ee:02"}),
+                    mock.patch.object(bot_ext, "read_ip_neigh", return_value=neigh_rows),
+                    mock.patch.object(pi_dash.sp, "run", return_value=vc_mock),
+                    mock.patch.object(pi_dash, "get_temp", return_value=51.4),
+                    mock.patch.object(pi_dash, "get_uptime", return_value="5 д 1 ч"),
+                    mock.patch.object(pi_dash, "get_mem", return_value=("MEM", "200", "415", 48.2)),
+                    mock.patch.object(pi_dash, "_read_mem_metrics", return_value=(415, 50, 215, 130, 200, 414, 102, 312, 48.2)),
+                    mock.patch.object(pi_dash, "get_conntrack", return_value="77"),
+                ):
+                    stack.enter_context(p)
                 pi_dash._invalidate_cache()
                 pi_dash.refresh_cache()
                 with mock.patch.object(pi_dash, "DASH_REQUIRE_AUTH_GET", False):
