@@ -136,7 +136,7 @@ class TestPiDashAuditRound2(unittest.TestCase):
         for sink in ("innerHTML", "outerHTML", "document.write"):
             self.assertNotIn(sink, pi_dash.P)
         self.assertNotIn('getElementById("devmsg")', pi_dash.P)
-        self.assertIn("«Проверить тракт»", pi_dash.P)
+        self.assertIn("«Проверка связи»", pi_dash.P)
         self.assertIn("else if(savedNodes)restoreChildren(btn,savedNodes);", pi_dash.P)
 
     def test_duplicate_origin_sec_fetch_site_and_auth_token_rejected(self):
@@ -455,25 +455,45 @@ class TestPiDashAuditRound2(unittest.TestCase):
                 srv.get_request()
         raw_conn2.close.assert_called_once()
 
-        # process_request_thread performs do_handshake with 5.0s timeout and releases _req_sem exactly once
+        # _start_tls_server_if_configured logs warning when cert/key unreadable
+        stderr_buf = io.StringIO()
+        with mock.patch.object(pi_dash, "_tls_files_readable", return_value=False), \
+             mock.patch.object(pi_dash.sys, "stderr", stderr_buf):
+            self.assertIsNone(pi_dash._start_tls_server_if_configured("/missing/c.pem", "/missing/k.pem"))
+        self.assertIn("Предупреждение", stderr_buf.getvalue())
+
+        # process_request_thread uses non-blocking do_handshake + select loop with 5.0s deadline and releases _req_sem once
         srv._req_sem = threading.BoundedSemaphore(8)
         srv.shutdown_request = mock.MagicMock()
         bad_tls_sock = mock.MagicMock()
         bad_tls_sock.do_handshake.side_effect = ssl.SSLError("bad handshake")
         self.assertTrue(srv._req_sem.acquire(blocking=False))
         srv.process_request_thread(bad_tls_sock, ("127.0.0.1", 6000))
-        bad_tls_sock.settimeout.assert_called_once_with(5.0)
+        bad_tls_sock.setblocking.assert_called_once_with(False)
         bad_tls_sock.do_handshake.assert_called_once_with()
         srv.shutdown_request.assert_called_once_with(bad_tls_sock)
         self.assertEqual(srv._req_sem._value, 8)
 
-        # Successful handshake delegates to ThreadingHTTPServer.process_request_thread without double-release
-        ok_tls_sock = mock.MagicMock()
+        # SSLWantReadError waits on select and times out cleanly if peer stalls (TLS Slowloris)
+        stall_sock = mock.MagicMock()
+        stall_sock.do_handshake.side_effect = ssl.SSLWantReadError()
         self.assertTrue(srv._req_sem.acquire(blocking=False))
-        with mock.patch.object(pi_dash.http.server.ThreadingHTTPServer, "process_request_thread") as m_base:
+        with mock.patch.object(pi_dash.select, "select", return_value=([], [], [])) as m_sel:
+            srv.process_request_thread(stall_sock, ("127.0.0.1", 6002))
+        m_sel.assert_called_once()
+        srv.shutdown_request.assert_called_with(stall_sock)
+        self.assertEqual(srv._req_sem._value, 8)
+
+        # Successful handshake (with WantWrite -> ok) restores blocking mode and 5.0s timeout
+        ok_tls_sock = mock.MagicMock()
+        ok_tls_sock.do_handshake.side_effect = [ssl.SSLWantWriteError(), None]
+        self.assertTrue(srv._req_sem.acquire(blocking=False))
+        with mock.patch.object(pi_dash.select, "select", return_value=([], [ok_tls_sock], [])), \
+             mock.patch.object(pi_dash.http.server.ThreadingHTTPServer, "process_request_thread") as m_base:
             srv.process_request_thread(ok_tls_sock, ("127.0.0.1", 6001))
+        self.assertEqual(ok_tls_sock.setblocking.call_args_list, [mock.call(False), mock.call(True)])
         ok_tls_sock.settimeout.assert_called_once_with(5.0)
-        ok_tls_sock.do_handshake.assert_called_once_with()
+        self.assertEqual(ok_tls_sock.do_handshake.call_count, 2)
         m_base.assert_called_once_with(srv, ok_tls_sock, ("127.0.0.1", 6001))
         self.assertEqual(srv._req_sem._value, 8)
 

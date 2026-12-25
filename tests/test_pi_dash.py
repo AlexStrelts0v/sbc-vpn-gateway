@@ -395,8 +395,9 @@ class TestPiDashEndpoints(unittest.TestCase):
                  mock.patch.object(pi_dash, "get_conntrack", return_value="77"):
                 pi_dash._invalidate_cache()
                 pi_dash.refresh_cache()
-                h = self._make_get_handler("/api")
-                h.do_GET()
+                with mock.patch.object(pi_dash, "DASH_REQUIRE_AUTH_GET", False):
+                    h = self._make_get_handler("/api")
+                    h.do_GET()
         finally:
             with pi_dash._st_lock:
                 pi_dash.st.update(pi_dash._st_orig)
@@ -438,7 +439,8 @@ class TestPiDashEndpoints(unittest.TestCase):
 
         hc_api = pi_dash.HistoryCollector(window_ticks=15, maxlen=120)
         hc_api.push(11.2, 49.8, 54.6, ts=1700000000, rx=3.14, tx=0.72, vrx=1.5, vtx=0.3, pgw=0.9, pext=38.2)
-        with mock.patch.object(pi_dash, "_history", hc_api):
+        with mock.patch.object(pi_dash, "_history", hc_api), \
+             mock.patch.object(pi_dash, "DASH_REQUIRE_AUTH_GET", False):
             hh = self._make_get_handler("/api/history")
             hh.do_GET()
         self.assertEqual(hh._status, 200)
@@ -719,14 +721,15 @@ class TestPiDashEndpoints(unittest.TestCase):
             "pinmodal", "submitPin", "Сменить PIN", "Выйти", "xallbtn", "xall-off", "xall-on",
             "Состояние шлюза", "Нагрузка, RAM и температура", "RAM (%)", "RAM пик:",
             "hrdot", "schart", "pchart", "hchart", "devlist", "modepill",
-            "ZRAM / Swap", "memrb", "memsb", "Шлюз", "Xray-All АВТО",
+            "ZRAM / Swap", "memrb", "memsb", "Шлюз", "Всё через Xray · АВТО", "Штатный (WG)", "Проверка связи",
             "pane-overview", "pane-telemetry", "pane-devices", "pane-system",
             "Ctrl+K", "Shift+T", "data-theme", "tabular-nums", "15м", "1ч", "6ч", "24ч",
             "ov-bottom", "ctl-grid", "sys-bottom", "probemin", "Управление",
             "100% потерь", "execCommand", "AbortController", "isAsciiPin",
+            "#confirm-modal{z-index:75}", "overflow-wrap:anywhere", "reauthbtn",
         ):
             self.assertIn(token, html)
-        for forbidden in ("<pre id=mem>", "/switch_wg", "swbtn", "https://", "innerHTML", "outerHTML", "document.write", "innerText"):
+        for forbidden in ("<pre id=mem>", "/switch_wg", "swbtn", "https://", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "innerText", "id=rstbtn", ".mono{", ".ico-lg{", "--accent-btn:", "--border:", "--border-strong:", "--card:", "--shadow:"):
             self.assertNotIn(forbidden, html)
         self.assertNotIn("http://", html.replace("http://www.w3.org/2000/svg", ""))
         emojis = [ch for ch in html if ord(ch) > 0x2600 or (0x1F000 <= ord(ch) <= 0x1FAFF)]
@@ -1286,7 +1289,8 @@ class TestPiDashEndpoints(unittest.TestCase):
         hc = pi_dash.HistoryCollector(window_ticks=1, maxlen=120, long_bucket_size=2, long_maxlen=288)
         for i in range(160):
             hc.push(cpu=15.0, temp=50.0, ram=52.0, ts=1700000000 + i * 30)
-        with mock.patch.object(pi_dash, "_history", hc):
+        with mock.patch.object(pi_dash, "_history", hc), \
+             mock.patch.object(pi_dash, "DASH_REQUIRE_AUTH_GET", False):
             # Without ?range -> exact legacy keys {"step", "points"}
             h_leg = self._make_get_handler("/api/history")
             h_leg.do_GET()

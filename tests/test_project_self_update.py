@@ -545,8 +545,10 @@ class TestProjectSelfUpdate(unittest.TestCase):
         self.assertFalse(data["project"]["configured"])
         m_proj.assert_not_called()
 
-        # Normal GET/POST sanitize project URL strictly
+        # Normal GET before check returns never_checked without calling network; POST populates cache and sanitizes URL
         pi_dash.DASH_HTTP_DEMO = False
+        pi_dash._updates_cache = None
+        pi_dash._updates_cache_ts = 0.0
         fake_bin = {"checked_at": 100, "cached": False, "cooldown": False, "adguard": {"status": "up_to_date"}, "xray": {"status": "up_to_date"}}
         fake_proj = {
             "configured": True, "mode": "releases", "repo": "acme/gw", "ref": "v2.1.0",
@@ -554,14 +556,20 @@ class TestProjectSelfUpdate(unittest.TestCase):
             "status": "update_available", "url": "https://evil.example/acme/gw/releases/tag/v2.1.0",
             "published_at": "2026-12-25", "error": "",
         }
-        with mock.patch.object(bot_ext, "check_bin_updates", return_value=fake_bin), \
-             mock.patch.object(bot_ext, "check_project_update", return_value=fake_proj):
-            st2, d2 = _dash_call("GET", "/api/updates", is_tls=True)
+        with mock.patch.object(bot_ext, "check_bin_updates", return_value=fake_bin) as m_b, \
+             mock.patch.object(bot_ext, "check_project_update", return_value=fake_proj) as m_p:
+            st0, d0 = _dash_call("GET", "/api/updates", is_tls=True)
+            m_b.assert_not_called()
+            m_p.assert_not_called()
             st3, d3 = _dash_call("POST", "/api/updates/check", headers={"X-Auth-Token": "654321"}, body={})
+            st2, d2 = _dash_call("GET", "/api/updates", is_tls=True)
+        self.assertEqual(st0, 200)
+        self.assertTrue(d0["never_checked"])
         self.assertEqual(st2, 200)
         self.assertEqual(st3, 200)
         self.assertEqual(d2["project"]["latest_version"], "v2.1.0")
         self.assertEqual(d2["project"]["url"], "")
+        self.assertTrue(d2["cached"])
         self.assertEqual(d3["project"]["status"], "update_available")
 
         # Manage menu remains 6 rows and bot callbacks handle prep/apply/cancel

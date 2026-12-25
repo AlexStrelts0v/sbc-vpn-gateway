@@ -43,8 +43,11 @@ SAMPLE_WG_CONF = (
 class TestDashboardPolish(unittest.TestCase):
     def test_pause_ag_timeout_silent_msg_p2p_style_and_confirms(self):
         html = pi_dash.P
-        self.assertIn("timeout:42000", html)
+        self.assertIn("timeout:45000", html)
         self.assertNotIn("timeout:25000", html)
+        self.assertIn("timeout:55000", html)
+        self.assertIn("body:{enable:!isXall}", html)
+        self.assertIn("body:{enable:!isP2p}", html)
         self.assertIn("if(!cfg.silentMsg)toast(msgTxt,\"ok\")", html)
         self.assertIn("button.actbtn.p2p-on", html)
         self.assertIn('p2pOn?"p2p-on":"xall-off"', html)

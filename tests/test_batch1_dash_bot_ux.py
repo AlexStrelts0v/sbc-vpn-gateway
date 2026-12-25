@@ -117,11 +117,17 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         self._orig_auth_get = pi_dash.DASH_REQUIRE_AUTH_GET
         self._orig_pin = pi_dash._get_dash_pin()
         self._orig_reboot_ts = pi_dash._sys_reboot_last_ts
+        self._orig_self_rst_ts = pi_dash._self_restart_last_ts
+        self._orig_upd_cache = pi_dash._updates_cache
+        self._orig_upd_cache_ts = pi_dash._updates_cache_ts
         pi_dash._tls_active = True
         pi_dash.DASH_HTTP_DEMO = False
         pi_dash.DASH_REQUIRE_AUTH_GET = False
         pi_dash._set_dash_pin("654321")
         pi_dash._sys_reboot_last_ts = 0.0
+        pi_dash._self_restart_last_ts = 0.0
+        pi_dash._updates_cache = None
+        pi_dash._updates_cache_ts = 0.0
         pi_dash._pin_fails.clear()
 
     def tearDown(self):
@@ -130,6 +136,9 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         pi_dash.DASH_REQUIRE_AUTH_GET = self._orig_auth_get
         pi_dash._set_dash_pin(self._orig_pin)
         pi_dash._sys_reboot_last_ts = self._orig_reboot_ts
+        pi_dash._self_restart_last_ts = self._orig_self_rst_ts
+        pi_dash._updates_cache = self._orig_upd_cache
+        pi_dash._updates_cache_ts = self._orig_upd_cache_ts
         pi_dash._pin_fails.clear()
 
     def test_service_restart_whitelist_auth_csrf_and_demo_block(self):
@@ -147,15 +156,16 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         h_csrf.do_POST()
         self.assertEqual(h_csrf._status, 403)
 
-        # Demo mode (even with _tls_active=False and valid PIN) -> 403, no systemctl
+        # Demo mode (even with _tls_active=False and valid PIN) -> 403 Demo Mode, no IPC/systemctl
         pi_dash._tls_active = False
         pi_dash.DASH_HTTP_DEMO = True
-        with mock.patch.object(pi_dash, "_run_systemctl_restart") as m_rst, \
+        with mock.patch.object(bot_ext, "ctl_request") as m_ctl, \
              mock.patch.object(pi_dash, "_schedule_delayed_systemctl") as m_del:
             h_demo = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "xray-ai"}, is_tls=False)
             h_demo.do_POST()
         self.assertEqual(h_demo._status, 403)
-        m_rst.assert_not_called()
+        self.assertEqual(_resp_json(h_demo)["error"], "Demo Mode")
+        m_ctl.assert_not_called()
         m_del.assert_not_called()
 
         # Restore TLS normal mode
@@ -164,28 +174,40 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
 
         # Non-whitelisted units -> 400
         for bad_svc in ("sshd", "tailscaled", "cron", "", "../xray-ai", 123, None):
-            with mock.patch.object(pi_dash, "_run_systemctl_restart") as m_rst:
+            with mock.patch.object(bot_ext, "ctl_request") as m_ctl:
                 h_bad = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": bad_svc})
                 h_bad.do_POST()
             self.assertEqual(h_bad._status, 400, f"Expected 400 for service={bad_svc!r}")
-            m_rst.assert_not_called()
+            m_ctl.assert_not_called()
 
-        # Allowed non-self units call _run_systemctl_restart
+        # Allowed non-self units route through IPC service_restart
         for good_svc in ("AdGuardHome", "xray-ai", "wg-quick@wg0", "tg-bot"):
-            with mock.patch.object(pi_dash, "_run_systemctl_restart", return_value=(True, f"OK {good_svc}")) as m_rst:
+            with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "service": good_svc, "info": f"OK {good_svc}"})) as m_ctl:
                 h_ok = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": good_svc})
                 h_ok.do_POST()
             self.assertEqual(h_ok._status, 200)
             self.assertTrue(_resp_json(h_ok)["ok"])
-            m_rst.assert_called_once_with(good_svc)
+            m_ctl.assert_called_once_with({"action": "service_restart", "service": good_svc}, timeout=45.0)
+
+        # IPC unavailable -> 503; timeout -> 504
+        with mock.patch.object(bot_ext, "ctl_request", side_effect=FileNotFoundError("no sock")):
+            h_503 = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "xray-ai"})
+            h_503.do_POST()
+        self.assertEqual(h_503._status, 503)
+        with mock.patch.object(bot_ext, "ctl_request", side_effect=TimeoutError("timeout")):
+            h_504 = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "xray-ai"})
+            h_504.do_POST()
+        self.assertEqual(h_504._status, 504)
 
     def test_pi_dash_self_restart_and_reboot_respond_before_delayed_systemctl(self):
+        self.assertEqual(pi_dash._SELF_RESTART_COOLDOWN_SEC, 15.0)
+        self.assertEqual(pi_dash._REBOOT_COOLDOWN_SEC, 30.0)
         events = []
 
         def _fake_schedule(action, target=None, delay=1.5):
             events.append(("schedule", action, target, delay, len(cur_h.wfile.getvalue())))
 
-        # 1) pi-dash self-restart
+        # 1) pi-dash self-restart: timer starts BEFORE 200 OK
         cur_h = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "pi-dash"})
         with mock.patch.object(pi_dash, "_schedule_delayed_systemctl", side_effect=_fake_schedule):
             cur_h.do_POST()
@@ -195,7 +217,33 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         self.assertTrue(body["delayed"])
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][1:4], ("restart", "pi-dash", 1.5))
-        self.assertGreater(events[0][4], 0, "HTTP 200 JSON must be written before scheduling pi-dash restart")
+        self.assertEqual(events[0][4], 0, "Timer must start before sending HTTP 200")
+
+        # 1b) Immediate second pi-dash self-restart hits 15s cooldown -> 409
+        h_sr_409 = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "pi-dash"})
+        with mock.patch.object(pi_dash, "_schedule_delayed_systemctl") as m_sr2:
+            h_sr_409.do_POST()
+        self.assertEqual(h_sr_409._status, 409)
+        m_sr2.assert_not_called()
+
+        # 1c) RuntimeError from Timer.start resets self-restart cooldown and returns 500
+        pi_dash._self_restart_last_ts = 0.0
+        h_sr_500 = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "pi-dash"})
+        with mock.patch.object(pi_dash, "_schedule_delayed_systemctl", side_effect=RuntimeError("no threads")):
+            h_sr_500.do_POST()
+        self.assertEqual(h_sr_500._status, 500)
+        self.assertEqual(pi_dash._self_restart_last_ts, 0.0)
+
+        # 1d) Active mutation blocks pi-dash self-restart -> 409
+        self.assertTrue(pi_dash._mut_sem.acquire(blocking=False))
+        try:
+            h_sr_busy = _mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "pi-dash"})
+            with mock.patch.object(pi_dash, "_schedule_delayed_systemctl") as m_srb:
+                h_sr_busy.do_POST()
+            self.assertEqual(h_sr_busy._status, 409)
+            m_srb.assert_not_called()
+        finally:
+            pi_dash._mut_sem.release()
 
         # 2) System reboot demo block (even without TLS flag)
         pi_dash._tls_active = False
@@ -204,6 +252,7 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
             h_demo = _mk_handler("POST", "/api/system/reboot", headers={"X-Auth-Token": "654321"}, body={}, is_tls=False)
             h_demo.do_POST()
         self.assertEqual(h_demo._status, 403)
+        self.assertEqual(_resp_json(h_demo)["error"], "Demo Mode")
         m_del.assert_not_called()
 
         # 3) System reboot auth & CSRF
@@ -216,7 +265,35 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         h_csrf.do_POST()
         self.assertEqual(h_csrf._status, 403)
 
-        # 4) System reboot sends 200 BEFORE scheduling delayed reboot
+        # 3b) Active mutation or service restart blocks reboot -> 409
+        self.assertTrue(pi_dash._mut_sem.acquire(blocking=False))
+        try:
+            h_rb_busy = _mk_handler("POST", "/api/system/reboot", headers={"X-Auth-Token": "654321"}, body={})
+            with mock.patch.object(pi_dash, "_schedule_delayed_systemctl") as m_rbb:
+                h_rb_busy.do_POST()
+            self.assertEqual(h_rb_busy._status, 409)
+            m_rbb.assert_not_called()
+        finally:
+            pi_dash._mut_sem.release()
+
+        self.assertTrue(pi_dash._svc_restart_lock.acquire(blocking=False))
+        try:
+            h_rb_svc = _mk_handler("POST", "/api/system/reboot", headers={"X-Auth-Token": "654321"}, body={})
+            with mock.patch.object(pi_dash, "_schedule_delayed_systemctl") as m_rbs:
+                h_rb_svc.do_POST()
+            self.assertEqual(h_rb_svc._status, 409)
+            m_rbs.assert_not_called()
+        finally:
+            pi_dash._svc_restart_lock.release()
+
+        # 3c) RuntimeError from Timer.start resets reboot cooldown and returns 500
+        h_rb_500 = _mk_handler("POST", "/api/system/reboot", headers={"X-Auth-Token": "654321"}, body={})
+        with mock.patch.object(pi_dash, "_schedule_delayed_systemctl", side_effect=RuntimeError("can't start")):
+            h_rb_500.do_POST()
+        self.assertEqual(h_rb_500._status, 500)
+        self.assertEqual(pi_dash._sys_reboot_last_ts, 0.0)
+
+        # 4) System reboot starts timer BEFORE sending HTTP 200
         events.clear()
         cur_h = _mk_handler("POST", "/api/system/reboot", headers={"X-Auth-Token": "654321"}, body={})
         with mock.patch.object(pi_dash, "_schedule_delayed_systemctl", side_effect=_fake_schedule):
@@ -225,9 +302,9 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         self.assertTrue(_resp_json(cur_h)["delayed"])
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][1:4], ("reboot", None, 1.5))
-        self.assertGreater(events[0][4], 0, "HTTP 200 JSON must be written before scheduling reboot")
+        self.assertEqual(events[0][4], 0, "Timer must start before sending HTTP 200")
 
-        # 5) Immediate second reboot hits cooldown -> 409
+        # 5) Immediate second reboot hits 30s cooldown -> 409
         h_409 = _mk_handler("POST", "/api/system/reboot", headers={"X-Auth-Token": "654321"}, body={})
         with mock.patch.object(pi_dash, "_schedule_delayed_systemctl") as m_del2:
             h_409.do_POST()
@@ -258,16 +335,33 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
                 "error": "",
             },
         }
+        fake_proj_sha = {
+            "configured": True,
+            "mode": "branch",
+            "repo": "acme/gw",
+            "ref": "main",
+            "installed_version": None,
+            "installed_sha": "a" * 40,
+            "latest_version": None,
+            "latest_sha": "b" * 40,
+            "status": "update_available",
+            "url": "https://github.com/acme/gw/commit/" + "b" * 40,
+            "published_at": "2026-12-25T10:00:00Z",
+            "error": "",
+            "cooldown": True,
+        }
 
         # GET /api/updates in demo mode -> safe stub, zero network call
         pi_dash.DASH_HTTP_DEMO = True
-        with mock.patch.object(bot_ext, "check_bin_updates") as m_chk:
+        with mock.patch.object(bot_ext, "check_bin_updates") as m_chk, \
+             mock.patch.object(bot_ext, "check_project_update") as m_pchk:
             h_gd = _mk_handler("GET", "/api/updates", is_tls=False)
             h_gd.do_GET()
         self.assertEqual(h_gd._status, 200)
         gd_body = _resp_json(h_gd)
         self.assertTrue(gd_body["demo"])
         m_chk.assert_not_called()
+        m_pchk.assert_not_called()
 
         # POST /api/updates/check in demo mode -> 403, zero network call
         pi_dash._tls_active = False
@@ -275,19 +369,29 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
             h_pd = _mk_handler("POST", "/api/updates/check", headers={"X-Auth-Token": "654321"}, body={}, is_tls=False)
             h_pd.do_POST()
         self.assertEqual(h_pd._status, 403)
+        self.assertEqual(_resp_json(h_pd)["error"], "Demo Mode")
         m_chk2.assert_not_called()
 
-        # Normal GET /api/updates -> calls force=False and strips untrusted URL
+        # GET /api/updates with DASH_REQUIRE_AUTH_GET=1 enforces auth
         pi_dash._tls_active = True
         pi_dash.DASH_HTTP_DEMO = False
-        with mock.patch.object(bot_ext, "check_bin_updates", return_value=fake_res) as m_get:
-            h_g = _mk_handler("GET", "/api/updates", is_tls=True)
-            h_g.do_GET()
-        self.assertEqual(h_g._status, 200)
-        m_get.assert_called_once_with(force=False)
-        g_body = _resp_json(h_g)
-        self.assertEqual(g_body["adguard"]["url"], fake_res["adguard"]["url"])
-        self.assertEqual(g_body["xray"]["url"], "")
+        pi_dash.DASH_REQUIRE_AUTH_GET = True
+        h_g401 = _mk_handler("GET", "/api/updates", is_tls=True)
+        h_g401.do_GET()
+        self.assertEqual(h_g401._status, 401)
+        pi_dash.DASH_REQUIRE_AUTH_GET = False
+
+        # Empty GET /api/updates -> strictly memory-only (never_checked=True, zero calls)
+        with mock.patch.object(bot_ext, "check_bin_updates") as m_get, \
+             mock.patch.object(bot_ext, "check_project_update") as m_pget:
+            h_g0 = _mk_handler("GET", "/api/updates", is_tls=True)
+            h_g0.do_GET()
+        self.assertEqual(h_g0._status, 200)
+        g0_body = _resp_json(h_g0)
+        self.assertTrue(g0_body["never_checked"])
+        self.assertFalse(g0_body["cached"])
+        m_get.assert_not_called()
+        m_pget.assert_not_called()
 
         # Normal POST /api/updates/check requires PIN + CSRF
         h_401 = _mk_handler("POST", "/api/updates/check", body={})
@@ -297,16 +401,53 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         h_csrf.do_POST()
         self.assertEqual(h_csrf._status, 403)
 
-        # Normal POST /api/updates/check calls force=True and preserves cooldown flag
-        cool_res = dict(fake_res, cached=True, cooldown=True)
-        with mock.patch.object(bot_ext, "check_bin_updates", return_value=cool_res) as m_post:
+        # POST /api/updates/check runs force=True, merges proj cooldown, truncates SHAs to 12, caches for GET
+        with mock.patch.object(bot_ext, "check_bin_updates", return_value=fake_res) as m_post, \
+             mock.patch.object(bot_ext, "check_project_update", return_value=fake_proj_sha) as m_ppost:
             h_p = _mk_handler("POST", "/api/updates/check", headers={"X-Auth-Token": "654321"}, body={})
             h_p.do_POST()
         self.assertEqual(h_p._status, 200)
         m_post.assert_called_once_with(force=True)
+        m_ppost.assert_called_once_with(force=True)
         p_body = _resp_json(h_p)
         self.assertTrue(p_body["cooldown"])
-        self.assertTrue(p_body["cached"])
+        self.assertEqual(p_body["adguard"]["url"], fake_res["adguard"]["url"])
+        self.assertEqual(p_body["xray"]["url"], "")
+        self.assertEqual(p_body["project"]["installed_sha"], "a" * 12)
+        self.assertEqual(p_body["project"]["latest_sha"], "b" * 12)
+
+        # Subsequent GET /api/updates reads from memory cache without calling bot_ext
+        with mock.patch.object(bot_ext, "check_bin_updates") as m_get2, \
+             mock.patch.object(bot_ext, "check_project_update") as m_pget2:
+            h_g = _mk_handler("GET", "/api/updates", is_tls=True)
+            h_g.do_GET()
+        self.assertEqual(h_g._status, 200)
+        g_body = _resp_json(h_g)
+        self.assertTrue(g_body["cached"])
+        self.assertFalse(g_body["never_checked"])
+        self.assertEqual(g_body["adguard"]["latest"], "v1.0.4")
+        m_get2.assert_not_called()
+        m_pget2.assert_not_called()
+
+        # Exception in check_project_update() is isolated -> 200 with bin results intact
+        with mock.patch.object(bot_ext, "check_bin_updates", return_value=dict(fake_res, cooldown=False)), \
+             mock.patch.object(bot_ext, "check_project_update", side_effect=RuntimeError("git boom")):
+            h_iso = _mk_handler("POST", "/api/updates/check", headers={"X-Auth-Token": "654321"}, body={})
+            h_iso.do_POST()
+        self.assertEqual(h_iso._status, 200)
+        iso_body = _resp_json(h_iso)
+        self.assertEqual(iso_body["adguard"]["latest"], "v1.0.4")
+        self.assertEqual(iso_body["project"]["status"], "unknown")
+        self.assertIn("RuntimeError", iso_body["project"]["error"])
+
+        # _updates_lock held -> 409
+        self.assertTrue(pi_dash._updates_lock.acquire(blocking=False))
+        try:
+            h_u409 = _mk_handler("POST", "/api/updates/check", headers={"X-Auth-Token": "654321"}, body={})
+            h_u409.do_POST()
+            self.assertEqual(h_u409._status, 409)
+        finally:
+            pi_dash._updates_lock.release()
 
 
 class TestTgBotXrayAllTwoStepConfirm(unittest.TestCase):

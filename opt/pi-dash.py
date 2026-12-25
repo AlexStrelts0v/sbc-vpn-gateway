@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -48,10 +49,16 @@ _ag_pause_lock = threading.Lock()
 _probe_lock = threading.Lock()
 _logs_lock = threading.Lock()
 _svc_restart_lock = threading.Lock()
+_self_restart_last_ts = 0.0
+_SELF_RESTART_COOLDOWN_SEC = 15.0
 _sys_reboot_lock = threading.Lock()
 _sys_reboot_last_ts = 0.0
-_REBOOT_COOLDOWN_SEC = 10.0
+_REBOOT_COOLDOWN_SEC = 30.0
 _updates_lock = threading.Lock()
+_updates_cache_lock = threading.Lock()
+_updates_cache = None
+_updates_cache_ts = 0.0
+_UPDATES_CACHE_TTL = float(getattr(bot_ext, "_BIN_UPDATE_CACHE_TTL", 900.0))
 _DELAYED_ACTION_SEC = 1.5
 _DASH_RESTART_SERVICES = ("AdGuardHome", "xray-ai", "wg-quick@wg0", "tg-bot", "pi-dash")
 _DASH_RESTART_SERVICES_SET = frozenset(_DASH_RESTART_SERVICES)
@@ -65,7 +72,10 @@ _net_top_lock = threading.Lock()
 _net_top_cache_lock = threading.Lock()
 _net_top_cache = {"ts": -999.0, "items": []}
 _NET_TOP_CACHE_TTL = 2.0
-_mut_sem = threading.BoundedSemaphore(3)
+_MUT_MAX_CONCURRENCY = 3
+_mut_sem = threading.BoundedSemaphore(_MUT_MAX_CONCURRENCY)
+_mut_exclusive_lock = threading.Lock()
+_read_sem = threading.BoundedSemaphore(2)
 _err_log_lock = threading.Lock()
 _err_log_last = {}
 _pin_lock = threading.Lock()
@@ -79,7 +89,7 @@ DASH_TLS_CERT = os.environ.get("DASH_TLS_CERT", "/etc/ssl/vpnpi/cert.pem")
 DASH_TLS_KEY = os.environ.get("DASH_TLS_KEY", "/etc/ssl/vpnpi/key.pem")
 DASH_TLS_PORT = 443
 DASH_HTTP_DEMO = os.environ.get("DASH_HTTP_DEMO", "0").strip() == "1"
-DASH_REQUIRE_AUTH_GET = os.environ.get("DASH_REQUIRE_AUTH_GET", "0").strip() == "1"
+DASH_REQUIRE_AUTH_GET = os.environ.get("DASH_REQUIRE_AUTH_GET", "1").strip() == "1"
 _tls_active = False
 _AG_PAUSE_DNAT_RE = re.compile(r"(?:--to-destination\s+|to:)8\.8\.8\.8:53(?:\s|$)")
 AG_PAUSE_FILE = bot_ext.AG_PAUSE_FILE
@@ -488,6 +498,77 @@ def _should_start_http_server(tls_active=None, http_demo=None):
     ta = _tls_active if tls_active is None else bool(tls_active)
     hd = DASH_HTTP_DEMO if http_demo is None else bool(http_demo)
     return (not ta) or hd
+
+
+def _demo_api_payload():
+    """Синтетическая заглушка /api для demo-режима без вызова dat() и чтения /proc/*."""
+    return {
+        "http_demo": True,
+        "t": None, "up": "демо", "mem": "--", "mu": "0", "mt": "0", "mp": 0.0,
+        "ma": 0, "su": 0, "st": 0, "sp": 0.0,
+        "cpu": 0.0, "rx": 0.0, "tx": 0.0, "vrx": 0.0, "vtx": 0.0,
+        "pgw": None, "pext": None,
+        "wg_info": {"active": False, "handshake": "скрыто (демо)", "rx_total": "0 B", "tx_total": "0 B"},
+        "ai": {"mode": "demo", "node": "", "limited": False},
+        "tg": {"mode": "demo", "nodes": [], "limited": False},
+        "fast": None,
+        "services": {u: False for u, _ in _SERVICES},
+        "xray_all": False,
+        "xray_all_auto": False,
+        "wg_profile": "",
+        "wg_profiles": [],
+        "p2p_block": False,
+        "net_mode": "Demo",
+        "ru": "0", "ru_health": None, "disk": None,
+        "cn": "0", "pw": "Н/Д", "ag": "Демо",
+        "ag_pause_until": 0,
+        "dl": [], "devices": [],
+        "devices_summary": {"online": 0, "total": 0, "bypass": 0},
+    }
+
+
+def _demo_history_payload(rng=None):
+    """Синтетическая заглушка /api/history для demo-режима без чтения реального _history."""
+    norm = str(rng or "").strip().lower()
+    if rng is not None:
+        if norm not in _HIST_RANGES:
+            norm = "1h"
+        _tier, _limit, step_sec = _HIST_RANGES[norm]
+        return {"http_demo": True, "range": norm, "step": step_sec, "step_sec": step_sec, "points": []}
+    return {"http_demo": True, "step": _HIST_STEP_SEC, "points": []}
+
+
+def _safe_device_model():
+    """Определяет модель устройства для <title> без утечки socket.gethostname()."""
+    try:
+        env_model = str(bot_ext.load_install_env().get("DEVICE_MODEL") or "").strip()
+    except Exception:
+        env_model = ""
+    if env_model:
+        val = bot_ext._sanitize_ctrl(env_model, max_len=80)
+        if val:
+            return val
+    dt_path = "/proc/device-tree/model"
+    if os.path.isfile(dt_path):
+        try:
+            with open(dt_path, "rb") as f:
+                raw = f.read(256).replace(b"\x00", b"").decode("utf-8", errors="ignore")
+            val = bot_ext._sanitize_ctrl(raw, max_len=80)
+            if val:
+                return val
+        except OSError:
+            pass
+    dmi_path = "/sys/devices/virtual/dmi/id/product_name"
+    if os.path.isfile(dmi_path):
+        try:
+            with open(dmi_path, encoding="utf-8", errors="ignore") as f:
+                val = bot_ext._sanitize_ctrl(f.read(256), max_len=80)
+            junk = getattr(bot_ext, "_DMI_JUNK_NAMES", ())
+            if val and val.lower() not in junk:
+                return val
+        except OSError:
+            pass
+    return ""
 
 
 def _sanitize_api_for_demo(payload):
@@ -995,9 +1076,11 @@ def run_smoke_probe(release_lock=None):
 
     def _run_routes():
         try:
-            route_box["items"] = list(bot_ext.probe_routes(timeout=0.2))
+            items = list(bot_ext.probe_routes(timeout=0.2))
         except Exception:
-            route_box["items"] = []
+            items = []
+        with out_lock:
+            route_box["items"] = items
 
     for cid, _lbl, fn in specs:
         t = threading.Thread(target=_run_one, args=(cid, fn), daemon=True)
@@ -1041,20 +1124,34 @@ def run_smoke_probe(release_lock=None):
             "ms": ms,
             "detail": detail,
         })
-    for r in route_box["items"]:
-        if isinstance(r, dict) and r.get("id"):
-            row = {
-                "id": str(r["id"]),
-                "label": str(r.get("label") or r.get("name") or r["id"]),
-                "ok": bool(r.get("ok")),
-                "ms": r.get("ms"),
-                "detail": str(r.get("detail") or ""),
-            }
-            if r.get("status"):
-                row["status"] = str(r["status"])
-            if r.get("code"):
-                row["code"] = str(r["code"])
-            results.append(row)
+    rt_timed_out = t_rt.is_alive()
+    with out_lock:
+        route_items = list(route_box["items"])
+    appended_routes = 0
+    if not rt_timed_out:
+        for r in route_items:
+            if isinstance(r, dict) and r.get("id"):
+                row = {
+                    "id": str(r["id"]),
+                    "label": str(r.get("label") or r.get("name") or r["id"]),
+                    "ok": bool(r.get("ok")),
+                    "ms": r.get("ms"),
+                    "detail": str(r.get("detail") or ""),
+                }
+                if r.get("status"):
+                    row["status"] = str(r["status"])
+                if r.get("code"):
+                    row["code"] = str(r["code"])
+                results.append(row)
+                appended_routes += 1
+    if rt_timed_out or appended_routes == 0:
+        results.append({
+            "id": "route_timeout",
+            "label": "Инварианты маршрутов",
+            "ok": False,
+            "ms": None,
+            "detail": "таймаут",
+        })
     return {
         "ok": True,
         "ts": int(time.time()),
@@ -1553,7 +1650,7 @@ def _update_dash_env_pin(env_path, new_pin):
         new_lines.append(f"DASH_PIN={new_pin}")
     bot_ext._atomic_write(env_path, "\n".join(new_lines) + "\n", mode=0o600, root_own=True)
 
-P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>vpnpi · __VPNPI_DEVICE_MODEL__</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png"><meta name="theme-color" content="#05070e"><meta name="mobile-web-app-capable" content="yes"><script>(function(){try{var t=localStorage.getItem("dash_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t)}else{document.documentElement.setAttribute("data-theme","dark")}}catch(_){document.documentElement.setAttribute("data-theme","dark")}})()</script><style>
+P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>__VPNPI_TITLE__</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png"><meta name="theme-color" content="#05070e"><meta name="mobile-web-app-capable" content="yes"><script>(function(){try{var t=localStorage.getItem("dash_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t)}else{document.documentElement.setAttribute("data-theme","dark")}}catch(_){document.documentElement.setAttribute("data-theme","dark")}})()</script><style>
 :root,[data-theme="dark"]{
   --bg:#05070e;
   --orb-1:radial-gradient(circle,rgba(34,211,238,.18) 0%,rgba(14,165,233,.06) 40%,transparent 70%);
@@ -1570,16 +1667,12 @@ P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewpo
   --glass-spec-soft:inset 0 1px 0 rgba(255,255,255,.10);
   --glass-shadow:0 12px 36px rgba(0,0,0,.45);
   --glass-modal:linear-gradient(165deg,rgba(20,27,44,.86),rgba(10,14,24,.80));
-  --card:#121826;
   --card-sub:rgba(255,255,255,.032);
   --card-hover:rgba(255,255,255,.075);
-  --border:rgba(255,255,255,.085);
-  --border-strong:rgba(255,255,255,.15);
   --text:#f1f5f9;
   --text-muted:#9fb0c6;
   --text-dim:#6f8098;
   --accent:#38bdf8;
-  --accent-btn:#2563eb;
   --accent-soft:rgba(56,189,248,.14);
   --ok:#34d399;
   --ok-bg:rgba(16,185,129,.13);
@@ -1597,7 +1690,6 @@ P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewpo
   --axis-txt:#8d9fb8;
   --crosshair:rgba(255,255,255,.32);
   --dot-ring:#0a0e18;
-  --shadow:0 12px 36px rgba(0,0,0,.45);
   --modal-bg:rgba(3,5,12,.62);
   --track:rgba(255,255,255,.08);
   --ctrl-bg:linear-gradient(160deg,rgba(255,255,255,.07),rgba(255,255,255,.028));
@@ -1629,16 +1721,12 @@ P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewpo
   --glass-spec-soft:inset 0 1px 0 rgba(255,255,255,.85);
   --glass-shadow:0 10px 30px rgba(15,23,42,.07);
   --glass-modal:linear-gradient(165deg,rgba(255,255,255,.92),rgba(245,249,255,.84));
-  --card:#ffffff;
   --card-sub:rgba(255,255,255,.46);
   --card-hover:rgba(255,255,255,.75);
-  --border:rgba(15,23,42,.08);
-  --border-strong:rgba(15,23,42,.14);
   --text:#0f172a;
   --text-muted:#475569;
   --text-dim:#64748b;
   --accent:#0284c7;
-  --accent-btn:#0369a1;
   --accent-soft:rgba(2,132,199,.12);
   --ok:#059669;
   --ok-bg:rgba(5,150,105,.10);
@@ -1656,7 +1744,6 @@ P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewpo
   --axis-txt:#475569;
   --crosshair:rgba(15,23,42,.28);
   --dot-ring:#ffffff;
-  --shadow:0 10px 30px rgba(15,23,42,.07);
   --modal-bg:rgba(15,23,42,.28);
   --track:rgba(15,23,42,.08);
   --ctrl-bg:linear-gradient(160deg,rgba(255,255,255,.72),rgba(255,255,255,.45));
@@ -1679,10 +1766,8 @@ body::before,body::after{content:"";position:fixed;inset:0;pointer-events:none;z
 body::before{background:var(--orb-1),var(--orb-2);background-repeat:no-repeat;background-position:-18% -22%,118% -14%;background-size:720px 720px,680px 680px}
 body::after{background:var(--orb-3);background-repeat:no-repeat;background-position:52% 118%;background-size:820px 640px}
 .num{font-variant-numeric:tabular-nums}
-.mono{font-family:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;font-variant-numeric:tabular-nums}
 .ico{width:16px;height:16px;display:inline-block;flex-shrink:0;vertical-align:middle}
 .ico-sm{width:14px;height:14px}
-.ico-lg{width:18px;height:18px}
 @keyframes spin{to{transform:rotate(360deg)}}
 .spin{animation:spin .8s linear infinite}
 
@@ -1900,6 +1985,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 
 .modal-bg{position:fixed;inset:0;background:var(--modal-bg);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:14px;z-index:60}
 .modal-bg.open{display:flex}
+#confirm-modal{z-index:75}
 .modal{background:var(--glass-modal);backdrop-filter:blur(24px) saturate(165%);-webkit-backdrop-filter:blur(24px) saturate(165%);border:1px solid var(--glass-border-strong);border-radius:16px;padding:18px;width:100%;max-width:396px;box-shadow:var(--glass-spec),0 20px 56px rgba(0,0,0,.48)}
 [data-theme="light"] .modal{box-shadow:inset 0 1px 0 #fff,0 18px 48px rgba(15,23,42,.16)}
 .modal h3{margin:0 0 13px;font-size:15px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:7px}
@@ -1926,7 +2012,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
 .upd-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border-radius:11px;background:var(--glass-sub);border:1px solid var(--glass-border-soft)}
 .upd-main{display:flex;flex-direction:column;gap:3px;min-width:0}
 .upd-name{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.upd-ver{font-size:12px;color:var(--text-muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums}
+.upd-ver{font-size:12px;color:var(--text-muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .upd-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .upd-link{font-size:11.5px;font-weight:600;color:var(--accent);text-decoration:none;padding:3px 9px;border-radius:8px;border:1px solid rgba(56,189,248,.35);background:var(--accent-soft);transition:filter .15s}
 .upd-link:hover{filter:brightness(1.1)}
@@ -1975,6 +2061,15 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
   .tab{flex-direction:column;gap:3px;padding:6px 4px;font-size:10.5px;min-width:0}
   .tab .ico{width:15px;height:15px}
 }
+@media (max-width:420px){
+  .topbar-in{padding:8px 8px;gap:6px;flex-wrap:nowrap}
+  .brand{gap:6px;min-width:0;flex:1 1 auto}
+  .brand-mark{width:26px;height:26px;border-radius:8px}
+  .brand-name{display:none}
+  .mode-pill{font-size:10px;padding:3px 8px;max-width:100%;overflow:hidden;text-overflow:ellipsis;display:inline-block;line-height:1.4}
+  .hdr-right{gap:4px}
+  .hdr-btn{min-width:28px;height:28px;padding:0 6px}
+}
 </style></head><body>
 
 <header class=topbar>
@@ -1984,7 +2079,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
         <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
       </div>
       <span class=brand-name>vpnpi</span>
-      <button id=modepill type=button class=mode-pill title="Переключить режим маршрутизации">WG · Штатный</button>
+      <button id=modepill type=button class=mode-pill title="Переключить режим маршрутизации">Штатный (WG)</button>
     </div>
     <div class=hdr-right>
       <span class=hdr-stat title="Аптайм системы">
@@ -2005,6 +2100,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
   <div id=offlinebar class=offline-bar role=alert>
     <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
     <span id=offlinetxt>Нет связи с сервером pi-dash. Повторная попытка...</span>
+    <button id=reauthbtn type=button class=mini-btn style="display:none;margin-left:auto">Повторить вход</button>
   </div>
 
   <nav class=tabs role=tablist aria-label="Разделы панели">
@@ -2086,7 +2182,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
             <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             <span>Состояние шлюза</span>
           </h2>
-          <span id=netmode class="badge ok" style="margin-left:0">WG · Штатный</span>
+          <span id=netmode class="badge ok" style="margin-left:0">Штатный (WG)</span>
         </div>
         <div class=gw-grid>
           <div class=box>
@@ -2125,10 +2221,6 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
         <button id=xallbtn type=button class="actbtn wide xall-off" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">Всё через Xray: ВЫКЛ</button>
         <button id=p2pbtn type=button class="actbtn wide xall-off" style="margin-top:8px" title="Блокировка торрентов (TCP/UDP 6881-6889, 6969, 51413, 1337) на wg0">Торренты (wg0): ОК</button>
         <div class=ctl-grid>
-          <button id=rstbtn type=button class="actbtn prim">
-            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-            <span>Рестарт VPN</span>
-          </button>
           <button id=dnsbtn type=button class="actbtn ok-tint">
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg>
             <span>Сброс DNS</span>
@@ -2137,9 +2229,9 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
             <span>Маршруты</span>
           </button>
-          <button id=prbbtn type=button class="actbtn info-tint">
+          <button id=prbbtn type=button class="actbtn info-tint" style="grid-column:1 / -1">
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-            <span>Проверить тракт</span>
+            <span>Проверка связи</span>
           </button>
         </div>
 
@@ -2153,7 +2245,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
             <button type=button class=mini-btn data-agp=15>15м</button>
             <button type=button class=mini-btn data-agp=30>30м</button>
             <button type=button class=mini-btn data-agp=60>1ч</button>
-            <button type=button id=agresbtn class="mini-btn resume" data-agp=0>Возобновить</button>
+            <button type=button id=agresbtn class="mini-btn resume" data-agp=0 disabled>Возобновить</button>
           </div>
         </div>
 
@@ -2227,15 +2319,15 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
       <div class=card-hd>
         <h2 class=card-title>
           <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-          <span>Проверка связи и маршрутов</span>
+          <span>Проверка связи</span>
         </h2>
         <div style="display:flex;align-items:center;gap:8px">
           <span id=probets class=sub style="margin:0">Не запускалась</span>
-          <button type=button id=prbbtn2 class="mini-btn">Проверить тракт</button>
+          <button type=button id=prbbtn2 class="mini-btn">Проверка связи</button>
         </div>
       </div>
       <div id=probemap class=probe-list>
-        <div class=sub>Нажмите «Проверить тракт», чтобы измерить задержки DNS, wg0, AI best (:10808), fast (:10810) и Telegram (:10809).</div>
+        <div class=sub>Нажмите «Проверка связи», чтобы измерить задержки DNS, wg0, AI best (:10808), fast (:10810) и Telegram (:10809).</div>
       </div>
     </div>
   </section>
@@ -2377,7 +2469,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
         <span class="badge gw">нужен PIN</span>
       </div>
       <div class=svc-mgr-grid>
-        <button type=button class="actbtn prim svc-rst-btn" data-svc=AdGuardHome><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>AdGuardHome</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=AdGuardHome><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>AdGuard</span></button>
         <button type=button class="actbtn prim svc-rst-btn" data-svc=xray-ai><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>xray-ai</span></button>
         <button type=button class="actbtn prim svc-rst-btn" data-svc=wg-quick@wg0><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>wg-quick@wg0</span></button>
         <button type=button class="actbtn prim svc-rst-btn" data-svc=tg-bot><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>tg-bot</span></button>
@@ -2499,16 +2591,18 @@ function applyHttpDemoUi(on){
   const next=!!on;
   const changed=(next!==httpDemoMode);
   httpDemoMode=next;
-  const hideIds=["authbtn","openpinbtn","logoutbtn","ctrlcard","xallbtn","p2pbtn","rstbtn","dnsbtn","rtbtn","prbbtn","prbbtn2","nettopbtn","wgprofwrap","agresbtn","svcmgrcard","updcheckbtn","rebootbtn"];
+  const hideIds=["authbtn","openpinbtn","logoutbtn","ctrlcard","xallbtn","p2pbtn","dnsbtn","rtbtn","prbbtn","prbbtn2","nettopbtn","wgprofwrap","agresbtn","svcmgrcard","updcheckbtn","rebootbtn","logunit","loglvl","logrefbtn"];
   for(const id of hideIds){
     const el=document.getElementById(id);
     if(!el)continue;
     if(next){
-      el.disabled=true;
+      if("disabled"in el)el.disabled=true;
       el.style.display="none";
+      if(id==="loglvl")el.querySelectorAll("button").forEach(b=>{b.disabled=true});
     }else if(changed){
       el.style.display="";
-      if(id!=="agresbtn")el.disabled=false;
+      if(id!=="agresbtn"&&"disabled"in el)el.disabled=false;
+      if(id==="loglvl")el.querySelectorAll("button").forEach(b=>{b.disabled=false});
     }
   }
   const ovb=document.getElementById("ovbottom");
@@ -2523,8 +2617,23 @@ function applyHttpDemoUi(on){
     mp.style.cursor=next?"default":"pointer";
   }
   if(next){
+    setReauthBar(false);
     closeAuthModal(null);
     closePinModal();
+    const ntl=document.getElementById("nettoplist");
+    if(ntl){
+      ntl.textContent="";
+      ntl.appendChild(mkEl("div","sub","Топ активных устройств недоступен в демо-режиме (нужен HTTPS)."));
+    }
+    const ul=document.getElementById("updlist");
+    if(ul){
+      ul.textContent="";
+      ul.appendChild(mkEl("div","sub","Проверка обновлений отключена в демо-режиме."));
+    }
+    sysLogEntries=[];
+    sysLogState="https_only";
+    sysLogMsg="Системный журнал доступен только по HTTPS (:443).";
+    renderSystemLogs();
   }
   if(changed){
     updateAuthUi();
@@ -2668,7 +2777,7 @@ async function loadSystemLogs(promptPin){
   sysLogState="loading";
   sysLogMsg="";
   renderSystemLogs();
-  const tOut=setTimeout(()=>ctrl.abort(),12000);
+  const tOut=setTimeout(()=>ctrl.abort(),15000);
   try{
     const r=await fetch("/api/logs",{
       method:"POST",
@@ -2729,7 +2838,8 @@ function toast(text,kind){
   el.appendChild(dot);
   el.appendChild(mkEl("span","",text));
   box.appendChild(el);
-  setTimeout(()=>{if(el.parentNode)el.parentNode.removeChild(el)},2800);
+  const dur=kind==="err"?5000:2800;
+  setTimeout(()=>{if(el.parentNode)el.parentNode.removeChild(el)},dur);
 }
 
 function copyText(val,label){
@@ -2793,13 +2903,18 @@ function setTab(name){
   }
   if(name==="telemetry"||name==="overview")renderAllCharts();
   if(name==="system"){
-    if(readStoredPin())loadSystemLogs(false);
-    else{sysLogEntries=[];sysLogState="nopin";sysLogMsg="";renderSystemLogs()}
+    if(isHttpDemo()){
+      sysLogEntries=[];sysLogState="https_only";sysLogMsg="Системный журнал доступен только по HTTPS (:443).";renderSystemLogs();
+    }else if(readStoredPin()){
+      loadSystemLogs(false);
+    }else{
+      sysLogEntries=[];sysLogState="nopin";sysLogMsg="";renderSystemLogs();
+    }
     loadUpdates(false);
   }
 }
 
-let confirmResolver=null;
+let confirmResolver=null,confirmFocusTimer=null;
 function openConfirmModal(opts){
   const cfg=opts||{};
   const m=document.getElementById("confirm-modal");
@@ -2808,6 +2923,7 @@ function openConfirmModal(opts){
   const okBtn=document.getElementById("confirm-ok");
   const cBtn=document.getElementById("confirm-cancel");
   if(!m||!tEl||!txtEl||!okBtn||!cBtn)return Promise.resolve(false);
+  if(confirmFocusTimer){clearTimeout(confirmFocusTimer);confirmFocusTimer=null;}
   if(confirmResolver){const prev=confirmResolver;confirmResolver=null;prev(false);}
   tEl.textContent=String(cfg.title||"Подтверждение");
   txtEl.textContent=String(cfg.text||"");
@@ -2817,10 +2933,11 @@ function openConfirmModal(opts){
   return new Promise(resolve=>{
     confirmResolver=resolve;
     m.classList.add("open");
-    setTimeout(()=>cBtn.focus(),20);
+    confirmFocusTimer=setTimeout(()=>{confirmFocusTimer=null;if(m.classList.contains("open"))cBtn.focus()},20);
   });
 }
 function closeConfirmModal(result){
+  if(confirmFocusTimer){clearTimeout(confirmFocusTimer);confirmFocusTimer=null;}
   const m=document.getElementById("confirm-modal");
   if(m)m.classList.remove("open");
   if(confirmResolver){const r=confirmResolver;confirmResolver=null;r(!!result);}
@@ -2829,24 +2946,34 @@ function closeConfirmModal(result){
 async function confirmToggleXrayAll(triggerBtn){
   if(isHttpDemo())return;
   const isXall=!!(lastApiData&&lastApiData.xray_all);
+  const isAuto=!!(isXall&&lastApiData&&lastApiData.xray_all_auto);
   const ok=await openConfirmModal(isXall?{
-    title:"Вернуть штатный режим WG?",
-    text:"Весь зарубежный трафик вернётся в штатный режим через WireGuard (wg0) вместо Xray. Активные соединения кратковременно переподключатся.",
-    confirmLabel:"Вернуть WG",
+    title:"Вернуть «Штатный (WG)»?",
+    text:(isAuto
+      ?"Внимание: режим «Всё через Xray · АВТО» был включён автоматически (возможно, из-за недоступности wg0). При ручном возврате зарубежный трафик может пропасть, если туннель ещё не восстановился. "
+      :"")+"Весь зарубежный трафик вернётся в «Штатный (WG)» через WireGuard (wg0). Активные соединения кратковременно переподключатся.",
+    confirmLabel:"Штатный (WG)",
     tone:"warn"
   }:{
     title:"Включить «Всё через Xray»?",
     text:"Весь зарубежный TCP-трафик пойдёт через Xray (слот fast) вместо WireGuard (wg0). Зарубежный UDP (кроме DNS и NTP) будет заблокирован. Активные соединения кратковременно переподключатся.",
-    confirmLabel:"Включить Xray-All",
+    confirmLabel:"Всё через Xray",
     tone:"danger"
   });
   if(!ok)return;
-  return act("/xray_all",triggerBtn||document.getElementById("xallbtn"),{label:"Xray-All"});
+  return act("/xray_all",triggerBtn||document.getElementById("xallbtn"),{label:"Всё через Xray",body:{enable:!isXall}});
+}
+
+function toggleP2pBlock(btn){
+  if(isHttpDemo())return;
+  const isP2p=!!(lastApiData&&lastApiData.p2p_block);
+  return act("/p2p_block",btn||document.getElementById("p2pbtn"),{label:"Торренты (wg0)",body:{enable:!isP2p}});
 }
 
 const SVC_RESTART_META={
   "AdGuardHome":{
-    title:"Перезапустить AdGuardHome?",
+    label:"AdGuard",
+    title:"Перезапустить AdGuard?",
     text:"Кратковременно пропадёт DNS/DHCP в домашней сети (~1–3 сек).",
     confirmLabel:"Перезапустить",
     tone:"warn"
@@ -2884,9 +3011,9 @@ async function restartServiceConfirm(svc,btn){
   const ok=await openConfirmModal(meta);
   if(!ok)return;
   await act("/api/service/restart",btn,{
-    label:"Рестарт "+svc,
+    label:"Рестарт "+(meta.label||svc),
     body:{service:svc},
-    timeout:40000,
+    timeout:55000,
     onOk:res=>{
       if(res&&res.delayed&&svc==="pi-dash"){
         setTimeout(()=>{u();},3500);
@@ -2934,7 +3061,8 @@ function isSafeGithubProjectUrl(url,repo){
     return uObj.pathname.startsWith("/"+repo+"/");
   }catch(_){return false;}
 }
-let updatesLoaded=false;
+let updatesLoadedAt=0;
+const UPDATES_TTL_MS=900000;
 function renderUpdates(data){
   const box=document.getElementById("updlist");
   const meta=document.getElementById("updmeta");
@@ -2943,6 +3071,17 @@ function renderUpdates(data){
   if(meta)meta.textContent="";
   if(!data||typeof data!=="object"){
     box.appendChild(mkEl("div","sub","Не удалось получить информацию об обновлениях."));
+    return;
+  }
+  const note="Установка обновления проекта выполняется из Telegram-бота.";
+  if(data.demo===true){
+    box.appendChild(mkEl("div","sub","Проверка обновлений отключена в демо-режиме."));
+    if(meta)meta.textContent="Демо-режим: сетевые запросы отключены (нужен HTTPS). "+note;
+    return;
+  }
+  if(data.never_checked===true){
+    box.appendChild(mkEl("div","sub","Не проверялось. Нажмите «Проверить обновления»."));
+    if(meta)meta.textContent=note;
     return;
   }
   if(data.project&&typeof data.project==="object"){
@@ -2956,14 +3095,15 @@ function renderUpdates(data){
     if(pst==="unconfigured"){bCls="badge gw";bTxt="Не настроен";}
     else if(pst==="up_to_date"){bCls="badge ok";bTxt="Актуально";}
     else if(pst==="update_available"){bCls="badge";bTxt="Есть обновление";}
+    else if(pr.error){bCls="badge err";bTxt="Ошибка";}
     nm.appendChild(mkEl("span",bCls,bTxt));
     main.appendChild(nm);
     if(!pr.configured){
       main.appendChild(mkEl("div","sub",pr.error?String(pr.error):"Не задан VPNPI_GIT_REPO в конфиге бота."));
     }else{
       const isBr=pr.mode==="branch";
-      const inst=isBr?(pr.installed_sha||"не определён"):(pr.installed_version||"не определена");
-      const lat=isBr?(pr.latest_sha||"не получен"):(pr.latest_version||"не получена");
+      const inst=isBr?(pr.installed_sha?String(pr.installed_sha).slice(0,12):"не определён"):(pr.installed_version||"не определена");
+      const lat=isBr?(pr.latest_sha?String(pr.latest_sha).slice(0,12):"не получен"):(pr.latest_version||"не получена");
       main.appendChild(mkEl("div","upd-ver",inst+" → "+lat));
       if(pr.error)main.appendChild(mkEl("div","sub",String(pr.error)));
     }
@@ -3014,21 +3154,20 @@ function renderUpdates(data){
     box.appendChild(row);
   }
   if(meta){
-    const note=" Установка обновления проекта выполняется из Telegram-бота.";
-    if(data.demo)meta.textContent="Демо-режим: сетевые запросы отключены."+note;
-    else if(data.cooldown)meta.textContent="Повторная проверка доступна раз в 60 с (показан кэш)."+note;
-    else if(data.cached)meta.textContent="Данные из кэша (TTL 15 мин)."+note;
+    if(data.cooldown)meta.textContent="Повторная проверка доступна раз в 60 с (показан кэш). "+note;
+    else if(data.stale)meta.textContent="Кэш устарел (старше 15 мин) — нажмите «Проверить обновления». "+note;
+    else if(data.cached)meta.textContent="Данные из кэша (TTL 15 мин). "+note;
     else if(isNumVal(data.checked_at)&&Number(data.checked_at)>0){
-      meta.textContent="Проверено: "+fmtTimeSec(new Date(Number(data.checked_at)*1000))+"."+note;
+      meta.textContent="Проверено: "+fmtTimeSec(new Date(Number(data.checked_at)*1000))+". "+note;
     }else{
-      meta.textContent=note.trim();
+      meta.textContent=note;
     }
   }
 }
 async function loadUpdates(force,btn){
   const box=document.getElementById("updlist");
   if(!box)return;
-  if(!force&&updatesLoaded&&!isHttpDemo())return;
+  if(!force&&updatesLoadedAt&&(Date.now()-updatesLoadedAt)<UPDATES_TTL_MS&&!isHttpDemo())return;
   if(force){
     if(isHttpDemo())return;
     const p=await getPin();
@@ -3039,11 +3178,11 @@ async function loadUpdates(force,btn){
         method:"POST",
         headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
         body:"{}"
-      },25000);
-      if(r.status===401){clearStoredPin();toast("Неверный PIN","err");return;}
+      },35000);
+      if(r.status===401){clearStoredPin();updatesLoadedAt=0;toast("Неверный PIN","err");return;}
       let d=null;try{d=await r.json();}catch(_){}
       if(r.ok&&d&&d.ok){
-        updatesLoaded=true;
+        updatesLoadedAt=Date.now();
         renderUpdates(d);
         toast(d.cooldown?"Показан кэш (cooldown 60 с)":"Проверка обновлений завершена",d.cooldown?"warn":"ok");
       }else{
@@ -3061,13 +3200,22 @@ async function loadUpdates(force,btn){
     const hdrs=curPin?{"X-Auth-Token":curPin}:{};
     const r=await fetchWithTimeout("/api/updates",{headers:hdrs},15000);
     if(r.status===401){
+      updatesLoadedAt=0;
       box.textContent="";
-      box.appendChild(mkEl("div","sub","Для проверки обновлений нужен PIN."));
+      const wrap=mkEl("div","log-empty");
+      wrap.appendChild(mkEl("span","","Для просмотра обновлений нужен PIN."));
+      if(!isHttpDemo()){
+        const pb=mkEl("button","mini-btn","Ввести PIN");
+        pb.type="button";
+        pb.addEventListener("click",()=>{openAuthModal().then(p=>{if(p){setReauthBar(false);loadUpdates(false);u();uh(true)}})});
+        wrap.appendChild(pb);
+      }
+      box.appendChild(wrap);
       return;
     }
     let d=null;try{d=await r.json();}catch(_){}
     if(r.ok&&d&&d.ok){
-      updatesLoaded=true;
+      updatesLoadedAt=(d.never_checked||d.stale)?0:Date.now();
       renderUpdates(d);
     }else{
       box.textContent="";
@@ -3079,10 +3227,11 @@ async function loadUpdates(force,btn){
   }
 }
 
-let authResolver=null;
+let authResolver=null,authFocusTimer=null;
 function openAuthModal(){
   if(isHttpDemo())return Promise.resolve(null);
   return new Promise(resolve=>{
+    if(authFocusTimer){clearTimeout(authFocusTimer);authFocusTimer=null;}
     authResolver=resolve;
     const m=document.getElementById("authmodal");
     const inp=document.getElementById("authinp");
@@ -3090,10 +3239,11 @@ function openAuthModal(){
     if(err)err.textContent="";
     if(inp)inp.value="";
     if(m)m.classList.add("open");
-    setTimeout(()=>{if(inp)inp.focus()},30);
+    authFocusTimer=setTimeout(()=>{authFocusTimer=null;if(m&&m.classList.contains("open")&&inp)inp.focus()},30);
   });
 }
 function closeAuthModal(val){
+  if(authFocusTimer){clearTimeout(authFocusTimer);authFocusTimer=null;}
   const m=document.getElementById("authmodal");
   const inp=document.getElementById("authinp");
   if(m)m.classList.remove("open");
@@ -3116,16 +3266,19 @@ function logoutPin(){
   renderSystemLogs();
   toast("PIN удалён","ok");
 }
+let pinFocusTimer=null;
 function openPinModal(){
   if(isHttpDemo())return;
   const el=document.getElementById("pinmodal"),err=document.getElementById("pinerr");
   if(!el)return;
+  if(pinFocusTimer){clearTimeout(pinFocusTimer);pinFocusTimer=null;}
   if(err)err.textContent="";
   for(const id of ["pincur","pinnew","pinrep"]){const x=document.getElementById(id);if(x)x.value=""}
   el.classList.add("open");
-  setTimeout(()=>{const c=document.getElementById("pincur");if(c)c.focus()},30);
+  pinFocusTimer=setTimeout(()=>{pinFocusTimer=null;const c=document.getElementById("pincur");if(el.classList.contains("open")&&c)c.focus()},30);
 }
 function closePinModal(){
+  if(pinFocusTimer){clearTimeout(pinFocusTimer);pinFocusTimer=null;}
   const el=document.getElementById("pinmodal");
   if(el)el.classList.remove("open");
   for(const id of ["pincur","pinnew","pinrep"]){const x=document.getElementById(id);if(x)x.value=""}
@@ -3193,6 +3346,9 @@ async function act(url,btn,opts){
   const p=await getPin();
   if(!p)return;
   const savedNodes=btn?cloneChildren(btn):null;
+  const mp=document.getElementById("modepill");
+  const isXallReq=(url==="/xray_all");
+  if(isXallReq&&mp)mp.disabled=true;
   if(btn){
     btn.disabled=true;
     btn.textContent="";
@@ -3206,7 +3362,7 @@ async function act(url,btn,opts){
     fetchOpts.body=JSON.stringify(cfg.body);
   }
   try{
-    const r=await fetchWithTimeout(url,fetchOpts,cfg.timeout||70000);
+    const r=await fetchWithTimeout(url,fetchOpts,cfg.timeout||75000);
     if(r.status===401){
       clearStoredPin();
       toast("Неверный PIN","err");
@@ -3230,8 +3386,9 @@ async function act(url,btn,opts){
     toast(errTxt,"err");
     return null;
   }finally{
+    if(isXallReq&&mp)mp.disabled=isHttpDemo();
     if(btn){
-      btn.disabled=false;
+      btn.disabled=isHttpDemo();
       if((btn.id==="xallbtn"||btn.id==="p2pbtn")&&lastApiData)renderGateway(lastApiData);
       else if(savedNodes)restoreChildren(btn,savedNodes);
     }
@@ -3259,13 +3416,17 @@ function loadLastProbe(){
 async function runProbe(triggerBtn){
   const b1=document.getElementById("prbbtn"),b2=document.getElementById("prbbtn2");
   const btn=triggerBtn||b1;
-  const d=await act("/probe",btn,{label:"Проверка",okText:"Проверка завершена",timeout:12000,silentMsg:true,onOk:res=>{
+  const d=await act("/probe",btn,{label:"Проверка связи",okText:"Проверка завершена",timeout:15000,silentMsg:true,onOk:res=>{
     lastProbe=res;
     saveLastProbe(res);
     renderProbeMap();
-    const okCnt=(res.results||[]).filter(x=>x.ok).length;
-    const tot=(res.results||[]).length;
-    toast("Связь: "+okCnt+"/"+tot+" ОК",res.all_ok?"ok":"warn");
+    const items=res.results||[];
+    const okCnt=items.filter(x=>x.ok).length;
+    const hasWarn=items.some(x=>x.ok&&(x.status==="warn"||x.code==="WARN"));
+    const tot=items.length;
+    if(!res.all_ok)toast("Связь: "+okCnt+"/"+tot+" ОК","warn");
+    else if(hasWarn)toast("Связь: "+okCnt+"/"+tot+" (предупреждение)","warn");
+    else toast("Связь: "+okCnt+"/"+tot+" ОК","ok");
   }});
   if(b1&&b1!==btn)b1.disabled=false;
   if(b2&&b2!==btn)b2.disabled=false;
@@ -3355,7 +3516,8 @@ function renderProbeMap(){
     const det=mkEl("div","probe-detail",r.detail||(r.ok?"OK":"Сбой"));
     const bar=mkEl("div","probe-bar");
     const bf=mkEl("div","");
-    const pct=r.ok&&isNumVal(r.ms)?Math.max(8,Math.min(100,(Number(r.ms)/maxMs)*100)):100;
+    const hasMs=isNumVal(r.ms);
+    const pct=hasMs?Math.max(8,Math.min(100,(Number(r.ms)/maxMs)*100)):0;
     bf.style.width=pct.toFixed(1)+"%";
     bf.style.background=!r.ok?"var(--grad-err)":((isWarn||Number(r.ms||0)>=120)?"var(--grad-warn)":"var(--grad-ok)");
     bar.appendChild(bf);
@@ -3600,7 +3762,7 @@ async function switchWgProfile(name,selEl,prevActive){
       method:"POST",
       headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
       body:JSON.stringify({name:name})
-    },92000);
+    },95000);
     if(r.status===401){clearStoredPin();if(selEl)selEl.value=prevActive;toast("Неверный PIN","err");return}
     let d=null;try{d=await r.json()}catch(_){}
     if(r.ok&&d&&d.ok){
@@ -3656,7 +3818,13 @@ async function loadNetTop(btn){
       const row=mkEl("div","nettop-row");
       const left=mkEl("div","dev-name");
       left.appendChild(mkEl("span","",it.name||it.ip||"?"));
-      if(it.ip&&it.name!==it.ip)left.appendChild(mkEl("span","copy-chip",it.ip));
+      if(it.ip&&it.name!==it.ip){
+        const ic=mkEl("button","copy-chip",it.ip);
+        ic.type="button";
+        ic.title="Нажмите, чтобы скопировать IP";
+        ic.onclick=()=>copyText(it.ip,it.ip);
+        left.appendChild(ic);
+      }
       if(it.bypass)left.appendChild(mkEl("span","badge","Мимо VPN"));
       const stats=mkEl("div","nettop-stats");
       stats.appendChild(mkEl("span","","Всего: "+(it.total||0)));
@@ -3695,23 +3863,24 @@ function renderGateway(d){
   }
 
   const xall=!!d.xray_all,xauto=!!d.xray_all_auto;
+  const modeLabel=xall?(xauto?"Всё через Xray · АВТО":"Всё через Xray"):"Штатный (WG)";
   const pill=document.getElementById("modepill");
   if(pill){
-    pill.textContent=xall?(xauto?"XRAY-ALL · АВТО":"XRAY-ALL"):"WG · Штатный";
+    pill.textContent=modeLabel;
     pill.className="mode-pill"+(xall?" xall":"");
   }
   const nm=document.getElementById("netmode");
   if(nm){
-    nm.textContent=xall?(xauto?"Xray-All АВТО":"Xray-All (вручную)"):"WG (штатный)";
+    nm.textContent=modeLabel;
     nm.className="badge "+(xall?"":"ok");
     nm.style.marginLeft="0";
   }
   const sysm=document.getElementById("sysmode");
-  if(sysm)sysm.textContent=xall?(xauto?"Xray-All АВТО":"Xray-All"):"WG";
+  if(sysm)sysm.textContent=modeLabel;
   const xb=document.getElementById("xallbtn");
   if(xb){
     xb.className="actbtn wide "+(xall?"xall-on":"xall-off");
-    xb.textContent=xall?(xauto?"Вернуть штатный WG (Xray-All АВТО)":"Вернуть штатный WG (Xray-All ВКЛ)"):"Всё через Xray: ВЫКЛ";
+    xb.textContent=xall?(xauto?"Всё через Xray · АВТО (вернуть WG)":"Всё через Xray (вернуть WG)"):"Всё через Xray: ВЫКЛ";
   }
 
   const ai=d.ai||{};
@@ -4097,7 +4266,8 @@ function bindChart(id,chartKey,L,R,cb){
 
 let lastApiData=null,offlineStreak=0,tm=null,htm=null;
 function setConnState(online,errDetail){
-  const dot=document.getElementById("conndot"),bar=document.getElementById("offlinebar"),txt=document.getElementById("offlinetxt");
+  const dot=document.getElementById("conndot"),bar=document.getElementById("offlinebar"),txt=document.getElementById("offlinetxt"),rb=document.getElementById("reauthbtn");
+  if(rb)rb.style.display="none";
   if(online){
     offlineStreak=0;
     if(dot)dot.className="dot on";
@@ -4110,6 +4280,18 @@ function setConnState(online,errDetail){
   }
 }
 
+function setReauthBar(show){
+  const bar=document.getElementById("offlinebar"),txt=document.getElementById("offlinetxt"),rb=document.getElementById("reauthbtn");
+  if(show){
+    if(bar)bar.classList.add("show");
+    if(txt)txt.textContent="Для загрузки данных нужен PIN.";
+    if(rb)rb.style.display="";
+  }else{
+    if(rb)rb.style.display="none";
+    if(bar&&offlineStreak===0)bar.classList.remove("show");
+  }
+}
+
 async function promptGetAuth(hadPin){
   if(isHttpDemo())return;
   if(hadPin)clearStoredPin();
@@ -4119,7 +4301,8 @@ async function promptGetAuth(hadPin){
   authPromptActive=true;
   try{
     const p=await openAuthModal();
-    if(p){u();uh(true);}
+    if(p){setReauthBar(false);u();uh(true);}
+    else{setReauthBar(true);}
   }finally{
     authPromptActive=false;
   }
@@ -4234,8 +4417,8 @@ async function u(){
 
     const agEl=document.getElementById("ag");
     if(agEl){
-      if(agPauseUntil>Date.now()/1000)agEl.textContent="Пауза";
-      agEl.style.color=(agEl.textContent==="Активен")?"var(--ok)":((agEl.textContent==="Пауза"||agEl.textContent==="Неизвестно")?"var(--warn)":"var(--err)");
+      if(agPauseUntil>Date.now()/1000&&d.ag!=="Остановлен")agEl.textContent="Пауза";
+      agEl.style.color=(agEl.textContent==="Активен")?"var(--ok)":((agEl.textContent==="Пауза"||agEl.textContent==="Неизвестно"||agEl.textContent==="Демо")?"var(--warn)":"var(--err)");
     }
 
     renderGateway(d);
@@ -4325,13 +4508,15 @@ const CMD_ITEMS=[
   {id:"r-1h",label:"Диапазон графиков: 1ч",grp:"Графики",run:()=>setRange("1h")},
   {id:"r-6h",label:"Диапазон графиков: 6ч",grp:"Графики",run:()=>setRange("6h")},
   {id:"r-24h",label:"Диапазон графиков: 24ч",grp:"Графики",run:()=>setRange("24h")},
-  {id:"probe",label:"Проверить связь и маршруты",grp:"Диагностика",run:()=>runProbe(document.getElementById("prbbtn2"))},
+  {id:"probe",label:"Проверка связи",grp:"Диагностика",run:()=>runProbe(document.getElementById("prbbtn2"))},
   {id:"xall",label:"Переключить «Всё через Xray»",grp:"Управление",run:()=>confirmToggleXrayAll(document.getElementById("xallbtn"))},
-  {id:"p2p",label:"Блокировка торрентов на wg0",grp:"Управление",run:()=>act("/p2p_block",document.getElementById("p2pbtn"),{label:"Торренты"})},
+  {id:"p2p",label:"Блокировка торрентов на wg0",grp:"Управление",run:()=>toggleP2pBlock(document.getElementById("p2pbtn"))},
   {id:"nettop",label:"Показать кто шумит в сети",grp:"Устройства",run:()=>{setTab("devices");loadNetTop(document.getElementById("nettopbtn"))}},
-  {id:"rst",label:"Рестарт VPN (wg0)",grp:"Управление",run:()=>act("/restart",document.getElementById("rstbtn"),{label:"Рестарт VPN",okText:"VPN перезапускается..."})},
-  {id:"dns",label:"Сброс DNS (AdGuardHome)",grp:"Управление",run:()=>act("/dns",document.getElementById("dnsbtn"),{label:"Сброс DNS",okText:"AdGuard перезапускается..."})},
+  {id:"rst",label:"Перезапустить wg0",grp:"Управление",run:()=>restartServiceConfirm("wg-quick@wg0",document.querySelector('.svc-rst-btn[data-svc="wg-quick@wg0"]'))},
+  {id:"dns",label:"Сброс DNS (AdGuard)",grp:"Управление",run:()=>act("/dns",document.getElementById("dnsbtn"),{label:"Сброс DNS",okText:"AdGuard перезапускается..."})},
   {id:"rt",label:"Обновить маршруты (vpn-route.sh)",grp:"Управление",run:()=>act("/routes",document.getElementById("rtbtn"),{label:"Маршруты",okText:"Маршруты обновляются..."})},
+  {id:"upd",label:"Проверить обновления компонентов",grp:"Управление",run:()=>{setTab("system");loadUpdates(true,document.getElementById("updcheckbtn"))}},
+  {id:"reboot",label:"Перезагрузить шлюз",grp:"Управление",run:()=>rebootSystemConfirm(document.getElementById("rebootbtn"))},
   {id:"ag15",label:"Пауза AdGuard на 15 мин",grp:"AdGuard",run:()=>pauseAg(15)},
   {id:"ag30",label:"Пауза AdGuard на 30 мин",grp:"AdGuard",run:()=>pauseAg(30)},
   {id:"ag60",label:"Пауза AdGuard на 1 час",grp:"AdGuard",run:()=>pauseAg(60)},
@@ -4340,17 +4525,19 @@ const CMD_ITEMS=[
   {id:"pin",label:"Сменить PIN",grp:"Доступ",run:openPinModal},
   {id:"out",label:"Выйти (удалить PIN из браузера)",grp:"Доступ",run:logoutPin}
 ];
-let cmdOpen=false,cmdFiltered=[],cmdSel=0;
+let cmdOpen=false,cmdFiltered=[],cmdSel=0,cmdFocusTimer=null;
 function openCmd(){
   const m=document.getElementById("cmdmodal"),inp=document.getElementById("cmdinp");
   if(!m||!inp)return;
+  if(cmdFocusTimer){clearTimeout(cmdFocusTimer);cmdFocusTimer=null;}
   cmdOpen=true;
   inp.value="";
   m.classList.add("open");
   renderCmd("");
-  setTimeout(()=>inp.focus(),20);
+  cmdFocusTimer=setTimeout(()=>{cmdFocusTimer=null;if(cmdOpen)inp.focus()},20);
 }
 function closeCmd(){
+  if(cmdFocusTimer){clearTimeout(cmdFocusTimer);cmdFocusTimer=null;}
   const m=document.getElementById("cmdmodal");
   if(m)m.classList.remove("open");
   cmdOpen=false;
@@ -4381,7 +4568,7 @@ async function pauseAg(minutes,btn){
   const d=await act("/ag_pause",btn,{
     label:"Пауза AdGuard",
     body:{minutes:minutes},
-    timeout:42000,
+    timeout:45000,
     onOk:res=>{
       const u_ts=Number(res&&res.ag_pause_until)||0;
       agPauseUntil=(u_ts>Date.now()/1000)?u_ts:0;
@@ -4421,16 +4608,27 @@ document.querySelectorAll(".svc-rst-btn").forEach(b=>{
 });
 document.getElementById("rebootbtn").addEventListener("click",function(){rebootSystemConfirm(this)});
 document.getElementById("updcheckbtn").addEventListener("click",function(){loadUpdates(true,this)});
-document.getElementById("p2pbtn").addEventListener("click",function(){act("/p2p_block",this,{label:"Блок P2P"})});
+document.getElementById("p2pbtn").addEventListener("click",function(){toggleP2pBlock(this)});
 document.getElementById("nettopbtn").addEventListener("click",function(){loadNetTop(this)});
-document.getElementById("rstbtn").addEventListener("click",function(){act("/restart",this,{label:"Рестарт VPN",okText:"VPN перезапускается..."})});
 document.getElementById("dnsbtn").addEventListener("click",function(){act("/dns",this,{label:"Сброс DNS",okText:"AdGuard перезапускается..."})});
 document.getElementById("rtbtn").addEventListener("click",function(){act("/routes",this,{label:"Маршруты",okText:"Маршруты обновляются..."})});
 document.getElementById("prbbtn").addEventListener("click",function(){runProbe(this)});
 document.getElementById("prbbtn2").addEventListener("click",function(){runProbe(this)});
 document.getElementById("themebtn").addEventListener("click",toggleTheme);
 document.getElementById("cmdbtn").addEventListener("click",openCmd);
-document.getElementById("authbtn").addEventListener("click",()=>{if(readStoredPin())logoutPin();else openAuthModal().then(p=>{if(p&&activeTab==="system")loadSystemLogs(false)})});
+document.getElementById("reauthbtn").addEventListener("click",()=>{setReauthBar(false);promptGetAuth(false)});
+document.getElementById("authbtn").addEventListener("click",()=>{
+  if(readStoredPin()){
+    openConfirmModal({
+      title:"Удалить сохранённый PIN?",
+      text:"PIN будет удалён из этого браузера. Для управляющих действий и журнала его потребуется ввести снова.",
+      confirmLabel:"Выйти",
+      tone:"warn"
+    }).then(ok=>{if(ok)logoutPin()});
+  }else{
+    openAuthModal().then(p=>{if(p){setReauthBar(false);if(activeTab==="system"){loadSystemLogs(false);loadUpdates(false)}u();uh(true)}});
+  }
+});
 document.getElementById("openpinbtn").addEventListener("click",openPinModal);
 document.getElementById("logoutbtn").addEventListener("click",logoutPin);
 document.getElementById("expbtn").addEventListener("click",exportSnapshot);
@@ -4478,14 +4676,15 @@ document.addEventListener("keydown",e=>{
   const typing=(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT");
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){
     e.preventDefault();
+    if(document.getElementById("confirm-modal").classList.contains("open"))return;
     if(cmdOpen)closeCmd();else openCmd();
     return;
   }
   if(e.key==="Escape"){
-    if(cmdOpen)closeCmd();
-    closeConfirmModal(false);
-    closePinModal();
-    closeAuthModal(null);
+    if(document.getElementById("confirm-modal").classList.contains("open")){closeConfirmModal(false);return;}
+    if(cmdOpen){closeCmd();return;}
+    if(document.getElementById("authmodal").classList.contains("open")){closeAuthModal(null);return;}
+    if(document.getElementById("pinmodal").classList.contains("open")){closePinModal();return;}
     return;
   }
   if(!typing&&e.shiftKey&&e.key.toLowerCase()==="t"){
@@ -4531,9 +4730,13 @@ def _build_csp_header(html_doc):
     )
 
 
-P = P.replace("__VPNPI_DEVICE_MODEL__", html.escape(bot_ext.detect_device_model(), quote=True), 1)
+_DEVICE_MODEL = _safe_device_model()
+_NORMAL_TITLE = f"vpnpi · {html.escape(_DEVICE_MODEL, quote=True)}" if _DEVICE_MODEL else "vpnpi"
+P_DEMO = P.replace("__VPNPI_TITLE__", "vpnpi", 1)
+P = P.replace("__VPNPI_TITLE__", _NORMAL_TITLE, 1)
 _CSP_HEADER = _build_csp_header(P)
 P_BYTES = P.encode("utf-8")
+P_DEMO_BYTES = P_DEMO.encode("utf-8")
 
 _PWA_MANIFEST_BYTES = json.dumps({
     "name": "vpnpi",
@@ -4561,26 +4764,6 @@ _ICON_192_PNG = base64.b64decode(
 _ICON_512_PNG = base64.b64decode(
     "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"
 )
-
-
-def _run_systemctl_restart(service_name):
-    """Выполняет синхронный systemctl restart для разрешённого юнита (кроме pi-dash)."""
-    try:
-        res = sp.run(["systemctl", "restart", service_name], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=25)
-        if res.returncode != 0:
-            err = (res.stderr or "").strip() or f"код {res.returncode}"
-            return False, f"Ошибка рестарта {service_name}: {err[:200]}"
-    except Exception as e:
-        return False, f"Ошибка рестарта {service_name}: {type(e).__name__}"
-    for _ in range(6):
-        try:
-            st_r = sp.run(["systemctl", "is-active", service_name], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=5)
-            if (st_r.stdout or "").strip() == "active":
-                return True, f"Служба {service_name} перезапущена и активна."
-        except Exception:
-            pass
-        time.sleep(0.5)
-    return True, f"Команда перезапуска {service_name} отправлена."
 
 
 def _schedule_delayed_systemctl(action, target=None, delay=_DELAYED_ACTION_SEC):
@@ -4634,9 +4817,9 @@ def _sanitize_project_update_payload(proj):
         "repo": repo,
         "ref": str(raw.get("ref") or "")[:64],
         "installed_version": str(raw["installed_version"])[:64] if raw.get("installed_version") else None,
-        "installed_sha": str(raw["installed_sha"])[:40] if raw.get("installed_sha") else None,
+        "installed_sha": str(raw["installed_sha"])[:12] if raw.get("installed_sha") else None,
         "latest_version": str(raw["latest_version"])[:64] if raw.get("latest_version") else None,
-        "latest_sha": str(raw["latest_sha"])[:40] if raw.get("latest_sha") else None,
+        "latest_sha": str(raw["latest_sha"])[:12] if raw.get("latest_sha") else None,
         "status": st_val,
         "url": safe_url,
         "published_at": str(raw.get("published_at") or "")[:32],
@@ -4647,11 +4830,14 @@ def _sanitize_project_update_payload(proj):
 def _sanitize_updates_payload(res, demo=False, project=None):
     """Санитизирует ответ bot_ext.check_bin_updates() для отдачи в веб-дашборд."""
     data = res if isinstance(res, dict) else {}
+    proj_src = project if project is not None else data.get("project")
+    proj_cooldown = bool(isinstance(proj_src, dict) and proj_src.get("cooldown"))
     out = {
         "ok": True,
         "demo": bool(demo),
         "cached": bool(data.get("cached")),
-        "cooldown": bool(data.get("cooldown")),
+        "never_checked": False,
+        "cooldown": bool(data.get("cooldown")) or proj_cooldown,
         "checked_at": int(data.get("checked_at") or 0),
     }
     for key, default_name in (("adguard", "AdGuard Home"), ("xray", "Xray-core")):
@@ -4671,9 +4857,82 @@ def _sanitize_updates_payload(res, demo=False, project=None):
             "published_at": str(raw.get("published_at") or "")[:32],
             "error": str(raw.get("error") or "")[:240],
         }
-    proj_src = project if project is not None else data.get("project")
     out["project"] = _sanitize_project_update_payload(proj_src)
     return out
+
+
+def _empty_updates_payload():
+    """Лёгкая заглушка для GET /api/updates до первой ручной проверки (без сетевых запросов)."""
+    msg = "Не проверялось. Нажмите «Проверить обновления»."
+    return {
+        "ok": True,
+        "demo": False,
+        "cached": False,
+        "never_checked": True,
+        "cooldown": False,
+        "checked_at": 0,
+        "project": {
+            "configured": False,
+            "mode": "releases",
+            "repo": "",
+            "ref": "",
+            "installed_version": None,
+            "installed_sha": None,
+            "latest_version": None,
+            "latest_sha": None,
+            "status": "unknown",
+            "url": "",
+            "published_at": "",
+            "error": msg,
+        },
+        "adguard": {
+            "name": "AdGuard Home",
+            "installed": None,
+            "latest": None,
+            "status": "unknown",
+            "url": "",
+            "published_at": "",
+            "error": msg,
+        },
+        "xray": {
+            "name": "Xray-core",
+            "installed": None,
+            "latest": None,
+            "status": "unknown",
+            "url": "",
+            "published_at": "",
+            "error": msg,
+        },
+    }
+
+
+def _read_cached_updates_payload():
+    """Читает последний результат проверки обновлений только из памяти (без curl/I/O)."""
+    with _updates_cache_lock:
+        if _updates_cache is None:
+            return _empty_updates_payload()
+        snap = dict(_updates_cache)
+        snap["project"] = dict(_updates_cache.get("project") or {})
+        snap["adguard"] = dict(_updates_cache.get("adguard") or {})
+        snap["xray"] = dict(_updates_cache.get("xray") or {})
+        age = time.monotonic() - _updates_cache_ts
+    snap["cached"] = True
+    snap["never_checked"] = False
+    snap["cooldown"] = False
+    snap["stale"] = bool(age >= _UPDATES_CACHE_TTL)
+    return snap
+
+
+def _store_updates_cache(payload):
+    """Сохраняет санитизированный результат проверки обновлений в память."""
+    global _updates_cache, _updates_cache_ts
+    with _updates_cache_lock:
+        snap = dict(payload)
+        snap["project"] = dict(payload.get("project") or {})
+        snap["adguard"] = dict(payload.get("adguard") or {})
+        snap["xray"] = dict(payload.get("xray") or {})
+        _updates_cache = snap
+        _updates_cache_ts = time.monotonic()
 
 
 def _demo_updates_payload():
@@ -5074,12 +5333,16 @@ class H(http.server.BaseHTTPRequestHandler):
         return (s.headers.get("X-Auth-Token", "") or "").strip(), 0, ""
 
     def _check_get_auth(s):
-        """Проверяет X-Auth-Token для GET /api и GET /api/history при DASH_REQUIRE_AUTH_GET=1."""
+        """Проверяет X-Auth-Token для защищённых GET при DASH_REQUIRE_AUTH_GET=1 (fail-closed)."""
         if not DASH_REQUIRE_AUTH_GET:
             return True
         dash_pin = _get_dash_pin()
         if not dash_pin:
-            return True
+            s._send_json(
+                {"ok": False, "error": "Auth Misconfigured", "info": "DASH_PIN не задан."},
+                status=503,
+            )
+            return False
         token, tok_err, tok_msg = s._extract_auth_token()
         if tok_err:
             s._send_json({"ok": False, "error": "Bad Request", "info": tok_msg}, status=tok_err)
@@ -5107,9 +5370,38 @@ class H(http.server.BaseHTTPRequestHandler):
         return True
 
     def _acquire_mut_slot(s):
-        if not _mut_sem.acquire(blocking=False):
+        with _mut_exclusive_lock:
+            ok = _mut_sem.acquire(blocking=False)
+        if not ok:
             s._send_json(
                 {"ok": False, "error": "Server Busy", "info": "Сервер занят другой операцией. Повтори через пару секунд."},
+                status=503,
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _try_acquire_exclusive_mut():
+        """Атомарно занимает все слоты _mut_sem, если нет ни одной активной мутации."""
+        acquired = 0
+        with _mut_exclusive_lock:
+            while acquired < _MUT_MAX_CONCURRENCY:
+                if not _mut_sem.acquire(blocking=False):
+                    for _ in range(acquired):
+                        _mut_sem.release()
+                    return False
+                acquired += 1
+        return True
+
+    @staticmethod
+    def _release_exclusive_mut():
+        for _ in range(_MUT_MAX_CONCURRENCY):
+            _mut_sem.release()
+
+    def _acquire_read_slot(s):
+        if not _read_sem.acquire(blocking=False):
+            s._send_json(
+                {"ok": False, "error": "Server Busy", "info": "Сервер занят чтением данных. Повтори через пару секунд."},
                 status=503,
             )
             return False
@@ -5248,10 +5540,24 @@ class H(http.server.BaseHTTPRequestHandler):
         conn = getattr(s, "connection", None)
         return conn is not None and isinstance(conn, ssl.SSLSocket)
 
+    def _is_demo_request(s):
+        """Единый предикат demo-режима (не зависит от _tls_active)."""
+        return bool(DASH_HTTP_DEMO and not s._is_tls_request())
+
     def do_POST(s):
         if not s._check_host():
             return
         if not s._check_same_origin():
+            return
+        if s._is_demo_request():
+            s._send_json(
+                {
+                    "ok": False,
+                    "error": "Demo Mode",
+                    "info": "В демо-режиме управление отключено.",
+                },
+                status=403,
+            )
             return
         if _tls_active and not s._is_tls_request():
             s._send_json(
@@ -5259,17 +5565,6 @@ class H(http.server.BaseHTTPRequestHandler):
                     "ok": False,
                     "error": "HTTPS Required",
                     "info": "При активном HTTPS (:443) управление по HTTP (:8888) отключено. Открой панель по HTTPS.",
-                },
-                status=403,
-            )
-            return
-        req_path = s.path.split("?", 1)[0]
-        if DASH_HTTP_DEMO and not s._is_tls_request() and req_path in ("/api/service/restart", "/api/system/reboot", "/api/updates/check"):
-            s._send_json(
-                {
-                    "ok": False,
-                    "error": "Demo Mode",
-                    "info": "В демо-режиме управление отключено.",
                 },
                 status=403,
             )
@@ -5299,6 +5594,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if path != "/change_pin":
             _clear_pin_failures(client_ip)
         if path == "/api/service/restart":
+            global _self_restart_last_ts
             clen, cl_st, cl_err = s._parse_content_length()
             if clen is None:
                 s._send_json({"ok": False, "info": cl_err}, status=cl_st)
@@ -5316,29 +5612,64 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 if svc_name == "pi-dash":
-                    s._send_json(
-                        {
-                            "ok": True,
-                            "service": "pi-dash",
-                            "delayed": True,
-                            "info": "Дашборд перезапускается (через ~1.5 с)...",
-                        },
-                        status=200,
-                    )
-                    _schedule_delayed_systemctl("restart", target="pi-dash", delay=_DELAYED_ACTION_SEC)
-                    return
+                    if _sys_reboot_lock.locked():
+                        s._send_json({"ok": False, "info": "Перезагрузка уже запланирована..."}, status=409)
+                        return
+                    now_m = time.monotonic()
+                    if _self_restart_last_ts > 0.0 and (now_m - _self_restart_last_ts) < _SELF_RESTART_COOLDOWN_SEC:
+                        s._send_json({"ok": False, "info": "Перезапуск pi-dash уже запланирован..."}, status=409)
+                        return
+                    if not s._try_acquire_exclusive_mut():
+                        s._send_json({"ok": False, "info": "Выполняется другая операция — повтори через пару секунд."}, status=409)
+                        return
+                    try:
+                        prev_ts = _self_restart_last_ts
+                        _self_restart_last_ts = now_m
+                        try:
+                            _schedule_delayed_systemctl("restart", target="pi-dash", delay=_DELAYED_ACTION_SEC)
+                        except Exception as e:
+                            _self_restart_last_ts = prev_ts
+                            _log_err_throttled("service_restart.pi_dash_timer", e)
+                            s._send_json({"ok": False, "info": f"Не удалось запланировать рестарт pi-dash ({type(e).__name__})."}, status=500)
+                            return
+                        s._send_json(
+                            {
+                                "ok": True,
+                                "service": "pi-dash",
+                                "delayed": True,
+                                "info": "Дашборд перезапускается (через ~1.5 с)...",
+                            },
+                            status=200,
+                        )
+                        return
+                    finally:
+                        s._release_exclusive_mut()
                 if not s._acquire_mut_slot():
                     return
                 try:
                     if getattr(s, "request", None) is not None:
                         try:
-                            s.request.settimeout(40.0)
+                            s.request.settimeout(50.0)
                         except Exception:
                             pass
-                    ok_s, info_s = _run_systemctl_restart(svc_name)
-                    _invalidate_cache()
-                    s._send_json({"ok": bool(ok_s), "service": svc_name, "info": info_s}, status=200 if ok_s else 500)
-                    return
+                    try:
+                        st_c, body_c = bot_ext.ctl_request(
+                            {"action": "service_restart", "service": svc_name},
+                            timeout=45.0,
+                        )
+                        _invalidate_cache()
+                        s._send_json(body_c, status=st_c)
+                        return
+                    except TimeoutError:
+                        s._send_json({"ok": False, "info": f"Таймаут ожидания tg-bot (service_restart {svc_name})."}, status=504)
+                        return
+                    except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                        s._send_json({"ok": False, "info": "Служба tg-bot недоступна (IPC /run/vpnpi-ctl.sock)."}, status=503)
+                        return
+                    except Exception as e:
+                        sys.stderr.write(f"[dash] ctl_sock service_restart {svc_name} error ({type(e).__name__}: {e}) — без повтора\n")
+                        s._send_json({"ok": False, "info": f"Ошибка IPC при service_restart ({type(e).__name__})."}, status=502)
+                        return
                 finally:
                     if getattr(s, "request", None) is not None:
                         try:
@@ -5362,21 +5693,40 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Перезагрузка уже запланирована..."}, status=409)
                 return
             try:
-                now_m = time.monotonic()
-                if _sys_reboot_last_ts > 0.0 and (now_m - _sys_reboot_last_ts) < _REBOOT_COOLDOWN_SEC:
-                    s._send_json({"ok": False, "info": "Перезагрузка уже запланирована..."}, status=409)
+                if not _svc_restart_lock.acquire(blocking=False):
+                    s._send_json({"ok": False, "info": "Перезапуск службы уже выполняется..."}, status=409)
                     return
-                _sys_reboot_last_ts = now_m
-                s._send_json(
-                    {
-                        "ok": True,
-                        "delayed": True,
-                        "info": "Шлюз перезагружается (через ~1.5 с). Связь вернётся через 1–2 минуты.",
-                    },
-                    status=200,
-                )
-                _schedule_delayed_systemctl("reboot", delay=_DELAYED_ACTION_SEC)
-                return
+                try:
+                    now_m = time.monotonic()
+                    if _sys_reboot_last_ts > 0.0 and (now_m - _sys_reboot_last_ts) < _REBOOT_COOLDOWN_SEC:
+                        s._send_json({"ok": False, "info": "Перезагрузка уже запланирована..."}, status=409)
+                        return
+                    if not s._try_acquire_exclusive_mut():
+                        s._send_json({"ok": False, "info": "Выполняется другая операция — повтори через пару секунд."}, status=409)
+                        return
+                    try:
+                        prev_ts = _sys_reboot_last_ts
+                        _sys_reboot_last_ts = now_m
+                        try:
+                            _schedule_delayed_systemctl("reboot", delay=_DELAYED_ACTION_SEC)
+                        except Exception as e:
+                            _sys_reboot_last_ts = prev_ts
+                            _log_err_throttled("system_reboot.timer", e)
+                            s._send_json({"ok": False, "info": f"Не удалось запланировать перезагрузку ({type(e).__name__})."}, status=500)
+                            return
+                        s._send_json(
+                            {
+                                "ok": True,
+                                "delayed": True,
+                                "info": "Шлюз перезагружается (через ~1.5 с). Связь вернётся через 1–2 минуты.",
+                            },
+                            status=200,
+                        )
+                        return
+                    finally:
+                        s._release_exclusive_mut()
+                finally:
+                    _svc_restart_lock.release()
             finally:
                 _sys_reboot_lock.release()
         if path == "/api/updates/check":
@@ -5392,7 +5742,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Проверка обновлений уже выполняется..."}, status=409)
                 return
             try:
-                if not s._acquire_mut_slot():
+                if not s._acquire_read_slot():
                     return
                 try:
                     if getattr(s, "request", None) is not None:
@@ -5401,8 +5751,28 @@ class H(http.server.BaseHTTPRequestHandler):
                         except Exception:
                             pass
                     res = bot_ext.check_bin_updates(force=True)
-                    proj = bot_ext.check_project_update(force=True)
-                    s._send_json(_sanitize_updates_payload(res, demo=False, project=proj), status=200)
+                    try:
+                        proj = bot_ext.check_project_update(force=True)
+                    except Exception as e_proj:
+                        _log_err_throttled("updates_check.project", e_proj)
+                        proj = {
+                            "configured": False,
+                            "mode": "releases",
+                            "repo": "",
+                            "ref": "",
+                            "installed_version": None,
+                            "installed_sha": None,
+                            "latest_version": None,
+                            "latest_sha": None,
+                            "status": "unknown",
+                            "url": "",
+                            "published_at": "",
+                            "error": f"Ошибка проверки проекта ({type(e_proj).__name__}).",
+                            "cooldown": False,
+                        }
+                    payload = _sanitize_updates_payload(res, demo=False, project=proj)
+                    _store_updates_cache(payload)
+                    s._send_json(payload, status=200)
                     return
                 except Exception as e:
                     s._send_json({"ok": False, "info": f"Ошибка проверки обновлений ({type(e).__name__})."}, status=500)
@@ -5413,7 +5783,7 @@ class H(http.server.BaseHTTPRequestHandler):
                             s.request.settimeout(5.0)
                         except Exception:
                             pass
-                    _mut_sem.release()
+                    _read_sem.release()
             finally:
                 _updates_lock.release()
         if path == "/api/net_top":
@@ -5434,7 +5804,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Топ активных устройств уже загружается..."}, status=409)
                 return
             try:
-                if not s._acquire_mut_slot():
+                if not s._acquire_read_slot():
                     return
                 try:
                     items = bot_ext.get_net_top(limit=10)
@@ -5445,7 +5815,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 except Exception as e:
                     s._send_json({"ok": False, "items": [], "info": f"Ошибка сбора conntrack ({type(e).__name__})."}, status=500)
                 finally:
-                    _mut_sem.release()
+                    _read_sem.release()
             finally:
                 _net_top_lock.release()
             return
@@ -5588,7 +5958,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Логи уже загружаются..."}, status=409)
                 return
             try:
-                if not s._acquire_mut_slot():
+                if not s._acquire_read_slot():
                     return
                 try:
                     if getattr(s, "request", None) is not None:
@@ -5608,7 +5978,7 @@ class H(http.server.BaseHTTPRequestHandler):
                             s.request.settimeout(5.0)
                         except Exception:
                             pass
-                    _mut_sem.release()
+                    _read_sem.release()
             finally:
                 _logs_lock.release()
             if ok_l:
@@ -5656,19 +6026,24 @@ class H(http.server.BaseHTTPRequestHandler):
                 s._send_json({"ok": False, "info": "Смена PIN уже выполняется..."}, status=409)
                 return
             try:
-                if not hmac.compare_digest(current_pin.encode("utf-8"), _get_dash_pin().encode("utf-8")):
-                    _record_pin_failure(client_ip)
-                    sys.stderr.write(f"[dash] 401 unauthorized current_pin on /change_pin from {client_ip}\n")
-                    s._send_json({"ok": False, "error": "Unauthorized", "info": "Неверный текущий PIN."}, status=401)
+                if not s._acquire_mut_slot():
                     return
                 try:
-                    _update_dash_env_pin(DASH_ENV_FILE, new_pin)
-                except Exception as e:
-                    sys.stderr.write(f"[dash] Ошибка записи {DASH_ENV_FILE}: {e}\n")
-                    s._send_json({"ok": False, "info": "Не удалось сохранить PIN на диск."}, status=500)
-                    return
-                _set_dash_pin(new_pin)
-                s._send_json({"ok": True}, status=200)
+                    if not hmac.compare_digest(current_pin.encode("utf-8"), _get_dash_pin().encode("utf-8")):
+                        _record_pin_failure(client_ip)
+                        sys.stderr.write(f"[dash] 401 unauthorized current_pin on /change_pin from {client_ip}\n")
+                        s._send_json({"ok": False, "error": "Unauthorized", "info": "Неверный текущий PIN."}, status=401)
+                        return
+                    try:
+                        _update_dash_env_pin(DASH_ENV_FILE, new_pin)
+                    except Exception as e:
+                        sys.stderr.write(f"[dash] Ошибка записи {DASH_ENV_FILE}: {e}\n")
+                        s._send_json({"ok": False, "info": "Не удалось сохранить PIN на диск."}, status=500)
+                        return
+                    _set_dash_pin(new_pin)
+                    s._send_json({"ok": True}, status=200)
+                finally:
+                    _mut_sem.release()
             finally:
                 _pin_lock.release()
             return
@@ -5773,7 +6148,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 return
             handed_off = False
             try:
-                if not s._acquire_mut_slot():
+                if not s._acquire_read_slot():
                     return
                 try:
                     if getattr(s, "request", None) is not None:
@@ -5790,7 +6165,7 @@ class H(http.server.BaseHTTPRequestHandler):
                             s.request.settimeout(5.0)
                         except Exception:
                             pass
-                    _mut_sem.release()
+                    _read_sem.release()
             finally:
                 if not handed_off:
                     _probe_lock.release()
@@ -5807,6 +6182,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not s._acquire_mut_slot():
                     return
                 try:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(45.0)
+                        except Exception:
+                            pass
                     st_c, body_c = bot_ext.ctl_request({"action": "restart"}, timeout=40.0)
                     _invalidate_cache()
                     s._send_json(body_c, status=st_c)
@@ -5822,6 +6202,11 @@ class H(http.server.BaseHTTPRequestHandler):
                     s._send_json({"ok": False, "info": f"Ошибка IPC при restart ({type(e).__name__})."}, status=502)
                     return
                 finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
                     _mut_sem.release()
             finally:
                 _restart_wg_lock.release()
@@ -5837,6 +6222,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not s._acquire_mut_slot():
                     return
                 try:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(55.0)
+                        except Exception:
+                            pass
                     st_c, body_c = bot_ext.ctl_request({"action": "routes"}, timeout=50.0)
                     _invalidate_cache()
                     s._send_json(body_c, status=st_c)
@@ -5852,6 +6242,11 @@ class H(http.server.BaseHTTPRequestHandler):
                     s._send_json({"ok": False, "info": f"Ошибка IPC при routes ({type(e).__name__})."}, status=502)
                     return
                 finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
                     _mut_sem.release()
             finally:
                 _routes_lock.release()
@@ -5921,6 +6316,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not s._acquire_mut_slot():
                     return
                 try:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(60.0)
+                        except Exception:
+                            pass
                     st_c, body_c = bot_ext.ctl_request({"action": "dns"}, timeout=55.0)
                     _invalidate_cache()
                     s._send_json(body_c, status=st_c)
@@ -5936,6 +6336,11 @@ class H(http.server.BaseHTTPRequestHandler):
                     s._send_json({"ok": False, "info": f"Ошибка IPC при dns ({type(e).__name__})."}, status=502)
                     return
                 finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
                     _mut_sem.release()
             finally:
                 _dns_lock.release()
@@ -5947,31 +6352,30 @@ class H(http.server.BaseHTTPRequestHandler):
         if not s._check_host():
             return
         path = s.path.split("?", 1)[0]
-        is_demo = bool(_tls_active and DASH_HTTP_DEMO and not s._is_tls_request())
+        is_demo = s._is_demo_request()
         if path == "/api":
             if is_demo:
-                s._send_json(_sanitize_api_for_demo(dat()))
+                s._send_json(_demo_api_payload())
                 return
             if not s._check_get_auth():
                 return
             s._send_json(dat())
         elif path == "/api/updates":
-            if bool(DASH_HTTP_DEMO and not s._is_tls_request()):
+            if is_demo:
                 s._send_json(_demo_updates_payload(), status=200)
                 return
             if not s._check_get_auth():
                 return
-            try:
-                res = bot_ext.check_bin_updates(force=False)
-                proj = bot_ext.check_project_update(force=False)
-                s._send_json(_sanitize_updates_payload(res, demo=False, project=proj), status=200)
-            except Exception as e:
-                s._send_json({"ok": False, "info": f"Ошибка проверки обновлений ({type(e).__name__})."}, status=500)
+            s._send_json(_read_cached_updates_payload(), status=200)
         elif path == "/api/history":
-            if not is_demo and not s._check_get_auth():
-                return
             qs_raw = s.path.split("?", 1)[1] if "?" in s.path else ""
             qs = urllib.parse.parse_qs(qs_raw, keep_blank_values=True)
+            if is_demo:
+                req_rng = (qs.get("range") or [""])[0] if "range" in qs else None
+                s._send_json(_demo_history_payload(req_rng))
+                return
+            if not s._check_get_auth():
+                return
             if "range" in qs:
                 req_rng = (qs.get("range") or [""])[0]
                 norm_rng, step_sec, pts = _history.query(req_rng)
@@ -6029,7 +6433,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 s.send_header("Content-type", "text/html; charset=utf-8")
                 s._add_sec_headers(no_store=True)
                 s.end_headers()
-                s._write_body(P_BYTES)
+                s._write_body(P_DEMO_BYTES if is_demo else P_BYTES)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 s.close_connection = True
         else:
@@ -6121,11 +6525,28 @@ class ThreadedTLSServer(ThreadedDashServer):
 
     def process_request_thread(self, request, client_address):
         try:
+            deadline = time.monotonic() + 5.0
             try:
+                request.setblocking(False)
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("TLS handshake deadline exceeded")
+                    try:
+                        request.do_handshake()
+                        break
+                    except ssl.SSLWantReadError:
+                        r_ready, _, _ = select.select([request], [], [], rem)
+                        if not r_ready:
+                            raise TimeoutError("TLS handshake read timeout")
+                    except ssl.SSLWantWriteError:
+                        _, w_ready, _ = select.select([], [request], [], rem)
+                        if not w_ready:
+                            raise TimeoutError("TLS handshake write timeout")
+                request.setblocking(True)
                 request.settimeout(5.0)
-                request.do_handshake()
                 request._vpnpi_tls_ok = True
-            except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
+            except (ssl.SSLError, TimeoutError, socket.timeout, OSError, ValueError):
                 self.shutdown_request(request)
                 return
             http.server.ThreadingHTTPServer.process_request_thread(self, request, client_address)
@@ -6163,6 +6584,10 @@ def _start_tls_server_if_configured(cert_file=None, key_file=None, port=None, bi
     key_path = DASH_TLS_KEY if key_file is None else key_file
     tls_port = DASH_TLS_PORT if port is None else int(port)
     if not _tls_files_readable(cert_path, key_path):
+        sys.stderr.write(
+            f"[dash] Предупреждение: TLS-файлы недоступны для чтения "
+            f"({cert_path}, {key_path}) — HTTPS :{tls_port} не запущен.\n"
+        )
         return None
     try:
         srv = ThreadedTLSServer((bind_host, tls_port), H, cert_file=cert_path, key_file=key_path)

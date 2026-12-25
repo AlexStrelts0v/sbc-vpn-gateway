@@ -464,7 +464,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             h_api = pi_dash.H.__new__(pi_dash.H)
             h_api.path = "/api"
             h_api.client_address = ("192.168.0.100", 55561)
-            h_api.headers = {"Host": "192.168.0.2:8888"}
+            h_api.headers = {"Host": "192.168.0.2:8888", "X-Auth-Token": pi_dash._get_dash_pin()}
             h_api.wfile = io.BytesIO()
             h_api._status = None
             h_api._resp_headers = {}

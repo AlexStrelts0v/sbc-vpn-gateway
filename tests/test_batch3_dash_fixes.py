@@ -131,26 +131,26 @@ class TestBatch3DashSecurity(unittest.TestCase):
             "tg": {"mode": "xray", "nodes": ["TgNode1", "TgNode2"], "limited": False},
             "fast": {"exists": True, "remark": "FastSecret", "country": "NL", "limited": False, "no_yt_ads": False, "ms": 50, "mbps": 40.0},
         }
-        with mock.patch.object(pi_dash, "dat", return_value=sample_dat):
+        with mock.patch.object(pi_dash, "dat", return_value=sample_dat) as m_dat:
             hg = _mk_handler("GET", "/api", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             hg.do_GET()
         self.assertEqual(hg._status, 200)
+        m_dat.assert_not_called()
         d = _resp_json(hg)
         self.assertTrue(d.get("http_demo"))
         self.assertEqual(d["devices"], [])
         self.assertEqual(d["dl"], [])
-        self.assertEqual(d["devices_summary"], {"online": 1, "total": 1, "bypass": 0})
+        self.assertEqual(d["devices_summary"], {"online": 0, "total": 0, "bypass": 0})
         self.assertEqual(d["wg_profile"], "")
         self.assertEqual(d["wg_profiles"], [])
         self.assertEqual(d["ai"]["node"], "")
         self.assertEqual(d["tg"]["nodes"], [])
-        self.assertEqual(d["fast"]["remark"], "")
-        self.assertEqual(d["fast"]["country"], "")
+        self.assertEqual(d["fast"], None)
 
         hp = _mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
         hp.do_POST()
         self.assertEqual(hp._status, 403)
-        self.assertEqual(_resp_json(hp)["error"], "HTTPS Required")
+        self.assertEqual(_resp_json(hp)["error"], "Demo Mode")
 
         # JS blocks PIN/mutations and checks location.protocol === "http:"
         self.assertIn('location.protocol==="http:"', pi_dash.P)
@@ -320,47 +320,54 @@ class TestBatch3DashSecurity(unittest.TestCase):
 
         # 5) Simultaneously DASH_REQUIRE_AUTH_GET=1 + DASH_HTTP_DEMO=1 over HTTP with TLS active
         pi_dash.DASH_HTTP_DEMO = True
-        with mock.patch.object(pi_dash, "dat", return_value={"devices": [{"name": "PC", "ip": "192.168.0.5", "mac": "aa:bb:cc:dd:ee:02"}], "wg_profile": "p1", "wg_profiles": ["p1"], "ai": {"mode": "best", "node": "N1", "limited": False}, "tg": {"mode": "xray", "nodes": ["T1"], "limited": False}, "fast": None}):
+        with mock.patch.object(pi_dash, "dat") as m_dat:
             h_demo = _mk_handler("GET", "/api", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             h_demo.do_GET()
         self.assertEqual(h_demo._status, 200)
+        m_dat.assert_not_called()
         dd = _resp_json(h_demo)
         self.assertTrue(dd["http_demo"])
         self.assertEqual(dd["devices"], [])
         self.assertEqual(dd["dl"], [])
-        self.assertEqual(dd["devices_summary"], {"online": 0, "total": 1, "bypass": 0})
+        self.assertEqual(dd["devices_summary"], {"online": 0, "total": 0, "bypass": 0})
         self.assertEqual(dd["wg_profiles"], [])
         self.assertEqual(dd["ai"]["node"], "")
         self.assertEqual(dd["tg"]["nodes"], [])
 
-        sample_pt = {
-            "ts": 1700000000,
-            "cpu": 12.5,
-            "temp": 44.0,
-            "ram": 38.2,
-            "rx": 1.2,
-            "tx": 0.4,
-            "vrx": 0.8,
-            "vtx": 0.2,
-            "pgw": 1.1,
-            "pext": 42.0,
-        }
-        with mock.patch.object(pi_dash._history, "snapshot", return_value=[sample_pt]):
+        with mock.patch.object(pi_dash._history, "snapshot") as m_snap:
             h_demo_h = _mk_handler("GET", "/api/history", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             h_demo_h.do_GET()
         self.assertEqual(h_demo_h._status, 200)
+        m_snap.assert_not_called()
         hd = _resp_json(h_demo_h)
-        self.assertEqual(hd["points"], [sample_pt])
-        self.assertEqual(set(hd["points"][0].keys()), {"ts", "cpu", "temp", "ram", "rx", "tx", "vrx", "vtx", "pgw", "pext"})
+        self.assertTrue(hd["http_demo"])
+        self.assertEqual(hd["points"], [])
 
-        with mock.patch.object(pi_dash._history, "query", return_value=("1h", 30, [sample_pt])):
+        with mock.patch.object(pi_dash._history, "query") as m_qry:
             h_demo_hr = _mk_handler("GET", "/api/history?range=1h", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             h_demo_hr.do_GET()
         self.assertEqual(h_demo_hr._status, 200)
+        m_qry.assert_not_called()
         hdr = _resp_json(h_demo_hr)
+        self.assertTrue(hdr["http_demo"])
         self.assertEqual(hdr["range"], "1h")
         self.assertEqual(hdr["step_sec"], 30)
-        self.assertEqual(hdr["points"], [sample_pt])
+        self.assertEqual(hdr["points"], [])
+
+        # 5b) Demo mode isolates regardless of _tls_active=False and returns 403 Demo Mode for ALL POST routes
+        pi_dash._tls_active = False
+        for post_p in ("/xray_all", "/restart", "/dns", "/routes", "/bypass", "/probe", "/api/logs", "/api/net_top"):
+            h_dp = _mk_handler("POST", post_p, headers={"Host": "192.168.0.2:8888", "X-Auth-Token": pin}, is_tls=False)
+            h_dp.do_POST()
+            self.assertEqual(h_dp._status, 403, msg=post_p)
+            self.assertEqual(_resp_json(h_dp)["error"], "Demo Mode", msg=post_p)
+
+        # 5c) _check_get_auth() fails closed (503) if dash_pin is empty
+        pi_dash.DASH_HTTP_DEMO = False
+        with mock.patch.object(pi_dash, "_get_dash_pin", return_value=""):
+            h_fc = _mk_handler("GET", "/api", headers={"Host": "192.168.0.2:443"}, is_tls=True)
+            h_fc.do_GET()
+        self.assertEqual(h_fc._status, 503)
 
         # 6) HTTP fallback (TLS inactive) still enforces DASH_REQUIRE_AUTH_GET=1
         pi_dash._tls_active = False
@@ -444,6 +451,37 @@ class TestBatch3DashConcurrencyAndBugs(unittest.TestCase):
             for ok in held:
                 if ok:
                     pi_dash._mut_sem.release()
+
+        # Exhausted _read_sem must NOT block emergency /xray_all
+        r_held = [pi_dash._read_sem.acquire(blocking=False) for _ in range(2)]
+        try:
+            self.assertTrue(all(r_held))
+            pin = pi_dash._get_dash_pin()
+            h_prb = _mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888", "X-Auth-Token": pin})
+            h_prb.do_POST()
+            self.assertEqual(h_prb._status, 503)
+            h_xall = _mk_handler("POST", "/xray_all", headers={"Host": "192.168.0.2:8888", "X-Auth-Token": pin}, body=b'{"enable":true}')
+            with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "xray_all": True})) as m_ctl2:
+                h_xall.do_POST()
+            self.assertEqual(h_xall._status, 200)
+            m_ctl2.assert_called_once()
+        finally:
+            for ok in r_held:
+                if ok:
+                    pi_dash._read_sem.release()
+
+    def test_smoke_probe_adds_route_timeout_when_empty_or_slow(self):
+        with mock.patch.object(pi_dash, "_probe_dns_udp", return_value=(True, 1.0, "OK")), \
+             mock.patch.object(pi_dash, "_probe_wg0_circuit", return_value=(True, 10.0, "OK")), \
+             mock.patch.object(pi_dash, "_probe_socks_slot", return_value=(True, 20.0, "OK")), \
+             mock.patch.object(pi_dash, "_probe_http_connect_rtt_ms", return_value=(True, 30.0, "OK")), \
+             mock.patch.object(bot_ext, "probe_routes", return_value=[]):
+            res = pi_dash.run_smoke_probe()
+        self.assertFalse(res["all_ok"])
+        rt_rows = [r for r in res["results"] if r["id"] == "route_timeout"]
+        self.assertEqual(len(rt_rows), 1)
+        self.assertFalse(rt_rows[0]["ok"])
+        self.assertEqual(rt_rows[0]["detail"], "таймаут")
 
     def test_logs_and_net_top_locks_and_ttl_cache(self):
         pin = pi_dash._get_dash_pin()

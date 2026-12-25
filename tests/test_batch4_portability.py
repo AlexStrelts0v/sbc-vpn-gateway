@@ -273,14 +273,27 @@ class TestBatch4HardwareDecoupling(unittest.TestCase):
             self.assertEqual(bot_ext.detect_device_model(), "Linux Gateway")
 
     def test_pi_dash_dynamic_title_csp_and_xray_device_header(self):
-        with mock.patch.object(bot_ext, "detect_device_model", return_value="AMD <MiniPC>"):
+        with mock.patch.object(bot_ext, "load_install_env", return_value={"DEVICE_MODEL": "AMD <MiniPC>"}):
             dash = _load_pi_dash()
         self.assertIn("<title>vpnpi · AMD &lt;MiniPC&gt;</title>", dash.P)
+        self.assertIn("<title>vpnpi</title>", dash.P_DEMO)
+        self.assertNotIn("AMD", dash.P_DEMO)
         self.assertNotIn("Pi Zero 2W", dash.P)
-        self.assertNotIn("__VPNPI_DEVICE_MODEL__", dash.P)
+        self.assertNotIn("__VPNPI_TITLE__", dash.P)
         self.assertNotIn("innerHTML", dash.P)
         self.assertEqual(dash.P_BYTES, dash.P.encode("utf-8"))
+        self.assertEqual(dash.P_DEMO_BYTES, dash.P_DEMO.encode("utf-8"))
         self.assertEqual(dash._CSP_HEADER, dash._build_csp_header(dash.P))
+        self.assertEqual(dash._CSP_HEADER, dash._build_csp_header(dash.P_DEMO))
+        self.assertTrue(dash.DASH_REQUIRE_AUTH_GET)
+        # Missing DEVICE_MODEL/DT/DMI must NOT leak socket.gethostname()
+        with mock.patch.object(bot_ext, "load_install_env", return_value={}), \
+             mock.patch("os.path.isfile", return_value=False), \
+             mock.patch.object(bot_ext.socket, "gethostname", return_value="secret-host-name"):
+            dash_nohost = _load_pi_dash()
+        self.assertIn("<title>vpnpi</title>", dash_nohost.P)
+        self.assertNotIn("secret-host-name", dash_nohost.P)
+        self.assertNotIn("secret-host-name", dash_nohost.P_DEMO)
         script_src = dash._CSP_HEADER.split("script-src")[1].split(";")[0]
         self.assertIn("'sha256-", script_src)
         self.assertNotIn("'unsafe-inline'", script_src)
