@@ -295,7 +295,7 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
              mock.patch.object(tg_bot, "reset_tg_conn_pool"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "OK_XALL")):
-            tg_bot.handle_callback({"id": "c2", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:on", "message": {"message_id": 15}})
+            tg_bot.handle_callback({"id": "c2", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:on", "message": {"message_id": 15, "date": int(tg_bot.time.time())}})
         self.assertEqual(lock_locked_during_edit, [False])
 
         # vpn:restart resets TG connection pool

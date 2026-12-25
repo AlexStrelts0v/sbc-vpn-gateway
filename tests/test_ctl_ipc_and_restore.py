@@ -500,10 +500,49 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a, **kw: fn(*a, **kw)), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "ON")) as m_set2:
-            tg_bot.handle_callback({"id": "cb2", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:on", "message": {"message_id": 11}})
+            tg_bot.handle_callback({"id": "cb2", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:on", "message": {"message_id": 11, "date": int(tg_bot.time.time())}})
         m_set2.assert_called_once_with(True)
         self.assertTrue(tg_bot._ctl_xray_all_lock.acquire(blocking=False))
         tg_bot._ctl_xray_all_lock.release()
+
+    def test_service_restart_ipc_whitelist_and_wg_lock(self):
+        # Reject unknown service / non-string
+        for bad in ("sshd", "tailscaled", "", None, 123):
+            st, body = tg_bot._handle_ctl_payload({"action": "service_restart", "service": bad})
+            self.assertEqual(st, 400)
+            self.assertFalse(body["ok"])
+
+        # wg-quick@wg0 goes through _wg_file_lock and resets TG pool
+        with mock.patch.object(bot_ext, "_wg_file_lock", return_value=mock.MagicMock()) as m_lk, \
+             mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_rst, \
+             mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
+            st, body = tg_bot._handle_ctl_payload({"action": "service_restart", "service": "wg-quick@wg0"})
+        self.assertEqual(st, 200)
+        self.assertTrue(body["ok"])
+        m_lk.assert_called_once()
+        m_rst.assert_called_once()
+
+        # xray-ai calls bot_ext.restart_service and resets TG pool
+        with mock.patch.object(bot_ext, "restart_service", return_value=(True, "OK")) as m_rs, \
+             mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_rst2:
+            st, body = tg_bot._handle_ctl_payload({"action": "service_restart", "service": "xray-ai"})
+        self.assertEqual(st, 200)
+        m_rs.assert_called_once_with("xray-ai")
+        m_rst2.assert_called_once()
+
+        # AdGuardHome calls _restart_agh_and_wait
+        with mock.patch.object(tg_bot, "_restart_agh_and_wait", return_value=(True, "")) as m_ag:
+            st, body = tg_bot._handle_ctl_payload({"action": "service_restart", "service": "AdGuardHome"})
+        self.assertEqual(st, 200)
+        m_ag.assert_called_once()
+
+        # tg-bot schedules delayed restart
+        with mock.patch.object(tg_bot, "_spawn_power_cmd") as m_sp:
+            st, body = tg_bot._handle_ctl_payload({"action": "service_restart", "service": "tg-bot"})
+        self.assertEqual(st, 200)
+        m_sp.assert_called_once_with("sleep 1 && systemctl restart tg-bot")
+        if tg_bot._ctl_svc_lock.locked():
+            tg_bot._ctl_svc_lock.release()
 
 
 if __name__ == "__main__":

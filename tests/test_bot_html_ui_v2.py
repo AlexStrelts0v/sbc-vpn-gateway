@@ -147,11 +147,13 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
         self.assertIn("&lt;tag&gt;", txt)
         cbs = [b["callback_data"] for row in kb for b in row]
         self.assertIn("sys:manage", cbs)
-        self.assertIn("sys:logs:wg-quick@wg0", cbs)
-        self.assertIn("sys:logs:AdGuardHome", cbs)
-        self.assertIn("sys:logs:xray-ai", cbs)
-        self.assertIn("sys:logs:tg-bot", cbs)
-        self.assertIn("sys:logs:pi-dash", cbs)
+        self.assertIn("sys:logs:wg-quick@wg0:warn", cbs)
+        self.assertIn("sys:logs:AdGuardHome:warn", cbs)
+        self.assertIn("sys:logs:xray-ai:warn", cbs)
+        self.assertIn("sys:logs:tg-bot:warn", cbs)
+        self.assertIn("sys:logs:pi-dash:warn", cbs)
+        self.assertIn("sys:logs:tailscaled:warn", cbs)
+        self.assertIn("sys:logs:all:info", cbs)
 
     def test_smoke_probe_and_diag_edit_in_place(self):
         fake_results = [
@@ -263,8 +265,10 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
             m_rbw.assert_not_called()
             tg_bot.handle_callback(self._cq("rb:ask:wg"))
             m_rbw.assert_not_called()
-            self.assertIn("rb:do:wg", [b["callback_data"] for row in edits[-1][2] for b in row])
-            tg_bot.handle_callback(self._cq("rb:do:wg"))
+            self.assertIn("rb:do:wg:1700000000", [b["callback_data"] for row in edits[-1][2] for b in row])
+            fresh_cq = self._cq("rb:do:wg:1700000000")
+            fresh_cq["message"]["date"] = int(tg_bot.time.time())
+            tg_bot.handle_callback(fresh_cq)
             m_rbw.assert_called_once()
 
 

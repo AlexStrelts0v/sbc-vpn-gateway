@@ -484,6 +484,22 @@ class TestInstallShDryRunPosix(unittest.TestCase):
             )
             self.assertNotEqual(miss.returncode, 0)
 
+    def test_batch5a_install_sh_zram_template_agh_and_standard_dropin(self):
+        with open(INSTALL_SH_PATH, "r", encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('[ "${#MISSING_PACKAGES[@]}" -eq 0 ]', text)
+        self.assertIn("ALGO=zstd", text)
+        self.assertIn("PERCENT=50", text)
+        self.assertIn('atomic_install_file "${TMP_DIR}/zramswap" "/etc/default/zramswap" "644"', text)
+        self.assertIn("xray_cfg_has_placeholders", text)
+        self.assertIn("90-standard-mem.conf", text)
+        self.assertIn("MemoryHigh=256M", text)
+        self.assertIn("MemoryMax=384M", text)
+        self.assertIn("/etc/vpnpi-installed.env", text)
+        self.assertIn("/etc/sysctl.d/98-rpi.conf", text)
+        self.assertIn("reload sshd", text)
+        self.assertGreaterEqual(text.count("Generated AdGuard Home login (save it now!):"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

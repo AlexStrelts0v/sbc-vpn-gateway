@@ -160,27 +160,57 @@ class TestProjectSelfUpdate(unittest.TestCase):
         self.assertFalse(err["ok"])
         self.assertNotIn(secret, err["error"])
 
-        # Tarball download also keeps token out of argv
+        # Tarball download streams via Popen, keeps token out of argv, uses O_CREAT|O_EXCL 0600, and enforces hard byte limit
         tar_seen = {}
         with tempfile.TemporaryDirectory() as td:
             dst = os.path.join(td, "pkg.tar.gz")
 
-            def fake_run(cmd, input=None, **_kw):
-                tar_seen["cmd"] = list(cmd)
-                tar_seen["input"] = input
-                with open(dst, "wb") as f:
-                    f.write(b"fake")
-                return mock.Mock(returncode=0, stdout=b"200", stderr=b"")
+            class _FakeProc:
+                def __init__(self, cmd, payload, hdr_bytes=b"HTTP/2 200\r\n\r\n"):
+                    tar_seen["cmd"] = list(cmd)
+                    self.stdin = io.BytesIO()
+                    self.stdin.close = lambda: tar_seen.setdefault("stdin", self.stdin.getvalue())
+                    self.stdout = io.BytesIO(payload)
+                    self.stderr = io.BytesIO(b"")
+                    self.killed = False
+                    if "-D" in cmd:
+                        hdr_p = cmd[cmd.index("-D") + 1]
+                        with open(hdr_p, "wb") as hf:
+                            hf.write(hdr_bytes)
+
+                def kill(self):
+                    self.killed = True
+
+                def wait(self, timeout=None):
+                    return 0
 
             with mock.patch.object(bot_ext, "_bin_update_proxy_candidates", return_value=[None]), \
-                 mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
+                 mock.patch.object(bot_ext.sp, "Popen", side_effect=lambda cmd, **_kw: _FakeProc(cmd, b"fake-tar")):
                 ok_dl, _err = bot_ext._download_github_tarball(
                     "https://api.github.com/repos/acme/gw/tarball/v2.1.0", dst, token=secret
                 )
-        self.assertTrue(ok_dl)
-        self.assertIn("-K", tar_seen["cmd"])
-        self.assertNotIn(secret, " ".join(tar_seen["cmd"]))
-        self.assertIn(secret.encode("utf-8"), tar_seen["input"])
+            self.assertTrue(ok_dl)
+            self.assertIn("-K", tar_seen["cmd"])
+            self.assertIn("-D", tar_seen["cmd"])
+            self.assertNotIn(secret, " ".join(tar_seen["cmd"]))
+            self.assertIn(secret.encode("utf-8"), tar_seen["stdin"])
+
+            # Oversized stream exceeding _PROJECT_TARBALL_MAX_BYTES is killed and removed
+            dst_big = os.path.join(td, "big.tar.gz")
+            big_proc = []
+            with mock.patch.object(bot_ext, "_bin_update_proxy_candidates", return_value=[None]), \
+                 mock.patch.object(bot_ext, "_PROJECT_TARBALL_MAX_BYTES", 100), \
+                 mock.patch.object(
+                     bot_ext.sp, "Popen",
+                     side_effect=lambda cmd, **_kw: (big_proc.append(_FakeProc(cmd, b"A" * 500)), big_proc[-1])[1],
+                 ):
+                ok_big, err_big = bot_ext._download_github_tarball(
+                    "https://api.github.com/repos/acme/gw/tarball/v2.1.0", dst_big, token=secret
+                )
+            self.assertFalse(ok_big)
+            self.assertTrue(big_proc[0].killed)
+            self.assertIn("15 МБ", err_big)
+            self.assertFalse(os.path.exists(dst_big))
 
     def test_safe_extract_blocks_traversal_symlinks_and_fifo(self):
         with tempfile.TemporaryDirectory() as td:
@@ -199,6 +229,7 @@ class TestProjectSelfUpdate(unittest.TestCase):
             bad_cases = [
                 ("traversal", [("acme-gw-1/../evil.sh", "r", "bad", 0o644)]),
                 ("abs_path", [("/etc/passwd", "r", "bad", 0o644)]),
+                ("rel_symlink", [("acme-gw-1/upd", "s", "update.sh", 0o777)]),
                 ("symlink_escape", [("acme-gw-1/upd", "s", "../../outside", 0o777)]),
                 ("abs_symlink", [("acme-gw-1/upd", "s", "/etc/shadow", 0o777)]),
                 ("fifo", [("acme-gw-1/pipe", "f", "", 0o644)]),
@@ -209,6 +240,19 @@ class TestProjectSelfUpdate(unittest.TestCase):
                 _make_tar_gz(p, entries)
                 with self.assertRaises(ValueError, msg=label):
                     bot_ext._safe_extract_github_tarball(p, out_dir)
+            # Hardlink is also forbidden
+            hl_p = os.path.join(td, "hardlink.tar.gz")
+            with tarfile.open(hl_p, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="acme-gw-1/update.sh")
+                raw = b"#!/bin/bash\n"
+                ti.size = len(raw)
+                tf.addfile(ti, io.BytesIO(raw))
+                hl = tarfile.TarInfo(name="acme-gw-1/link.sh")
+                hl.type = tarfile.LNKTYPE
+                hl.linkname = "acme-gw-1/update.sh"
+                tf.addfile(hl)
+            with self.assertRaises(ValueError, msg="hardlink"):
+                bot_ext._safe_extract_github_tarball(hl_p, out_dir)
 
     def test_check_project_update_modes_cache_and_http_errors(self):
         # Unconfigured
@@ -251,21 +295,73 @@ class TestProjectSelfUpdate(unittest.TestCase):
              mock.patch.object(bot_ext, "_run_curl_sub_bounded", return_value=(0, raw_br, "")):
             rb = bot_ext.check_project_update(force=True)
         self.assertEqual(rb["status"], "up_to_date")
-        self.assertEqual(rb["latest_sha"], "abcdef123456")
+        self.assertEqual(rb["latest_sha"], "abcdef1234567890")
+        self.assertIn("abcdef123456", bot_ext.format_project_update_html(rb))
+        self.assertNotIn("abcdef1234567890", bot_ext.format_project_update_html(rb))
 
-        # HTTP 401/403/404/429 stop immediately with readable errors
-        for code in (401, 403, 404, 429):
+        # HTTP 401/404 stop immediately; 403/429 try next proxy candidate
+        for code, exp_calls in ((401, 1), (404, 1), (403, 2), (429, 2)):
             with mock.patch.object(bot_ext, "_bin_update_proxy_candidates", return_value=[None, "socks5h://127.0.0.1:10808"]), \
                  mock.patch.object(bot_ext, "_run_curl_sub_bounded", return_value=(0, f"HTTP/2 {code}\r\n\r\n{{}}", "")) as m_c:
                 er = bot_ext._fetch_github_json("https://api.github.com/repos/acme/gw/releases/latest")
             self.assertFalse(er["ok"])
             self.assertIn(str(code), er["error"])
-            self.assertEqual(m_c.call_count, 1)
+            self.assertEqual(m_c.call_count, exp_calls)
+
+        # Error cache TTL is 60s (not 900s), token_fp invalidates cache, and status is recomputed on hit
+        with bot_ext._project_update_lock:
+            bot_ext._project_update_cache = None
+            bot_ext._project_update_cache_ts = 0.0
+            bot_ext._project_update_last_force_ts = 0.0
+        with mock.patch.object(bot_ext, "_load_project_update_env", return_value=env_rel), \
+             mock.patch.object(bot_ext, "_load_installed_env", return_value=inst_rel), \
+             mock.patch.object(bot_ext, "_bin_update_proxy_candidates", return_value=[None]), \
+             mock.patch.object(bot_ext, "_run_curl_sub_bounded", return_value=(0, "HTTP/2 500\r\n\r\n{}", "")) as m_err, \
+             mock.patch.object(bot_ext.time, "monotonic", side_effect=[100.0, 100.0, 130.0, 165.0, 165.0]):
+            e1 = bot_ext.check_project_update(force=False)
+            self.assertEqual(e1["status"], "unknown")
+            e2 = bot_ext.check_project_update(force=False)
+            self.assertTrue(e2["cached"])
+            self.assertEqual(m_err.call_count, 1)
+            e3 = bot_ext.check_project_update(force=False)
+            self.assertFalse(e3["cached"])
+            self.assertEqual(m_err.call_count, 2)
+
+        # Cache hit recomputes status when installed_version changes on disk
+        with bot_ext._project_update_lock:
+            bot_ext._project_update_cache = None
+            bot_ext._project_update_cache_ts = 0.0
+            bot_ext._project_update_last_force_ts = 0.0
+        with mock.patch.object(bot_ext, "_bin_update_proxy_candidates", return_value=[None]), \
+             mock.patch.object(bot_ext, "_run_curl_sub_bounded", return_value=(0, raw_rel, "")) as m_hit, \
+             mock.patch.object(bot_ext.time, "monotonic", return_value=500.0):
+            with mock.patch.object(bot_ext, "_load_project_update_env", return_value=env_rel), \
+                 mock.patch.object(bot_ext, "_load_installed_env", return_value={"VPNPI_INSTALLED_VERSION": "2.0.0"}):
+                h1 = bot_ext.check_project_update(force=False)
+            with mock.patch.object(bot_ext, "_load_project_update_env", return_value=env_rel), \
+                 mock.patch.object(bot_ext, "_load_installed_env", return_value={"VPNPI_INSTALLED_VERSION": "2.1.0"}):
+                h2 = bot_ext.check_project_update(force=False)
+            with mock.patch.object(bot_ext, "_load_project_update_env", return_value=dict(env_rel, VPNPI_GIT_TOKEN="ghp_OTHER")), \
+                 mock.patch.object(bot_ext, "_load_installed_env", return_value={"VPNPI_INSTALLED_VERSION": "2.1.0"}):
+                h3 = bot_ext.check_project_update(force=False)
+        self.assertEqual(h1["status"], "update_available")
+        self.assertTrue(h2["cached"])
+        self.assertEqual(h2["status"], "up_to_date")
+        self.assertFalse(h3["cached"])
+        self.assertEqual(m_hit.call_count, 2)
+
+        # Invalid tag_name returns error without fallback to cfg["ref"]
+        raw_bad_tag = 'HTTP/2 200\r\n\r\n{"tag_name":"v2.1.0;evil","html_url":"https://github.com/acme/gw/releases/tag/v2.1.0"}'
+        with mock.patch.object(bot_ext, "_load_project_update_env", return_value=env_rel), \
+             mock.patch.object(bot_ext, "_load_installed_env", return_value=inst_rel), \
+             mock.patch.object(bot_ext, "_bin_update_proxy_candidates", return_value=[None]), \
+             mock.patch.object(bot_ext, "_run_curl_sub_bounded", return_value=(0, raw_bad_tag, "")):
+            bt = bot_ext.check_project_update(force=True)
+        self.assertEqual(bt["status"], "unknown")
+        self.assertIn("tag_name", bt["error"])
 
     def test_prepare_apply_ttl_and_pop_result(self):
         with tempfile.TemporaryDirectory() as td:
-            tar_p = os.path.join(td, "upd.tar.gz")
-            ext_d = os.path.join(td, "upd")
             prep_f = os.path.join(td, "prep.json")
             res_f = os.path.join(td, "res.json")
 
@@ -282,6 +378,11 @@ class TestProjectSelfUpdate(unittest.TestCase):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(content)
 
+            def fake_sp_prep(cmd, **_kw):
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    return mock.Mock(returncode=3, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="Planned changes:\n  [UPDATE] /opt/bot_ext.py\n")
+
             fake_cfg = {
                 "configured": True, "repo": "acme/gw", "mode": "releases", "ref": "main",
                 "token": "", "error": "", "installed_version": "2.0.0", "installed_sha": None,
@@ -290,8 +391,7 @@ class TestProjectSelfUpdate(unittest.TestCase):
                 "configured": True, "mode": "releases", "repo": "acme/gw", "ref": "v2.1.0",
                 "latest_version": "v2.1.0", "latest_sha": "", "status": "update_available",
             }
-            with mock.patch.object(bot_ext, "PROJECT_UPD_TARBALL", tar_p), \
-                 mock.patch.object(bot_ext, "PROJECT_UPD_DIR", ext_d), \
+            with mock.patch.object(bot_ext, "_project_upd_root", return_value=os.path.realpath(td)), \
                  mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
                  mock.patch.object(bot_ext, "PROJECT_RESULT_FILE", res_f), \
                  mock.patch.object(bot_ext, "_load_project_update_config", return_value=fake_cfg), \
@@ -300,52 +400,109 @@ class TestProjectSelfUpdate(unittest.TestCase):
                  mock.patch.object(bot_ext, "_get_local_agh_version", return_value="v1.0.3"), \
                  mock.patch.object(bot_ext, "_get_local_xray_version", return_value="v26.12.22"), \
                  mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_write), \
-                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="Planned changes:\n  [UPDATE] /opt/bot_ext.py\n")):
+                 mock.patch.object(bot_ext.sp, "run", side_effect=fake_sp_prep):
                 prep = bot_ext.prepare_project_update()
-            self.assertTrue(prep["ok"])
+            self.assertTrue(prep["ok"], prep)
             self.assertTrue(prep["bins_changed"])
             self.assertIn("Planned changes", prep["preview"])
             self.assertTrue(os.path.isfile(prep_f))
+            with open(prep_f, encoding="utf-8") as f:
+                prep_meta = json.load(f)
+            self.assertTrue(os.path.basename(prep_meta["stage_dir"]).startswith("vpnpi-upd-"))
 
-            # Apply invokes systemd-run with --unit=vpnpi-self-update --collect --no-block
+            # prepare_project_update refuses immediately when update status is not update_available
+            with mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
+                 mock.patch.object(bot_ext, "_load_project_update_config", return_value=fake_cfg), \
+                 mock.patch.object(bot_ext, "check_project_update", return_value={"configured": True, "status": "up_to_date", "error": ""}), \
+                 mock.patch.object(bot_ext, "_self_update_active", return_value=False), \
+                 mock.patch.object(bot_ext, "_download_github_tarball") as m_no_dl:
+                no_upd = bot_ext.prepare_project_update()
+            self.assertFalse(no_upd["ok"])
+            m_no_dl.assert_not_called()
+
+            # Nonce mismatch is rejected without calling systemd-run
+            with mock.patch.object(bot_ext, "_project_upd_root", return_value=os.path.realpath(td)), \
+                 mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
+                 mock.patch.object(bot_ext, "_self_update_active", return_value=False), \
+                 mock.patch.object(bot_ext.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                 mock.patch.object(bot_ext.sp, "run") as m_bad_sr:
+                bad_nonce = bot_ext.apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=prep["prepared_at"] + 9)
+            self.assertFalse(bad_nonce["ok"])
+            m_bad_sr.assert_not_called()
+
+            # systemd-run failure restores PROJECT_PREP_FILE
+            with mock.patch.object(bot_ext, "_project_upd_root", return_value=os.path.realpath(td)), \
+                 mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
+                 mock.patch.object(bot_ext, "_self_update_active", return_value=False), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=fake_write), \
+                 mock.patch.object(bot_ext.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="boom")):
+                fail_ap = bot_ext.apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=prep["prepared_at"])
+            self.assertFalse(fail_ap["ok"])
+            self.assertTrue(os.path.isfile(prep_f))
+
+            # Apply removes PROJECT_PREP_FILE before invoking systemd-run and uses cd && ./update.sh
             sr_cmds = []
-            with mock.patch.object(bot_ext, "PROJECT_UPD_TARBALL", tar_p), \
-                 mock.patch.object(bot_ext, "PROJECT_UPD_DIR", ext_d), \
+            prep_exists_during_sr = []
+
+            def fake_sr(cmd, **_kw):
+                prep_exists_during_sr.append(os.path.exists(prep_f))
+                sr_cmds.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(bot_ext, "_project_upd_root", return_value=os.path.realpath(td)), \
                  mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
                  mock.patch.object(bot_ext, "PROJECT_RESULT_FILE", res_f), \
+                 mock.patch.object(bot_ext, "_self_update_active", return_value=False), \
                  mock.patch.object(bot_ext.shutil, "which", return_value="/usr/bin/systemd-run"), \
-                 mock.patch.object(bot_ext.sp, "run", side_effect=lambda cmd, **_kw: (sr_cmds.append(cmd), mock.Mock(returncode=0, stdout="", stderr=""))[1]):
-                ap = bot_ext.apply_prepared_project_update(upgrade_bins=True)
+                 mock.patch.object(bot_ext.sp, "run", side_effect=fake_sr):
+                ap = bot_ext.apply_prepared_project_update(upgrade_bins=True, expected_prepared_at=prep["prepared_at"])
             self.assertTrue(ap["ok"])
+            self.assertEqual(prep_exists_during_sr, [False])
+            self.assertFalse(os.path.exists(prep_f))
             self.assertIn("--unit=vpnpi-self-update", sr_cmds[0])
             self.assertIn("--collect", sr_cmds[0])
             self.assertIn("--no-block", sr_cmds[0])
             self.assertIn("--setenv=VPNPI_INSTALL_VERSION=v2.1.0", sr_cmds[0])
+            self.assertIn('(cd -- "$UPD_DIR" && "./update.sh" $ARGS)', sr_cmds[0][sr_cmds[0].index("-c") + 1])
             self.assertEqual(sr_cmds[0][-1], "1")
 
+            # Active self-update refuses prepare/apply/cancel
+            with mock.patch.object(bot_ext, "_self_update_active", return_value=True):
+                self.assertFalse(bot_ext.prepare_project_update()["ok"])
+                self.assertFalse(bot_ext.apply_prepared_project_update()["ok"])
+                self.assertFalse(bot_ext.cancel_prepared_project_update())
+
             # Expired prep package is rejected and cleaned up
-            with open(prep_f, encoding="utf-8") as f:
-                stale = json.load(f)
-            stale["prepared_at"] = int(time.time()) - 2000
+            stale = dict(prep_meta, prepared_at=int(time.time()) - 2000)
             with open(prep_f, "w", encoding="utf-8") as f:
                 json.dump(stale, f)
-            with mock.patch.object(bot_ext, "PROJECT_UPD_TARBALL", tar_p), \
-                 mock.patch.object(bot_ext, "PROJECT_UPD_DIR", ext_d), \
+            with mock.patch.object(bot_ext, "_project_upd_root", return_value=os.path.realpath(td)), \
                  mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
+                 mock.patch.object(bot_ext, "_self_update_active", return_value=False), \
                  mock.patch.object(bot_ext.shutil, "which", return_value="/usr/bin/systemd-run"):
                 exp = bot_ext.apply_prepared_project_update(upgrade_bins=False)
             self.assertFalse(exp["ok"])
             self.assertFalse(os.path.exists(prep_f))
+            self.assertFalse(os.path.exists(prep_meta["stage_dir"]))
 
-            # pop_self_update_result returns escaped HTML and removes file atomically
+            # pop_self_update_result returns escaped & redacted HTML and removes file atomically
             with open(res_f, "w", encoding="utf-8") as f:
-                json.dump({"ok": False, "rc": 1, "version": "v2.1.0", "sha": "", "upgrade_bins": False, "output_tail": "<boom>"}, f)
-            with mock.patch.object(bot_ext, "PROJECT_RESULT_FILE", res_f):
+                json.dump({
+                    "ok": False, "rc": 1, "version": "v2.1.0", "sha": "abcdef1234567890",
+                    "upgrade_bins": False, "output_tail": "<boom> ghp_GITSECRET99 123456:TEST_TOKEN",
+                }, f)
+            with mock.patch.object(bot_ext, "PROJECT_RESULT_FILE", res_f), \
+                 mock.patch.object(bot_ext, "_load_project_update_env", return_value={"VPNPI_GIT_TOKEN": "ghp_GITSECRET99"}), \
+                 mock.patch.object(bot_ext, "_load_log_redact_context", return_value=({}, ["ghp_GITSECRET99", "123456:TEST_TOKEN"])):
                 rep = bot_ext.pop_self_update_result()
                 rep2 = bot_ext.pop_self_update_result()
             self.assertIn("автооткат", rep)
+            self.assertIn("abcdef123456", rep)
+            self.assertNotIn("abcdef1234567890", rep)
             self.assertIn("&lt;boom&gt;", rep)
-            self.assertNotIn("<boom>", rep)
+            self.assertNotIn("ghp_GITSECRET99", rep)
+            self.assertNotIn("123456:TEST_TOKEN", rep)
             self.assertIsNone(rep2)
             self.assertFalse(os.path.exists(res_f))
 
@@ -416,16 +573,107 @@ class TestProjectSelfUpdate(unittest.TestCase):
              mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: edits.append((mid, t, inline_kb))), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
-             mock.patch.object(bot_ext, "prepare_project_update", return_value={"ok": True, "version": "v2.1.0", "preview": "ok", "bins_changed": False}), \
+             mock.patch.object(bot_ext, "prepare_project_update", return_value={"ok": True, "version": "v2.1.0", "preview": "ok", "bins_changed": False, "prepared_at": 1700001234}), \
              mock.patch.object(bot_ext, "apply_prepared_project_update", return_value={"ok": True, "version": "v2.1.0", "unit": "vpnpi-self-update"}) as m_ap, \
-             mock.patch.object(bot_ext, "cancel_prepared_project_update") as m_cn:
+             mock.patch.object(bot_ext, "cancel_prepared_project_update", return_value=True) as m_cn:
             tg_bot.handle_callback({"id": "1", "from": {"id": tg_bot.ADM}, "data": "act:selfupd:prep", "message": {"message_id": 10}})
             cbs = [b["callback_data"] for row in edits[-1][2] for b in row]
-            self.assertEqual(cbs, ["act:selfupd:apply:code", "act:selfupd:apply:bins", "act:selfupd:cancel"])
-            tg_bot.handle_callback({"id": "2", "from": {"id": tg_bot.ADM}, "data": "act:selfupd:apply:bins", "message": {"message_id": 10}})
-            m_ap.assert_called_once_with(upgrade_bins=True)
+            self.assertEqual(cbs, ["act:selfupd:apply:code:1700001234", "act:selfupd:cancel"])
+            tg_bot.handle_callback({"id": "2", "from": {"id": tg_bot.ADM}, "data": "act:selfupd:apply:code:1700001234", "message": {"message_id": 10}})
+            m_ap.assert_called_once_with(upgrade_bins=False, expected_prepared_at=1700001234)
             tg_bot.handle_callback({"id": "3", "from": {"id": tg_bot.ADM}, "data": "act:selfupd:cancel", "message": {"message_id": 10}})
             m_cn.assert_called_once()
+
+        # When bins_changed=True, bins button appears with prepared_at nonce; cancel respects _ctl_selfupd_lock
+        with mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: edits.append((mid, t, inline_kb))), \
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(bot_ext, "prepare_project_update", return_value={"ok": True, "version": "v2.1.0", "preview": "ok", "bins_changed": True, "bins_summary": "Xray", "prepared_at": 1700005678}), \
+             mock.patch.object(bot_ext, "cancel_prepared_project_update", return_value=True) as m_cn2:
+            tg_bot.handle_callback({"id": "4", "from": {"id": tg_bot.ADM}, "data": "act:selfupd:prep", "message": {"message_id": 10}})
+            cbs2 = [b["callback_data"] for row in edits[-1][2] for b in row]
+            self.assertEqual(cbs2, ["act:selfupd:apply:code:1700005678", "act:selfupd:apply:bins:1700005678", "act:selfupd:cancel"])
+            tg_bot._ctl_selfupd_lock.acquire()
+            try:
+                tg_bot.handle_callback({"id": "5", "from": {"id": tg_bot.ADM}, "data": "act:selfupd:cancel", "message": {"message_id": 10}})
+            finally:
+                tg_bot._ctl_selfupd_lock.release()
+            m_cn2.assert_not_called()
+
+    def test_batch5a_tg_bot_ux_and_confirm_fixes(self):
+        # _format_ai_status_line has no leading lightning bolt (no double lightning in get_status_text)
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="DE-1"), \
+             mock.patch.object(bot_ext, "ai_best_is_limited", return_value=False):
+            self.assertEqual(tg_bot._format_ai_status_line(), "Xray (DE-1)")
+
+        # _format_fast_scan_report Back button returns to ai:node:status
+        _, f_kb_ok = tg_bot._format_fast_scan_report(True, {"chosen": {"remark": "KZ", "mbps": 20.0, "ms": 100}, "elapsed": 5})
+        _, f_kb_err = tg_bot._format_fast_scan_report(False, {"err": "fail"})
+        self.assertIn("ai:node:status", [b["callback_data"] for r in f_kb_ok for b in r])
+        self.assertIn("ai:node:status", [b["callback_data"] for r in f_kb_err for b in r])
+
+        # net_top_data returns contextually to st:probe or st:diag
+        with mock.patch.object(bot_ext, "get_net_top", return_value=[]):
+            _, nt_probe = tg_bot.net_top_data(back="probe")
+            _, nt_diag = tg_bot.net_top_data(back="diag")
+        self.assertIn("st:probe", [b["callback_data"] for r in nt_probe for b in r])
+        self.assertIn("st:diag", [b["callback_data"] for r in nt_diag for b in r])
+
+        # ai_menu_data disambiguated labels
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+             mock.patch.object(bot_ext, "ai_best_exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="DE"), \
+             mock.patch.object(bot_ext, "ai_best_is_limited", return_value=False), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
+             mock.patch.object(bot_ext, "ai_sub_status", return_value={}), \
+             mock.patch.object(bot_ext, "tg_get_mode", return_value="xray"), \
+             mock.patch.object(bot_ext, "ai_tg_meta", return_value={}):
+            _, ai_kb = tg_bot.ai_menu_data()
+        labels = [b["text"] for r in ai_kb for b in r]
+        self.assertIn("📡 Тест узлов", labels)
+        self.assertIn("📥 Подписка", labels)
+        self.assertIn("🔄 Обновить экран", labels)
+
+        # vpn:xall:confirm:on does NOT overwrite auto flag when xray-all is already active
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_set_mode") as m_set, \
+             mock.patch.object(tg_bot, "manage_menu_data", return_value=("MGR", [])), \
+             mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg") as m_ed, \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
+            tg_bot.handle_callback({
+                "id": "x1", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:on",
+                "message": {"message_id": 12, "date": int(time.time())},
+            })
+        m_set.assert_not_called()
+        self.assertIn("уже активен", m_ed.call_args.args[1])
+
+        # подписка сброс and подписка доп сброс require explicit confirmation
+        sent = []
+        with mock.patch.object(tg_bot, "api", return_value={"ok": True}), \
+             mock.patch.object(tg_bot, "msg", side_effect=lambda t, **_k: sent.append(t)), \
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(bot_ext, "set_ai_sub_url") as m_rst_main, \
+             mock.patch.object(bot_ext, "clear_ai_sub_extra_urls") as m_rst_extra:
+            tg_bot.handle_text("подписка сброс", mid=1)
+            tg_bot.handle_text("подписка доп сброс", mid=2)
+        m_rst_main.assert_not_called()
+        m_rst_extra.assert_not_called()
+        self.assertTrue(any("подписка сброс подтвердить" in s for s in sent))
+        self.assertTrue(any("подписка доп сброс подтвердить" in s for s in sent))
+
+        # Busy scan edits target_mid instead of sending new msg
+        with mock.patch.object(bot_ext, "ai_scan_nodes", return_value=(False, {"busy": True, "err": "busy"})), \
+             mock.patch.object(tg_bot, "edit_msg") as m_ed2, \
+             mock.patch.object(tg_bot, "msg") as m_msg2:
+            tg_bot._run_ai_scan_and_reply(99)
+        m_msg2.assert_not_called()
+        m_ed2.assert_called_once()
 
 
 if __name__ == "__main__":

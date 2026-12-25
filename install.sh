@@ -715,13 +715,13 @@ tg_bot_is_configured() {
     return 0
 }
 
-xray_is_configured() {
+xray_cfg_has_placeholders() {
     local cfg="/etc/xray/config.json"
-    [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ -s "$cfg" ] || return 1
+    [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ -s "$cfg" ] || return 0
     if grep -Eqi 'YOUR_[A-Z0-9_]+|CHANGE_ME|00000000-0000-0000-0000-000000000000|<[^>]+>' "$cfg"; then
-        return 1
+        return 0
     fi
-    python3 - "$cfg" <<'PY' >/dev/null 2>&1 || return 1
+    python3 - "$cfg" <<'PY' >/dev/null 2>&1 || return 0
 import json, sys
 PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
 def is_bad_addr(addr):
@@ -729,12 +729,9 @@ def is_bad_addr(addr):
     return (not s) or s in PLACEHOLDER_DOMAINS or any(s.endswith("." + d) for d in PLACEHOLDER_DOMAINS)
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     data = json.load(f)
-if not isinstance(data, dict) or not data.get("inbounds") or not data.get("outbounds"):
+if not isinstance(data, dict) or not data.get("inbounds") or not isinstance(data.get("outbounds"), list) or not data.get("outbounds"):
     raise SystemExit(1)
-obs = data.get("outbounds")
-if not isinstance(obs, list):
-    raise SystemExit(1)
-vless_obs = [ob for ob in obs if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
+vless_obs = [ob for ob in data["outbounds"] if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
 if vless_obs:
     has_real = False
     for ob in vless_obs:
@@ -755,6 +752,14 @@ if vless_obs:
     if not has_real:
         raise SystemExit(1)
 PY
+    return 1
+}
+
+xray_is_configured() {
+    local cfg="/etc/xray/config.json"
+    if xray_cfg_has_placeholders; then
+        return 1
+    fi
     if [ -x "$XRAY_BIN" ]; then
         GOMEMLIMIT="${XRAY_TEMP_GOMEMLIMIT:-64MiB}" "$XRAY_BIN" run -test -c "$cfg" >/dev/null 2>&1 || return 1
     fi
@@ -1085,6 +1090,21 @@ print_plan() {
         fi
         echo "  ${action} ${dst} (root:root ${mode})"
     done
+    local std_mem_dst="/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"
+    if [ "$VPNPI_PROFILE" = "standard" ]; then
+        if [ -e "$std_mem_dst" ] || [ -L "$std_mem_dst" ]; then
+            echo "  [UPDATE] ${std_mem_dst} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+        else
+            echo "  [CREATE] ${std_mem_dst} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+        fi
+    elif [ "$VPNPI_PROFILE" = "low-mem" ]; then
+        if [ -e "$std_mem_dst" ] || [ -L "$std_mem_dst" ]; then
+            echo "  [REMOVE] ${std_mem_dst} (low-mem profile uses 96M/128M)"
+        fi
+        if [ -e /etc/sysctl.d/98-rpi.conf ] || [ -L /etc/sysctl.d/98-rpi.conf ]; then
+            echo "  [REMOVE] /etc/sysctl.d/98-rpi.conf (replaced by 98-low-mem.conf)"
+        fi
+    fi
     echo ""
     echo "Configs and secrets (not overwritten on re-run):"
     if [ ! -e "$INSTALL_ENV_FILE" ]; then
@@ -1093,6 +1113,13 @@ print_plan() {
         echo "  [UPDATE] ${INSTALL_ENV_FILE} (backing up previous file)"
     else
         echo "  [SKIP] ${INSTALL_ENV_FILE} exists"
+    fi
+    if [ -f "${SRC_DIR}/VERSION" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ] || [ -d "${SRC_DIR}/.git" ]; then
+        if [ -e /etc/vpnpi-installed.env ]; then
+            echo "  [UPDATE] /etc/vpnpi-installed.env (root:root 644)"
+        else
+            echo "  [CREATE] /etc/vpnpi-installed.env (root:root 644)"
+        fi
     fi
     for pair in \
         "/opt/AdGuardHome/AdGuardHome.yaml:600" \
@@ -1129,7 +1156,7 @@ print_plan() {
     if [ "$WITH_SSH_HARDENING" -eq 1 ]; then
         found_ak=$(find_ssh_authorized_keys || true)
         if [ -n "$found_ak" ]; then
-            echo "  [INSTALL] ${SSH_HARDENING_DST} (authorized_keys found: ${found_ak}, validated with sshd -t)"
+            echo "  [INSTALL] ${SSH_HARDENING_DST} (authorized_keys found: ${found_ak}, validated with sshd -t and reload sshd)"
         else
             echo "  [REFUSE] ${SSH_HARDENING_DST} (no non-empty authorized_keys found for SUDO_USER/root)"
         fi
@@ -1206,6 +1233,10 @@ fi
 
 if [ "$VPNPI_PROFILE" = "low-mem" ] && ! _zram_active; then
     if [ "$NEED_ZRAM_TOOLS" -eq 1 ]; then
+        if [ "${#MISSING_PACKAGES[@]}" -eq 0 ]; then
+            echo "[INSTALL] Updating apt indices for zram-tools..."
+            DEBIAN_FRONTEND=noninteractive apt-get update
+        fi
         if apt-cache show zram-tools >/dev/null 2>&1; then
             echo "[INSTALL] Installing zram-tools for low-mem profile..."
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zram-tools || echo "[WARN] Failed to install zram-tools" >&2
@@ -1214,13 +1245,11 @@ if [ "$VPNPI_PROFILE" = "low-mem" ] && ! _zram_active; then
         fi
     fi
     if [ -f /etc/default/zramswap ] || command -v zramswap >/dev/null 2>&1; then
-        if [ ! -e /etc/default/zramswap ]; then
-            cat > "${TMP_DIR}/zramswap" <<'EOF'
+        cat > "${TMP_DIR}/zramswap" <<'EOF'
 ALGO=zstd
 PERCENT=50
 EOF
-            atomic_install_file "${TMP_DIR}/zramswap" "/etc/default/zramswap" "644" || true
-        fi
+        atomic_install_file "${TMP_DIR}/zramswap" "/etc/default/zramswap" "644" || true
         systemctl enable --now zramswap.service >/dev/null 2>&1 || echo "[WARN] Could not activate zramswap (zram kernel module may be unavailable)" >&2
     fi
 fi
@@ -1493,6 +1522,32 @@ for entry in "${MANIFEST[@]}"; do
     fi
 done
 
+STD_MEM_DROPIN_DST="/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"
+if [ "$VPNPI_PROFILE" = "standard" ]; then
+    cat > "${TMP_DIR}/90-standard-mem.conf" <<'EOF'
+[Service]
+MemoryHigh=256M
+MemoryMax=384M
+EOF
+    if [ -f "$STD_MEM_DROPIN_DST" ] && [ ! -L "$STD_MEM_DROPIN_DST" ] && [ "$(sha256_file "${TMP_DIR}/90-standard-mem.conf")" = "$(sha256_file "$STD_MEM_DROPIN_DST")" ]; then
+        chmod 644 "$STD_MEM_DROPIN_DST"
+        chown root:root "$STD_MEM_DROPIN_DST"
+        echo "  [OK] ${STD_MEM_DROPIN_DST}"
+    else
+        atomic_install_file "${TMP_DIR}/90-standard-mem.conf" "$STD_MEM_DROPIN_DST" "644"
+        echo "  [INSTALL] ${STD_MEM_DROPIN_DST} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+    fi
+elif [ "$VPNPI_PROFILE" = "low-mem" ]; then
+    if [ -e "$STD_MEM_DROPIN_DST" ] || [ -L "$STD_MEM_DROPIN_DST" ]; then
+        rm -f -- "$STD_MEM_DROPIN_DST"
+        echo "  [REMOVE] ${STD_MEM_DROPIN_DST}"
+    fi
+    if [ -e /etc/sysctl.d/98-rpi.conf ] || [ -L /etc/sysctl.d/98-rpi.conf ]; then
+        rm -f -- /etc/sysctl.d/98-rpi.conf
+        echo "  [REMOVE] /etc/sysctl.d/98-rpi.conf"
+    fi
+fi
+
 # ==============================================================================
 # Шаг 3: Идемпотентное создание пользовательских конфигов и секретов
 # ==============================================================================
@@ -1696,6 +1751,7 @@ PY
     atomic_install_file "$agh_yaml_tmp" "/opt/AdGuardHome/AdGuardHome.yaml" "600"
     if [ -n "$GENERATED_AGH_PASS" ]; then
         echo "  [CREATE] /opt/AdGuardHome/AdGuardHome.yaml (root:root 600, dhcp.enabled=false, password generated)"
+        echo "  Generated AdGuard Home login (save it now!): user=${GENERATED_AGH_USER}  password=${GENERATED_AGH_PASS}"
     else
         echo "  [CREATE] /opt/AdGuardHome/AdGuardHome.yaml (root:root 600, dhcp.enabled=false)"
     fi
@@ -1706,14 +1762,18 @@ fi
 install_if_missing "$XRAY_TMPL_SRC" "/etc/xray/config.json" "600"
 XRAY_CFG_TEST_OK=1
 if [ -x "$XRAY_BIN" ] && [ -f /etc/xray/config.json ] && [ ! -L /etc/xray/config.json ]; then
-    xray_cfg_err=""
-    if xray_cfg_err=$(GOMEMLIMIT="${XRAY_TEMP_GOMEMLIMIT:-64MiB}" "$XRAY_BIN" run -test -c /etc/xray/config.json 2>&1); then
-        echo "  [OK] /etc/xray/config.json validated (xray run -test)"
+    if xray_cfg_has_placeholders; then
+        echo "  [SKIP] /etc/xray/config.json is a template (xray run -test skipped until VLESS node is configured)"
     else
-        XRAY_CFG_TEST_OK=0
-        echo "[WARN] xray run -test failed for /etc/xray/config.json" >&2
-        if [ -n "$xray_cfg_err" ]; then
-            printf '%s\n' "$xray_cfg_err" >&2
+        xray_cfg_err=""
+        if xray_cfg_err=$(GOMEMLIMIT="${XRAY_TEMP_GOMEMLIMIT:-64MiB}" "$XRAY_BIN" run -test -c /etc/xray/config.json 2>&1); then
+            echo "  [OK] /etc/xray/config.json validated (xray run -test)"
+        else
+            XRAY_CFG_TEST_OK=0
+            echo "[WARN] xray run -test failed for /etc/xray/config.json" >&2
+            if [ -n "$xray_cfg_err" ]; then
+                printf '%s\n' "$xray_cfg_err" >&2
+            fi
         fi
     fi
 fi

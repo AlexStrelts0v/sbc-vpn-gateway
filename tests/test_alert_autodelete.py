@@ -410,7 +410,7 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
         self.assertEqual(len(edited), 1)
         self.assertEqual(edited[0]["message_id"], m_heat)
         self.assertEqual(edited[0]["parse_mode"], "HTML")
-        self.assertEqual([b["callback_data"] for b in json.loads(edited[0]["reply_markup"])["inline_keyboard"][0]], ["pi:reboot", "sys:manage"])
+        self.assertEqual([b["callback_data"] for b in json.loads(edited[0]["reply_markup"])["inline_keyboard"][0]], ["pi:reboot", "sys:svcmenu"])
         stripped = [d for m, d in api_calls if m == "editMessageReplyMarkup"]
         self.assertEqual(len(stripped), 0)
 

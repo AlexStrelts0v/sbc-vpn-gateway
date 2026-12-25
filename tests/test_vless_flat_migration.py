@@ -301,14 +301,21 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
             cfg_p = os.path.join(td, "config.json")
             env = _make_python3_bin_env(td)
             for rel in ("install.sh", "restore.sh"):
-                fn_code = _extract_fn(_read_repo(rel), "xray_is_configured").replace(
+                rel_src = _read_repo(rel)
+                helper_code = ""
+                if rel == "install.sh":
+                    helper_code = _extract_fn(rel_src, "xray_cfg_has_placeholders").replace(
+                        'local cfg="/etc/xray/config.json"',
+                        f'local cfg="{_posix_path(cfg_p)}"',
+                    ) + "\n"
+                fn_code = _extract_fn(rel_src, "xray_is_configured").replace(
                     'local cfg="/etc/xray/config.json"',
                     f'local cfg="{_posix_path(cfg_p)}"',
                 )
                 for obj, expected_rc in cases:
                     with open(cfg_p, "w", encoding="utf-8") as f:
                         json.dump(obj, f)
-                    script = f'set -euo pipefail\nXRAY_BIN="/nonexistent/xray"\n{fn_code}\nxray_is_configured\n'
+                    script = f'set -euo pipefail\nXRAY_BIN="/nonexistent/xray"\n{helper_code}{fn_code}\nxray_is_configured\n'
                     res = subprocess.run([self.bash, "-c", script], capture_output=True, text=True, timeout=15, env=env)
                     self.assertEqual(res.returncode, expected_rc, msg=f"{rel} {obj}: {res.stderr}")
 
@@ -473,12 +480,30 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
                 f'XRAY_BIN="{_posix_path(mock_xray)}"\n'
                 + patched
             )
-            res = subprocess.run([self.bash, "-c", script], capture_output=True, text=True, timeout=15, env=env)
+            # Failing xray run -test on configured migrated config must abort (exit 1) BEFORE overwriting config.json
+            res_fail = subprocess.run([self.bash, "-c", script], capture_output=True, text=True, timeout=15, env=env)
+            self.assertEqual(res_fail.returncode, 1, res_fail.stderr)
+            self.assertIn("[FAIL] xray run -test failed for migrated", res_fail.stderr)
+            self.assertIn("mock-xray-err", res_fail.stderr)
+            with open(cfg_p, encoding="utf-8") as f:
+                still_legacy = json.load(f)
+            self.assertIn("vnext", json.dumps(still_legacy))
+
+            # Passing xray run -test migrates atomically to flat settings with [MIGRATE]
+            mock_xray_ok = os.path.join(td, "mock-xray-ok.sh")
+            with open(mock_xray_ok, "w", encoding="utf-8", newline="\n") as f:
+                f.write("#!/bin/bash\nexit 0\n")
+            os.chmod(mock_xray_ok, 0o755)
+            script_ok = (
+                "set -euo pipefail\n"
+                f'STAGE_DIR="{_posix_path(stage_d)}"\n'
+                f'XRAY_BIN="{_posix_path(mock_xray_ok)}"\n'
+                + patched
+            )
+            res = subprocess.run([self.bash, "-c", script_ok], capture_output=True, text=True, timeout=15, env=env)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("[MIGRATE] ", res.stdout)
             self.assertIn("VLESS settings.vnext -> flat settings", res.stdout)
-            self.assertIn("[WARN] xray run -test failed", res.stderr)
-            self.assertIn("mock-xray-err", res.stderr)
             with open(cfg_p, encoding="utf-8") as f:
                 migrated = json.load(f)
             self.assertNotIn("vnext", json.dumps(migrated))
@@ -560,6 +585,152 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
                 self.assertEqual(res.stdout.count("wg-quick@wg0.service.d/restart.conf"), 1, res.stdout)
                 self.assertEqual(res.stdout.count("journald.conf.d/00-volatile.conf"), exp_vol, res.stdout)
+
+    def test_batch5a_vless_vpn_route_and_bot_ext_fixes(self):
+        # vpn-route.sh killswitch guard and ts-forward < ACCEPT check
+        vr = _read_repo("etc/wireguard/vpn-route.sh")
+        self.assertIn("VPN_KILLSWITCH_ACTIVE=0", vr)
+        self.assertIn("(!pts || (cts==1 && pts<pa))", vr)
+
+        # _parse_vless_uri: tcp+headerType=http, grpc+mode=multi, invalid extra -> None
+        http_u = bot_ext._parse_vless_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443"
+            "?type=tcp&headerType=http&host=cdn.example.invalid&path=/a,/b&security=tls#t1"
+        )
+        self.assertIsNotNone(http_u)
+        self.assertEqual(
+            http_u["outbound"]["streamSettings"]["tcpSettings"]["header"]["request"]["path"],
+            ["/a", "/b"],
+        )
+        self.assertEqual(
+            http_u["outbound"]["streamSettings"]["tcpSettings"]["header"]["request"]["headers"]["Host"],
+            ["cdn.example.invalid"],
+        )
+        grpc_u = bot_ext._parse_vless_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443"
+            "?type=grpc&mode=multi&serviceName=svc&security=tls#g1"
+        )
+        self.assertIsNotNone(grpc_u)
+        self.assertTrue(grpc_u["outbound"]["streamSettings"]["grpcSettings"]["multiMode"])
+        bad_extra = bot_ext._parse_vless_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443"
+            "?type=xhttp&security=tls&extra={broken#x1"
+        )
+        self.assertIsNone(bad_extra)
+
+        # _extract_xray_json_nodes accepts case-insensitive protocol
+        raw_json = json.dumps({
+            "remarks": "CI",
+            "outbounds": [{
+                "protocol": "VLESS",
+                "settings": {"address": "1.2.3.4", "port": 443, "id": "11111111-2222-3333-4444-555555555555", "encryption": "none"},
+                "streamSettings": {"network": "splithttp", "security": "tls", "splithttpSettings": {"path": "/sh"}},
+            }],
+        })
+        nodes = bot_ext._extract_xray_json_nodes(raw_json)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(bot_ext._node_endpoint_key(nodes[0]), ("1.2.3.4", 443, "splithttp", "/sh"))
+
+        # _migrate_vless_outbound_vnext_to_flat prioritizes flat keys like _read_vless_settings
+        ob_mix = {
+            "protocol": "vless",
+            "settings": {
+                "address": "1.2.3.20",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "vnext": [{"address": "1.2.3.99", "port": 8443, "users": [{"id": "22222222-2222-3333-4444-555555555555", "encryption": "none"}]}],
+            },
+        }
+        rs = bot_ext._read_vless_settings(ob_mix)
+        self.assertEqual(rs["address"], "1.2.3.20")
+        self.assertEqual(rs["port"], 8443)
+        self.assertTrue(bot_ext._migrate_vless_outbound_vnext_to_flat(ob_mix))
+        self.assertEqual(ob_mix["settings"]["address"], "1.2.3.20")
+        self.assertEqual(ob_mix["settings"]["port"], 8443)
+        self.assertEqual(ob_mix["settings"]["id"], "11111111-2222-3333-4444-555555555555")
+
+        # _sanitize_download_settings caches DNS lookup within _sub_dns_budget
+        ds = {"address": "cache-test.invalid-test.org", "port": 443, "security": "tls", "network": "tcp"}
+        with bot_ext._sub_dns_budget(budget_sec=5.0), \
+             mock.patch.object(bot_ext.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("1.2.3.5", 0))]) as m_dns:
+            self.assertIsNotNone(bot_ext._sanitize_download_settings(ds))
+            self.assertIsNotNone(bot_ext._sanitize_download_settings(ds))
+        self.assertEqual(m_dns.call_count, 1)
+
+        # _validate_github_release_url rejects .. traversal
+        self.assertEqual(
+            bot_ext._validate_github_release_url("https://github.com/acme/gw/releases/../../other/repo", "https://github.com/acme/gw/"),
+            "",
+        )
+        self.assertEqual(
+            bot_ext._validate_github_release_url("https://github.com/acme/gw/releases/%2e%2e/other", "https://github.com/acme/gw/"),
+            "",
+        )
+
+        # _build_github_curl_stdin rejects control chars < 0x20 and 0x7F
+        for ch in ("\x07", "\x1b", "\x7f", "\t"):
+            with self.assertRaises(ValueError):
+                bot_ext._build_github_curl_stdin(f"ghp_abc{ch}def")
+
+        # _load_project_update_env lets /etc/default/tg-bot override /etc/tg-bot.env even with empty value
+        with mock.patch("os.path.isfile", side_effect=lambda p: p in (bot_ext.PROJECT_UPDATE_ENV_ALT, bot_ext.TG_BOT_ENV)), \
+             mock.patch.object(bot_ext, "load_env_file", side_effect=[{"VPNPI_GIT_TOKEN": "old"}, {"VPNPI_GIT_TOKEN": ""}]):
+            env_res = bot_ext._load_project_update_env()
+        self.assertEqual(env_res["VPNPI_GIT_TOKEN"], "")
+
+        # _bin_update_proxy_candidates puts proxies before None in Xray-All mode
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True):
+            cands = bot_ext._bin_update_proxy_candidates()
+        self.assertEqual(cands[-1], None)
+        self.assertIn(bot_ext.AI_FAST_SOCKS, cands[:2])
+
+        # smoke_probe marks wg0 as warn in Xray-All mode when wg0 probe fails
+        with mock.patch.object(bot_ext, "_lan_if_name", return_value="eth0"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "_run_out", return_value=""), \
+             mock.patch.object(bot_ext, "_dns_udp_probe", return_value=(True, 5, "OK")), \
+             mock.patch.object(bot_ext, "_curl_smoke_probe", side_effect=lambda url, **kw: (False, 100, "000") if kw.get("interface") == "wg0" else (True, 50, "204")), \
+             mock.patch.object(bot_ext, "_check_route_ru", return_value={"id": "route_ru", "name": "RU", "ok": True, "ms": 1, "code": "OK"}), \
+             mock.patch.object(bot_ext, "_check_route_world", return_value={"id": "route_world", "name": "W", "ok": True, "ms": 1, "code": "OK"}), \
+             mock.patch.object(bot_ext, "_check_route_ai", return_value={"id": "route_ai", "name": "AI", "ok": True, "ms": 1, "code": "OK"}), \
+             mock.patch.object(bot_ext, "_check_route_ipv6", return_value={"id": "route_ipv6", "name": "V6", "ok": True, "ms": 1, "code": "OK"}):
+            sp_res = bot_ext.smoke_probe()
+        wg_item = next(x for x in sp_res if x["id"] == "wg0")
+        self.assertTrue(wg_item["ok"])
+        self.assertEqual(wg_item["status"], "warn")
+        self.assertEqual(wg_item["code"], "WARN")
+        self.assertIn("Xray-All", wg_item["detail"])
+
+        # swap_wg calls _validate_wg_profile_strict and rejects IPv6
+        msgs = []
+        v6_wg = "[Interface]\nPrivateKey = A\nAddress = 10.0.0.2/32, fd00::2/128\n[Peer]\nPublicKey = B\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n"
+        bot_ext.swap_wg(v6_wg, msgs.append, lambda: "WG")
+        self.assertTrue(msgs and "IPv6" in msgs[0])
+
+        # rollback_xray deletes stale meta when outbound changed even if tag still exists
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = os.path.join(td, "config.json")
+            bak_p = cfg_p + ".bak"
+            meta_best = os.path.join(td, "ai-best-meta.json")
+            meta_fast = os.path.join(td, "ai-fast-meta.json")
+            meta_tg = os.path.join(td, "ai-tg-meta.json")
+            old_cfg = {"inbounds": [{}], "outbounds": [_flat_vless_ob("best", "203.0.113.1"), _flat_vless_ob("fast", "203.0.113.2")]}
+            bak_cfg = {"inbounds": [{}], "outbounds": [_flat_vless_ob("best", "203.0.113.9"), _flat_vless_ob("fast", "203.0.113.2")]}
+            for path, data in ((cfg_p, old_cfg), (bak_p, bak_cfg), (meta_best, {"remark": "OldBest"}), (meta_fast, {"remark": "SameFast"}), (meta_tg, {"tg1": {"remark": "OldTG"}})):
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+            with mock.patch.object(bot_ext, "XRAY_CFG", cfg_p), \
+                 mock.patch.object(bot_ext, "AI_BEST_META_FILE", meta_best), \
+                 mock.patch.object(bot_ext, "AI_FAST_META_FILE", meta_fast), \
+                 mock.patch.object(bot_ext, "AI_TG_META_FILE", meta_tg), \
+                 mock.patch.object(bot_ext, "_validate_xray_cfg_text", return_value=(True, "")), \
+                 mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+                 mock.patch.object(bot_ext, "_atomic_write", side_effect=lambda p, c, **kw: open(p, "w", encoding="utf-8").write(c)), \
+                 mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stderr="")):
+                ok_rb, _ = bot_ext.rollback_xray()
+            self.assertTrue(ok_rb)
+            self.assertFalse(os.path.exists(meta_best))
+            self.assertTrue(os.path.exists(meta_fast))
+            self.assertFalse(os.path.exists(meta_tg))
 
 
 if __name__ == "__main__":

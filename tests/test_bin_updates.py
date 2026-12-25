@@ -110,7 +110,7 @@ class TestBinUpdatesCore(unittest.TestCase):
         self.assertIn("Accept: application/vnd.github+json", cmd)
         self.assertIn("sbc-vpn-gateway", cmd)
 
-        # 2) HTTP 403 / 429 rate limit stops immediately without proxy retry
+        # 2) HTTP 403 / 429 rate limit tries next proxy candidate before returning rate_limited error
         for code in (403, 429):
             raw_rl = f"HTTP/2 {code}\r\n\r\n{{\"message\":\"rate limit\"}}"
             with mock.patch.object(bot_ext, "_bin_update_proxy_candidates", return_value=[None, "socks5h://127.0.0.1:10808"]), \
@@ -119,7 +119,7 @@ class TestBinUpdatesCore(unittest.TestCase):
             self.assertFalse(rl["ok"])
             self.assertTrue(rl["rate_limited"])
             self.assertIn(str(code), rl["error"])
-            self.assertEqual(m_curl.call_count, 1)
+            self.assertEqual(m_curl.call_count, 2)
 
         # 3) Corrupt JSON
         raw_bad = "HTTP/2 200\r\n\r\n{broken"

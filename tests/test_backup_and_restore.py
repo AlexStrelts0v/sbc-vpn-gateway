@@ -24,6 +24,7 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
             "/etc/sysctl.d/99-net-tune.conf",
             "/etc/systemd/system.conf.d/10-watchdog.conf",
             "/etc/vpnpi/install.env",
+            "/etc/vpnpi-installed.env",
             "/etc/systemd/system/tailscaled.service.d",
             "/etc/systemd/system/wg-quick@wg0.service.d",
             "/etc/ssh/sshd_config.d/00-no-password.conf",
@@ -63,6 +64,7 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
         self.assertIn("/etc/sysctl.d/98-rpi.conf", tar_args)
         self.assertIn("/etc/systemd/system.conf.d/10-watchdog.conf", tar_args)
         self.assertIn("/etc/vpnpi/install.env", tar_args)
+        self.assertIn("/etc/vpnpi-installed.env", tar_args)
         self.assertIn("/etc/systemd/system/tailscaled.service.d", tar_args)
         self.assertIn("/etc/systemd/system/wg-quick@wg0.service.d", tar_args)
         self.assertIn("/etc/ssh/sshd_config.d/00-no-password.conf", tar_args)
@@ -130,7 +132,16 @@ class TestBackupRestoreAndAghUpstreams(unittest.TestCase):
         self.assertIn("/etc/sysctl.d/98-rpi.conf", rsh)
         self.assertIn("/etc/systemd/system.conf.d/10-watchdog.conf", rsh)
         self.assertIn("/etc/vpnpi/install.env", rsh)
-        self.assertIn("umask 077 && tar --no-same-owner --no-same-permissions -xzf", rsh)
+        self.assertIn('"etc/vpnpi-installed.env"', rsh)
+        self.assertIn("--exclude='etc/vpnpi/install.env'", rsh)
+        self.assertIn("--exclude='etc/vpnpi-installed.env'", rsh)
+        self.assertIn("--exclude='etc/sysctl.d/98-low-mem.conf'", rsh)
+        self.assertIn("--exclude='etc/sysctl.d/98-rpi.conf'", rsh)
+        self.assertIn("--exclude='etc/systemd/journald.conf.d/00-volatile.conf'", rsh)
+        self.assertIn("HOST_IS_STANDARD", rsh)
+        self.assertIn("other_net_entries", rsh)
+        self.assertIn("ip -4 route show default", rsh)
+        self.assertIn("umask 077 && tar --no-same-owner --no-same-permissions", rsh)
         self.assertIn("trap 'cleanup_tmp' EXIT", rsh)
         self.assertIn("trap 'cleanup_tmp; exit 130' INT", rsh)
         self.assertIn("trap 'cleanup_tmp; exit 143' TERM", rsh)

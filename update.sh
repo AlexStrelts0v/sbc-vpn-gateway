@@ -121,6 +121,31 @@ atomic_copy_meta() {
     fi
 }
 
+wg0_is_configured() {
+    local conf="/etc/wireguard/wg0.conf"
+    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -s "$conf" ] || return 1
+    if grep -Eqi 'YOUR_PRIVATE_KEY|YOUR_PUBLIC_KEY|CHANGE_ME|<[^>]+>' "$conf"; then
+        return 1
+    fi
+    grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*$' "$conf" || return 1
+    grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*[^[:space:]]+' "$conf" || return 1
+    return 0
+}
+
+should_run_vpn_route() {
+    [ -x /etc/wireguard/vpn-route.sh ] || return 1
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
+        return 0
+    fi
+    if [ -f /etc/wireguard/xray-all.flag ]; then
+        return 0
+    fi
+    if wg0_is_configured; then
+        return 0
+    fi
+    return 1
+}
+
 rollback_changes() {
     ROLLBACK_DONE=1
     set +e
@@ -141,7 +166,7 @@ rollback_changes() {
     fi
     systemctl daemon-reload 2>/dev/null || true
     sysctl --system >/dev/null 2>&1 || true
-    if [ -x /etc/wireguard/vpn-route.sh ]; then
+    if should_run_vpn_route; then
         SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh >/dev/null 2>&1 || true
     fi
     if [ "$NO_RESTART" -eq 0 ] && [ "${#RESTART_SVCS[@]}" -gt 0 ]; then
@@ -507,22 +532,30 @@ if [ "$UPGRADE_BINS" -eq 1 ]; then
     fi
 fi
 
-# Сравнение SHA-256 файлов манифеста
+# Сравнение SHA-256 и прав/владельца файлов манифеста
 CHANGED_ENTRIES=()
 AGH_UNIT_CHANGED=0
 XRAY_UNIT_CHANGED=0
 REMOVE_LEGACY_98_RPI=0
+STD_MEM_DROPIN_REL="etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"
+STD_MEM_DROPIN_DST="/${STD_MEM_DROPIN_REL}"
+STD_MEM_DROPIN_SRC="${TMP_DIR}/90-standard-mem.conf"
+INSTALL_STD_MEM=0
+REMOVE_STD_MEM=0
 
 for entry in "${MANIFEST[@]}"; do
     rel="${entry%%:*}"
+    mode="${entry##*:}"
     src="${SRC_DIR}/${rel}"
     dst="/${rel}"
     src_sha=$(sha256_file "$src")
     dst_sha=""
+    dst_meta=""
     if [ -f "$dst" ] && [ ! -L "$dst" ]; then
         dst_sha=$(sha256_file "$dst")
+        dst_meta=$(stat -c '%a:%u:%g' "$dst" 2>/dev/null || true)
     fi
-    if [ "$src_sha" != "$dst_sha" ]; then
+    if [ "$src_sha" != "$dst_sha" ] || [ "$dst_meta" != "${mode}:0:0" ]; then
         CHANGED_ENTRIES+=("$entry")
         case "$rel" in
             etc/systemd/system/AdGuardHome.service|etc/systemd/system/AdGuardHome.service.d/respawn.conf)
@@ -535,13 +568,32 @@ for entry in "${MANIFEST[@]}"; do
     fi
 done
 
-if [ "$VPNPI_PROFILE" = "low-mem" ]; then
+if [ "$VPNPI_PROFILE" = "standard" ]; then
+    cat > "$STD_MEM_DROPIN_SRC" <<'EOF'
+[Service]
+MemoryHigh=256M
+MemoryMax=384M
+EOF
+    std_src_sha=$(sha256_file "$STD_MEM_DROPIN_SRC")
+    std_dst_sha=""
+    std_dst_meta=""
+    if [ -f "$STD_MEM_DROPIN_DST" ] && [ ! -L "$STD_MEM_DROPIN_DST" ]; then
+        std_dst_sha=$(sha256_file "$STD_MEM_DROPIN_DST")
+        std_dst_meta=$(stat -c '%a:%u:%g' "$STD_MEM_DROPIN_DST" 2>/dev/null || true)
+    fi
+    if [ "$std_src_sha" != "$std_dst_sha" ] || [ "$std_dst_meta" != "644:0:0" ]; then
+        INSTALL_STD_MEM=1
+    fi
+elif [ "$VPNPI_PROFILE" = "low-mem" ]; then
     if [ -e /etc/sysctl.d/98-rpi.conf ] || [ -L /etc/sysctl.d/98-rpi.conf ]; then
         REMOVE_LEGACY_98_RPI=1
     fi
+    if [ -e "$STD_MEM_DROPIN_DST" ] || [ -L "$STD_MEM_DROPIN_DST" ]; then
+        REMOVE_STD_MEM=1
+    fi
 fi
 
-TOTAL_CHANGES=$(( ${#CHANGED_ENTRIES[@]} + REMOVE_LEGACY_98_RPI + NEED_AGH_UPGRADE + NEED_XRAY_UPGRADE ))
+TOTAL_CHANGES=$(( ${#CHANGED_ENTRIES[@]} + REMOVE_LEGACY_98_RPI + INSTALL_STD_MEM + REMOVE_STD_MEM + NEED_AGH_UPGRADE + NEED_XRAY_UPGRADE ))
 
 SKIPPED_SVCS=()
 _maybe_add_restart_svc() {
@@ -587,7 +639,11 @@ write_installed_env() {
         ver=$(_sanitize_env_val "$(head -n 1 "${SRC_DIR}/VERSION" 2>/dev/null || true)")
     fi
     if [ -z "$sha" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
-        sha=$(_sanitize_env_val "$(git -C "$SRC_DIR" rev-parse --short=12 HEAD 2>/dev/null || true)")
+        sha=$(_sanitize_env_val "$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)")
+    fi
+    if [ -n "$sha" ] && [[ ! "$sha" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+        echo "[WARN] Ignoring invalid VPNPI_INSTALL_SHA format" >&2
+        sha=""
     fi
     if [ -z "$ver" ] && [ -z "$sha" ] && [ -z "$ref" ]; then
         return 0
@@ -606,7 +662,7 @@ write_installed_env() {
 echo "Source:   $SRC_DIR"
 echo "Profile:  $VPNPI_PROFILE"
 if [ "$TOTAL_CHANGES" -eq 0 ]; then
-    if [ "$DRY_RUN" -eq 0 ] && { [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ]; }; then
+    if [ "$DRY_RUN" -eq 0 ] && { [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ]; }; then
         write_installed_env
     fi
     echo "[OK] No changes needed - system is already up to date."
@@ -624,6 +680,16 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
         echo "  [CREATE] /${rel} (root:root ${mode})"
     fi
 done
+if [ "$INSTALL_STD_MEM" -eq 1 ]; then
+    if [ -e "$STD_MEM_DROPIN_DST" ] || [ -L "$STD_MEM_DROPIN_DST" ]; then
+        echo "  [UPDATE] ${STD_MEM_DROPIN_DST} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+    else
+        echo "  [CREATE] ${STD_MEM_DROPIN_DST} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+    fi
+fi
+if [ "$REMOVE_STD_MEM" -eq 1 ]; then
+    echo "  [REMOVE] ${STD_MEM_DROPIN_DST} (low-mem profile uses 96M/128M)"
+fi
 if [ "$REMOVE_LEGACY_98_RPI" -eq 1 ]; then
     echo "  [REMOVE] /etc/sysctl.d/98-rpi.conf (replaced by 98-low-mem.conf)"
 fi
@@ -721,6 +787,16 @@ PY
     if ! "$NEW_AGH_BIN" --version >/dev/null 2>&1; then
         echo "[FAIL] Error: downloaded AdGuardHome binary failed --version check" >&2
         exit 1
+    fi
+    if [ -f /opt/AdGuardHome/AdGuardHome.yaml ] && [ ! -L /opt/AdGuardHome/AdGuardHome.yaml ]; then
+        agh_chk_err=""
+        if ! agh_chk_err=$("$NEW_AGH_BIN" --check-config -c /opt/AdGuardHome/AdGuardHome.yaml -w /opt/AdGuardHome 2>&1); then
+            echo "[FAIL] Error: new AdGuardHome failed --check-config for /opt/AdGuardHome/AdGuardHome.yaml" >&2
+            if [ -n "$agh_chk_err" ]; then
+                printf '%s\n' "$agh_chk_err" >&2
+            fi
+            exit 1
+        fi
     fi
 fi
 
@@ -862,22 +938,25 @@ with open(src_path, "r", encoding="utf-8") as f:
     raw = f.read()
 data = json.loads(raw)
 if migrate_vnext_to_flat(data):
+    out_txt = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
-        json.dump(data, out, indent=2, ensure_ascii=False)
-        out.write("\n")
+        out.write(out_txt)
+    print("configured" if is_configured(out_txt, data) else "template")
     raise SystemExit(10)
 print("configured" if is_configured(raw, data) else "template")
 PY
 ) || mig_rc=$?
     if [ "$mig_rc" -eq 10 ]; then
-        xray_test_err=""
-        if ! xray_test_err=$(GOMEMLIMIT="$xray_gomem" "$NEW_XRAY_BIN" run -test -c "$migrated_tmp" 2>&1); then
-            echo "[FAIL] Error: new xray failed config test after VLESS settings.vnext -> flat migration" >&2
-            if [ -n "$xray_test_err" ]; then
-                printf '%s\n' "$xray_test_err" >&2
+        if [ "$mig_state" = "configured" ]; then
+            xray_test_err=""
+            if ! xray_test_err=$(GOMEMLIMIT="$xray_gomem" "$NEW_XRAY_BIN" run -test -c "$migrated_tmp" 2>&1); then
+                echo "[FAIL] Error: new xray failed config test after VLESS settings.vnext -> flat migration" >&2
+                if [ -n "$xray_test_err" ]; then
+                    printf '%s\n' "$xray_test_err" >&2
+                fi
+                exit 1
             fi
-            exit 1
         fi
         NEED_XRAY_CFG_MIGRATE=1
         MIGRATED_XRAY_CFG="$migrated_tmp"
@@ -919,6 +998,9 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
     rel="${entry%%:*}"
     backup_target_if_present "$rel"
 done
+if [ "$INSTALL_STD_MEM" -eq 1 ] || [ "$REMOVE_STD_MEM" -eq 1 ]; then
+    backup_target_if_present "$STD_MEM_DROPIN_REL"
+fi
 if [ "$REMOVE_LEGACY_98_RPI" -eq 1 ]; then
     backup_target_if_present "etc/sysctl.d/98-rpi.conf"
 fi
@@ -944,6 +1026,12 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
     atomic_install_file "${SRC_DIR}/${rel}" "/${rel}" "$mode"
 done
 
+if [ "$INSTALL_STD_MEM" -eq 1 ]; then
+    atomic_install_file "$STD_MEM_DROPIN_SRC" "$STD_MEM_DROPIN_DST" "644"
+fi
+if [ "$REMOVE_STD_MEM" -eq 1 ]; then
+    rm -f -- "$STD_MEM_DROPIN_DST"
+fi
 if [ "$REMOVE_LEGACY_98_RPI" -eq 1 ]; then
     rm -f -- /etc/sysctl.d/98-rpi.conf
 fi
@@ -962,7 +1050,11 @@ fi
 systemctl daemon-reload
 modprobe tcp_bbr 2>/dev/null || true
 sysctl --system >/dev/null || echo "[WARN] sysctl --system finished with warnings" >&2
-SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh
+if should_run_vpn_route; then
+    SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh
+else
+    echo "[SKIP] vpn-route.sh skipped (wg0 not configured/active and xray-all inactive)"
+fi
 
 if [ "$NO_RESTART" -eq 0 ] && [ "${#RESTART_SVCS[@]}" -gt 0 ]; then
     for svc in "${RESTART_SVCS[@]}"; do

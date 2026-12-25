@@ -290,6 +290,7 @@ EXACT_FILES = {
     "etc/ssh/sshd_config.d/00-no-password.conf",
     "etc/devices.json",
     "etc/vpnpi-root.crontab",
+    "etc/vpnpi-installed.env",
     "etc/vpnpi/install.env",
     "etc/network/interfaces",
     "etc/sysctl.d/98-low-mem.conf",
@@ -499,31 +500,107 @@ PY
 fi
 
 # Защита сетевого профиля при переносе на другое железо
+HOST_IS_STANDARD=0
+if [ -r /proc/meminfo ]; then
+    host_mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+    if [[ "$host_mem_kb" =~ ^[0-9]+$ ]] && [ "$host_mem_kb" -gt 1572864 ]; then
+        HOST_IS_STANDARD=1
+    fi
+fi
+
 nm_entries=$(printf '%s\n' "$tar_list" | awk '{
     n = $0; sub(/^(\.\/)+/, "", n)
     if (n ~ /^etc\/NetworkManager\/system-connections\/.*\.nmconnection$/) print n
 }' || true)
-if [ "$KEEP_NETWORK" -eq 0 ] && [ -n "$nm_entries" ] && [ -t 0 ]; then
+other_net_entries=$(printf '%s\n' "$tar_list" | awk '{
+    n = $0; sub(/^(\.\/)+/, "", n)
+    if (n ~ /^etc\/netplan\/.*\.yaml$/ || n ~ /^etc\/systemd\/network\/.*\.network$/ || n == "etc/network/interfaces" || n ~ /^etc\/network\/interfaces\.d\/.+/) print n
+}' || true)
+if [ "$KEEP_NETWORK" -eq 0 ] && { [ -n "$nm_entries" ] || [ -n "$other_net_entries" ]; } && [ -t 0 ]; then
     mismatch=0
-    while IFS= read -r nm_rel; do
-        [ -z "$nm_rel" ] && continue
-        if extract_staged "$nm_rel" && [ -f "/$nm_rel" ]; then
-            arch_if=$(awk -F= '/^interface-name=/{print $2; exit}' "$STAGE_DIR/$nm_rel" 2>/dev/null || true)
-            curr_if=$(awk -F= '/^interface-name=/{print $2; exit}' "/$nm_rel" 2>/dev/null || true)
-            arch_ip=$(awk -F= '/^address1=/{print $2; exit}' "$STAGE_DIR/$nm_rel" 2>/dev/null || true)
-            curr_ip=$(awk -F= '/^address1=/{print $2; exit}' "/$nm_rel" 2>/dev/null || true)
-            if [ "$arch_if" != "$curr_if" ] || [ "$arch_ip" != "$curr_ip" ]; then
-                echo "[WARN] Network profile $nm_rel differs: current (${curr_if:-?}, ${curr_ip:-?}) vs archive (${arch_if:-?}, ${arch_ip:-?})"
+    def_route_line=""
+    def_if=""
+    def_ip=""
+    if command -v ip >/dev/null 2>&1; then
+        def_route_line=$(ip -4 route show default 2>/dev/null | awk '
+            {
+                dev = ""; has_via = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                    if ($i == "via") has_via = 1
+                }
+                if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+                if (has_via) { print dev; found = 1; exit }
+                if (!fallback) fallback = dev
+            }
+            END { if (!found && fallback) print fallback }
+        ' || true)
+        def_if="${def_route_line%% *}"
+        if [ -n "$def_if" ]; then
+            def_ip=$(ip -4 -o addr show dev "$def_if" scope global 2>/dev/null | awk 'NR==1 {sub(/\/.*/, "", $4); print $4; exit}' || true)
+        fi
+    fi
+    host_nm_files=()
+    if [ -d /etc/NetworkManager/system-connections ]; then
+        while IFS= read -r hnm; do
+            [ -n "$hnm" ] && host_nm_files+=("$hnm")
+        done < <(find /etc/NetworkManager/system-connections -maxdepth 1 -type f -name '*.nmconnection' 2>/dev/null | sort || true)
+    fi
+    if [ -n "$nm_entries" ]; then
+        while IFS= read -r nm_rel; do
+            [ -z "$nm_rel" ] && continue
+            if ! extract_staged "$nm_rel"; then
+                continue
+            fi
+            arch_if=$(awk -F= '/^interface-name=/{sub(/\r$/, "", $2); print $2; exit}' "$STAGE_DIR/$nm_rel" 2>/dev/null || true)
+            arch_addr=$(awk -F= '/^address1=/{sub(/\r$/, "", $2); print $2; exit}' "$STAGE_DIR/$nm_rel" 2>/dev/null || true)
+            arch_ip_only="${arch_addr%%/*}"
+            arch_ip_only="${arch_ip_only%%,*}"
+            if [ -f "/$nm_rel" ]; then
+                curr_if=$(awk -F= '/^interface-name=/{sub(/\r$/, "", $2); print $2; exit}' "/$nm_rel" 2>/dev/null || true)
+                curr_addr=$(awk -F= '/^address1=/{sub(/\r$/, "", $2); print $2; exit}' "/$nm_rel" 2>/dev/null || true)
+                if [ "$arch_if" != "$curr_if" ] || [ "$arch_addr" != "$curr_addr" ]; then
+                    echo "[WARN] Network profile $nm_rel differs: current (${curr_if:-?}, ${curr_addr:-?}) vs archive (${arch_if:-?}, ${arch_addr:-?})"
+                    mismatch=1
+                fi
+            elif [ "${#host_nm_files[@]}" -gt 0 ]; then
+                matched_host=0
+                for hnm in "${host_nm_files[@]}"; do
+                    h_if=$(awk -F= '/^interface-name=/{sub(/\r$/, "", $2); print $2; exit}' "$hnm" 2>/dev/null || true)
+                    h_addr=$(awk -F= '/^address1=/{sub(/\r$/, "", $2); print $2; exit}' "$hnm" 2>/dev/null || true)
+                    if [ "$h_if" = "$arch_if" ] && [ "$h_addr" = "$arch_addr" ]; then
+                        matched_host=1
+                        break
+                    fi
+                done
+                if [ "$matched_host" -eq 0 ]; then
+                    echo "[WARN] Archive NetworkManager profile $nm_rel (${arch_if:-?}, ${arch_addr:-?}) does not match existing host profiles"
+                    mismatch=1
+                fi
+            fi
+            if [ -n "$def_if" ] && [ -n "$arch_if" ] && [ "$arch_if" != "$def_if" ]; then
+                echo "[WARN] Archive profile $nm_rel interface (${arch_if}) differs from default route interface (${def_if})"
                 mismatch=1
             fi
-        fi
-    done <<< "$nm_entries"
+            if [ -n "$def_ip" ] && [ -n "$arch_ip_only" ] && [ "$arch_ip_only" != "$def_ip" ]; then
+                echo "[WARN] Archive profile $nm_rel IP (${arch_ip_only}) differs from default route IP (${def_ip})"
+                mismatch=1
+            fi
+        done <<< "$nm_entries"
+    fi
+    if [ -n "$other_net_entries" ]; then
+        echo "[WARN] Archive contains non-NetworkManager network configs (netplan/systemd-networkd/interfaces):"
+        while IFS= read -r one; do
+            [ -n "$one" ] && echo "  - $one"
+        done <<< "$other_net_entries"
+        mismatch=1
+    fi
     if [ "$mismatch" -eq 1 ]; then
-        read -r -p "Overwrite NetworkManager profiles from archive? [y/N]: " ans
+        read -r -p "Overwrite network configs from archive? [y/N]: " ans
         ans=$(_trim_reply "${ans:-}")
         case "${ans:-}" in
             [yY]|[yY][eE][sS]) ;;
-            *) KEEP_NETWORK=1; echo "[INFO] Keeping current NetworkManager profiles (--keep-network)." ;;
+            *) KEEP_NETWORK=1; echo "[INFO] Keeping current network configs (--keep-network)." ;;
         esac
     fi
 fi
@@ -540,10 +617,17 @@ while IFS= read -r raw_entry; do
     [ "$rel" = "." ] && continue
     if [ "$KEEP_NETWORK" -eq 1 ]; then
         case "$rel" in
-            etc/NetworkManager/system-connections/*|etc/netplan/*|etc/systemd/network/*|etc/network/interfaces|etc/network/interfaces.d/*)
+            etc/NetworkManager/system-connections/*|etc/netplan/*|etc/systemd/network/*|etc/network/interfaces|etc/network/interfaces.d/*|etc/vpnpi/install.env|etc/vpnpi-installed.env)
                 continue
                 ;;
         esac
+        if [ "$HOST_IS_STANDARD" -eq 1 ]; then
+            case "$rel" in
+                etc/sysctl.d/98-low-mem.conf|etc/sysctl.d/98-rpi.conf|etc/systemd/journald.conf.d/00-volatile.conf)
+                    continue
+                    ;;
+            esac
+        fi
     fi
     if { [ -e "/$rel" ] || [ -L "/$rel" ]; } && [ ! -d "/$rel" ]; then
         mkdir -p "$(dirname "$ROLLBACK_DIR/$rel")"
@@ -570,14 +654,27 @@ systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev
 # Распаковка файлов в корень файловой системы строго под umask 077 (без окна 0644 на секретах)
 TAR_EXCLUDES=()
 if [ "$KEEP_NETWORK" -eq 1 ]; then
-    echo "[SKIP] --keep-network: skipping network configs (NM, netplan, systemd-networkd, ifupdown)"
+    echo "[SKIP] --keep-network: skipping network configs (NM, netplan, systemd-networkd, ifupdown) and host env files"
     TAR_EXCLUDES+=(
         --exclude='etc/NetworkManager/system-connections/*' --exclude='./etc/NetworkManager/system-connections/*'
         --exclude='etc/netplan/*' --exclude='./etc/netplan/*'
         --exclude='etc/systemd/network/*' --exclude='./etc/systemd/network/*'
         --exclude='etc/network/interfaces' --exclude='./etc/network/interfaces'
         --exclude='etc/network/interfaces.d/*' --exclude='./etc/network/interfaces.d/*'
+        --exclude='etc/vpnpi/install.env' --exclude='./etc/vpnpi/install.env'
+        --exclude='etc/vpnpi-installed.env' --exclude='./etc/vpnpi-installed.env'
     )
+    if [ ! -f /etc/vpnpi/install.env ]; then
+        echo "[WARN] --keep-network: /etc/vpnpi/install.env not found on host; configure it manually or run install.sh" >&2
+    fi
+    if [ "$HOST_IS_STANDARD" -eq 1 ]; then
+        echo "[SKIP] --keep-network on standard host (MemTotal > 1572864 KiB): skipping low-mem sysctl/journald files"
+        TAR_EXCLUDES+=(
+            --exclude='etc/sysctl.d/98-low-mem.conf' --exclude='./etc/sysctl.d/98-low-mem.conf'
+            --exclude='etc/sysctl.d/98-rpi.conf' --exclude='./etc/sysctl.d/98-rpi.conf'
+            --exclude='etc/systemd/journald.conf.d/00-volatile.conf' --exclude='./etc/systemd/journald.conf.d/00-volatile.conf'
+        )
+    fi
 fi
 (umask 077 && tar --no-same-owner --no-same-permissions "${TAR_EXCLUDES[@]}" -xzf "$WORK_ARCHIVE" -C /)
 
@@ -719,33 +816,46 @@ if migrated:
 print("configured" if is_configured(raw, data) else "template")
 PY
 ) || xray_mig_rc=$?
+    xray_gomem="64MiB"
+    if [ -r /proc/meminfo ]; then
+        mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+        if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -le 1572864 ]; then
+            xray_gomem="24MiB"
+        fi
+    fi
     if [ "$xray_mig_rc" -eq 10 ]; then
+        if [ -x "$XRAY_BIN" ] && [ "$xray_mig_state" = "configured" ]; then
+            xray_test_err=""
+            if ! xray_test_err=$(GOMEMLIMIT="$xray_gomem" "$XRAY_BIN" run -test -c "$xray_mig_tmp" 2>&1); then
+                echo "[FAIL] xray run -test failed for migrated /etc/xray/config.json" >&2
+                if [ -n "$xray_test_err" ]; then
+                    printf '%s\n' "$xray_test_err" >&2
+                fi
+                exit 1
+            fi
+        fi
         xray_dst_tmp=$(mktemp /etc/xray/.vpnpi-mig.XXXXXX)
         if cp -- "$xray_mig_tmp" "$xray_dst_tmp" && chmod 600 "$xray_dst_tmp" && chown root:root "$xray_dst_tmp" && mv -f -- "$xray_dst_tmp" /etc/xray/config.json; then
             echo "[MIGRATE] /etc/xray/config.json: VLESS settings.vnext -> flat settings"
         else
             rm -f -- "$xray_dst_tmp"
-            echo "[WARN] Failed to write migrated /etc/xray/config.json" >&2
+            echo "[FAIL] Failed to write migrated /etc/xray/config.json" >&2
             exit 1
         fi
-    elif [ "$xray_mig_rc" -ne 0 ]; then
-        echo "[WARN] Failed to inspect/migrate /etc/xray/config.json" >&2
-    fi
-    if [ -x "$XRAY_BIN" ] && [ "$xray_mig_state" = "configured" ]; then
-        xray_gomem="64MiB"
-        if [ -r /proc/meminfo ]; then
-            mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
-            if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -le 1572864 ]; then
-                xray_gomem="24MiB"
+    elif [ "$xray_mig_rc" -eq 0 ]; then
+        if [ -x "$XRAY_BIN" ] && [ "$xray_mig_state" = "configured" ]; then
+            xray_test_err=""
+            if ! xray_test_err=$(GOMEMLIMIT="$xray_gomem" "$XRAY_BIN" run -test -c /etc/xray/config.json 2>&1); then
+                echo "[FAIL] xray run -test failed for /etc/xray/config.json" >&2
+                if [ -n "$xray_test_err" ]; then
+                    printf '%s\n' "$xray_test_err" >&2
+                fi
+                exit 1
             fi
         fi
-        xray_test_err=""
-        if ! xray_test_err=$(GOMEMLIMIT="$xray_gomem" "$XRAY_BIN" run -test -c /etc/xray/config.json 2>&1); then
-            echo "[WARN] xray run -test failed for /etc/xray/config.json" >&2
-            if [ -n "$xray_test_err" ]; then
-                printf '%s\n' "$xray_test_err" >&2
-            fi
-        fi
+    else
+        echo "[FAIL] Failed to inspect/migrate /etc/xray/config.json" >&2
+        exit 1
     fi
 fi
 [ -d /etc/wireguard ] && [ ! -f /etc/wireguard/ag-ipset.txt ] && touch /etc/wireguard/ag-ipset.txt
@@ -768,6 +878,7 @@ fi
 [ -f /etc/default/ai-sub ] && chmod 600 /etc/default/ai-sub && chown root:root /etc/default/ai-sub
 [ -d /etc/vpnpi ] && chmod 755 /etc/vpnpi && chown root:root /etc/vpnpi
 [ -f /etc/vpnpi/install.env ] && chmod 644 /etc/vpnpi/install.env && chown root:root /etc/vpnpi/install.env
+[ -f /etc/vpnpi-installed.env ] && chmod 644 /etc/vpnpi-installed.env && chown root:root /etc/vpnpi-installed.env
 if [ -d /etc/ssl/vpnpi ]; then
     chmod 700 /etc/ssl/vpnpi && chown root:root /etc/ssl/vpnpi
     [ -f /etc/ssl/vpnpi/cert.pem ] && chmod 644 /etc/ssl/vpnpi/cert.pem && chown root:root /etc/ssl/vpnpi/cert.pem

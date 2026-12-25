@@ -211,6 +211,19 @@ class TestUpdateSh(unittest.TestCase):
         self.assertNotIn("00-volatile.conf", base_m.group(1))
         self.assertIn("etc/systemd/system/wg-quick@wg0.service.d/restart.conf:644", base_m.group(1))
 
+    def test_batch5a_update_sh_guards_meta_and_standard_dropin(self):
+        self.assertIn("should_run_vpn_route()", self.text)
+        self.assertIn("wg0_is_configured", self.text)
+        self.assertIn('"$NEW_AGH_BIN" --check-config -c /opt/AdGuardHome/AdGuardHome.yaml -w /opt/AdGuardHome', self.text)
+        self.assertIn("stat -c '%a:%u:%g'", self.text)
+        self.assertIn('^[0-9a-fA-F]{7,40}$', self.text)
+        self.assertIn('[ -n "${VPNPI_INSTALL_REF:-}" ]', self.text)
+        self.assertIn("90-standard-mem.conf", self.text)
+        self.assertIn("MemoryHigh=256M", self.text)
+        self.assertIn("MemoryMax=384M", self.text)
+        self.assertIn('print("configured" if is_configured(out_txt, data) else "template")', self.text)
+        self.assertIn('if [ "$mig_state" = "configured" ]; then', self.text)
+
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("sha256sum"), "POSIX shell tools required")
     def test_dry_run_and_missing_file_preflight(self):
         with tempfile.TemporaryDirectory() as src_td:

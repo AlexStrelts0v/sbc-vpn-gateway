@@ -369,7 +369,7 @@ class TestPoweroffFlow(unittest.TestCase):
             self.assertIn("питани", txt.lower())
             self.assertEqual(
                 [(b["text"], b["callback_data"]) for b in kb[0]],
-                [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "sys:manage")],
+                [("✅ Да, выключить", "sys:poweroff:confirm"), ("❌ Отмена", "sys:svcmenu")],
             )
         self.assertEqual(m_api.call_count, 2)
 
@@ -383,33 +383,48 @@ class TestPoweroffFlow(unittest.TestCase):
             events.append(("popen", cmd))
             return mock.Mock()
 
+        # Ensure one-shot lock starts free for test
+        if tg_bot._ctl_power_lock.locked():
+            tg_bot._ctl_power_lock.release()
         with mock.patch.object(tg_bot, "api") as m_api, \
              mock.patch.object(tg_bot, "edit_msg", side_effect=fake_edit), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
              mock.patch.object(tg_bot.subprocess, "Popen", side_effect=fake_popen):
-            tg_bot.handle_callback(self._make_cq("sys:poweroff:confirm", mid=777))
+            cq_ok = self._make_cq("sys:poweroff:confirm", mid=777)
+            cq_ok["message"]["date"] = int(tg_bot.time.time())
+            tg_bot.handle_callback(cq_ok)
 
-        m_api.assert_called_once()
-        self.assertEqual(len(events), 2)
-        self.assertEqual(events[0][0], "edit")
-        self.assertEqual(events[0][1], 777)
-        self.assertIn("15–20 секунд", events[0][2])
-        self.assertIn("индикатор", events[0][2])
-        self.assertEqual(events[1], ("popen", ["sh", "-c", "sleep 2 && systemctl poweroff"]))
+        try:
+            m_api.assert_called_once()
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[0][0], "edit")
+            self.assertEqual(events[0][1], 777)
+            self.assertIn("15–20 секунд", events[0][2])
+            self.assertIn("индикатор", events[0][2])
+            self.assertEqual(events[1], ("popen", ["sh", "-c", "sleep 2 && systemctl poweroff"]))
 
-        # Legacy pi:poweroff also works
+            # Second click hits one-shot _ctl_power_lock and does NOT spawn another poweroff
+            with mock.patch.object(tg_bot, "api"), \
+                 mock.patch.object(tg_bot, "edit_msg"), \
+                 mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+                 mock.patch.object(tg_bot.subprocess, "Popen") as m_popen_dup:
+                cq_dup = self._make_cq("sys:poweroff:confirm", mid=777)
+                cq_dup["message"]["date"] = int(tg_bot.time.time())
+                tg_bot.handle_callback(cq_dup)
+            m_popen_dup.assert_not_called()
+        finally:
+            if tg_bot._ctl_power_lock.locked():
+                tg_bot._ctl_power_lock.release()
+
+        # Legacy pi:poweroff is removed and never executes
         with mock.patch.object(tg_bot, "api"), \
              mock.patch.object(tg_bot, "edit_msg"), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
              mock.patch.object(tg_bot.subprocess, "Popen") as m_popen2:
-            tg_bot.handle_callback(self._make_cq("pi:poweroff", mid=778))
-        m_popen2.assert_called_once_with(
-            ["sh", "-c", "sleep 2 && systemctl poweroff"],
-            stdin=tg_bot.subprocess.DEVNULL,
-            stdout=tg_bot.subprocess.DEVNULL,
-            stderr=tg_bot.subprocess.DEVNULL,
-            close_fds=True,
-        )
+            cq_leg = self._make_cq("pi:poweroff", mid=778)
+            cq_leg["message"]["date"] = int(tg_bot.time.time())
+            tg_bot.handle_callback(cq_leg)
+        m_popen2.assert_not_called()
 
 
 if __name__ == "__main__":

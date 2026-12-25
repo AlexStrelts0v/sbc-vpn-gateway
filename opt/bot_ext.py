@@ -10,6 +10,7 @@ import http.client
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -93,12 +94,11 @@ INSTALLED_ENV_FILE = "/etc/vpnpi-installed.env"
 PROJECT_UPDATE_ENV_ALT = "/etc/tg-bot.env"
 PROJECT_PREP_FILE = "/run/vpnpi-prepared-update.json"
 PROJECT_RESULT_FILE = "/run/vpnpi-self-update-result.json"
-PROJECT_UPD_TARBALL = "/tmp/vpnpi-bot-upd.tar.gz"
-PROJECT_UPD_DIR = "/tmp/vpnpi-bot-upd"
 _PROJECT_TARBALL_MAX_BYTES = 15728640
 _PROJECT_EXTRACT_MAX_BYTES = 67108864
 _PROJECT_EXTRACT_MAX_MEMBERS = 5000
 _PROJECT_PREP_TTL = 900.0
+_PROJECT_ERROR_CACHE_TTL = 60.0
 _PROJECT_PREVIEW_MAX_CHARS = 2400
 _PROJECT_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _PROJECT_REF_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
@@ -183,6 +183,7 @@ SERVICES_LIST = ("wg-quick@wg0", "AdGuardHome", "xray-ai", "tg-bot", "pi-dash", 
 JOURNAL_SYSLOG_TAGS = ("ru-zone", "vpnpi-cert")
 JOURNAL_LEVEL_PRIO = {"warn": "warning..emerg", "info": "info..emerg"}
 ALLOWED_RESTART_SERVICES = ("xray-ai", "pi-dash")
+CTL_ALLOWED_RESTART_SERVICES = ("AdGuardHome", "xray-ai", "wg-quick@wg0", "tg-bot")
 _TG_BOT_TOKEN_PATH_RE = re.compile(r"/bot\d+(?::|%3[aA])[A-Za-z0-9_-]{10,}")
 _TG_HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>")
 _TG_SUPPORTED_HTML_TAGS = frozenset({"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "tg-spoiler", "blockquote", "tg-emoji"})
@@ -1055,17 +1056,30 @@ def _check_route_ipv6(lan_if, timeout=2.5):
     ip6_out = _run_out(["ip6tables", "-w", "2", "-S", "VPN_FORWARD6"], timeout=max(2.5, timeout))
     ms = max(0, round((time.monotonic() - t0) * 1000))
     fwd_off = (fwd_val == "0")
+    ip6_lines = ip6_out.splitlines()
     has_rej = any(
         f"-i {lan_if}" in ln and "REJECT" in ln
-        for ln in ip6_out.splitlines()
+        for ln in ip6_lines
     )
-    ok = (fwd_off and has_rej)
+    ts_active = False
+    if os.path.isdir("/sys/class/net"):
+        try:
+            ts_active = any(name.startswith("tailscale") for name in os.listdir("/sys/class/net"))
+        except OSError:
+            ts_active = False
+    has_ts_rej = (not ts_active) or any(
+        "-i tailscale+" in ln and "REJECT" in ln
+        for ln in ip6_lines
+    )
+    ok = (fwd_off and has_rej and has_ts_rej)
     if ok:
-        detail = f"fwd=0 + REJECT {lan_if}"
+        detail = f"fwd=0 + REJECT {lan_if}" + (" + tailscale+" if ts_active else "")
     elif not fwd_off:
         detail = f"ipv6.forwarding={fwd_val or 'н/д'}"
-    else:
+    elif not has_rej:
         detail = f"нет REJECT {lan_if} в VPN_FORWARD6"
+    else:
+        detail = "нет REJECT tailscale+ в VPN_FORWARD6"
     return {"id": "route_ipv6", "name": "Защита IPv6", "label": "Защита IPv6", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
 
 
@@ -1098,6 +1112,7 @@ def probe_routes(timeout=2.5):
 def smoke_probe():
     """Проверяет 5 контуров (DNS :53, wg0, best :10808, fast :10810, TG :10809) и 4 проверки маршрутизации."""
     lan_if = _lan_if_name()
+    xall_active = bool(xray_all_get_mode())
     nat_holder = {}
 
     def _get_nat():
@@ -1138,7 +1153,13 @@ def smoke_probe():
                     ok, ms, code = fut.result()
                 except Exception:
                     ok, ms, code = False, 0, "ERR"
-                results[idx] = {"id": cid, "name": name, "ok": bool(ok), "ms": int(ms), "code": str(code)}
+                if cid == "wg0" and not ok and xall_active:
+                    results[idx] = {
+                        "id": cid, "name": name, "ok": True, "status": "warn",
+                        "ms": int(ms), "code": "WARN", "detail": "ожидаемо в Xray-All",
+                    }
+                else:
+                    results[idx] = {"id": cid, "name": name, "ok": bool(ok), "ms": int(ms), "code": str(code)}
     results.extend(route_results)
     return results
 
@@ -1579,17 +1600,38 @@ def rollback_xray():
                     _atomic_write(b, old_cfg, mode=0o600, root_own=True)
                 except Exception as e:
                     sys.stderr.write(f"[rollback_xray] Не удалось обновить config.json.bak: {_redact_sub_secrets(e)}\n")
-            # Синхронизируем метаданные слотов, которых нет в откатанном конфиге
+            # Синхронизируем метаданные слотов, отсутствующих или изменившихся в откатанном конфиге
             try:
-                rb_tags = {
-                    ob.get("tag") for ob in parsed.get("outbounds", [])
+                rb_by_tag = {
+                    ob.get("tag"): ob for ob in parsed.get("outbounds", [])
                     if isinstance(ob, dict) and ob.get("tag")
                 }
+                old_by_tag = {}
+                if old_cfg:
+                    try:
+                        old_parsed = json.loads(old_cfg)
+                        if isinstance(old_parsed, dict) and isinstance(old_parsed.get("outbounds"), list):
+                            old_by_tag = {
+                                ob.get("tag"): ob for ob in old_parsed["outbounds"]
+                                if isinstance(ob, dict) and ob.get("tag")
+                            }
+                    except Exception:
+                        old_by_tag = {}
+
+                def _ob_changed(tag):
+                    rb_ob = rb_by_tag.get(tag)
+                    old_ob = old_by_tag.get(tag)
+                    if rb_ob is None and old_ob is None:
+                        return False
+                    if rb_ob is None or old_ob is None:
+                        return True
+                    return _outbound_cmp_key(rb_ob) != _outbound_cmp_key(old_ob)
+
                 for tag, meta_path in (("best", AI_BEST_META_FILE), (FAST_NODE_TAG, AI_FAST_META_FILE)):
-                    if tag not in rb_tags and os.path.exists(meta_path):
+                    if (tag not in rb_by_tag or _ob_changed(tag)) and os.path.exists(meta_path):
                         os.unlink(meta_path)
                         _fsync_dir(os.path.dirname(meta_path) or ".")
-                if not any(t in rb_tags for t in TG_NODE_TAGS) and os.path.exists(AI_TG_META_FILE):
+                if ((not any(t in rb_by_tag for t in TG_NODE_TAGS)) or any(_ob_changed(t) for t in TG_NODE_TAGS)) and os.path.exists(AI_TG_META_FILE):
                     os.unlink(AI_TG_META_FILE)
                     _fsync_dir(os.path.dirname(AI_TG_META_FILE) or ".")
             except OSError as meta_e:
@@ -1698,10 +1740,12 @@ def diag(msg, edit=None, mid=None, include_probe=False):
         routes = [x for x in probe_items if str(x.get("id", "")).startswith("route_")]
         c_lines = []
         for item in circuits:
-            icon = "🟢" if item["ok"] else "🔴"
+            is_warn = (item.get("status") == "warn" or item.get("code") == "WARN")
+            icon = "🟡" if is_warn else ("🟢" if item["ok"] else "🔴")
+            det = f" — {html.escape(str(item['detail']), quote=True)}" if item.get("detail") else ""
             c_lines.append(
                 f"{icon} {html.escape(str(item['name']), quote=True)}: "
-                f"<code>{int(item['ms'])} мс</code> (<code>{html.escape(str(item['code']), quote=True)}</code>)"
+                f"<code>{int(item['ms'])} мс</code> (<code>{html.escape(str(item['code']), quote=True)}</code>){det}"
             )
         if c_lines:
             lines.append(f"{N}<b>🧪 Проверка связи ({len(circuits)})</b>")
@@ -2408,6 +2452,7 @@ def backup(tok=None, adm=None):
         "/etc/network/interfaces",
         *glob.glob("/etc/network/interfaces.d/*"),
         "/etc/vpnpi/install.env",
+        "/etc/vpnpi-installed.env",
         "/etc/devices.json",
         "/etc/bot-links.txt",
         *glob.glob("/etc/bot-*.txt"),
@@ -2834,7 +2879,7 @@ def xray(t, msg, edit=None):
     if len(retry_cb.encode("utf-8")) <= 64:
         last_row.append({"text": "🔄 Повторить тест", "callback_data": retry_cb})
     if in_ai:
-        last_row.append({"text": "🤖 ИИ-узлы", "callback_data": "ai:node:status"})
+        last_row.append({"text": "⚡ Узлы Xray", "callback_data": "ai:node:status"})
     if last_row:
         btns.append(last_row)
     ok_hint = (
@@ -3333,6 +3378,23 @@ def _strip_dangerous_stream_keys(obj, _depth=0):
     return obj
 
 
+_sub_dns_tls = threading.local()
+
+
+@contextlib.contextmanager
+def _sub_dns_budget(budget_sec=8.0):
+    """Кэширует DNS-резолв downloadSettings в рамках одного вызова _fetch_sub_nodes() с бюджетом времени."""
+    prev_cache = getattr(_sub_dns_tls, "cache", None)
+    prev_deadline = getattr(_sub_dns_tls, "deadline", None)
+    _sub_dns_tls.cache = {}
+    _sub_dns_tls.deadline = time.monotonic() + max(0.5, float(budget_sec))
+    try:
+        yield
+    finally:
+        _sub_dns_tls.cache = prev_cache
+        _sub_dns_tls.deadline = prev_deadline
+
+
 def _sanitize_download_settings(ds, depth=0):
     """Санитизирует xhttpSettings.extra.downloadSettings (depth<=1, security tls/reality, network allowlist, mark=255)."""
     if depth > 1 or not isinstance(ds, dict):
@@ -3360,16 +3422,32 @@ def _sanitize_download_settings(ds, depth=0):
         return None
     addr_clean = addr.strip().strip("[]").rstrip(".")
     if not is_ipv4(addr_clean) and ":" not in addr_clean:
-        try:
-            infos = socket.getaddrinfo(addr_clean, None, socket.AF_INET, socket.SOCK_STREAM)
-        except OSError:
-            return None
-        if not infos:
-            return None
-        for info in infos:
-            ip_s = info[4][0] if info[4] else ""
-            if not ip_s or _is_disallowed_vless_ip(ip_s):
+        dns_cache = getattr(_sub_dns_tls, "cache", None)
+        dns_deadline = getattr(_sub_dns_tls, "deadline", None)
+        if dns_cache is not None and addr_clean in dns_cache:
+            if not dns_cache[addr_clean]:
                 return None
+        else:
+            if dns_deadline is not None and time.monotonic() >= dns_deadline:
+                return None
+            try:
+                infos = socket.getaddrinfo(addr_clean, None, socket.AF_INET, socket.SOCK_STREAM)
+            except OSError:
+                if dns_cache is not None:
+                    dns_cache[addr_clean] = False
+                return None
+            if not infos:
+                if dns_cache is not None:
+                    dns_cache[addr_clean] = False
+                return None
+            for info in infos:
+                ip_s = info[4][0] if info[4] else ""
+                if not ip_s or _is_disallowed_vless_ip(ip_s):
+                    if dns_cache is not None:
+                        dns_cache[addr_clean] = False
+                    return None
+            if dns_cache is not None:
+                dns_cache[addr_clean] = True
     if port is not None:
         if isinstance(port, bool):
             return None
@@ -3478,7 +3556,10 @@ def _sanitize_stream_settings(ob):
 
 
 def _migrate_vless_outbound_vnext_to_flat(ob):
-    """Переводит один VLESS outbound из legacy settings.vnext в плоский settings (Xray-core v26.12.22)."""
+    """Переводит один VLESS outbound из legacy settings.vnext в плоский settings (Xray-core v26.12.22).
+
+    При конфликте приоритет имеют плоские поля верхнего уровня settings (как в _read_vless_settings).
+    """
     if not isinstance(ob, dict):
         return False
     if str(ob.get("protocol") or "").strip().lower() != "vless":
@@ -3490,33 +3571,39 @@ def _migrate_vless_outbound_vnext_to_flat(ob):
     if not isinstance(vnext, list):
         return False
     new_s = {}
+    for k, v in settings.items():
+        if k == "vnext" or v is None:
+            continue
+        if k == "level" and isinstance(v, bool):
+            continue
+        if k == "flow" and (not isinstance(v, str) or not v):
+            continue
+        new_s[k] = v
     if vnext and isinstance(vnext[0], dict):
         vn0 = vnext[0]
-        if "address" in vn0 and vn0.get("address") is not None:
+        if "address" not in new_s and "address" in vn0 and vn0.get("address") is not None:
             new_s["address"] = vn0["address"]
-        if "port" in vn0 and vn0.get("port") is not None:
+        if "port" not in new_s and "port" in vn0 and vn0.get("port") is not None:
             new_s["port"] = vn0["port"]
         users = vn0.get("users")
         if isinstance(users, list) and users and isinstance(users[0], dict):
             u0 = users[0]
-            if "id" in u0 and u0.get("id") is not None:
+            if "id" not in new_s and "id" in u0 and u0.get("id") is not None:
                 new_s["id"] = u0["id"]
-            enc = u0.get("encryption")
-            new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
-            flow = u0.get("flow")
-            if isinstance(flow, str) and flow:
-                new_s["flow"] = flow
-            if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+            if new_s.get("encryption") in (None, ""):
+                enc = u0.get("encryption")
+                new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
+            if "flow" not in new_s:
+                flow = u0.get("flow")
+                if isinstance(flow, str) and flow:
+                    new_s["flow"] = flow
+            if "level" not in new_s and "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
                 new_s["level"] = u0["level"]
-        for k, v in settings.items():
-            if k != "vnext" and k not in new_s:
-                new_s[k] = v
+        elif new_s.get("encryption") in (None, ""):
+            new_s["encryption"] = "none"
         ob["settings"] = new_s
         return True
     if not vnext:
-        for k, v in settings.items():
-            if k != "vnext":
-                new_s[k] = v
         ob["settings"] = new_s
         return True
     return False
@@ -3537,38 +3624,31 @@ def migrate_xray_vnext_to_flat(cfg):
 
 
 def _read_vless_settings(ob):
-    """Читает поля VLESS outbound (плоский settings, с fallback на legacy settings.vnext[0])."""
+    """Читает поля VLESS outbound (приоритет плоских полей settings, fallback на legacy settings.vnext[0])."""
     if not isinstance(ob, dict):
         return {}
     settings = ob.get("settings")
     if not isinstance(settings, dict):
         return {}
-    if "vnext" in settings and not ("address" in settings or "id" in settings):
-        vnext = settings.get("vnext")
-        if not isinstance(vnext, list) or not vnext or not isinstance(vnext[0], dict):
-            return {}
+    vn0 = {}
+    u0 = {}
+    vnext = settings.get("vnext")
+    if isinstance(vnext, list) and vnext and isinstance(vnext[0], dict):
         vn0 = vnext[0]
         users = vn0.get("users")
-        u0 = users[0] if (isinstance(users, list) and users and isinstance(users[0], dict)) else {}
-        out = {
-            "address": vn0.get("address"),
-            "port": vn0.get("port"),
-            "id": u0.get("id"),
-            "encryption": u0.get("encryption"),
-            "flow": u0.get("flow"),
-        }
-        if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
-            out["level"] = u0["level"]
-        return out
+        if isinstance(users, list) and users and isinstance(users[0], dict):
+            u0 = users[0]
     out = {
-        "address": settings.get("address"),
-        "port": settings.get("port"),
-        "id": settings.get("id"),
-        "encryption": settings.get("encryption"),
-        "flow": settings.get("flow"),
+        "address": settings.get("address") if settings.get("address") is not None else vn0.get("address"),
+        "port": settings.get("port") if settings.get("port") is not None else vn0.get("port"),
+        "id": settings.get("id") if settings.get("id") is not None else u0.get("id"),
+        "encryption": settings.get("encryption") if settings.get("encryption") not in (None, "") else u0.get("encryption"),
+        "flow": settings.get("flow") if settings.get("flow") not in (None, "") else u0.get("flow"),
     }
     if "level" in settings and settings["level"] is not None and not isinstance(settings["level"], bool):
         out["level"] = settings["level"]
+    elif "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+        out["level"] = u0["level"]
     return out
 
 
@@ -4055,7 +4135,7 @@ def xray_all_set_mode(enable, auto=False):
 
                 def _safe_rerun_vpn_route(env_dict):
                     try:
-                        sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=15, env=env_dict)
+                        sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30, env=env_dict)
                     except (sp.TimeoutExpired, OSError) as rb_vr_exc:
                         sys.stderr.write(f"[xray_all] Ошибка отката vpn-route.sh: {rb_vr_exc}\n")
 
@@ -5467,7 +5547,7 @@ def _extract_xray_json_nodes(raw):
         if not isinstance(outbounds, list):
             continue
         for ob in outbounds:
-            if not isinstance(ob, dict) or ob.get("protocol") != "vless":
+            if not isinstance(ob, dict) or str(ob.get("protocol") or "").strip().lower() != "vless":
                 continue
             settings = ob.get("settings")
             if not isinstance(settings, dict):
@@ -5553,33 +5633,34 @@ def _fetch_sub_nodes(url, env):
         ("Happ/2.0.0", happ_headers),
     )
     last_reason = ""
-    for ua, hdrs in attempts:
-        ok_f, raw_or_err = _fetch_sub_text(url, user_agent=ua, extra_headers=hdrs)
-        if not ok_f:
-            last_reason = f"ошибка загрузки ({raw_or_err})"
-            err_low = str(raw_or_err or "").lower()
-            if any(marker in err_low for marker in (
-                "запрещён", "запрещен", "не удалось разрешить dns", "dns не вернул",
-                "таймаут загрузки", "некорректный url", "ipv6-адрес подписки",
-                "downgrade", "превышает лимит",
-            )):
-                break
-            continue
-        uris = _decode_vless_links(raw_or_err)
-        parsed = [p for p in (_parse_vless_uri(uri) for uri in uris) if p]
-        if not parsed:
-            parsed = _extract_xray_json_nodes(raw_or_err)
-        if not parsed:
-            last_reason = "не найдено валидных vless://"
-            continue
-        valid, stub_reason = _filter_stub_nodes(parsed)
-        if valid:
-            return True, valid, _redact_sub_secrets(stub_reason, env)
-        last_reason = (
-            f"заглушка ({_redact_sub_secrets(stub_reason, env)})"
-            if stub_reason
-            else "только заглушки без рабочих узлов"
-        )
+    with _sub_dns_budget(budget_sec=8.0):
+        for ua, hdrs in attempts:
+            ok_f, raw_or_err = _fetch_sub_text(url, user_agent=ua, extra_headers=hdrs)
+            if not ok_f:
+                last_reason = f"ошибка загрузки ({raw_or_err})"
+                err_low = str(raw_or_err or "").lower()
+                if any(marker in err_low for marker in (
+                    "запрещён", "запрещен", "не удалось разрешить dns", "dns не вернул",
+                    "таймаут загрузки", "некорректный url", "ipv6-адрес подписки",
+                    "downgrade", "превышает лимит",
+                )):
+                    break
+                continue
+            uris = _decode_vless_links(raw_or_err)
+            parsed = [p for p in (_parse_vless_uri(uri) for uri in uris) if p]
+            if not parsed:
+                parsed = _extract_xray_json_nodes(raw_or_err)
+            if not parsed:
+                last_reason = "не найдено валидных vless://"
+                continue
+            valid, stub_reason = _filter_stub_nodes(parsed)
+            if valid:
+                return True, valid, _redact_sub_secrets(stub_reason, env)
+            last_reason = (
+                f"заглушка ({_redact_sub_secrets(stub_reason, env)})"
+                if stub_reason
+                else "только заглушки без рабочих узлов"
+            )
     return False, [], _redact_sub_secrets(last_reason or "не удалось загрузить подписку", env)
 
 
@@ -5678,18 +5759,31 @@ def _parse_vless_uri(uri):
         g_cfg = {"serviceName": q.get("serviceName", "")}
         if q.get("authority"):
             g_cfg["authority"] = q["authority"]
+        if q.get("mode", "").strip().lower() == "multi":
+            g_cfg["multiMode"] = True
         stream["grpcSettings"] = g_cfg
+    elif net == "tcp" and q.get("headerType", "").strip().lower() == "http":
+        raw_path = q.get("path", "/") or "/"
+        paths = [p.strip() for p in raw_path.split(",") if p.strip()] or ["/"]
+        req_cfg = {"path": paths}
+        if q.get("host"):
+            hosts = [h.strip() for h in q["host"].split(",") if h.strip()]
+            if hosts:
+                req_cfg["headers"] = {"Host": hosts}
+        stream["tcpSettings"] = {"header": {"type": "http", "request": req_cfg}}
     elif net == "xhttp":
         x_cfg = {"path": q.get("path", "/") or "/", "mode": q.get("mode", "auto") or "auto"}
         if q.get("host"):
             x_cfg["host"] = q["host"]
-        if q.get("extra"):
+        raw_extra = q.get("extra", "")
+        if isinstance(raw_extra, str) and raw_extra.strip():
             try:
-                parsed_extra = json.loads(q["extra"], object_pairs_hook=_no_ci_dups_hook)
-                if isinstance(parsed_extra, dict):
-                    x_cfg["extra"] = parsed_extra
+                parsed_extra = json.loads(raw_extra, object_pairs_hook=_no_ci_dups_hook)
             except (ValueError, RecursionError):
-                pass
+                return None
+            if not isinstance(parsed_extra, dict):
+                return None
+            x_cfg["extra"] = parsed_extra
         try:
             stream["xhttpSettings"] = _sanitize_xhttp_settings(x_cfg)
         except (ValueError, RecursionError):
@@ -5737,8 +5831,8 @@ def _node_endpoint_key(node):
     path = ""
     if net == "grpc":
         path = str((ss.get("grpcSettings") or {}).get("serviceName") or "")
-    elif net == "xhttp":
-        path = str((ss.get("xhttpSettings") or {}).get("path") or "/")
+    elif net in ("xhttp", "splithttp"):
+        path = str((ss.get("xhttpSettings") or ss.get("splithttpSettings") or {}).get("path") or "/")
     elif net == "ws":
         path = str((ss.get("wsSettings") or {}).get("path") or "/")
     elif net == "httpupgrade":
@@ -7406,164 +7500,162 @@ def ai_sub_update():
 
 
 def _ai_sub_update_inner(env, all_jobs):
-    if True:
+    parsed_by_url = {}
+    parsed_by_key = {}
+    all_valid_nodes = []
+    fetch_errors = []
+    for job in all_jobs:
+        u = job["url"]
+        ok_f, valid_nodes, note = _fetch_sub_nodes(u, env)
+        if not ok_f:
+            clean_note = _redact_sub_secrets(note, env)[:140]
+            fetch_errors.append(f"{_format_sub_job_label(job)}: {clean_note}")
+            continue
+        parsed_by_url[u] = valid_nodes
+        all_valid_nodes.extend(valid_nodes)
+        for sk in job["sub_keys"]:
+            parsed_by_key[sk] = valid_nodes
 
-        parsed_by_url = {}
-        parsed_by_key = {}
-        all_valid_nodes = []
-        fetch_errors = []
-        for job in all_jobs:
-            u = job["url"]
-            ok_f, valid_nodes, note = _fetch_sub_nodes(u, env)
-            if not ok_f:
-                clean_note = _redact_sub_secrets(note, env)[:140]
-                fetch_errors.append(f"{_format_sub_job_label(job)}: {clean_note}")
-                continue
-            parsed_by_url[u] = valid_nodes
-            all_valid_nodes.extend(valid_nodes)
-            for sk in job["sub_keys"]:
-                parsed_by_key[sk] = valid_nodes
+    if not parsed_by_url:
+        err = _redact_sub_secrets("; ".join(fetch_errors) or "Не удалось загрузить ни одну подписку", env)
+        with _ai_sub_file_lock():
+            _save_ai_sub_status(False, False, err)
+        return False, False, err
 
-        if not parsed_by_url:
-            err = _redact_sub_secrets("; ".join(fetch_errors) or "Не удалось загрузить ни одну подписку", env)
-            with _ai_sub_file_lock():
-                _save_ai_sub_status(False, False, err)
-            return False, False, err
+    if not fetch_errors:
+        fp_hash, fp_cnt = _compute_sub_fingerprint(all_valid_nodes)
+        with _ai_sub_file_lock():
+            _save_sub_fingerprint_if_changed(fp_hash, fp_cnt)
 
-        if not fetch_errors:
-            fp_hash, fp_cnt = _compute_sub_fingerprint(all_valid_nodes)
-            with _ai_sub_file_lock():
-                _save_sub_fingerprint_if_changed(fp_hash, fp_cnt)
+    res_tuple = None
+    with ai_node_file_lock():
+        try:
+            with open(XRAY_CFG, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception as e:
+            res_tuple = (False, False, _redact_sub_secrets(f"Ошибка чтения {XRAY_CFG}: {e}", env))
 
-        res_tuple = None
-        with ai_node_file_lock():
-            try:
-                with open(XRAY_CFG, encoding="utf-8") as f:
-                    cfg = json.load(f)
-            except Exception as e:
-                res_tuple = (False, False, _redact_sub_secrets(f"Ошибка чтения {XRAY_CFG}: {e}", env))
+        if res_tuple is None:
+            outbounds = cfg.get("outbounds", [])
+            cur_by_tag = {ob.get("tag"): ob for ob in outbounds if isinstance(ob, dict) and ob.get("tag")}
+            selected = {}
 
-            if res_tuple is None:
-                outbounds = cfg.get("outbounds", [])
-                cur_by_tag = {ob.get("tag"): ob for ob in outbounds if isinstance(ob, dict) and ob.get("tag")}
-                selected = {}
+            if "best" in cur_by_tag:
+                best_item = _find_node_by_meta(parsed_by_key, ai_best_meta())
+                if best_item:
+                    selected["best"] = (best_item.get("remark") or "best", _sanitize_outbound(best_item["outbound"], tag="best"))
 
-                if "best" in cur_by_tag:
-                    best_item = _find_node_by_meta(parsed_by_key, ai_best_meta())
-                    if best_item:
-                        selected["best"] = (best_item.get("remark") or "best", _sanitize_outbound(best_item["outbound"], tag="best"))
+            if FAST_NODE_TAG in cur_by_tag:
+                fast_item = _find_node_by_meta(parsed_by_key, ai_fast_meta())
+                if fast_item:
+                    selected[FAST_NODE_TAG] = (
+                        fast_item.get("remark") or FAST_NODE_TAG,
+                        _sanitize_outbound(fast_item["outbound"], tag=FAST_NODE_TAG),
+                    )
 
-                if FAST_NODE_TAG in cur_by_tag:
-                    fast_item = _find_node_by_meta(parsed_by_key, ai_fast_meta())
-                    if fast_item:
-                        selected[FAST_NODE_TAG] = (
-                            fast_item.get("remark") or FAST_NODE_TAG,
-                            _sanitize_outbound(fast_item["outbound"], tag=FAST_NODE_TAG),
+            tg_meta_map = ai_tg_meta()
+            for tg_tag in TG_NODE_TAGS:
+                if tg_tag in cur_by_tag and tg_tag in tg_meta_map:
+                    tg_item = _find_node_by_meta(parsed_by_key, tg_meta_map[tg_tag])
+                    if tg_item:
+                        selected[tg_tag] = (
+                            tg_item.get("remark") or tg_tag,
+                            _sanitize_outbound(tg_item["outbound"], tag=tg_tag),
                         )
 
-                tg_meta_map = ai_tg_meta()
-                for tg_tag in TG_NODE_TAGS:
-                    if tg_tag in cur_by_tag and tg_tag in tg_meta_map:
-                        tg_item = _find_node_by_meta(parsed_by_key, tg_meta_map[tg_tag])
-                        if tg_item:
-                            selected[tg_tag] = (
-                                tg_item.get("remark") or tg_tag,
-                                _sanitize_outbound(tg_item["outbound"], tag=tg_tag),
-                            )
-
-                if not selected:
-                    if fetch_errors:
-                        res_tuple = (False, False, _redact_sub_secrets("; ".join(fetch_errors), env))
-                    else:
-                        res_tuple = (True, False, f"Подписок проверено: {len(parsed_by_url)} (изменений нет).")
+            changed_tags = []
+            new_outbounds = []
+            seen_tags = set()
+            for ob in outbounds:
+                tag = ob.get("tag") if isinstance(ob, dict) else None
+                if tag in selected:
+                    seen_tags.add(tag)
+                    _, new_ob = selected[tag]
+                    if _outbound_cmp_key(ob) != _outbound_cmp_key(new_ob):
+                        changed_tags.append(tag)
+                    new_outbounds.append(new_ob)
                 else:
-                    changed_tags = []
-                    new_outbounds = []
-                    seen_tags = set()
-                    for ob in outbounds:
-                        tag = ob.get("tag") if isinstance(ob, dict) else None
-                        if tag in selected:
-                            seen_tags.add(tag)
-                            _, new_ob = selected[tag]
-                            if _outbound_cmp_key(ob) != _outbound_cmp_key(new_ob):
-                                changed_tags.append(tag)
-                            new_outbounds.append(new_ob)
-                        else:
-                            new_outbounds.append(ob)
-                    for tag, (_, new_ob) in selected.items():
-                        if tag not in seen_tags:
-                            changed_tags.append(tag)
-                            new_outbounds.insert(0, new_ob)
+                    new_outbounds.append(ob)
+            for tag, (_, new_ob) in selected.items():
+                if tag not in seen_tags:
+                    changed_tags.append(tag)
+                    new_outbounds.insert(0, new_ob)
 
-                    new_cfg = copy.deepcopy(cfg)
-                    new_cfg["outbounds"] = new_outbounds
-                    had_legacy_vnext = any(
-                        isinstance(ob, dict)
-                        and str(ob.get("protocol") or "").strip().lower() == "vless"
-                        and isinstance(ob.get("settings"), dict)
-                        and isinstance(ob["settings"].get("vnext"), list)
-                        for ob in outbounds
-                    )
-                    migrated_vnext = migrate_xray_vnext_to_flat(new_cfg) or had_legacy_vnext
-                    healed_yt = _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=None)
+            new_cfg = copy.deepcopy(cfg)
+            new_cfg["outbounds"] = new_outbounds
+            had_legacy_vnext = any(
+                isinstance(ob, dict)
+                and str(ob.get("protocol") or "").strip().lower() == "vless"
+                and isinstance(ob.get("settings"), dict)
+                and isinstance(ob["settings"].get("vnext"), list)
+                for ob in outbounds
+            )
+            migrated_vnext = migrate_xray_vnext_to_flat(new_cfg) or had_legacy_vnext
+            if not selected and not migrated_vnext:
+                if fetch_errors:
+                    res_tuple = (False, False, _redact_sub_secrets("; ".join(fetch_errors), env))
+                else:
+                    res_tuple = (True, False, f"Подписок проверено: {len(parsed_by_url)} (изменений нет).")
+            else:
+                healed_yt = _ensure_xray_wg_direct_and_youtube_rule(new_cfg, ai_mode=None)
+                if not changed_tags and not healed_yt and not migrated_vnext:
+                    if fetch_errors:
+                        res_tuple = (
+                            False,
+                            False,
+                            _redact_sub_secrets(
+                                f"Частичная ошибка ({'; '.join(fetch_errors)}); загружено подписок: {len(parsed_by_url)}/{len(all_jobs)}",
+                                env,
+                            ),
+                        )
+                    else:
+                        res_tuple = (True, False, f"Изменений нет (проверено {len(selected)} узлов).")
+                else:
+                    new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
+                    ok_v, err_v = _validate_xray_cfg_text(new_text)
+                    if not ok_v:
+                        res_tuple = (False, False, _redact_sub_secrets(f"Ошибка проверки xray run -test: {err_v}", env))
+                    else:
+                        old_text = json.dumps(cfg, indent=2, ensure_ascii=False) + N
+                        _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
+                        _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
 
-                    if not changed_tags and not healed_yt and not migrated_vnext:
-                        if fetch_errors:
+                        try:
+                            res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
+                            time.sleep(1.5)
+                            ok_run = (res.returncode == 0 and ai_service_active())
+                            fail_msg = "Сбой запуска xray-ai с новой подпиской — выполнен откат"
+                        except (sp.TimeoutExpired, OSError) as e:
+                            ok_run = False
+                            fail_msg = f"Таймаут/ошибка перезапуска xray-ai ({e}) — выполнен откат"
+                        if not ok_run:
+                            _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
+                            try:
+                                sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                            except (sp.TimeoutExpired, OSError) as rb_e:
+                                sys.stderr.write(f"[ai_sub_update] Ошибка перезапуска xray-ai при откате: {rb_e}\n")
+                            res_tuple = (False, False, fail_msg)
+                        elif fetch_errors:
+                            upd_lbl = ", ".join(changed_tags) if changed_tags else ("миграция VLESS -> flat" if migrated_vnext else "правила/routing")
                             res_tuple = (
                                 False,
-                                False,
+                                True,
                                 _redact_sub_secrets(
-                                    f"Частичная ошибка ({'; '.join(fetch_errors)}); загружено подписок: {len(parsed_by_url)}/{len(all_jobs)}",
+                                    f"Обновлены: {upd_lbl}; ошибки: {'; '.join(fetch_errors)}",
                                     env,
                                 ),
                             )
                         else:
-                            res_tuple = (True, False, f"Изменений нет (проверено {len(selected)} узлов).")
-                    else:
-                        new_text = json.dumps(new_cfg, indent=2, ensure_ascii=False) + N
-                        ok_v, err_v = _validate_xray_cfg_text(new_text)
-                        if not ok_v:
-                            res_tuple = (False, False, _redact_sub_secrets(f"Ошибка проверки xray run -test: {err_v}", env))
-                        else:
-                            old_text = json.dumps(cfg, indent=2, ensure_ascii=False) + N
-                            _atomic_write(XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
-                            _atomic_write(XRAY_CFG, new_text, mode=0o600, root_own=True)
+                            upd_lbl = ", ".join(changed_tags) if changed_tags else ("миграция VLESS -> flat" if migrated_vnext else "правила/routing")
+                            res_tuple = (
+                                True,
+                                True,
+                                f"Обновлены узлы: {upd_lbl} (проверено {len(selected)} узлов)",
+                            )
 
-                            try:
-                                res = sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=20)
-                                time.sleep(1.5)
-                                ok_run = (res.returncode == 0 and ai_service_active())
-                                fail_msg = "Сбой запуска xray-ai с новой подпиской — выполнен откат"
-                            except (sp.TimeoutExpired, OSError) as e:
-                                ok_run = False
-                                fail_msg = f"Таймаут/ошибка перезапуска xray-ai ({e}) — выполнен откат"
-                            if not ok_run:
-                                _atomic_write(XRAY_CFG, old_text, mode=0o600, root_own=True)
-                                try:
-                                    sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-                                except (sp.TimeoutExpired, OSError) as rb_e:
-                                    sys.stderr.write(f"[ai_sub_update] Ошибка перезапуска xray-ai при откате: {rb_e}\n")
-                                res_tuple = (False, False, fail_msg)
-                            elif fetch_errors:
-                                res_tuple = (
-                                    False,
-                                    True,
-                                    _redact_sub_secrets(
-                                        f"Обновлены: {', '.join(changed_tags)}; ошибки: {'; '.join(fetch_errors)}",
-                                        env,
-                                    ),
-                                )
-                            else:
-                                upd_lbl = ", ".join(changed_tags) if changed_tags else ("миграция VLESS -> flat" if migrated_vnext else "правила/routing")
-                                res_tuple = (
-                                    True,
-                                    True,
-                                    f"Обновлены узлы: {upd_lbl} (проверено {len(selected)} узлов)",
-                                )
-
-        with _ai_sub_file_lock():
-            _save_ai_sub_status(*res_tuple)
-        return res_tuple
+    with _ai_sub_file_lock():
+        _save_ai_sub_status(*res_tuple)
+    return res_tuple
 
 
 _AI_FAIL_ALERT_COOLDOWN = 21600.0
@@ -7887,12 +7979,15 @@ def _get_local_xray_version(bin_path=None):
 
 
 def _validate_github_release_url(url, allowed_prefix):
-    """Допускает только HTTPS-ссылки GitHub Releases для ожидаемого репозитория."""
+    """Допускает только HTTPS-ссылки GitHub Releases для ожидаемого репозитория (с нормализацией пути)."""
     raw = str(url or "").strip()
     if not raw or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in raw):
         return ""
+    if "\\" in raw:
+        return ""
     try:
         parsed = urllib.parse.urlparse(raw)
+        prefix_parsed = urllib.parse.urlparse(str(allowed_prefix or ""))
     except ValueError:
         return ""
     if (parsed.scheme or "").lower() != "https":
@@ -7900,6 +7995,20 @@ def _validate_github_release_url(url, allowed_prefix):
     if (parsed.hostname or "").lower() != "github.com":
         return ""
     if parsed.username is not None or parsed.password is not None or parsed.port not in (None, 443):
+        return ""
+    raw_path = parsed.path or ""
+    if not raw_path.startswith("/"):
+        return ""
+    decoded_path = urllib.parse.unquote(raw_path)
+    if any(seg == ".." for seg in raw_path.split("/")) or any(seg == ".." for seg in decoded_path.split("/")) or "\\" in decoded_path:
+        return ""
+    norm_path = posixpath.normpath(raw_path)
+    if raw_path.endswith("/") and not norm_path.endswith("/"):
+        norm_path += "/"
+    pref_path = posixpath.normpath(prefix_parsed.path or "/")
+    if (prefix_parsed.path or "").endswith("/") and not pref_path.endswith("/"):
+        pref_path += "/"
+    if not norm_path.startswith(pref_path):
         return ""
     if not raw.startswith(allowed_prefix):
         return ""
@@ -7915,23 +8024,26 @@ def _local_tcp_port_open(port, timeout=0.2):
 
 
 def _bin_update_proxy_candidates():
-    """Возвращает упорядоченный список попыток прокси: прямой, затем Xray SOCKS5 при доступности."""
-    attempts = [None]
+    """Возвращает упорядоченный список попыток прокси: при Xray-All сначала Xray SOCKS5, затем прямой."""
     has_xall = False
     try:
         has_xall = bool(xray_all_get_mode())
     except Exception:
         has_xall = False
+    proxies = []
     for port, proxy_url in ((FAST_SOCKS_PORT, AI_FAST_SOCKS), (10808, AI_SOCKS)):
         if has_xall or _local_tcp_port_open(port):
-            if proxy_url not in attempts:
-                attempts.append(proxy_url)
-    return attempts
+            if proxy_url not in proxies:
+                proxies.append(proxy_url)
+    if has_xall:
+        return [*proxies, None]
+    return [None, *proxies]
 
 
 def _fetch_github_latest_release(api_url, allowed_url_prefix, timeout=10):
     """Запрашивает последний стабильный релиз через GitHub API с жёстким лимитом размера и fallback через Xray."""
     last_err = ""
+    last_rate_limited = False
     for proxy_url in _bin_update_proxy_candidates():
         cmd = [
             "curl", "-4sS", "-D", "-",
@@ -7956,7 +8068,9 @@ def _fetch_github_latest_release(api_url, allowed_url_prefix, timeout=10):
             continue
         code, _loc, body = _split_http_headers_and_body(stdout_txt)
         if code in (403, 429):
-            return {"ok": False, "rate_limited": True, "error": f"Лимит запросов GitHub API (HTTP {code})"}
+            last_rate_limited = True
+            last_err = f"Лимит запросов GitHub API (HTTP {code})"
+            continue
         if code != 200:
             return {"ok": False, "rate_limited": False, "error": f"GitHub API вернул HTTP {code}"}
         if not body:
@@ -7981,7 +8095,7 @@ def _fetch_github_latest_release(api_url, allowed_url_prefix, timeout=10):
             "published_at": pub_at,
             "error": "",
         }
-    return {"ok": False, "rate_limited": False, "error": last_err or "Не удалось подключиться к GitHub API"}
+    return {"ok": False, "rate_limited": last_rate_limited, "error": last_err or "Не удалось подключиться к GitHub API"}
 
 
 def _eval_bin_update_item(name, installed, remote):
@@ -8148,10 +8262,15 @@ def bin_updates_tick():
             alert_res[key] = {"status": "up_to_date"}
     proj_id = ""
     if isinstance(proj, dict) and proj.get("configured") and proj.get("status") == "update_available":
-        proj_id = str(proj.get("latest_sha") if proj.get("mode") == "branch" else (proj.get("latest_version") or "")).strip()
-        if proj_id and notified.get("project") != proj_id:
-            new_keys.append(("project", proj_id))
-            alert_res["project"] = dict(proj)
+        proj_repo = str(proj.get("repo") or "").strip()
+        proj_mode = str(proj.get("mode") or "").strip()
+        proj_ref = str(proj.get("ref") or "").strip()
+        proj_val = str(proj.get("latest_sha") if proj_mode == "branch" else (proj.get("latest_version") or "")).strip()
+        if proj_val:
+            proj_id = f"{proj_repo}:{proj_mode}:{proj_ref}:{proj_val}"
+            if notified.get("project") != proj_id:
+                new_keys.append(("project", proj_id))
+                alert_res["project"] = dict(proj)
     if not new_keys:
         return None
     for key, val in new_keys:
@@ -8210,14 +8329,14 @@ def _build_github_curl_stdin(token):
     tok = str(token or "").strip()
     if not tok:
         return ""
-    if any(ch in tok for ch in ("\r", "\n", "\x00")):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tok):
         raise ValueError("Некорректные символы в VPNPI_GIT_TOKEN")
     esc = tok.replace("\\", "\\\\").replace('"', '\\"')
     return f'header = "Authorization: Bearer {esc}"\n'
 
 
 def _load_project_update_env():
-    """Читает переменные VPNPI_GIT_* из /etc/default/tg-bot (с fallback на /etc/tg-bot.env)."""
+    """Читает переменные VPNPI_GIT_* из /etc/default/tg-bot (с fallback на /etc/tg-bot.env; tg-bot перекрывает даже пустым значением)."""
     env = {}
     for path in (PROJECT_UPDATE_ENV_ALT, TG_BOT_ENV):
         if not path or not os.path.isfile(path):
@@ -8228,8 +8347,7 @@ def _load_project_update_env():
             loaded = {}
         if isinstance(loaded, dict):
             for k, v in loaded.items():
-                if v or k not in env:
-                    env[k] = v
+                env[k] = v
     return env
 
 
@@ -8282,7 +8400,7 @@ def _load_project_update_config():
             return base
     else:
         ref = _validate_project_ref(raw_ref) if raw_ref else "main"
-    if token and any(ch in token for ch in ("\r", "\n", "\x00")):
+    if token and any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
         base["repo"] = repo
         base["ref"] = ref
         base["token"] = ""
@@ -8330,7 +8448,8 @@ def _fetch_github_json(api_url, token="", timeout=10):
         if code == 401:
             return {"ok": False, "status": code, "error": "Ошибка авторизации GitHub API (HTTP 401)"}
         if code in (403, 429):
-            return {"ok": False, "status": code, "error": f"Лимит или запрет запросов GitHub API (HTTP {code})"}
+            last_err = f"Лимит или запрет запросов GitHub API (HTTP {code})"
+            continue
         if code == 404:
             return {"ok": False, "status": code, "error": "Репозиторий, релиз или ветка не найдены (HTTP 404)"}
         if code != 200:
@@ -8364,14 +8483,39 @@ def _norm_project_ver(raw):
     return s if s[0] in ("v", "V") else f"v{s}"
 
 
+def _project_token_fp(token):
+    tok = str(token or "").strip()
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:8] if tok else ""
+
+
 def _project_cache_matches(cache, cfg):
     if not isinstance(cache, dict):
         return False
     if cache.get("repo") != cfg["repo"] or cache.get("mode") != cfg["mode"]:
         return False
+    if cache.get("_token_fp", "") != _project_token_fp(cfg.get("token", "")):
+        return False
     if cfg["mode"] == "branch" and cache.get("ref") != cfg["ref"]:
         return False
     return True
+
+
+def _recompute_project_status(res, cfg):
+    """Пересчитывает status относительно актуальных installed_version/installed_sha на диске."""
+    mode = str(res.get("mode") or cfg.get("mode") or "releases")
+    if res.get("error"):
+        return "unknown"
+    if mode == "releases":
+        cur_t = _parse_ver_tuple(cfg.get("installed_version"))
+        lat_t = _parse_ver_tuple(res.get("latest_version"))
+        if cur_t is None or lat_t is None:
+            return "unknown"
+        return "update_available" if _cmp_ver_tuples(lat_t, cur_t) > 0 else "up_to_date"
+    lat_sha = str(res.get("latest_sha") or "").strip()
+    cur_sha = str(cfg.get("installed_sha") or "").strip()
+    if not lat_sha or not cur_sha:
+        return "unknown"
+    return "up_to_date" if _shas_match(cur_sha, lat_sha) else "update_available"
 
 
 def check_project_update(force=False):
@@ -8399,14 +8543,21 @@ def check_project_update(force=False):
 
     with _project_update_lock:
         now_m = time.monotonic()
+        cache_ttl = _PROJECT_ERROR_CACHE_TTL if (
+            isinstance(_project_update_cache, dict) and (
+                _project_update_cache.get("error") or _project_update_cache.get("status") == "unknown"
+            )
+        ) else _BIN_UPDATE_CACHE_TTL
         if (
             not force
             and _project_cache_matches(_project_update_cache, cfg)
-            and (now_m - _project_update_cache_ts) < _BIN_UPDATE_CACHE_TTL
+            and (now_m - _project_update_cache_ts) < cache_ttl
         ):
             res = copy.deepcopy(_project_update_cache)
+            res.pop("_token_fp", None)
             res["installed_version"] = cfg["installed_version"]
             res["installed_sha"] = cfg["installed_sha"]
+            res["status"] = _recompute_project_status(res, cfg)
             res["cached"] = True
             res["cooldown"] = False
             return res
@@ -8417,8 +8568,10 @@ def check_project_update(force=False):
             and (now_m - _project_update_last_force_ts) < _BIN_UPDATE_FORCE_COOLDOWN
         ):
             res = copy.deepcopy(_project_update_cache)
+            res.pop("_token_fp", None)
             res["installed_version"] = cfg["installed_version"]
             res["installed_sha"] = cfg["installed_sha"]
+            res["status"] = _recompute_project_status(res, cfg)
             res["cached"] = True
             res["cooldown"] = True
             return res
@@ -8452,21 +8605,16 @@ def check_project_update(force=False):
                 data = resp["data"]
                 raw_tag = str(data.get("tag_name") or "").strip()
                 lat_ver = _norm_project_ver(raw_tag)
-                if not lat_ver:
+                valid_tag_ref = _validate_project_ref(raw_tag) if lat_ver else ""
+                if not lat_ver or not valid_tag_ref:
                     out["error"] = "Некорректный tag_name в ответе GitHub API"
+                    out["status"] = "unknown"
                 else:
                     out["latest_version"] = lat_ver
-                    out["ref"] = _validate_project_ref(raw_tag) or ref
+                    out["ref"] = valid_tag_ref
                     out["url"] = _validate_project_github_url(data.get("html_url"), repo)
                     out["published_at"] = str(data.get("published_at") or "").strip()[:32]
-                    cur_t = _parse_ver_tuple(cfg["installed_version"])
-                    lat_t = _parse_ver_tuple(lat_ver)
-                    if cur_t is None or lat_t is None:
-                        out["status"] = "unknown"
-                    elif _cmp_ver_tuples(lat_t, cur_t) > 0:
-                        out["status"] = "update_available"
-                    else:
-                        out["status"] = "up_to_date"
+                    out["status"] = _recompute_project_status(out, cfg)
         else:
             quoted_ref = urllib.parse.quote(ref, safe="/")
             api_url = f"https://api.github.com/repos/{repo}/commits/{quoted_ref}"
@@ -8479,20 +8627,17 @@ def check_project_update(force=False):
                 if not _PROJECT_SHA_RE.fullmatch(raw_sha):
                     out["error"] = "Некорректный SHA в ответе GitHub API"
                 else:
-                    out["latest_sha"] = raw_sha[:12]
+                    out["latest_sha"] = raw_sha
                     out["url"] = _validate_project_github_url(data.get("html_url"), repo)
                     commit_obj = data.get("commit") if isinstance(data.get("commit"), dict) else {}
                     committer = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
                     author = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
                     out["published_at"] = str(committer.get("date") or author.get("date") or "").strip()[:32]
-                    if not cfg["installed_sha"]:
-                        out["status"] = "unknown"
-                    elif _shas_match(cfg["installed_sha"], raw_sha):
-                        out["status"] = "up_to_date"
-                    else:
-                        out["status"] = "update_available"
+                    out["status"] = _recompute_project_status(out, cfg)
 
-        _project_update_cache = copy.deepcopy(out)
+        cached_copy = copy.deepcopy(out)
+        cached_copy["_token_fp"] = _project_token_fp(cfg["token"])
+        _project_update_cache = cached_copy
         _project_update_cache_ts = time.monotonic()
         if force:
             _project_update_last_force_ts = _project_update_cache_ts
@@ -8512,8 +8657,10 @@ def format_project_update_html(proj, alert_only=False):
         return "<blockquote>⚪ <b>Проект (Git)</b>: не настроен (<code>VPNPI_GIT_REPO</code> не задан)</blockquote>"
     mode = str(p.get("mode") or "releases")
     if mode == "branch":
-        cur_lbl = _esc_html(p.get("installed_sha") or "не определён")
-        lat_lbl = _esc_html(p.get("latest_sha") or "не получен")
+        cur_sha = str(p.get("installed_sha") or "").strip()
+        lat_sha = str(p.get("latest_sha") or "").strip()
+        cur_lbl = _esc_html(cur_sha[:12] if cur_sha else "не определён")
+        lat_lbl = _esc_html(lat_sha[:12] if lat_sha else "не получен")
         link_lbl = "Commit"
     else:
         cur_lbl = _esc_html(p.get("installed_version") or "не определена")
@@ -8538,80 +8685,245 @@ def format_project_update_html(proj, alert_only=False):
     return f"<blockquote>⚠️ <b>Проект (Git)</b>: <code>{cur_lbl}</code> / <code>{lat_lbl}</code>{err_line}</blockquote>"
 
 
+def _project_upd_root():
+    base = "/tmp" if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK) else tempfile.gettempdir()
+    return os.path.realpath(base)
+
+
+def _is_safe_project_stage_dir(path):
+    """Проверяет, что каталог — изолированный vpnpi-upd-* внутри _project_upd_root(), не симлинк."""
+    if not path or not isinstance(path, str):
+        return False
+    if os.path.islink(path) or not os.path.isdir(path):
+        return False
+    rp = os.path.realpath(path)
+    root = _project_upd_root()
+    if os.path.dirname(rp) != root:
+        return False
+    if not os.path.basename(rp).startswith("vpnpi-upd-"):
+        return False
+    return True
+
+
+def _self_update_active():
+    """Возвращает True, если юнит vpnpi-self-update активен или занят /run/vpnpi-update.lock."""
+    try:
+        res = sp.run(
+            ["systemctl", "is-active", "--quiet", _SELF_UPDATE_UNIT],
+            stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=3,
+        )
+        if res.returncode == 0:
+            return True
+    except Exception:
+        pass
+    if fcntl is not None and os.access("/run", os.W_OK):
+        lock_path = "/run/vpnpi-update.lock"
+        fd = None
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return False
+
+
+def _parse_last_http_code_from_headers(hdr_path):
+    try:
+        with open(hdr_path, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read(65536)
+    except OSError:
+        return 0
+    code = 0
+    for line in txt.splitlines():
+        s = line.strip()
+        if s.startswith("HTTP/"):
+            parts = s.split()
+            if len(parts) > 1 and parts[1].isdigit():
+                code = int(parts[1])
+    return code
+
+
 def _download_github_tarball(api_url, dest_path, token="", timeout=60):
-    """Скачивает GitHub tarball с жёстким лимитом 15 МБ и токеном строго через stdin curl -K -."""
+    """Скачивает GitHub tarball потоково (O_CREAT|O_EXCL 0600) с жёстким лимитом байт и токеном через stdin."""
     try:
         stdin_text = _build_github_curl_stdin(token)
     except ValueError as e:
         return False, str(e)
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text else None
     last_err = ""
+    hdr_dir = os.path.dirname(os.path.abspath(dest_path)) or _project_upd_root()
     for proxy_url in _bin_update_proxy_candidates():
         try:
             if os.path.lexists(dest_path):
                 os.unlink(dest_path)
         except OSError:
             pass
-        cmd = [
-            "curl", "-4sSL",
-            "--proto", "=https", "--proto-redir", "=https",
-            "--max-time", str(int(timeout)),
-            "--max-filesize", str(_PROJECT_TARBALL_MAX_BYTES),
-            "-H", "Accept: application/vnd.github+json",
-            "-A", "sbc-vpn-gateway",
-            "-o", dest_path,
-            "-w", "%{http_code}",
-        ]
-        if stdin_text:
-            cmd.extend(["-K", "-"])
-        if proxy_url:
-            cmd.extend(["--proxy", proxy_url])
-        cmd.append(api_url)
+        hdr_fd = None
+        hdr_path = ""
+        dst_fd = None
+        proc = None
+        timer = None
+        err_chunks = []
+        t_err = None
+        timed_out = [False]
+        oversized = [False]
         try:
-            proc = sp.run(
-                cmd,
-                input=stdin_bytes,
-                stdout=sp.PIPE,
-                stderr=sp.PIPE,
-                timeout=float(timeout) + 5.0,
-                check=False,
-            )
+            hdr_fd, hdr_path = tempfile.mkstemp(prefix=".hdr-", dir=hdr_dir)
+            os.close(hdr_fd)
+            hdr_fd = None
+            if hasattr(os, "chmod"):
+                os.chmod(hdr_path, 0o600)
+            dst_fd = os.open(dest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            cmd = [
+                "curl", "-4sSL",
+                "--proto", "=https", "--proto-redir", "=https",
+                "--max-time", str(int(timeout)),
+                "--max-filesize", str(_PROJECT_TARBALL_MAX_BYTES),
+                "-H", "Accept: application/vnd.github+json",
+                "-A", "sbc-vpn-gateway",
+                "-D", hdr_path,
+            ]
+            if stdin_text:
+                cmd.extend(["-K", "-"])
+            if proxy_url:
+                cmd.extend(["--proxy", proxy_url])
+            cmd.append(api_url)
+            proc = sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+
+            def _drain_err():
+                try:
+                    got = 0
+                    while True:
+                        chunk = proc.stderr.read(1024)
+                        if not chunk:
+                            break
+                        if got < 4096:
+                            take = chunk[:4096 - got]
+                            err_chunks.append(take)
+                            got += len(take)
+                except Exception:
+                    pass
+
+            t_err = threading.Thread(target=_drain_err, daemon=True)
+            t_err.start()
+
+            def _kill_dl():
+                timed_out[0] = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+            timer = threading.Timer(float(timeout) + 5.0, _kill_dl)
+            timer.daemon = True
+            timer.start()
+
+            if proc.stdin is not None:
+                try:
+                    if stdin_bytes:
+                        proc.stdin.write(stdin_bytes)
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+            total = 0
+            with os.fdopen(dst_fd, "wb") as out_f:
+                dst_fd = None
+                if proc.stdout is not None:
+                    while True:
+                        chunk = proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > _PROJECT_TARBALL_MAX_BYTES:
+                            oversized[0] = True
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                            break
+                        out_f.write(chunk)
+            rc = proc.wait(timeout=5)
         except sp.TimeoutExpired:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             last_err = "таймаут загрузки архива GitHub"
             continue
-        except Exception as e:
-            last_err = _redact_project_token(str(e), token) or "ошибка запуска curl"
+        except OSError as e:
+            last_err = _redact_project_token(str(e), token) or "ошибка загрузки архива GitHub"
             continue
-        http_raw = (proc.stdout or b"").decode("ascii", errors="ignore").strip()
-        http_code = int(http_raw) if http_raw.isdigit() else 0
-        if proc.returncode != 0:
-            err_s = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
-            last_err = _redact_project_token(err_s, token) or f"curl код {proc.returncode}"
+        finally:
+            if timer is not None:
+                timer.cancel()
+            if dst_fd is not None:
+                try:
+                    os.close(dst_fd)
+                except OSError:
+                    pass
+            if proc is not None:
+                for strm in (proc.stdin, proc.stdout, proc.stderr):
+                    if strm is not None:
+                        try:
+                            strm.close()
+                        except Exception:
+                            pass
+            if t_err is not None:
+                t_err.join(timeout=1.0)
+            http_code = _parse_last_http_code_from_headers(hdr_path) if hdr_path else 0
+            if hdr_path:
+                _remove_path_safe(hdr_path)
+
+        if oversized[0]:
+            _remove_path_safe(dest_path)
+            return False, "Размер архива превышает лимит 15 МБ"
+        if timed_out[0]:
+            last_err = "таймаут загрузки архива GitHub"
             continue
         if http_code == 401:
+            _remove_path_safe(dest_path)
             return False, "Ошибка авторизации GitHub API (HTTP 401)"
         if http_code in (403, 429):
-            return False, f"Лимит или запрет запросов GitHub API (HTTP {http_code})"
+            last_err = f"Лимит или запрет запросов GitHub API (HTTP {http_code})"
+            continue
+        if rc != 0:
+            err_s = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+            last_err = _redact_project_token(err_s, token) or f"curl код {rc}"
+            continue
         if http_code == 404:
+            _remove_path_safe(dest_path)
             return False, "Архив релиза или ветки не найден (HTTP 404)"
         if http_code != 200:
+            _remove_path_safe(dest_path)
             return False, f"GitHub API вернул HTTP {http_code}"
         try:
             sz = os.path.getsize(dest_path)
             if sz <= 0:
+                _remove_path_safe(dest_path)
                 return False, "Скачанный архив пуст"
             if sz > _PROJECT_TARBALL_MAX_BYTES:
+                _remove_path_safe(dest_path)
                 return False, "Размер архива превышает лимит 15 МБ"
             if hasattr(os, "chmod"):
                 os.chmod(dest_path, 0o600)
         except OSError as e:
+            _remove_path_safe(dest_path)
             return False, _redact_project_token(str(e), token)
         return True, ""
-    try:
-        if os.path.lexists(dest_path):
-            os.unlink(dest_path)
-    except OSError:
-        pass
+    _remove_path_safe(dest_path)
     return False, last_err or "Не удалось скачать архив из GitHub"
 
 
@@ -8634,7 +8946,7 @@ def _ensure_within_dir(dest_abs, path):
 
 
 def _safe_extract_github_tarball(tar_path, dest_dir):
-    """Безопасно распаковывает GitHub tarball: без .., абсолютных путей, device/fifo и опасных ссылок."""
+    """Потоково и безопасно распаковывает GitHub tarball: без .., абсолютных путей, ссылок и device/fifo."""
     if not os.path.isfile(tar_path) or os.path.islink(tar_path):
         raise ValueError("Архив обновления не найден или является симлинком")
     _remove_path_safe(dest_dir)
@@ -8643,94 +8955,72 @@ def _safe_extract_github_tarball(tar_path, dest_dir):
     root_prefix = None
     total_bytes = 0
     member_count = 0
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
 
     with tarfile.open(tar_path, "r:gz") as tf:
-        for member in tf.getmembers():
-            member_count += 1
-            if member_count > _PROJECT_EXTRACT_MAX_MEMBERS:
-                raise ValueError("Слишком много файлов в архиве обновления")
-            if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
-                raise ValueError("Запрещённый тип файла (device/fifo) в архиве")
-            raw_name = member.name or ""
-            if "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
-                raise ValueError("Небезопасный путь в архиве обновления")
-            parts = [p for p in raw_name.split("/") if p not in ("", ".")]
-            if not parts:
-                continue
-            if any(p == ".." for p in parts):
-                raise ValueError("Обнаружен path traversal (..) в архиве обновления")
-            if root_prefix is None:
-                root_prefix = parts[0]
-            elif parts[0] != root_prefix:
-                raise ValueError("Архив содержит несколько корневых каталогов")
-            rel_parts = parts[1:]
-            if not rel_parts:
-                if member.isdir():
+        for member in tf:
+            try:
+                member_count += 1
+                if member_count > _PROJECT_EXTRACT_MAX_MEMBERS:
+                    raise ValueError("Слишком много файлов в архиве обновления")
+                if member.issym() or member.islnk() or member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                    raise ValueError("Запрещённый тип файла (symlink/hardlink/device/fifo) в архиве")
+                raw_name = member.name or ""
+                if "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
+                    raise ValueError("Небезопасный путь в архиве обновления")
+                parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+                if not parts:
                     continue
-                raise ValueError("Неожиданный файл на верхнем уровне архива")
+                if any(p == ".." for p in parts):
+                    raise ValueError("Обнаружен path traversal (..) в архиве обновления")
+                if root_prefix is None:
+                    root_prefix = parts[0]
+                elif parts[0] != root_prefix:
+                    raise ValueError("Архив содержит несколько корневых каталогов")
+                rel_parts = parts[1:]
+                if not rel_parts:
+                    if member.isdir():
+                        continue
+                    raise ValueError("Неожиданный файл на верхнем уровне архива")
 
-            target = os.path.join(dest_abs, *rel_parts)
-            target_norm = os.path.normpath(target)
-            if os.path.commonpath([dest_abs, target_norm]) != dest_abs:
-                raise ValueError("Выход пути за пределы каталога распаковки")
-            parent_dir = os.path.dirname(target_norm)
-            if os.path.exists(parent_dir):
-                _ensure_within_dir(dest_abs, parent_dir)
+                target = os.path.join(dest_abs, *rel_parts)
+                target_norm = os.path.normpath(target)
+                if os.path.commonpath([dest_abs, target_norm]) != dest_abs:
+                    raise ValueError("Выход пути за пределы каталога распаковки")
+                parent_dir = os.path.dirname(target_norm)
+                if os.path.exists(parent_dir):
+                    _ensure_within_dir(dest_abs, parent_dir)
 
-            if member.issym():
-                link_tgt = member.linkname or ""
-                if not link_tgt or "\x00" in link_tgt or "\\" in link_tgt or link_tgt.startswith("/"):
-                    raise ValueError("Запрещённый абсолютный или некорректный симлинк в архиве")
-                resolved_link = os.path.normpath(os.path.join(parent_dir, link_tgt))
-                if os.path.commonpath([dest_abs, resolved_link]) != dest_abs:
-                    raise ValueError("Обнаружен симлинк за пределы каталога распаковки")
-                os.makedirs(parent_dir, mode=0o755, exist_ok=True)
-                _ensure_within_dir(dest_abs, parent_dir)
-                _remove_path_safe(target_norm)
-                os.symlink(link_tgt, target_norm)
-            elif member.islnk():
-                link_tgt = member.linkname or ""
-                if not link_tgt or "\x00" in link_tgt or "\\" in link_tgt or link_tgt.startswith("/"):
-                    raise ValueError("Запрещённый хардлинк в архиве")
-                l_parts = [p for p in link_tgt.split("/") if p not in ("", ".")]
-                if not l_parts or any(p == ".." for p in l_parts) or l_parts[0] != root_prefix or len(l_parts) < 2:
-                    raise ValueError("Обнаружен хардлинк за пределы каталога распаковки")
-                src_link = os.path.normpath(os.path.join(dest_abs, *l_parts[1:]))
-                if os.path.commonpath([dest_abs, src_link]) != dest_abs:
-                    raise ValueError("Выход хардлинка за пределы каталога распаковки")
-                if not os.path.lexists(src_link) or os.path.islink(src_link):
-                    raise ValueError("Цель хардлинка отсутствует или является симлинком")
-                os.makedirs(parent_dir, mode=0o755, exist_ok=True)
-                _ensure_within_dir(dest_abs, parent_dir)
-                _remove_path_safe(target_norm)
-                os.link(src_link, target_norm)
-            elif member.isdir():
-                os.makedirs(target_norm, mode=0o755, exist_ok=True)
-                _ensure_within_dir(dest_abs, target_norm)
-            elif member.isreg():
-                if member.size < 0 or (total_bytes + member.size) > _PROJECT_EXTRACT_MAX_BYTES:
-                    raise ValueError("Распакованный архив превышает допустимый размер")
-                os.makedirs(parent_dir, mode=0o755, exist_ok=True)
-                _ensure_within_dir(dest_abs, parent_dir)
-                if os.path.islink(target_norm):
-                    raise ValueError("Запрещена перезапись через симлинк")
-                src_f = tf.extractfile(member)
-                if src_f is None:
-                    raise ValueError("Не удалось прочитать файл из архива")
-                with src_f, open(target_norm, "wb") as out_f:
-                    while True:
-                        chunk = src_f.read(65536)
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                        if total_bytes > _PROJECT_EXTRACT_MAX_BYTES:
-                            raise ValueError("Распакованный архив превышает допустимый размер")
-                        out_f.write(chunk)
-                if hasattr(os, "chmod"):
+                if member.isdir():
+                    os.makedirs(target_norm, mode=0o755, exist_ok=True)
+                    _ensure_within_dir(dest_abs, target_norm)
+                elif member.isreg():
+                    if member.size < 0 or (total_bytes + member.size) > _PROJECT_EXTRACT_MAX_BYTES:
+                        raise ValueError("Распакованный архив превышает допустимый размер")
+                    os.makedirs(parent_dir, mode=0o755, exist_ok=True)
+                    _ensure_within_dir(dest_abs, parent_dir)
+                    if os.path.islink(target_norm):
+                        raise ValueError("Запрещена перезапись через симлинк")
+                    src_f = tf.extractfile(member)
+                    if src_f is None:
+                        raise ValueError("Не удалось прочитать файл из архива")
                     safe_mode = 0o755 if (member.mode & 0o111) else 0o644
-                    os.chmod(target_norm, safe_mode)
-            else:
-                raise ValueError("Неподдерживаемый тип записи в архиве обновления")
+                    out_fd = os.open(target_norm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, safe_mode)
+                    with src_f, os.fdopen(out_fd, "wb") as out_f:
+                        while True:
+                            chunk = src_f.read(65536)
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > _PROJECT_EXTRACT_MAX_BYTES:
+                                raise ValueError("Распакованный архив превышает допустимый размер")
+                            out_f.write(chunk)
+                    if hasattr(os, "chmod"):
+                        os.chmod(target_norm, safe_mode)
+                else:
+                    raise ValueError("Неподдерживаемый тип записи в архиве обновления")
+            finally:
+                tf.members.clear()
 
     update_sh = os.path.join(dest_abs, "update.sh")
     if not os.path.isfile(update_sh) or os.path.islink(update_sh):
@@ -8778,51 +9068,89 @@ def _read_candidate_version_file(cand_dir):
         return ""
 
 
-def cancel_prepared_project_update():
-    """Удаляет подготовленный архив, временный каталог и метаданные обновления."""
+def _cancel_prepared_project_update_unlocked(stage_dir=None):
+    """Удаляет метаданные и изолированный каталог подготовленного обновления (вызывать под _project_prep_lock)."""
+    dirs_to_clean = set()
+    if stage_dir and _is_safe_project_stage_dir(stage_dir):
+        dirs_to_clean.add(os.path.realpath(stage_dir))
+    if os.path.isfile(PROJECT_PREP_FILE) and not os.path.islink(PROJECT_PREP_FILE):
+        try:
+            with open(PROJECT_PREP_FILE, encoding="utf-8") as f:
+                meta = json.load(f)
+            if isinstance(meta, dict):
+                cand_stage = str(meta.get("stage_dir") or "").strip()
+                if cand_stage and _is_safe_project_stage_dir(cand_stage):
+                    dirs_to_clean.add(os.path.realpath(cand_stage))
+        except (OSError, ValueError):
+            pass
     _remove_path_safe(PROJECT_PREP_FILE)
-    _remove_path_safe(PROJECT_UPD_DIR)
-    _remove_path_safe(PROJECT_UPD_TARBALL)
+    for d in dirs_to_clean:
+        _remove_path_safe(d)
     return True
 
 
+def cancel_prepared_project_update():
+    """Под _project_prep_lock удаляет подготовленный изолированный каталог и метаданные обновления."""
+    if not _project_prep_lock.acquire(blocking=False):
+        return False
+    try:
+        if _self_update_active():
+            return False
+        return _cancel_prepared_project_update_unlocked()
+    finally:
+        _project_prep_lock.release()
+
+
 def prepare_project_update():
-    """Скачивает релиз/коммит, безопасно распаковывает и прогоняет update.sh --dry-run."""
+    """Скачивает релиз/коммит в изолированный каталог 0700, безопасно распаковывает и гоняет update.sh --dry-run."""
     if not _project_prep_lock.acquire(blocking=False):
         return {"ok": False, "error": "Подготовка или установка обновления уже выполняется."}
+    stage_dir = ""
     try:
+        if _self_update_active():
+            return {"ok": False, "error": "Обновление уже выполняется (vpnpi-self-update / vpnpi-update.lock)."}
         cfg = _load_project_update_config()
         if not cfg["configured"]:
             return {"ok": False, "error": cfg["error"] or "Обновление проекта не настроено."}
         upd = check_project_update(force=False)
-        if not upd.get("configured"):
-            return {"ok": False, "error": upd.get("error") or "Обновление проекта не настроено."}
+        if not upd.get("configured") or upd.get("error") or upd.get("status") != "update_available":
+            return {"ok": False, "error": upd.get("error") or "Обновление не требуется или недоступно."}
         mode = cfg["mode"]
-        target_ref = ""
         if mode == "releases":
             target_ref = _validate_project_ref(upd.get("ref") or upd.get("latest_version") or "")
         else:
-            target_ref = _validate_project_ref(upd.get("latest_sha") or cfg["ref"])
+            raw_sha = str(upd.get("latest_sha") or "").strip()
+            target_ref = raw_sha if _PROJECT_SHA_RE.fullmatch(raw_sha) else ""
         if not target_ref:
             return {"ok": False, "error": upd.get("error") or "Не удалось определить целевую версию или коммит."}
 
+        _cancel_prepared_project_update_unlocked()
+        base_dir = _project_upd_root()
+        stage_dir = tempfile.mkdtemp(prefix="vpnpi-upd-", dir=base_dir)
+        if hasattr(os, "chmod"):
+            os.chmod(stage_dir, 0o700)
+        tarball_path = os.path.join(stage_dir, "pkg.tar.gz")
+        extract_dir = os.path.join(stage_dir, "src")
+
         repo = cfg["repo"]
         tar_url = f"https://api.github.com/repos/{repo}/tarball/{urllib.parse.quote(target_ref, safe='/')}"
-        ok_dl, dl_err = _download_github_tarball(tar_url, PROJECT_UPD_TARBALL, token=cfg["token"], timeout=60)
+        ok_dl, dl_err = _download_github_tarball(tar_url, tarball_path, token=cfg["token"], timeout=60)
         if not ok_dl:
-            _remove_path_safe(PROJECT_UPD_TARBALL)
+            _cancel_prepared_project_update_unlocked(stage_dir=stage_dir)
+            stage_dir = ""
             return {"ok": False, "error": dl_err}
 
         try:
-            update_sh = _safe_extract_github_tarball(PROJECT_UPD_TARBALL, PROJECT_UPD_DIR)
+            update_sh = _safe_extract_github_tarball(tarball_path, extract_dir)
         except Exception as e:
-            cancel_prepared_project_update()
+            _cancel_prepared_project_update_unlocked(stage_dir=stage_dir)
+            stage_dir = ""
             return {"ok": False, "error": f"Ошибка распаковки: {_redact_project_token(e, cfg['token'])}"}
 
         try:
             proc = sp.run(
                 [update_sh, "--dry-run"],
-                cwd=PROJECT_UPD_DIR,
+                cwd=extract_dir,
                 stdout=sp.PIPE,
                 stderr=sp.STDOUT,
                 text=True,
@@ -8832,28 +9160,32 @@ def prepare_project_update():
             raw_out = _redact_project_token(proc.stdout or "", cfg["token"]).strip()
             rc = proc.returncode
         except sp.TimeoutExpired:
-            cancel_prepared_project_update()
+            _cancel_prepared_project_update_unlocked(stage_dir=stage_dir)
+            stage_dir = ""
             return {"ok": False, "error": "Таймаут выполнения update.sh --dry-run"}
         except OSError as e:
-            cancel_prepared_project_update()
+            _cancel_prepared_project_update_unlocked(stage_dir=stage_dir)
+            stage_dir = ""
             return {"ok": False, "error": f"Ошибка запуска update.sh --dry-run: {_redact_project_token(e, cfg['token'])}"}
 
         preview = raw_out[-_PROJECT_PREVIEW_MAX_CHARS:] if len(raw_out) > _PROJECT_PREVIEW_MAX_CHARS else raw_out
         if rc != 0:
-            cancel_prepared_project_update()
+            _cancel_prepared_project_update_unlocked(stage_dir=stage_dir)
+            stage_dir = ""
             return {"ok": False, "error": f"update.sh --dry-run завершился с кодом {rc}", "preview": preview}
 
-        bins_changed, bins_summary = _compare_candidate_versions_env(PROJECT_UPD_DIR)
-        cand_ver = upd.get("latest_version") or _read_candidate_version_file(PROJECT_UPD_DIR) or ""
-        cand_sha = upd.get("latest_sha") or ""
+        bins_changed, bins_summary = _compare_candidate_versions_env(extract_dir)
+        cand_ver = upd.get("latest_version") or _read_candidate_version_file(extract_dir) or ""
+        cand_sha = str(upd.get("latest_sha") or "").strip()
         meta = {
             "repo": repo,
             "mode": mode,
             "ref": target_ref,
             "version": cand_ver,
             "sha": cand_sha,
-            "dir": os.path.realpath(PROJECT_UPD_DIR),
-            "tarball": PROJECT_UPD_TARBALL,
+            "stage_dir": os.path.realpath(stage_dir),
+            "dir": os.path.realpath(extract_dir),
+            "tarball": os.path.realpath(tarball_path),
             "bins_changed": bool(bins_changed),
             "bins_summary": bins_summary,
             "prepared_at": int(time.time()),
@@ -8864,6 +9196,7 @@ def prepare_project_update():
             mode=0o600,
             root_own=True,
         )
+        stage_dir = ""
         return {
             "ok": True,
             "preview": preview,
@@ -8876,48 +9209,74 @@ def prepare_project_update():
             "prepared_at": meta["prepared_at"],
         }
     finally:
+        if stage_dir:
+            _remove_path_safe(stage_dir)
         _project_prep_lock.release()
 
 
 def _sanitize_install_meta_val(raw, allow_sha=False):
     s = str(raw or "").strip()
-    if not s or any(ch in s for ch in ("\r", "\n", "\x00")):
+    if not s or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
         return ""
     if allow_sha:
         return s if _PROJECT_SHA_RE.fullmatch(s) else ""
     return _validate_project_ref(s)
 
 
-def apply_prepared_project_update(upgrade_bins=False):
+def _redact_self_update_tail(tail):
+    proj_env = _load_project_update_env()
+    sub_env, secrets = _load_log_redact_context(extra_secrets=(
+        proj_env.get("VPNPI_GIT_TOKEN", ""),
+        os.environ.get("VPNPI_GIT_TOKEN", ""),
+        os.environ.get("TG_BOT_TOKEN", ""),
+    ))
+    return _redact_sub_secrets(str(tail or ""), env=sub_env, extra_secrets=secrets)
+
+
+def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None):
     """Запускает подготовленный update.sh отвязанно через systemd-run с сохранением итога в /run."""
     if not _project_prep_lock.acquire(blocking=False):
         return {"ok": False, "error": "Подготовка или установка обновления уже выполняется."}
     try:
+        if _self_update_active():
+            return {"ok": False, "error": "Самообновление уже выполняется (vpnpi-self-update / vpnpi-update.lock)."}
         if not os.path.isfile(PROJECT_PREP_FILE) or os.path.islink(PROJECT_PREP_FILE):
             return {"ok": False, "error": "Нет подготовленного обновления. Сначала нажмите «Подготовить обновление»."}
         try:
             with open(PROJECT_PREP_FILE, encoding="utf-8") as f:
-                meta = json.load(f)
+                raw_meta = f.read()
+            meta = json.loads(raw_meta)
         except (OSError, ValueError):
-            cancel_prepared_project_update()
+            _cancel_prepared_project_update_unlocked()
             return {"ok": False, "error": "Метаданные подготовленного обновления повреждены."}
         if not isinstance(meta, dict):
-            cancel_prepared_project_update()
+            _cancel_prepared_project_update_unlocked()
             return {"ok": False, "error": "Некорректный формат метаданных обновления."}
 
         prepared_at = int(meta.get("prepared_at") or 0)
         if prepared_at <= 0 or (time.time() - prepared_at) > _PROJECT_PREP_TTL:
-            cancel_prepared_project_update()
+            _cancel_prepared_project_update_unlocked()
             return {"ok": False, "error": "Подготовленный пакет устарел (TTL 15 мин). Подготовьте обновление заново."}
+        if expected_prepared_at is not None:
+            try:
+                exp_ts = int(expected_prepared_at)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "Некорректный идентификатор подготовленного обновления."}
+            if exp_ts != prepared_at:
+                return {"ok": False, "error": "Пакет обновления изменился или кнопка устарела — подготовьте заново."}
 
-        expected_dir = os.path.realpath(PROJECT_UPD_DIR)
-        meta_dir = os.path.realpath(str(meta.get("dir") or ""))
-        if not meta_dir or meta_dir != expected_dir or not os.path.isdir(expected_dir):
-            cancel_prepared_project_update()
+        stage_dir = str(meta.get("stage_dir") or "").strip()
+        if not _is_safe_project_stage_dir(stage_dir):
+            _cancel_prepared_project_update_unlocked()
             return {"ok": False, "error": "Каталог подготовленного обновления отсутствует или некорректен."}
-        update_sh = os.path.join(expected_dir, "update.sh")
+        stage_real = os.path.realpath(stage_dir)
+        meta_dir = os.path.realpath(str(meta.get("dir") or ""))
+        if not meta_dir or os.path.commonpath([stage_real, meta_dir]) != stage_real or not os.path.isdir(meta_dir):
+            _cancel_prepared_project_update_unlocked(stage_dir=stage_real)
+            return {"ok": False, "error": "Каталог исходников обновления отсутствует или некорректен."}
+        update_sh = os.path.join(meta_dir, "update.sh")
         if not os.path.isfile(update_sh) or os.path.islink(update_sh):
-            cancel_prepared_project_update()
+            _cancel_prepared_project_update_unlocked(stage_dir=stage_real)
             return {"ok": False, "error": "В подготовленном каталоге отсутствует update.sh."}
 
         systemd_run = shutil.which("systemd-run")
@@ -8931,20 +9290,48 @@ def apply_prepared_project_update(upgrade_bins=False):
 
         runner_script = (
             'set +e\n'
-            'UPD_DIR="$1"; TAR_PATH="$2"; PREP_FILE="$3"; RES_FILE="$4"; VER="$5"; SHA="$6"; UPB="$7"\n'
+            'STAGE_DIR="$1"; UPD_DIR="$2"; RES_FILE="$3"; VER="$4"; SHA="$5"; UPB="$6"\n'
             'LOG_FILE=$(mktemp /run/vpnpi-self-update-log.XXXXXX)\n'
             'ARGS="--yes"\n'
             'if [ "$UPB" = "1" ]; then ARGS="--yes --upgrade-bins"; fi\n'
-            '"${UPD_DIR}/update.sh" $ARGS >"$LOG_FILE" 2>&1\n'
+            '(cd -- "$UPD_DIR" && "./update.sh" $ARGS) >"$LOG_FILE" 2>&1\n'
             'RC=$?\n'
             'python3 - "$RES_FILE" "$RC" "$VER" "$SHA" "$UPB" "$LOG_FILE" <<\'PY\'\n'
-            'import json, os, sys, tempfile, time\n'
+            'import json, os, re, sys, tempfile, time\n'
             'res_file, rc_s, ver, sha, upb, log_file = sys.argv[1:7]\n'
             'try:\n'
             '    with open(log_file, "r", encoding="utf-8", errors="replace") as f:\n'
             '        tail = f.read()[-2400:]\n'
             'except OSError:\n'
             '    tail = ""\n'
+            'secrets = []\n'
+            'for p in ("/etc/tg-bot.env", "/etc/default/tg-bot", "/etc/default/ai-sub", "/etc/default/pi-dash"):\n'
+            '    if not os.path.isfile(p):\n'
+            '        continue\n'
+            '    try:\n'
+            '        with open(p, "r", encoding="utf-8", errors="replace") as ef:\n'
+            '            for ln in ef:\n'
+            '                s = ln.strip()\n'
+            '                if not s or s.startswith("#") or "=" not in s:\n'
+            '                    continue\n'
+            '                k, v = s.split("=", 1)\n'
+            '                k = k.strip()\n'
+            '                v = v.strip().strip("\\"\'")\n'
+            '                if v and (k in ("VPNPI_GIT_TOKEN", "TG_BOT_TOKEN", "DASH_PIN") or k.startswith("AI_SUB_")):\n'
+            '                    secrets.append(v)\n'
+            '    except OSError:\n'
+            '        pass\n'
+            'for k in ("VPNPI_GIT_TOKEN", "TG_BOT_TOKEN"):\n'
+            '    v = os.environ.get(k, "").strip()\n'
+            '    if v:\n'
+            '        secrets.append(v)\n'
+            'for sec in secrets:\n'
+            '    if len(sec) >= 6:\n'
+            '        tail = tail.replace(sec, "***")\n'
+            'tail = re.sub(r"/bot\\d+(?::|%3[aA])[A-Za-z0-9_-]{10,}", "/bot***", tail)\n'
+            'tail = re.sub(r"(?i)((?:PrivateKey|PresharedKey)\\s*=\\s*)(\\S+)", r"\\1<secret>", tail)\n'
+            'tail = re.sub(r"(?:https?|vless|trojan|ss|ssr|vmess|hysteria2|hy2)://[^\\s\'\\"<>]+", "<url>", tail, flags=re.I)\n'
+            'tail = re.sub(r"\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b", "<uuid>", tail)\n'
             'rc = int(rc_s)\n'
             'payload = {\n'
             '    "ok": rc == 0,\n'
@@ -8969,7 +9356,7 @@ def apply_prepared_project_update(upgrade_bins=False):
             '        pass\n'
             '    raise\n'
             'PY\n'
-            'rm -rf -- "$LOG_FILE" "$UPD_DIR" "$TAR_PATH" "$PREP_FILE"\n'
+            'rm -rf -- "$LOG_FILE" "$STAGE_DIR"\n'
         )
         cmd = [
             systemd_run,
@@ -8980,14 +9367,24 @@ def apply_prepared_project_update(upgrade_bins=False):
             f"--setenv=VPNPI_INSTALL_REF={ref}",
             f"--setenv=VPNPI_INSTALL_VERSION={ver}",
             "/bin/bash", "-c", runner_script, "--",
-            expected_dir, PROJECT_UPD_TARBALL, PROJECT_PREP_FILE, PROJECT_RESULT_FILE,
+            stage_real, meta_dir, PROJECT_RESULT_FILE,
             ver, sha, upd_flag,
         ]
+        # Атомарно забираем PROJECT_PREP_FILE до запуска systemd-run (и восстанавливаем при ошибке старта)
+        _remove_path_safe(PROJECT_PREP_FILE)
         try:
             proc = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, check=False)
         except (OSError, sp.TimeoutExpired) as e:
+            try:
+                _atomic_write(PROJECT_PREP_FILE, raw_meta, mode=0o600, root_own=True)
+            except OSError:
+                pass
             return {"ok": False, "error": f"Не удалось запустить systemd-run: {e}"}
         if proc.returncode != 0:
+            try:
+                _atomic_write(PROJECT_PREP_FILE, raw_meta, mode=0o600, root_own=True)
+            except OSError:
+                pass
             err_msg = (proc.stderr or proc.stdout or "").strip()[:300]
             if "already loaded" in err_msg.lower() or "exists" in err_msg.lower():
                 return {"ok": False, "error": "Самообновление уже выполняется (юнит vpnpi-self-update активен)."}
@@ -9029,7 +9426,7 @@ def pop_self_update_result():
     ver = str(data.get("version") or "").strip()
     sha = str(data.get("sha") or "").strip()
     upb = bool(data.get("upgrade_bins"))
-    tail = str(data.get("output_tail") or "").strip()
+    tail = _redact_self_update_tail(str(data.get("output_tail") or "").strip())
     if len(tail) > 1800:
         tail = tail[-1800:]
 
@@ -9163,6 +9560,11 @@ def swap_wg(raw, m, g, edit=None, mid=None):
     """Проверяет и атомарно применяет новый wg0.conf с перезапуском и автооткатом при сбое."""
     if not isinstance(raw, str) or len(raw.encode("utf-8", errors="ignore")) > _WG_MAX_BYTES:
         out = "❌ Слишком большой .conf WireGuard (максимум 64 КБ)."
+        (edit(mid, out) if (edit and mid) else m(out))
+        return
+    strict_err = _validate_wg_profile_strict(raw)
+    if strict_err:
+        out = f"❌ {strict_err}"
         (edit(mid, out) if (edit and mid) else m(out))
         return
     cleaned = clean_wg(raw)

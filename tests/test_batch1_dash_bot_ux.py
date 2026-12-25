@@ -365,8 +365,8 @@ class TestTgBotXrayAllTwoStepConfirm(unittest.TestCase):
              mock.patch.object(tg_bot, "edit_msg"), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
-            tg_bot.handle_callback({"id": "c3", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:on", "message": {"message_id": 44}})
-            tg_bot.handle_callback({"id": "c4", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:off", "message": {"message_id": 45}})
+            tg_bot.handle_callback({"id": "c3", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:on", "message": {"message_id": 44, "date": int(tg_bot.time.time())}})
+            tg_bot.handle_callback({"id": "c4", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:off", "message": {"message_id": 45, "date": int(tg_bot.time.time())}})
         self.assertEqual(m_set.call_args_list, [mock.call(True), mock.call(False)])
         self.assertEqual(m_rst.call_count, 2)
 

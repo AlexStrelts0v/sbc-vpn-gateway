@@ -513,7 +513,7 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             tg_bot.handle_callback({
                 "id": "cq2",
                 "from": {"id": os.environ["TG_ADMIN_ID"]},
-                "message": {"message_id": 77},
+                "message": {"message_id": 77, "date": int(tg_bot.time.time())},
                 "data": "vpn:xall:confirm:off",
             })
         m_set2.assert_called_once_with(False)
