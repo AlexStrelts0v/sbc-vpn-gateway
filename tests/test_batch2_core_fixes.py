@@ -53,7 +53,8 @@ class TestBatch2TgBotCoreFixes(unittest.TestCase):
             cases = [
                 ("wg:prof:go:home-de", tg_bot._ctl_wg_profile_lock),
                 ("p2p:toggle", tg_bot._ctl_p2p_lock),
-                ("vpn:xall:toggle", tg_bot._ctl_xray_all_lock),
+                ("vpn:xall:confirm:on", tg_bot._ctl_xray_all_lock),
+                ("vpn:xall:confirm:off", tg_bot._ctl_xray_all_lock),
                 ("svc:restart:xray-ai", tg_bot._ctl_svc_lock),
                 ("rb:do:wg", tg_bot._ctl_rollback_lock),
                 ("vpn:restart", tg_bot._ctl_restart_lock),

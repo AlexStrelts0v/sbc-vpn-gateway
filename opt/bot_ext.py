@@ -972,26 +972,52 @@ def _check_route_ai(timeout=2.5, nat_out=None):
     if nat_out is None:
         nat_out = _run_out(["iptables", "-w", "2", "-t", "nat", "-S", "PREROUTING"], timeout=max(2.5, timeout))
     ms = max(0, round((time.monotonic() - t0) * 1000))
+    set_exists = False
     entries = 0
     for ln in ipset_out.splitlines():
-        if ln.startswith("Number of entries:"):
+        s_ln = ln.strip()
+        if s_ln == "Name: ai_ips":
+            set_exists = True
+        elif s_ln.startswith("Number of entries:"):
+            set_exists = True
             try:
-                entries = int(ln.split(":", 1)[1].strip())
+                entries = int(s_ln.split(":", 1)[1].strip())
             except ValueError:
                 entries = 0
-            break
     has_rule = any(
         "ai_ips" in ln and "REDIRECT" in ln and "--to-ports 12345" in ln
         for ln in nat_out.splitlines()
     )
-    ok = (entries > 0 and has_rule)
-    if ok:
-        detail = f"ai_ips={entries} -> :12345"
-    elif entries <= 0:
-        detail = "ai_ips пустой"
-    else:
+    if not set_exists:
+        ok = False
+        status = "fail"
+        code = "FAIL"
+        detail = "ipset ai_ips отсутствует"
+    elif not has_rule:
+        ok = False
+        status = "fail"
+        code = "FAIL"
         detail = "нет REDIRECT ai_ips :12345"
-    return {"id": "route_ai", "name": "Маршрут ИИ", "label": "Маршрут ИИ", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
+    elif entries <= 0:
+        ok = True
+        status = "warn"
+        code = "WARN"
+        detail = "ai_ips пуст (ждёт DNS-запрос)"
+    else:
+        ok = True
+        status = "ok"
+        code = "OK"
+        detail = f"ai_ips={entries} -> :12345"
+    return {
+        "id": "route_ai",
+        "name": "Маршрут ИИ",
+        "label": "Маршрут ИИ",
+        "ok": ok,
+        "status": status,
+        "ms": ms,
+        "code": code,
+        "detail": detail,
+    }
 
 
 def _check_route_ipv6(lan_if, timeout=2.5):
@@ -1662,7 +1688,9 @@ def diag(msg, edit=None, mid=None, include_probe=False):
         if routes:
             r_lines = []
             for item in routes:
-                icon = "🟢" if item["ok"] else "🔴"
+                st_r = item.get("status")
+                is_warn = (st_r == "warn" or item.get("code") == "WARN")
+                icon = "🟡" if is_warn else ("🟢" if item["ok"] else "🔴")
                 det = f" — {html.escape(str(item['detail']), quote=True)}" if item.get("detail") else ""
                 r_lines.append(f"{icon} {html.escape(str(item['name']), quote=True)}{det}")
             lines.append(f"{N}<b>🧭 Маршруты</b>")

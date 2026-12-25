@@ -47,6 +47,17 @@ _bypass_lock = threading.Lock()
 _ag_pause_lock = threading.Lock()
 _probe_lock = threading.Lock()
 _logs_lock = threading.Lock()
+_svc_restart_lock = threading.Lock()
+_sys_reboot_lock = threading.Lock()
+_sys_reboot_last_ts = 0.0
+_REBOOT_COOLDOWN_SEC = 10.0
+_updates_lock = threading.Lock()
+_DELAYED_ACTION_SEC = 1.5
+_DASH_RESTART_SERVICES = ("AdGuardHome", "xray-ai", "wg-quick@wg0", "tg-bot", "pi-dash")
+_DASH_RESTART_SERVICES_SET = frozenset(_DASH_RESTART_SERVICES)
+_UPDATE_URL_PREFIXES = {
+    key: prefix for key, _lbl, _api, prefix in bot_ext._BIN_UPDATE_TARGETS
+}
 _logs_cache_lock = threading.Lock()
 _logs_cache = {}
 _LOGS_CACHE_TTL = 2.5
@@ -1032,13 +1043,18 @@ def run_smoke_probe(release_lock=None):
         })
     for r in route_box["items"]:
         if isinstance(r, dict) and r.get("id"):
-            results.append({
+            row = {
                 "id": str(r["id"]),
                 "label": str(r.get("label") or r.get("name") or r["id"]),
                 "ok": bool(r.get("ok")),
                 "ms": r.get("ms"),
                 "detail": str(r.get("detail") or ""),
-            })
+            }
+            if r.get("status"):
+                row["status"] = str(r["status"])
+            if r.get("code"):
+                row["code"] = str(r["code"])
+            results.append(row)
     return {
         "ok": True,
         "ts": int(time.time()),
@@ -1896,7 +1912,25 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .mbtn{border:1px solid rgba(56,189,248,.4);border-radius:10px;min-height:38px;font-size:13px;font-weight:600;cursor:pointer;color:var(--accent);background:var(--accent-soft);box-shadow:var(--glass-spec-soft);font-family:inherit;transition:filter .15s,background .15s}
 .mbtn:hover{filter:brightness(1.1)}
 .mbtn.sec{background:var(--ctrl-bg);color:var(--ctrl-text);border-color:var(--glass-border)}
+.mbtn.warn{background:var(--warn-bg);color:var(--warn);border-color:var(--warn-bd)}
+.mbtn.danger{background:var(--err-bg);color:var(--err);border-color:var(--err-bd)}
 .mbtn:disabled{opacity:.48;cursor:not-allowed}
+.confirm-modal{max-width:416px}
+.confirm-text{margin:0 0 16px;font-size:13px;line-height:1.5;color:var(--text-muted)}
+
+.svc-mgr-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+button.actbtn.danger-tint{background:var(--err-bg);color:var(--err);border-color:var(--err-bd)}
+button.actbtn.danger-tint .ico{color:var(--err)}
+button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-bd);box-shadow:var(--glass-spec-soft),0 0 16px rgba(248,113,113,.16)}
+.upd-list{display:flex;flex-direction:column;gap:8px}
+.upd-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border-radius:11px;background:var(--glass-sub);border:1px solid var(--glass-border-soft)}
+.upd-main{display:flex;flex-direction:column;gap:3px;min-width:0}
+.upd-name{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.upd-ver{font-size:12px;color:var(--text-muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums}
+.upd-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.upd-link{font-size:11.5px;font-weight:600;color:var(--accent);text-decoration:none;padding:3px 9px;border-radius:8px;border:1px solid rgba(56,189,248,.35);background:var(--accent-soft);transition:filter .15s}
+.upd-link:hover{filter:brightness(1.1)}
+.upd-meta{font-size:11px;color:var(--text-dim);margin-top:8px}
 
 .cmd-modal{max-width:486px;padding:0;overflow:hidden}
 .cmd-inp-wrap{display:flex;align-items:center;gap:9px;padding:12px 15px;border-bottom:1px solid var(--glass-border)}
@@ -1932,6 +1966,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
   .live-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
   .probe-mini{grid-template-columns:repeat(3,minmax(0,1fr))}
   .sw-lbl{display:none}
+  .svc-mgr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .topbar-in{padding:9px 10px}
   .wrap{padding:10px 10px 30px}
 }
@@ -2320,8 +2355,50 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
         </div>
       </div>
     </div>
+
+    <div class=card id=updcard style="margin-top:13px">
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span>Обновления компонентов</span>
+        </h2>
+        <button type=button id=updcheckbtn class=mini-btn>Проверить обновления</button>
+      </div>
+      <div id=updlist class=upd-list><div class=sub>Откройте вкладку «Система» или нажмите «Проверить обновления».</div></div>
+      <div id=updmeta class=upd-meta></div>
+    </div>
+
+    <div class=card id=svcmgrcard style="margin-top:13px">
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+          <span>Управление службами и шлюзом</span>
+        </h2>
+        <span class="badge gw">нужен PIN</span>
+      </div>
+      <div class=svc-mgr-grid>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=AdGuardHome><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>AdGuardHome</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=xray-ai><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>xray-ai</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=wg-quick@wg0><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>wg-quick@wg0</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=tg-bot><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>tg-bot</span></button>
+        <button type=button class="actbtn warn-tint svc-rst-btn" data-svc=pi-dash><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>pi-dash</span></button>
+        <button type=button id=rebootbtn class="actbtn danger-tint"><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span>Перезагрузить шлюз</span></button>
+      </div>
+    </div>
   </section>
 </main>
+
+<!-- Confirm Modal -->
+<div id=confirm-modal class=modal-bg role=dialog aria-modal=true aria-labelledby=confirm-title aria-describedby=confirm-text>
+  <div class="modal confirm-modal">
+    <h3 id=confirm-title></h3>
+    <p id=confirm-text class=confirm-text></p>
+    <div class=mbtns>
+      <button id=confirm-cancel type=button class="mbtn sec">Отмена</button>
+      <button id=confirm-ok type=button class=mbtn>Подтвердить</button>
+    </div>
+  </div>
+</div>
 
 <!-- Change PIN Modal -->
 <div id=pinmodal class=modal-bg role=dialog aria-modal=true aria-labelledby=pintitle>
@@ -2422,7 +2499,7 @@ function applyHttpDemoUi(on){
   const next=!!on;
   const changed=(next!==httpDemoMode);
   httpDemoMode=next;
-  const hideIds=["authbtn","openpinbtn","logoutbtn","ctrlcard","xallbtn","p2pbtn","rstbtn","dnsbtn","rtbtn","prbbtn","prbbtn2","nettopbtn","wgprofwrap","agresbtn"];
+  const hideIds=["authbtn","openpinbtn","logoutbtn","ctrlcard","xallbtn","p2pbtn","rstbtn","dnsbtn","rtbtn","prbbtn","prbbtn2","nettopbtn","wgprofwrap","agresbtn","svcmgrcard","updcheckbtn","rebootbtn"];
   for(const id of hideIds){
     const el=document.getElementById(id);
     if(!el)continue;
@@ -2718,6 +2795,237 @@ function setTab(name){
   if(name==="system"){
     if(readStoredPin())loadSystemLogs(false);
     else{sysLogEntries=[];sysLogState="nopin";sysLogMsg="";renderSystemLogs()}
+    loadUpdates(false);
+  }
+}
+
+let confirmResolver=null;
+function openConfirmModal(opts){
+  const cfg=opts||{};
+  const m=document.getElementById("confirm-modal");
+  const tEl=document.getElementById("confirm-title");
+  const txtEl=document.getElementById("confirm-text");
+  const okBtn=document.getElementById("confirm-ok");
+  const cBtn=document.getElementById("confirm-cancel");
+  if(!m||!tEl||!txtEl||!okBtn||!cBtn)return Promise.resolve(false);
+  if(confirmResolver){const prev=confirmResolver;confirmResolver=null;prev(false);}
+  tEl.textContent=String(cfg.title||"Подтверждение");
+  txtEl.textContent=String(cfg.text||"");
+  okBtn.textContent=String(cfg.confirmLabel||"Подтвердить");
+  const tone=cfg.tone==="danger"?"danger":(cfg.tone==="warn"?"warn":"");
+  okBtn.className="mbtn"+(tone?" "+tone:"");
+  return new Promise(resolve=>{
+    confirmResolver=resolve;
+    m.classList.add("open");
+    setTimeout(()=>cBtn.focus(),20);
+  });
+}
+function closeConfirmModal(result){
+  const m=document.getElementById("confirm-modal");
+  if(m)m.classList.remove("open");
+  if(confirmResolver){const r=confirmResolver;confirmResolver=null;r(!!result);}
+}
+
+async function confirmToggleXrayAll(triggerBtn){
+  if(isHttpDemo())return;
+  const isXall=!!(lastApiData&&lastApiData.xray_all);
+  const ok=await openConfirmModal(isXall?{
+    title:"Вернуть штатный режим WG?",
+    text:"Весь зарубежный трафик вернётся в штатный режим через WireGuard (wg0) вместо Xray. Активные соединения кратковременно переподключатся.",
+    confirmLabel:"Вернуть WG",
+    tone:"warn"
+  }:{
+    title:"Включить «Всё через Xray»?",
+    text:"Весь зарубежный TCP-трафик пойдёт через Xray (слот fast) вместо WireGuard (wg0). Зарубежный UDP (кроме DNS и NTP) будет заблокирован. Активные соединения кратковременно переподключатся.",
+    confirmLabel:"Включить Xray-All",
+    tone:"danger"
+  });
+  if(!ok)return;
+  return act("/xray_all",triggerBtn||document.getElementById("xallbtn"),{label:"Xray-All"});
+}
+
+const SVC_RESTART_META={
+  "AdGuardHome":{
+    title:"Перезапустить AdGuardHome?",
+    text:"Кратковременно пропадёт DNS/DHCP в домашней сети (~1–3 сек).",
+    confirmLabel:"Перезапустить",
+    tone:"warn"
+  },
+  "xray-ai":{
+    title:"Перезапустить xray-ai?",
+    text:"Прервутся активные ИИ- и Telegram-прокси (~1–3 сек).",
+    confirmLabel:"Перезапустить",
+    tone:"warn"
+  },
+  "wg-quick@wg0":{
+    title:"Перезапустить wg-quick@wg0?",
+    text:"Переподключится зарубежный туннель WireGuard (~2–5 сек).",
+    confirmLabel:"Перезапустить",
+    tone:"warn"
+  },
+  "tg-bot":{
+    title:"Перезапустить tg-bot?",
+    text:"Telegram-бот и IPC-канал кратковременно уйдут на перезапуск (~1–3 сек).",
+    confirmLabel:"Перезапустить",
+    tone:"warn"
+  },
+  "pi-dash":{
+    title:"Перезапустить pi-dash?",
+    text:"Веб-дашборд переподключится через пару секунд.",
+    confirmLabel:"Перезапустить",
+    tone:"warn"
+  }
+};
+
+async function restartServiceConfirm(svc,btn){
+  if(isHttpDemo())return;
+  const meta=SVC_RESTART_META[svc];
+  if(!meta)return;
+  const ok=await openConfirmModal(meta);
+  if(!ok)return;
+  await act("/api/service/restart",btn,{
+    label:"Рестарт "+svc,
+    body:{service:svc},
+    timeout:40000,
+    onOk:res=>{
+      if(res&&res.delayed&&svc==="pi-dash"){
+        setTimeout(()=>{u();},3500);
+      }
+    }
+  });
+}
+
+async function rebootSystemConfirm(btn){
+  if(isHttpDemo())return;
+  const ok=await openConfirmModal({
+    title:"Перезагрузить шлюз?",
+    text:"Интернет и связь в домашней сети пропадут на 1–2 минуты. Продолжить?",
+    confirmLabel:"Перезагрузить",
+    tone:"danger"
+  });
+  if(!ok)return;
+  await act("/api/system/reboot",btn,{
+    label:"Ребут",
+    body:{},
+    timeout:15000
+  });
+}
+
+const UPD_URL_PATHS=[
+  "/AdguardTeam/AdGuardHome/releases/",
+  "/XTLS/Xray-core/releases/"
+];
+function isSafeGithubReleaseUrl(url){
+  if(typeof url!=="string"||!url)return false;
+  try{
+    const uObj=new URL(url);
+    if(uObj.protocol!=="https:"||uObj.hostname.toLowerCase()!=="github.com")return false;
+    if(uObj.username||uObj.password||(uObj.port&&uObj.port!=="443"))return false;
+    return UPD_URL_PATHS.some(p=>uObj.pathname.startsWith(p));
+  }catch(_){return false;}
+}
+let updatesLoaded=false;
+function renderUpdates(data){
+  const box=document.getElementById("updlist");
+  const meta=document.getElementById("updmeta");
+  if(!box)return;
+  box.textContent="";
+  if(meta)meta.textContent="";
+  if(!data||typeof data!=="object"){
+    box.appendChild(mkEl("div","sub","Не удалось получить информацию об обновлениях."));
+    return;
+  }
+  for(const [k,defName] of [["adguard","AdGuard Home"],["xray","Xray-core"]]){
+    const it=(data[k]&&typeof data[k]==="object")?data[k]:{};
+    const st=String(it.status||"unknown");
+    const row=mkEl("div","upd-row");
+    const main=mkEl("div","upd-main");
+    const nm=mkEl("div","upd-name");
+    nm.appendChild(mkEl("span","",it.name||defName));
+    let bCls="badge gw",bTxt="Неизвестно";
+    if(st==="up_to_date"){bCls="badge ok";bTxt="Актуально";}
+    else if(st==="update_available"){bCls="badge";bTxt="Есть обновление";}
+    nm.appendChild(mkEl("span",bCls,bTxt));
+    main.appendChild(nm);
+    const inst=it.installed||"не определена";
+    const lat=it.latest||"не получена";
+    main.appendChild(mkEl("div","upd-ver",inst+" → "+lat));
+    if(it.error)main.appendChild(mkEl("div","sub",String(it.error)));
+    row.appendChild(main);
+    const right=mkEl("div","upd-right");
+    if(it.published_at)right.appendChild(mkEl("span","sub",String(it.published_at).slice(0,10)));
+    if(isSafeGithubReleaseUrl(it.url)){
+      const a=document.createElement("a");
+      a.className="upd-link";
+      a.href=it.url;
+      a.target="_blank";
+      a.rel="noopener noreferrer";
+      a.textContent="Release Notes";
+      right.appendChild(a);
+    }
+    row.appendChild(right);
+    box.appendChild(row);
+  }
+  if(meta){
+    if(data.demo)meta.textContent="Демо-режим: сетевые запросы отключены.";
+    else if(data.cooldown)meta.textContent="Повторная проверка доступна раз в 60 с (показан кэш).";
+    else if(data.cached)meta.textContent="Данные из кэша (TTL 15 мин).";
+    else if(isNumVal(data.checked_at)&&Number(data.checked_at)>0){
+      meta.textContent="Проверено: "+fmtTimeSec(new Date(Number(data.checked_at)*1000));
+    }
+  }
+}
+async function loadUpdates(force,btn){
+  const box=document.getElementById("updlist");
+  if(!box)return;
+  if(!force&&updatesLoaded&&!isHttpDemo())return;
+  if(force){
+    if(isHttpDemo())return;
+    const p=await getPin();
+    if(!p)return;
+    if(btn)btn.disabled=true;
+    try{
+      const r=await fetchWithTimeout("/api/updates/check",{
+        method:"POST",
+        headers:{"X-Auth-Token":p,"Content-Type":"application/json"},
+        body:"{}"
+      },25000);
+      if(r.status===401){clearStoredPin();toast("Неверный PIN","err");return;}
+      let d=null;try{d=await r.json();}catch(_){}
+      if(r.ok&&d&&d.ok){
+        updatesLoaded=true;
+        renderUpdates(d);
+        toast(d.cooldown?"Показан кэш (cooldown 60 с)":"Проверка обновлений завершена",d.cooldown?"warn":"ok");
+      }else{
+        toast((d&&d.info)||("Ошибка HTTP "+r.status),r.status===409?"warn":"err");
+      }
+    }catch(_){
+      toast("Сбой сети при проверке обновлений","err");
+    }finally{
+      if(btn)btn.disabled=false;
+    }
+    return;
+  }
+  try{
+    const curPin=shouldSendPinHeader()?readStoredPin():"";
+    const hdrs=curPin?{"X-Auth-Token":curPin}:{};
+    const r=await fetchWithTimeout("/api/updates",{headers:hdrs},15000);
+    if(r.status===401){
+      box.textContent="";
+      box.appendChild(mkEl("div","sub","Для проверки обновлений нужен PIN."));
+      return;
+    }
+    let d=null;try{d=await r.json();}catch(_){}
+    if(r.ok&&d&&d.ok){
+      updatesLoaded=true;
+      renderUpdates(d);
+    }else{
+      box.textContent="";
+      box.appendChild(mkEl("div","sub",(d&&d.info)||"Не удалось загрузить статус обновлений."));
+    }
+  }catch(_){
+    box.textContent="";
+    box.appendChild(mkEl("div","sub","Сбой сети при загрузке обновлений."));
   }
 }
 
@@ -2953,12 +3261,15 @@ function renderProbeMini(){
     chip.onclick=()=>setTab("telemetry");
     mini.appendChild(chip);
   }
-  const rOk=routeItems.filter(x=>x.ok).length;
+  const rFail=routeItems.filter(x=>!x.ok).length;
+  const rWarn=routeItems.filter(x=>x.ok&&(x.status==="warn"||x.code==="WARN")).length;
+  const rOk=routeItems.length-rFail;
   const rTot=routeItems.length;
   let rCls="pm-chip",rDot="dot stale",rTxt="—";
   if(rTot>0){
-    rCls+=rOk===rTot?" ok":" err";
-    rDot="dot "+(rOk===rTot?"on":"off");
+    if(rFail>0){rCls+=" err";rDot="dot off";}
+    else if(rWarn>0){rCls+=" warn";rDot="dot warn";}
+    else{rCls+=" ok";rDot="dot on";}
     rTxt=rOk+"/"+rTot;
   }
   const rChip=mkEl("button",rCls);
@@ -2984,18 +3295,19 @@ function renderProbeMap(){
   let maxMs=50;
   for(const r of lastProbe.results){if(isNumVal(r.ms)&&Number(r.ms)>maxMs)maxMs=Number(r.ms)}
   for(const r of lastProbe.results){
+    const isWarn=!!(r.ok&&(r.status==="warn"||r.code==="WARN"));
     const row=mkEl("div","probe-row");
     const lbl=mkEl("div","probe-lbl");
-    lbl.appendChild(mkEl("span","dot "+(r.ok?"on":"off")));
+    lbl.appendChild(mkEl("span","dot "+(!r.ok?"off":(isWarn?"warn":"on"))));
     lbl.appendChild(mkEl("span","",r.label||r.id));
     const ms=mkEl("div","probe-ms",isNumVal(r.ms)?Number(r.ms).toFixed(1)+" мс":"—");
-    ms.style.color=r.ok?(Number(r.ms||0)<120?"var(--ok)":"var(--warn)"):"var(--err)";
+    ms.style.color=!r.ok?"var(--err)":((isWarn||Number(r.ms||0)>=120)?"var(--warn)":"var(--ok)");
     const det=mkEl("div","probe-detail",r.detail||(r.ok?"OK":"Сбой"));
     const bar=mkEl("div","probe-bar");
     const bf=mkEl("div","");
     const pct=r.ok&&isNumVal(r.ms)?Math.max(8,Math.min(100,(Number(r.ms)/maxMs)*100)):100;
     bf.style.width=pct.toFixed(1)+"%";
-    bf.style.background=r.ok?(Number(r.ms||0)<120?"var(--grad-ok)":"var(--grad-warn)"):"var(--grad-err)";
+    bf.style.background=!r.ok?"var(--grad-err)":((isWarn||Number(r.ms||0)>=120)?"var(--grad-warn)":"var(--grad-ok)");
     bar.appendChild(bf);
     row.appendChild(lbl);
     row.appendChild(ms);
@@ -3220,7 +3532,13 @@ function renderWgProfiles(active,profiles){
 async function switchWgProfile(name,selEl,prevActive){
   if(isHttpDemo()){if(selEl)selEl.value=prevActive;return}
   if(!name||name===prevActive)return;
-  if(!confirm("Переключить WireGuard на профиль «"+name+"»? Туннель кратковременно переподключится.")){
+  const okConf=await openConfirmModal({
+    title:"Сменить профиль WireGuard?",
+    text:"Переключить WireGuard на профиль «"+name+"»? Туннель кратковременно переподключится.",
+    confirmLabel:"Переключить",
+    tone:"warn"
+  });
+  if(!okConf){
     if(selEl)selEl.value=prevActive;
     return;
   }
@@ -3958,7 +4276,7 @@ const CMD_ITEMS=[
   {id:"r-6h",label:"Диапазон графиков: 6ч",grp:"Графики",run:()=>setRange("6h")},
   {id:"r-24h",label:"Диапазон графиков: 24ч",grp:"Графики",run:()=>setRange("24h")},
   {id:"probe",label:"Проверить связь и маршруты",grp:"Диагностика",run:()=>runProbe(document.getElementById("prbbtn2"))},
-  {id:"xall",label:"Переключить «Всё через Xray»",grp:"Управление",run:()=>act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"})},
+  {id:"xall",label:"Переключить «Всё через Xray»",grp:"Управление",run:()=>confirmToggleXrayAll(document.getElementById("xallbtn"))},
   {id:"p2p",label:"Блокировка торрентов на wg0",grp:"Управление",run:()=>act("/p2p_block",document.getElementById("p2pbtn"),{label:"Торренты"})},
   {id:"nettop",label:"Показать кто шумит в сети",grp:"Устройства",run:()=>{setTab("devices");loadNetTop(document.getElementById("nettopbtn"))}},
   {id:"rst",label:"Рестарт VPN (wg0)",grp:"Управление",run:()=>act("/restart",document.getElementById("rstbtn"),{label:"Рестарт VPN",okText:"VPN перезапускается..."})},
@@ -4042,13 +4360,17 @@ document.querySelectorAll("[data-agp]").forEach(b=>{
   b.addEventListener("click",()=>pauseAg(Number(b.dataset.agp),b));
 });
 document.getElementById("modepill").addEventListener("click",()=>{
-  if(isHttpDemo())return;
-  const isXall=!!(lastApiData&&lastApiData.xray_all);
-  const q=isXall?"Вернуть штатный режим WireGuard?":"Включить аварийный режим «Всё через Xray»?";
-  if(!confirm(q))return;
-  act("/xray_all",document.getElementById("xallbtn"),{label:"Xray-All"});
+  confirmToggleXrayAll(document.getElementById("xallbtn"));
 });
-document.getElementById("xallbtn").addEventListener("click",function(){act("/xray_all",this,{label:"Xray-All"})});
+document.getElementById("xallbtn").addEventListener("click",function(){confirmToggleXrayAll(this)});
+document.getElementById("confirm-ok").addEventListener("click",()=>closeConfirmModal(true));
+document.getElementById("confirm-cancel").addEventListener("click",()=>closeConfirmModal(false));
+document.getElementById("confirm-modal").addEventListener("click",e=>{if(e.target===e.currentTarget)closeConfirmModal(false)});
+document.querySelectorAll(".svc-rst-btn").forEach(b=>{
+  b.addEventListener("click",()=>restartServiceConfirm(b.dataset.svc||"",b));
+});
+document.getElementById("rebootbtn").addEventListener("click",function(){rebootSystemConfirm(this)});
+document.getElementById("updcheckbtn").addEventListener("click",function(){loadUpdates(true,this)});
 document.getElementById("p2pbtn").addEventListener("click",function(){act("/p2p_block",this,{label:"Блок P2P"})});
 document.getElementById("nettopbtn").addEventListener("click",function(){loadNetTop(this)});
 document.getElementById("rstbtn").addEventListener("click",function(){act("/restart",this,{label:"Рестарт VPN",okText:"VPN перезапускается..."})});
@@ -4111,6 +4433,7 @@ document.addEventListener("keydown",e=>{
   }
   if(e.key==="Escape"){
     if(cmdOpen)closeCmd();
+    closeConfirmModal(false);
     closePinModal();
     closeAuthModal(null);
     return;
@@ -4188,6 +4511,117 @@ _ICON_192_PNG = base64.b64decode(
 _ICON_512_PNG = base64.b64decode(
     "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"
 )
+
+
+def _run_systemctl_restart(service_name):
+    """Выполняет синхронный systemctl restart для разрешённого юнита (кроме pi-dash)."""
+    try:
+        res = sp.run(["systemctl", "restart", service_name], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=25)
+        if res.returncode != 0:
+            err = (res.stderr or "").strip() or f"код {res.returncode}"
+            return False, f"Ошибка рестарта {service_name}: {err[:200]}"
+    except Exception as e:
+        return False, f"Ошибка рестарта {service_name}: {type(e).__name__}"
+    for _ in range(6):
+        try:
+            st_r = sp.run(["systemctl", "is-active", service_name], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=5)
+            if (st_r.stdout or "").strip() == "active":
+                return True, f"Служба {service_name} перезапущена и активна."
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return True, f"Команда перезапуска {service_name} отправлена."
+
+
+def _schedule_delayed_systemctl(action, target=None, delay=_DELAYED_ACTION_SEC):
+    """Отложенно запускает systemctl restart pi-dash или systemctl reboot через threading.Timer."""
+    if action == "reboot":
+        cmd = ["systemctl", "reboot"]
+    elif action == "restart" and target == "pi-dash":
+        cmd = ["systemctl", "restart", "pi-dash"]
+    else:
+        raise ValueError(f"Unsupported delayed systemctl action: {action}/{target}")
+
+    def _fire():
+        try:
+            proc = sp.Popen(
+                cmd,
+                stdin=sp.DEVNULL,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+        except Exception as e:
+            _log_err_throttled(f"delayed_systemctl.{action}", e)
+
+    timer = threading.Timer(float(delay), _fire)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _sanitize_updates_payload(res, demo=False):
+    """Санитизирует ответ bot_ext.check_bin_updates() для отдачи в веб-дашборд."""
+    data = res if isinstance(res, dict) else {}
+    out = {
+        "ok": True,
+        "demo": bool(demo),
+        "cached": bool(data.get("cached")),
+        "cooldown": bool(data.get("cooldown")),
+        "checked_at": int(data.get("checked_at") or 0),
+    }
+    for key, default_name in (("adguard", "AdGuard Home"), ("xray", "Xray-core")):
+        raw = data.get(key) if isinstance(data.get(key), dict) else {}
+        st_val = str(raw.get("status") or "unknown")
+        if st_val not in ("up_to_date", "update_available", "unknown"):
+            st_val = "unknown"
+        raw_url = str(raw.get("url") or "").strip()
+        prefix = _UPDATE_URL_PREFIXES.get(key, "")
+        safe_url = bot_ext._validate_github_release_url(raw_url, prefix) if (raw_url and prefix) else ""
+        out[key] = {
+            "name": str(raw.get("name") or default_name),
+            "installed": str(raw["installed"]) if raw.get("installed") else None,
+            "latest": str(raw["latest"]) if raw.get("latest") else None,
+            "status": st_val,
+            "url": safe_url,
+            "published_at": str(raw.get("published_at") or "")[:32],
+            "error": str(raw.get("error") or "")[:240],
+        }
+    return out
+
+
+def _demo_updates_payload():
+    """Безопасная заглушка обновлений для demo-режима без сетевых запросов."""
+    return {
+        "ok": True,
+        "demo": True,
+        "cached": True,
+        "cooldown": False,
+        "checked_at": 0,
+        "adguard": {
+            "name": "AdGuard Home",
+            "installed": None,
+            "latest": None,
+            "status": "unknown",
+            "url": "",
+            "published_at": "",
+            "error": "Проверка обновлений отключена в демо-режиме.",
+        },
+        "xray": {
+            "name": "Xray-core",
+            "installed": None,
+            "latest": None,
+            "status": "unknown",
+            "url": "",
+            "published_at": "",
+            "error": "Проверка обновлений отключена в демо-режиме.",
+        },
+    }
 
 
 def _pin_retry_after(client_ip):
@@ -4734,6 +5168,17 @@ class H(http.server.BaseHTTPRequestHandler):
                 status=403,
             )
             return
+        req_path = s.path.split("?", 1)[0]
+        if DASH_HTTP_DEMO and not s._is_tls_request() and req_path in ("/api/service/restart", "/api/system/reboot", "/api/updates/check"):
+            s._send_json(
+                {
+                    "ok": False,
+                    "error": "Demo Mode",
+                    "info": "В демо-режиме управление отключено.",
+                },
+                status=403,
+            )
+            return
         token, tok_err, tok_msg = s._extract_auth_token()
         if tok_err:
             s._send_json({"error": "Bad Request", "info": tok_msg}, status=tok_err)
@@ -4758,6 +5203,123 @@ class H(http.server.BaseHTTPRequestHandler):
         path = s.path.split("?", 1)[0]
         if path != "/change_pin":
             _clear_pin_failures(client_ip)
+        if path == "/api/service/restart":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается service).")
+            if not ok_body:
+                return
+            svc_raw = body_obj.get("service")
+            if not isinstance(svc_raw, str) or svc_raw.strip() not in _DASH_RESTART_SERVICES_SET:
+                s._send_json({"ok": False, "info": "Недопустимая служба для перезапуска."}, status=400)
+                return
+            svc_name = svc_raw.strip()
+            if not _svc_restart_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Перезапуск службы уже выполняется..."}, status=409)
+                return
+            try:
+                if svc_name == "pi-dash":
+                    s._send_json(
+                        {
+                            "ok": True,
+                            "service": "pi-dash",
+                            "delayed": True,
+                            "info": "Дашборд перезапускается (через ~1.5 с)...",
+                        },
+                        status=200,
+                    )
+                    _schedule_delayed_systemctl("restart", target="pi-dash", delay=_DELAYED_ACTION_SEC)
+                    return
+                if not s._acquire_mut_slot():
+                    return
+                try:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(40.0)
+                        except Exception:
+                            pass
+                    ok_s, info_s = _run_systemctl_restart(svc_name)
+                    _invalidate_cache()
+                    s._send_json({"ok": bool(ok_s), "service": svc_name, "info": info_s}, status=200 if ok_s else 500)
+                    return
+                finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
+                    _mut_sem.release()
+            finally:
+                _svc_restart_lock.release()
+        if path == "/api/system/reboot":
+            global _sys_reboot_last_ts
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            if clen > 0:
+                _, ok_body = s._read_json_body_or_reply("Некорректный JSON.")
+                if not ok_body:
+                    return
+            if not _sys_reboot_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Перезагрузка уже запланирована..."}, status=409)
+                return
+            try:
+                now_m = time.monotonic()
+                if _sys_reboot_last_ts > 0.0 and (now_m - _sys_reboot_last_ts) < _REBOOT_COOLDOWN_SEC:
+                    s._send_json({"ok": False, "info": "Перезагрузка уже запланирована..."}, status=409)
+                    return
+                _sys_reboot_last_ts = now_m
+                s._send_json(
+                    {
+                        "ok": True,
+                        "delayed": True,
+                        "info": "Шлюз перезагружается (через ~1.5 с). Связь вернётся через 1–2 минуты.",
+                    },
+                    status=200,
+                )
+                _schedule_delayed_systemctl("reboot", delay=_DELAYED_ACTION_SEC)
+                return
+            finally:
+                _sys_reboot_lock.release()
+        if path == "/api/updates/check":
+            clen, cl_st, cl_err = s._parse_content_length()
+            if clen is None:
+                s._send_json({"ok": False, "info": cl_err}, status=cl_st)
+                return
+            if clen > 0:
+                _, ok_body = s._read_json_body_or_reply("Некорректный JSON.")
+                if not ok_body:
+                    return
+            if not _updates_lock.acquire(blocking=False):
+                s._send_json({"ok": False, "info": "Проверка обновлений уже выполняется..."}, status=409)
+                return
+            try:
+                if not s._acquire_mut_slot():
+                    return
+                try:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(30.0)
+                        except Exception:
+                            pass
+                    res = bot_ext.check_bin_updates(force=True)
+                    s._send_json(_sanitize_updates_payload(res, demo=False), status=200)
+                    return
+                except Exception as e:
+                    s._send_json({"ok": False, "info": f"Ошибка проверки обновлений ({type(e).__name__})."}, status=500)
+                    return
+                finally:
+                    if getattr(s, "request", None) is not None:
+                        try:
+                            s.request.settimeout(5.0)
+                        except Exception:
+                            pass
+                    _mut_sem.release()
+            finally:
+                _updates_lock.release()
         if path == "/api/net_top":
             clen, cl_st, cl_err = s._parse_content_length()
             if clen is None:
@@ -5297,6 +5859,17 @@ class H(http.server.BaseHTTPRequestHandler):
             if not s._check_get_auth():
                 return
             s._send_json(dat())
+        elif path == "/api/updates":
+            if bool(DASH_HTTP_DEMO and not s._is_tls_request()):
+                s._send_json(_demo_updates_payload(), status=200)
+                return
+            if not s._check_get_auth():
+                return
+            try:
+                res = bot_ext.check_bin_updates(force=False)
+                s._send_json(_sanitize_updates_payload(res, demo=False), status=200)
+            except Exception as e:
+                s._send_json({"ok": False, "info": f"Ошибка проверки обновлений ({type(e).__name__})."}, status=500)
         elif path == "/api/history":
             if not is_demo and not s._check_get_auth():
                 return

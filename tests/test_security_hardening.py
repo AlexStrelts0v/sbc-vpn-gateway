@@ -488,11 +488,11 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
         flat = [b for row in mgr_kb for b in row]
         self.assertTrue(any(b["callback_data"] == "vpn:xall:toggle" and "Вернуть WG" in b["text"] for b in flat))
 
+        # First click asks for confirmation without switching immediately
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
              mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "ON")) as m_set, \
              mock.patch.object(tg_bot, "api"), \
              mock.patch.object(tg_bot, "edit_msg") as m_edit, \
-             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a, **kw: fn(*a, **kw)), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
             tg_bot.handle_callback({
                 "id": "cq1",
@@ -500,8 +500,24 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
                 "message": {"message_id": 77},
                 "data": "vpn:xall:toggle",
             })
-        m_set.assert_called_once_with(False)
-        self.assertTrue(any("ON" in call.args[1] for call in m_edit.call_args_list))
+        m_set.assert_not_called()
+        self.assertTrue(any("vpn:xall:confirm:off" in json.dumps(call.kwargs.get("inline_kb", [])) for call in m_edit.call_args_list))
+
+        # Second click confirms and performs the switch
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "OFF")) as m_set2, \
+             mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg") as m_edit2, \
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a, **kw: fn(*a, **kw)), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
+            tg_bot.handle_callback({
+                "id": "cq2",
+                "from": {"id": os.environ["TG_ADMIN_ID"]},
+                "message": {"message_id": 77},
+                "data": "vpn:xall:confirm:off",
+            })
+        m_set2.assert_called_once_with(False)
+        self.assertTrue(any("OFF" in call.args[1] for call in m_edit2.call_args_list))
 
     @unittest.skipIf(os.name == "nt", "vpn-route.sh PATH smoke test runs on Linux/Pi (MSYS fork/pipe overhead on Windows)")
     def test_vpn_route_sh_skip_ru_download_smoke_with_fake_path(self):

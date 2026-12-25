@@ -1059,7 +1059,9 @@ def smoke_probe_data():
     for item in routes:
         if item["ok"]:
             r_ok += 1
-        icon = "🟢" if item["ok"] else "🔴"
+        st_r = item.get("status")
+        is_warn = (st_r == "warn" or item.get("code") == "WARN")
+        icon = "🟡" if is_warn else ("🟢" if item["ok"] else "🔴")
         det = f" — {esc(item['detail'])}" if item.get("detail") else ""
         route_lines.append(f"{icon} {esc(item['name'])}{det}")
     ok_total = ok_cnt + r_ok
@@ -1677,6 +1679,32 @@ def get_wg():
         f"📊 Трафик: ↓ {wg['rx']} / ↑ {wg['tx']}{N}"
         f"{chr(0x1f6e1)} База РФ: {wg['ru']} сетей ({bot_ext.format_ru_zone_age(wg.get('ru_health'))})"
     )
+
+
+def _ask_xray_all(target, mid=None):
+    """Показывает экран подтверждения перед переключением режима «Всё через Xray» / WG."""
+    if target:
+        txt = (
+            f"<b>🚨 Включить аварийный режим «Всё через Xray»?</b>{N}"
+            "<blockquote>Весь зарубежный TCP-трафик пойдёт через Xray (слот fast) вместо WireGuard (wg0). "
+            "Зарубежный UDP (кроме DNS и NTP) будет заблокирован. Активные соединения кратковременно переподключатся.</blockquote>"
+        )
+        confirm_btn = {"text": "✅ Да, включить", "callback_data": "vpn:xall:confirm:on"}
+    else:
+        txt = (
+            f"<b>🛡 Вернуть штатный режим WireGuard (wg0)?</b>{N}"
+            "<blockquote>Зарубежный трафик вернётся в штатный режим через WireGuard (wg0). "
+            "Активные соединения кратковременно переподключатся.</blockquote>"
+        )
+        confirm_btn = {"text": "✅ Да, выключить", "callback_data": "vpn:xall:confirm:off"}
+    kb = [[
+        confirm_btn,
+        {"text": "❌ Отмена", "callback_data": "sys:manage" if mid else "ui:cancel"},
+    ]]
+    if mid:
+        edit_msg(mid, txt, inline_kb=kb)
+    else:
+        msg(txt, inline_kb=kb)
 
 
 def _ask_poweroff(mid=None):
@@ -2898,7 +2926,8 @@ def handle_callback(cq):
         return
     _will_edit_cq_mid = (
         data in (
-            "vpn:ask", "vpn:restart", "vpn:xall:toggle", "wg:profiles", "p2p:toggle", "pi:ask", "pi:reboot",
+            "vpn:ask", "vpn:restart", "vpn:xall:toggle", "vpn:xall:confirm:on", "vpn:xall:confirm:off",
+            "wg:profiles", "p2p:toggle", "pi:ask", "pi:reboot",
             "sys:poweroff", "pi:off_ask", "pi:poweroff", "sys:poweroff:confirm", "ui:cancel",
             "sys:manage", "sys:logs", "rb:menu", "nav:help", "ag:menu", "ag:flush",
             "nd:mute:toggle", "st:refresh", "st:diag", "st:probe", "st:nettop", "st:speed",
@@ -3100,11 +3129,18 @@ def handle_callback(cq):
             _ctl_p2p_lock.release()
             raise
     elif data == "vpn:xall:toggle":
+        if _ctl_xray_all_lock.locked():
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Переключение режима уже выполняется..."})
+            return
+        target = not bot_ext.xray_all_get_mode()
+        api("answerCallbackQuery", {"callback_query_id": cq_id})
+        _ask_xray_all(target, mid=cq_mid)
+    elif data in ("vpn:xall:confirm:on", "vpn:xall:confirm:off"):
         if not _ctl_xray_all_lock.acquire(blocking=False):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Переключение режима уже выполняется..."})
             return
         try:
-            target = not bot_ext.xray_all_get_mode()
+            target = (data == "vpn:xall:confirm:on")
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Переключаю режим сети..."})
             edit_msg(cq_mid, f"⏳ {'Включаю аварийный режим «Всё через Xray»' if target else 'Возвращаю штатный режим WG'}...")
 
@@ -3957,30 +3993,11 @@ def handle_text(t, mid=None):
         sw_mid = msg(f"⏳ Переключаю канал Telegram на {lbl}...")
         _heavy(_switch_tg_mode_and_reply, sw_mid, target)
     elif t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall", "штатный режим", "вернуть wg", "выкл xray-all", "/wgmode"):
-        if not _ctl_xray_all_lock.acquire(blocking=False):
+        if _ctl_xray_all_lock.locked():
             msg("⏳ Переключение режима уже выполняется, подожди...")
         else:
-            try:
-                target = t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall")
-                sw_mid = msg(f"⏳ {'Включаю аварийный режим «Всё через Xray»' if target else 'Возвращаю штатный режим WG'}...")
-
-                def _xall_txt():
-                    try:
-                        ok, info = bot_ext.xray_all_set_mode(target)
-                        if ok:
-                            reset_tg_conn_pool()
-                    finally:
-                        _ctl_xray_all_lock.release()
-                    txt, kb = manage_menu_data()
-                    prefix = esc(info) if ok else f"❌ {esc(info)}"
-                    edit_msg(sw_mid, f"{prefix}{N}{N}{txt}", inline_kb=kb)
-
-                if _heavy(_xall_txt) is False:
-                    _ctl_xray_all_lock.release()
-                    edit_msg(sw_mid, "⏳ Очередь задач переполнена, повтори чуть позже.")
-            except Exception:
-                _ctl_xray_all_lock.release()
-                raise
+            target = t_low in ("всё через xray", "все через xray", "xray-all", "xray all", "/xrayall")
+            _ask_xray_all(target, mid=None)
     elif t_low in ("найти узел", "скан ии", "/aiscan"):
         if bot_ext._ai_scan_lock.locked():
             msg("⏳ Сканирование узлов уже выполняется, подожди...")

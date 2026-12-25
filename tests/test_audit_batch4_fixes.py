@@ -280,7 +280,7 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
             self.assertTrue(res)
             self.assertEqual(dels[0], ("deleteMessage", {"chat_id": tg_bot.ADM, "message_id": 777}))
 
-        # vpn:xall:toggle releases _ctl_xray_all_lock BEFORE final edit_msg
+        # vpn:xall:confirm:on releases _ctl_xray_all_lock BEFORE final edit_msg
         lock_locked_during_edit = []
 
         def fake_edit(mid, txt, **kw):
@@ -295,7 +295,7 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
              mock.patch.object(tg_bot, "reset_tg_conn_pool"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(bot_ext, "xray_all_set_mode", return_value=(True, "OK_XALL")):
-            tg_bot.handle_callback({"id": "c2", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:toggle", "message": {"message_id": 15}})
+            tg_bot.handle_callback({"id": "c2", "from": {"id": tg_bot.ADM}, "data": "vpn:xall:confirm:on", "message": {"message_id": 15}})
         self.assertEqual(lock_locked_during_edit, [False])
 
         # vpn:restart resets TG connection pool
