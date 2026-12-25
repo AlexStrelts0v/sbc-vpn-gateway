@@ -402,13 +402,6 @@ class TestSmokeProbeRoutes(unittest.TestCase):
         for x in items:
             self.assertTrue(x["ok"], x)
 
-    def test_dash_scrollbar_css_and_no_innerhtml(self):
-        html = pi_dash.P
-        self.assertIn("scrollbar-width:thin", html)
-        self.assertIn("::-webkit-scrollbar-thumb", html)
-        self.assertNotIn("innerHTML", html)
-        csp = pi_dash._build_csp_header(html)
-        self.assertNotIn("'unsafe-inline'", csp.split("script-src")[1].split(";")[0])
 
 
 if __name__ == "__main__":

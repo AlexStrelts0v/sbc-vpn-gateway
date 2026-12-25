@@ -29,24 +29,150 @@ jobs:
       - name: Check LF line endings (no CRLF)
         run: |
           python3 - <<'PY'
-          import subprocess, sys
+          import os, subprocess, sys
           exts = (".py", ".sh", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf", ".example", ".nmconnection", ".env")
+          exact = {"VERSION", "LICENSE"}
           files = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
+          checked = 0
           bad = []
           for rel in files:
-              if not rel.endswith(exts):
+              if not (rel.endswith(exts) or os.path.basename(rel) in exact):
                   continue
+              checked += 1
               with open(rel, "rb") as f:
                   if b"\r\n" in f.read():
                       bad.append(rel)
           if bad:
               print("CRLF detected in:", *bad, sep="\n  ", file=sys.stderr)
               sys.exit(1)
-          print(f"LF check passed ({len([x for x in files if x.endswith(exts)])} files)")
+          print(f"LF check passed ({checked} files)")
+          PY
+
+      - name: Validate VERSION matches CHANGELOG.md
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          with open("VERSION", encoding="utf-8") as f:
+              ver = f.read().strip()
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?", ver):
+              sys.exit(f"Invalid VERSION format: {ver!r}")
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              changelog = f.read()
+          heading = f"## [{ver}]"
+          if heading not in changelog:
+              sys.exit(f"CHANGELOG.md missing heading: {heading}")
+          print(f"VERSION {ver} matches CHANGELOG.md")
+          PY
+
+      - name: Check shell script executable bits (100755)
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          out = subprocess.check_output(["git", "ls-files", "-s", "*.sh"]).decode("utf-8").splitlines()
+          if not out:
+              sys.exit("No tracked .sh files found")
+          bad = []
+          for line in out:
+              meta, path = line.split("\t", 1)
+              mode = meta.split()[0]
+              if mode != "100755":
+                  bad.append(f"{mode} {path}")
+          if bad:
+              print("Shell scripts missing 100755 mode:", *bad, sep="\n  ", file=sys.stderr)
+              sys.exit(1)
+          print(f"Executable mode check passed ({len(out)} .sh files)")
+          PY
+
+      - name: Privacy & Secret Scan
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          files = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
+          ts_re = re.compile(r"[A-Za-z0-9._-]+\.ts\.net", re.I)
+          allowed_ts_hosts = {
+              "pi.example.ts.net",
+              "vpnpi.tail1234.ts.net",
+              "node.tail1234.ts.net",
+              "other.tail1234.ts.net",
+              "a.ts.net",
+              "my-node-1.sub-tail.ts.net",
+              "evil.ts.net",
+              ".vpnpi.ts.net",
+              "vpnpi.ts.net",
+              "vpnpi..ts.net",
+              "-vpnpi.ts.net",
+              "vpnpi-.ts.net",
+          }
+          bad_global = [
+              ("private repo ref", re.compile(r"AlexStrelts0v/vpnpi\b", re.I)),
+              ("GEMINI.md ref", re.compile(r"\bGEMINI\.md\b")),
+              ("GitHub PAT", re.compile(r"github_pat_[A-Za-z0-9_]{10,}")),
+              ("GitHub token", re.compile(r"ghp_[A-Za-z0-9]{20,}")),
+              ("PEM PRIVATE KEY", re.compile(r"PRIVATE KEY")),
+              ("personal TS IP", re.compile(r"\b100\.70\.137\.74\b")),
+              ("home vpnpi path", re.compile(r"/home/vpnpi\b")),
+          ]
+          bad_non_test = [
+              ("github_pat_ prefix", re.compile(r"github_pat_")),
+              ("ghp_ prefix", re.compile(r"ghp_")),
+              ("Windows path", re.compile(r"C:\\")),
+          ]
+          bad_win_path = re.compile(r"C:\\+(?!Program Files\\+Git\\+bin\\+bash\.exe)", re.I)
+          errors = []
+          for rel in files:
+              if rel in (".github/workflows/ci.yml", ".gitignore"):
+                  continue
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              try:
+                  txt = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              is_test = rel.startswith("tests/")
+              for lineno, line in enumerate(txt.splitlines(), 1):
+                  for m in ts_re.finditer(line):
+                      host = m.group(0).lower().rstrip(".")
+                      if host not in allowed_ts_hosts:
+                          errors.append(f"{rel}:{lineno}: unexpected *.ts.net host: {m.group(0)}")
+                  for label, pat in bad_global:
+                      if pat.search(line):
+                          errors.append(f"{rel}:{lineno}: {label}")
+                  if is_test:
+                      if bad_win_path.search(line):
+                          errors.append(f"{rel}:{lineno}: unexpected Windows path")
+                  else:
+                      for label, pat in bad_non_test:
+                          if pat.search(line):
+                              errors.append(f"{rel}:{lineno}: {label}")
+          if errors:
+              print("Privacy & Secret Scan FAILED:", *errors, sep="\n  ", file=sys.stderr)
+              sys.exit(1)
+          print(f"Privacy & Secret Scan passed ({len(files)} tracked files)")
           PY
 
       - name: Python syntax check
         run: python3 -m py_compile opt/*.py tests/*.py
+
+      - name: Validate embedded Python heredocs in shell scripts
+        run: |
+          python3 - <<'PY'
+          import ast, re, sys
+          scripts = ["install.sh", "update.sh", "restore.sh", "usr/local/bin/ai-node.sh"]
+          pat = re.compile(r"<<'PY'[^\n]*\n(.*?)\nPY(?:\n|$)", re.S)
+          count = 0
+          for rel in scripts:
+              with open(rel, encoding="utf-8") as f:
+                  txt = f.read()
+              blocks = pat.findall(txt)
+              if not blocks:
+                  sys.exit(f"Expected at least one Python heredoc in {rel}")
+              for idx, code in enumerate(blocks, 1):
+                  ast.parse(code, filename=f"{rel}#py-heredoc-{idx}")
+                  count += 1
+          print(f"Embedded Python heredoc syntax OK ({count} blocks)")
+          PY
 
       - name: Validate Xray JSON template and AdGuard YAML
         run: |
@@ -131,6 +257,14 @@ jobs:
             restore.sh \
             update.sh \
             install.sh
+
+      - name: Dry-run smoke check (install.sh and update.sh)
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 bash install.sh --dry-run --yes \
+            --profile standard --lan-if eth0 --gw-ip 192.168.0.1 \
+            --lan-ip 192.168.0.2 --lan-cidr 192.168.0.0/24 --skip-tailscale > /dev/null
+          bash update.sh --help > /dev/null
+          PYTHONDONTWRITEBYTECODE=1 bash update.sh --dry-run --yes > /dev/null
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v

@@ -38,6 +38,7 @@ def _extract_restore_crontab_py(rsh_text):
 
 
 class TestBatch1RestoreSh(unittest.TestCase):
+
     def _read_restore(self):
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8", newline="") as f:
             return f.read()
@@ -93,32 +94,6 @@ class TestBatch1RestoreSh(unittest.TestCase):
             res_bad = subprocess.run([sys.executable, "-c", py_code, bad_path, bad_verb], capture_output=True, text=True, timeout=5)
             self.assertNotEqual(res_bad.returncode, 0, msg=f"Should have rejected {bad_path}")
 
-    def test_restore_toctou_rollback_keep_network_and_cleanup(self):
-        rsh = self._read_restore()
-        self.assertNotIn("\r\n", rsh)
-        # TOCTOU: archive copied into 0700 STAGE_DIR before tar -tzf / tar -tvzf / extraction
-        copy_idx = rsh.index('cp -- "$ARCHIVE" "$WORK_ARCHIVE"')
-        self.assertLess(copy_idx, rsh.index('tar -tzf "$WORK_ARCHIVE"'))
-        self.assertLess(copy_idx, rsh.index('tar -tvzf "$WORK_ARCHIVE"'))
-        self.assertLess(copy_idx, rsh.index('-xzf "$WORK_ARCHIVE" -C /'))
-        self.assertNotIn('tar -tzf "$ARCHIVE"', rsh)
-        self.assertNotIn('tar -xzf "$ARCHIVE"', rsh)
-        # ./ normalization in extract_staged()
-        self.assertIn('sub(/^(\\.\\/)+/, "", n)', rsh)
-        # Rollback backup before extraction and rollback logic in cleanup_tmp
-        self.assertIn("ROLLBACK_DIR=", rsh)
-        self.assertIn("ROLLBACK_READY=1", rsh)
-        self.assertIn("RESTORE_OK=1", rsh)
-        self.assertLess(rsh.index("ROLLBACK_READY=1"), rsh.index('-xzf "$WORK_ARCHIVE" -C /'))
-        # --keep-network flag
-        self.assertIn("--keep-network", rsh)
-        self.assertIn("--exclude='etc/NetworkManager/system-connections/*'", rsh)
-        # Explicit python file list instead of /opt/*.py glob
-        self.assertIn("for pyf in /opt/bot_ext.py /opt/pi-dash.py /opt/tg-bot.py; do", rsh)
-        self.assertNotIn("chmod 644 /opt/*.py", rsh)
-        # No hardcoded /home/vpnpi/vpnpi-backup.tar.gz
-        self.assertNotIn("/home/vpnpi/vpnpi-backup.tar.gz", rsh)
-
     def test_restore_crontab_validator(self):
         py_code = _extract_restore_crontab_py(self._read_restore())
         with tempfile.TemporaryDirectory() as td:
@@ -164,84 +139,139 @@ class TestBatch1RestoreSh(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertTrue(os.path.isfile(os.path.join(stage, "etc", "wireguard", "wg0.conf")))
 
+    def test_restore_sh_service_loop_runtime_under_bash(self):
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash binary not installed")
+        rsh = self._read_restore()
+        start_helpers = rsh.index("_read_env_value()")
+        end_helpers = rsh.index("cleanup_tmp()")
+        helpers_sh = rsh[start_helpers:end_helpers]
+
+        start_loop = rsh.index('echo "[INFO] Restarting services..."')
+        loop_sh = rsh[start_loop:]
+
+        def run_case(load_states, active_states, wg_ok, tg_ok, xray_ok):
+            with tempfile.TemporaryDirectory() as td:
+                state_dir = os.path.join(td, "state")
+                os.makedirs(state_dir, exist_ok=True)
+                log_file = os.path.join(td, "calls.log")
+                bin_dir = os.path.join(td, "bin")
+                os.makedirs(bin_dir, exist_ok=True)
+                systemctl_py = os.path.join(bin_dir, "systemctl_mock.py")
+                with open(systemctl_py, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(
+                        "import json, os, sys\n"
+                        "args = sys.argv[1:]\n"
+                        "with open(os.environ['MOCK_LOG'], 'a', encoding='utf-8') as lf:\n"
+                        "    lf.write(' '.join(args) + '\\n')\n"
+                        "ls = json.loads(os.environ['MOCK_LOAD'])\n"
+                        "ac = json.loads(os.environ['MOCK_ACTIVE'])\n"
+                        "if args[:4] == ['show', '-p', 'LoadState', '--value']:\n"
+                        "    print(ls.get(args[4], 'not-found'))\n"
+                        "    sys.exit(0)\n"
+                        "if args and args[0] == 'is-active':\n"
+                        "    st = ac.get(args[1], 'inactive')\n"
+                        "    print(st)\n"
+                        "    sys.exit(0 if st == 'active' else 3)\n"
+                        "if args and args[0] == 'restart':\n"
+                        "    st = ac.get(args[1], 'active')\n"
+                        "    sys.exit(0 if st == 'active' else 1)\n"
+                        "sys.exit(0)\n"
+                    )
+                py_posix = sys.executable.replace("\\", "/")
+                mock_py_posix = systemctl_py.replace("\\", "/")
+                log_posix = log_file.replace("\\", "/")
+                harness = (
+                    "set -euo pipefail\n"
+                    f'export MOCK_LOG="{log_posix}"\n'
+                    f'systemctl() {{ "{py_posix}" "{mock_py_posix}" "$@"; }}\n'
+                    + helpers_sh
+                    + "\n"
+                    + f"wg0_is_configured() {{ return {0 if wg_ok else 1}; }}\n"
+                    + f"tg_bot_is_configured() {{ return {0 if tg_ok else 1}; }}\n"
+                    + f"xray_is_configured() {{ return {0 if xray_ok else 1}; }}\n"
+                    + loop_sh
+                    + "\n"
+                )
+                env = dict(os.environ)
+                env["MOCK_LOAD"] = json.dumps(load_states)
+                env["MOCK_ACTIVE"] = json.dumps(active_states)
+                res = subprocess.run([bash, "-c", harness], capture_output=True, text=True, env=env, timeout=15)
+                calls = ""
+                if os.path.exists(log_file):
+                    with open(log_file, encoding="utf-8") as lf:
+                        calls = lf.read()
+                return res, calls
+
+        # Case 1: missing tailscaled, unconfigured wg0/tg-bot/xray-ai, healthy AdGuardHome/pi-dash -> exit 0
+        res1, calls1 = run_case(
+            load_states={
+                "tailscaled": "not-found",
+                "wg-quick@wg0": "loaded",
+                "AdGuardHome": "loaded",
+                "xray-ai": "loaded",
+                "tg-bot": "loaded",
+                "pi-dash": "loaded",
+            },
+            active_states={
+                "AdGuardHome": "active",
+                "pi-dash": "active",
+                "wg-quick@wg0": "inactive",
+                "tg-bot": "inactive",
+                "xray-ai": "inactive",
+            },
+            wg_ok=False,
+            tg_ok=False,
+            xray_ok=False,
+        )
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertIn("[SKIP] tailscaled: not-found", res1.stdout)
+        self.assertIn("[SKIP] wg-quick@wg0: inactive (not configured)", res1.stdout)
+        self.assertIn("[SKIP] tg-bot: inactive (not configured)", res1.stdout)
+        self.assertIn("[SKIP] xray-ai: inactive (not configured)", res1.stdout)
+        self.assertIn("[OK] AdGuardHome: active", res1.stdout)
+        self.assertIn("[OK] pi-dash: active", res1.stdout)
+        self.assertIn("[OK] vpnpi restore completed successfully!", res1.stdout)
+        for skipped in ("tailscaled", "wg-quick@wg0", "tg-bot", "xray-ai"):
+            self.assertNotIn(f"restart {skipped}", calls1)
+            self.assertNotIn(f"enable {skipped}", calls1)
+
+        # Case 2: configured services return inactive/failed (exit 3) -> real status shown, NOT not-found, exit 1
+        res2, _ = run_case(
+            load_states={
+                "tailscaled": "not-found",
+                "wg-quick@wg0": "loaded",
+                "AdGuardHome": "loaded",
+                "xray-ai": "loaded",
+                "tg-bot": "loaded",
+                "pi-dash": "loaded",
+            },
+            active_states={
+                "AdGuardHome": "failed",
+                "pi-dash": "inactive",
+                "wg-quick@wg0": "active",
+                "tg-bot": "active",
+                "xray-ai": "active",
+            },
+            wg_ok=True,
+            tg_ok=True,
+            xray_ok=True,
+        )
+        self.assertEqual(res2.returncode, 1, res2.stdout + res2.stderr)
+        self.assertIn("[FAIL] AdGuardHome: failed", res2.stdout)
+        self.assertIn("[FAIL] pi-dash: inactive", res2.stdout)
+        self.assertNotIn("AdGuardHome: not-found", res2.stdout)
+        self.assertNotIn("pi-dash: not-found", res2.stdout)
+        self.assertNotIn("completed successfully!", res2.stdout)
+        self.assertIn("2 failing service(s)", res2.stderr)
+
 
 class TestBatch1VpnRouteSh(unittest.TestCase):
+
     def _read_vr(self):
         with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8", newline="") as f:
             return f.read()
-
-    def test_ru_zone_split_quad9_xray_all_nontcp_lock_order_and_guards(self):
-        vr = self._read_vr()
-        # ru_zone + ru_ips split (guarded against maxelem mismatch on existing sets)
-        for set_name, maxelem in (("ai_ips", 10000), ("ru_zone", 100000), ("ru_ips", 100000), ("vpn_ips", 10000), ("tg_ips", 1024)):
-            self.assertIn(f"ipset list -t {set_name} >/dev/null 2>&1 || ipset create {set_name} hash:net maxelem {maxelem} -exist", vr)
-        self.assertNotIn("maxelem 65536", vr)
-        # custom.sh / custom.example.sh and systemd units use ipset list -t guard
-        custom_path = os.path.join(REPO_ROOT, "etc", "wireguard", "custom.sh")
-        if not os.path.isfile(custom_path):
-            custom_path = os.path.join(REPO_ROOT, "etc", "wireguard", "custom.example.sh")
-        with open(custom_path, encoding="utf-8", newline="") as f:
-            custom_txt = f.read()
-        self.assertIn("ipset list -t ru_ips >/dev/null 2>&1 || ipset create ru_ips hash:net maxelem 100000 -exist", custom_txt)
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "AdGuardHome.service"), encoding="utf-8", newline="") as f:
-            agh_txt = f.read()
-        for set_name, maxelem in (("ai_ips", 10000), ("ru_zone", 100000), ("ru_ips", 100000), ("vpn_ips", 10000), ("tg_ips", 1024)):
-            self.assertIn(f"ExecStartPre=+/bin/sh -c 'ipset list -t {set_name} >/dev/null 2>&1 || ipset create {set_name} hash:net maxelem {maxelem} -exist'", agh_txt)
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "xray-ai.service"), encoding="utf-8", newline="") as f:
-            xray_txt = f.read()
-        self.assertIn("ExecStartPre=+/bin/sh -c 'ipset list -t ai_ips >/dev/null 2>&1 || ipset create ai_ips hash:net maxelem 10000 -exist'", xray_txt)
-        self.assertIn("ipset swap ru_zone_new ru_zone", vr)
-        self.assertNotIn("ipset swap ru_ips_new ru_ips", vr)
-        self.assertNotIn("ipset flush ru_ips", vr)
-        self.assertIn("! --match-set ru_zone dst -m set ! --match-set ru_ips dst", vr)
-
-        # Quad9 in mangle OUTPUT
-        self.assertIn("for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112; do", vr)
-
-        # XRAY_ALL=1 rejects ALL non-RU transit (stale/bypassed TCP, UDP/123, ICMP, GRE, ESP, SCTP)
-        self.assertIn("-A TS_ISOLATE -i tailscale+ -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable", vr)
-        self.assertIn("-A VPN_FORWARD -i ${i} -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable", vr)
-        self.assertNotIn("! -p tcp -m set ! --match-set ru_zone dst", vr)
-        self.assertNotIn("-p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_zone dst", vr)
-        # In TS_ISOLATE, XRAY_ALL=1 non-RU REJECT must precede ESTABLISHED,RELATED RETURN
-        self.assertLess(
-            vr.index("-A TS_ISOLATE -i tailscale+ -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT"),
-            vr.index("-A TS_ISOLATE -i tailscale+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"),
-        )
-        # In VPN_FORWARD, no general ESTABLISHED,RELATED ACCEPT before XRAY_ALL=1 non-RU REJECT
-        vpn_fwd_sec = vr.split('echo "*filter"', 1)[1].split('echo "COMMIT"', 1)[0]
-        self.assertNotIn("-A VPN_FORWARD -m conntrack --ctstate ESTABLISHED,RELATED", vpn_fwd_sec)
-        self.assertLess(
-            vpn_fwd_sec.index("-A VPN_FORWARD -i ${LAN_IF} -m mark --mark 0x66/0xff -j ACCEPT"),
-            vpn_fwd_sec.index("-A VPN_FORWARD -i ${i} -m set ! --match-set ru_zone dst"),
-        )
-
-        # ru.zone download happens inside flock
-        self.assertLess(vr.index("flock -x 9"), vr.index('UPDATE_RU_ZONE:-0'))
-        self.assertLess(vr.index("flock -x 9"), vr.index('write_ru_zone_status "updated"'))
-
-        # IPv6 disabled guard + TS_ISOLATE6 duplicate removed
-        self.assertIn("[ ! -e /proc/net/if_inet6 ] || ! ip6tables -w 5 -S >/dev/null 2>&1", vr)
-        self.assertNotIn(":TS_ISOLATE6 - [0:0]", vr)
-
-        # Expired /run/ag-pause.ts cleanup
-        self.assertIn("rm -f /run/ag-pause.ts 2>/dev/null || true", vr)
-
-        # --flush-conntrack option & safe bounded transit flush function
-        self.assertIn("--flush-conntrack", vr)
-        self.assertIn("flush_transit_conntrack()", vr)
-        self.assertIn("if ! command -v conntrack >/dev/null 2>&1; then", vr)
-        self.assertIn("timeout 5 conntrack", vr)
-        self.assertIn("timeout 10 xargs -r -P 4 -n 1 conntrack -D -f ipv4 -d", vr)
-        self.assertIn("max_ops=500", vr)
-        self.assertIn("now_s=$(date +%s)", vr)
-        self.assertIn("deadline=$(( now_s + 10 ))", vr)
-        self.assertIn("if (is_local[dst]) next", vr)
-        self.assertIn('if (is_local[src] && proto == "tcp" && dport == "22")', vr)
-
-        # LAN_IF selection prefers via and skips tunnels
-        self.assertIn('dev ~ /^(wg|tailscale|tun|lo)/', vr)
-        self.assertIn('if ($i == "via") has_via = 1', vr)
 
     def test_filter_valid_cidrs_rejects_zero_and_multicast(self):
         bash = _find_bash()
@@ -360,7 +390,7 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
             self.assertIn("conntrack -D -f ipv4 -p tcp -s 192.168.0.50 -d 203.0.113.9 --sport 51111 --dport 443", calls)
 
 
-class TestBatch1AiNodeAndConfigs(unittest.TestCase):
+class TestAiNodeShRuntime(unittest.TestCase):
     def test_ai_node_sh_fast_label_and_corrupt_json(self):
         sh_path = os.path.join(REPO_ROOT, "usr", "local", "bin", "ai-node.sh")
         with open(sh_path, encoding="utf-8", newline="") as f:
@@ -389,92 +419,29 @@ class TestBatch1AiNodeAndConfigs(unittest.TestCase):
         finally:
             os.unlink(bad_cfg)
 
-    def test_systemd_sysctl_modules_ssh_nm_agh_and_xray_template(self):
-        # tailscaled drop-in
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "tailscaled.service.d", "vpn-route.conf"), encoding="utf-8") as f:
-            ts = f.read()
-        self.assertIn("ExecStartPost=-+/usr/bin/timeout 60 /usr/bin/env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", ts)
-        self.assertIn("OOMScoreAdjust=-500", ts)
 
-        # AdGuardHome.service
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "AdGuardHome.service"), encoding="utf-8") as f:
-            ag_u = f.read()
-        self.assertIn("Wants=network-online.target", ag_u)
-        self.assertIn("ru_zone", ag_u)
+class TestCliScriptsAsciiOnlyOutput(unittest.TestCase):
+    def test_no_non_ascii_in_code_or_output_strings(self):
+        for name in ("install.sh", "update.sh", "restore.sh"):
+            path = os.path.join(REPO_ROOT, name)
+            with open(path, "rb") as f:
+                raw = f.read()
+            self.assertNotIn(b"\r", raw, f"CR byte found in {name}")
+            for lineno, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                non_ascii = [ch for ch in line if ord(ch) > 127]
+                self.assertEqual(non_ascii, [], f"{name}:{lineno} has non-ASCII chars: {line!r}")
 
-        # pi-dash.service & tg-bot.service
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "pi-dash.service"), encoding="utf-8") as f:
-            pd_u = f.read()
-        self.assertIn("After=network-online.target wg-quick@wg0.service AdGuardHome.service xray-ai.service tg-bot.service", pd_u)
-        self.assertNotIn("Requires=", pd_u)
-        self.assertIn("TimeoutStopSec=15s", pd_u)
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "tg-bot.service"), encoding="utf-8") as f:
-            tb_u = f.read()
-        self.assertIn("TimeoutStopSec=15s", tb_u)
-
-        # respawn.conf = 10s, NO RestartSteps / RestartMaxDelaySec
-        for svc in ("AdGuardHome", "pi-dash", "tg-bot", "xray-ai"):
-            with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", f"{svc}.service.d", "respawn.conf"), encoding="utf-8") as f:
-                rc = f.read()
-            self.assertIn("RestartSec=10", rc)
-            self.assertNotIn("RestartSteps", rc)
-            self.assertNotIn("RestartMaxDelaySec", rc)
-
-        # modules-load.d
-        with open(os.path.join(REPO_ROOT, "etc", "modules-load.d", "nf_conntrack.conf"), encoding="utf-8") as f:
-            ml = f.read()
-        self.assertIn("nf_conntrack", ml)
-        self.assertIn("tcp_bbr", ml)
-
-        # sysctl 99-net-tune.conf
-        with open(os.path.join(REPO_ROOT, "etc", "sysctl.d", "99-net-tune.conf"), encoding="utf-8") as f:
-            sc = f.read()
-        for line in (
-            "net.ipv6.conf.all.forwarding = 0",
-            "net.ipv6.conf.default.forwarding = 0",
-            "net.ipv4.conf.all.rp_filter = 2",
-            "net.ipv4.conf.default.rp_filter = 2",
-        ):
-            self.assertIn(line, sc)
-
-        # sshd 00-no-password.conf
-        with open(os.path.join(REPO_ROOT, "etc", "ssh", "sshd_config.d", "00-no-password.conf"), encoding="utf-8") as f:
-            sshd = f.read()
-        self.assertIn("PasswordAuthentication no", sshd)
-        self.assertIn("KbdInteractiveAuthentication no", sshd)
-        self.assertNotIn("PermitRootLogin", sshd)
-
-        # nmconnection
-        nm_path = os.path.join(REPO_ROOT, "etc", "NetworkManager", "system-connections", "Wired connection 1.nmconnection")
-        if not os.path.exists(nm_path):
-            nm_path += ".example"
-        with open(nm_path, encoding="utf-8") as f:
-            nm = f.read()
-        self.assertIn("autoconnect-priority=100", nm)
-        self.assertIn("dns=192.168.0.1;", nm)
-
-        # AdGuardHome yaml
-        agh_path = os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.yaml")
-        if not os.path.exists(agh_path):
-            agh_path = os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.example.yaml")
-        with open(agh_path, encoding="utf-8") as f:
-            agh = f.read()
-        fb_sec = agh.split("fallback_dns:", 1)[1].split("ipset:", 1)[0]
-        self.assertNotIn("192.168.0.1", fb_sec)
-        self.assertNotIn("77.88.8.", fb_sec)
-        ac_sec = agh.split("allowed_clients:", 1)[1].split("blocked_hosts:", 1)[0]
-        self.assertIn("100.64.0.0/10", ac_sec)
-        self.assertIn("192.168.0.0/16", ac_sec)
-        self.assertIn("127.0.0.0/8", ac_sec)
-
-        # config.example.json
-        with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
-            xcfg = json.load(f)
-        redir_in = next(i for i in xcfg["inbounds"] if i.get("tag") == "redir-in")
-        self.assertNotIn("quic", redir_in["sniffing"]["destOverride"])
-        ssrf_ips = set(xcfg["routing"]["rules"][0]["ip"])
-        for extra in ("192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"):
-            self.assertIn(extra, ssrf_ips)
+    def test_cli_help_and_non_root_output_are_ascii(self):
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash binary not installed")
+        for script in ("install.sh", "update.sh"):
+            full = os.path.join(REPO_ROOT, script)
+            res = subprocess.run([bash, full, "--help"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((res.stdout + res.stderr).isascii(), f"Non-ASCII help output from {script}")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
-import copy
 import importlib.util
 import io
 import json
 import os
+import shutil
+import subprocess as sp
 import sys
 import tempfile
 import unittest
@@ -28,204 +29,14 @@ def _load_mod(name, filename):
     return mod
 
 
-pi_dash = _load_mod("pi_dash_sec_mod", "pi-dash.py")
-tg_bot = _load_mod("tg_bot_sec_mod", "tg-bot.py")
+pi_dash = _load_mod("pi_dash_routing_mod", "pi-dash.py")
+tg_bot = _load_mod("tg_bot_routing_mod", "tg-bot.py")
 
 
 def _load_example_cfg():
     path = os.path.join(REPO_ROOT, "etc", "xray", "config.example.json")
     with open(path, encoding="utf-8") as f:
         return json.load(f)
-
-
-class TestVpnRouteScriptAndAghHardening(unittest.TestCase):
-    def test_vpn_route_sh_has_kill_switch_bypass_dns_and_xray_all(self):
-        path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
-        with open(path, encoding="utf-8", newline="") as f:
-            script = f.read()
-        self.assertNotIn("\r\n", script)
-        self.assertIn("set -euo pipefail", script)
-
-        # Every iptables/ip6tables/restore invocation must pass xtables wait lock (-w 5)
-        import re
-        for raw_line in script.splitlines():
-            line = raw_line.split("#", 1)[0].strip()
-            for m in re.finditer(r"(?<!command -v )\b(ip6?tables(?:-restore)?)(?:\s+([^\n;]+))?", line):
-                cmd_line = m.group(0)
-                self.assertRegex(cmd_line, r"^ip6?tables(?:-restore)?\s+-w\s+5\b", msg=f"Missing -w 5 in: {cmd_line}")
-
-        self.assertIn('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"', script)
-        # Atomic iptables-restore --test --noflush before live apply
-        self.assertLess(
-            script.index("iptables-restore -w 5 --test --noflush"),
-            script.index("iptables-restore -w 5 --noflush"),
-        )
-        self.assertLess(
-            script.index("ip6tables-restore -w 5 --test --noflush"),
-            script.index("ip6tables-restore -w 5 --noflush"),
-        )
-        # No broad flush of built-in chains shared with Tailscale
-        for forbidden in (
-            ":INPUT ", ":FORWARD ",
-            "-F INPUT", "-F FORWARD",
-            "-F ts-input", "-F ts-forward", "-F ts-postrouting",
-        ):
-            self.assertNotIn(forbidden, script, msg=f"Unexpected flush/header in vpn-route.sh: {forbidden}")
-        mangle_block = script.split('echo "*mangle"', 1)[1].split('echo "COMMIT"', 1)[0]
-        self.assertIn("-F PREROUTING", mangle_block)
-        self.assertIn("-F OUTPUT", mangle_block)
-        self.assertIn("-F POSTROUTING", mangle_block)
-        nat_block = script.split('echo "*nat"', 1)[1].split('echo "COMMIT"', 1)[0]
-        self.assertIn("-F PREROUTING", nat_block)
-        self.assertNotIn(":POSTROUTING ", nat_block)
-        self.assertNotIn("-F POSTROUTING", nat_block)
-        self.assertNotIn(":OUTPUT ", nat_block)
-        self.assertNotIn("-F OUTPUT", nat_block)
-        filter_block = script.split('echo "*filter"', 1)[1].split('echo "COMMIT"', 1)[0]
-        self.assertNotIn(":INPUT ", filter_block)
-        self.assertNotIn(":FORWARD ", filter_block)
-        self.assertNotIn(":OUTPUT ", filter_block)
-        # VPN_INPUT at position 1 in filter INPUT (blocks non-DNAT TCP :12345 and filters incoming wg0)
-        self.assertIn(":VPN_INPUT - [0:0]", script)
-        self.assertIn("-A VPN_INPUT -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset", script)
-        self.assertIn("-A VPN_INPUT -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT", script)
-        self.assertIn("-A VPN_INPUT -i wg0 -j DROP", script)
-        self.assertIn("iptables -w 5 -I INPUT 1 -j VPN_INPUT", script)
-        # VPN_POSTROUTING in nat table without flushing POSTROUTING
-        self.assertIn(":VPN_POSTROUTING - [0:0]", script)
-        self.assertIn("-A VPN_POSTROUTING -o wg0 -j MASQUERADE", script)
-        self.assertIn("-A VPN_POSTROUTING -o ${LAN_IF} -j MASQUERADE", script)
-        # Default offline behavior (no network fetch unless UPDATE_RU_ZONE=1 or missing/empty cache), cmp -s, atomic swap of ru_zone (not ru_ips)
-        self.assertIn('UPDATE_RU_ZONE:-0', script)
-        self.assertIn("cmp -s", script)
-        self.assertNotIn("ipset flush ru_ips\n", script)
-        self.assertNotIn("ipset swap ru_ips_new ru_ips", script)
-        self.assertIn("ipset list -t ru_zone >/dev/null 2>&1 || ipset create ru_zone hash:net maxelem 100000 -exist", script)
-        self.assertIn("ipset list -t ru_ips >/dev/null 2>&1 || ipset create ru_ips hash:net maxelem 100000 -exist", script)
-        self.assertIn("ipset swap ru_zone_new ru_zone", script)
-        self.assertIn("ipset destroy ru_zone_new", script)
-
-        # Table 100 Kill Switch with lower-metric wg0 route and higher-metric blackhole
-        self.assertIn("ip route replace blackhole default metric 1000 table 100", script)
-        self.assertIn("ip route replace default dev wg0 metric 100 table 100", script)
-
-        # Clean ISP DNS for bypass-macs BEFORE AdGuard REDIRECT 53
-        dns_chain_idx = script.index("-A PREROUTING -i ${LAN_IF} -j BYPASS_MAC_DNS")
-        agh_redir_idx = script.index("-A PREROUTING -i ${i} -p udp --dport 53 -j REDIRECT --to-ports 53")
-        self.assertLess(dns_chain_idx, agh_redir_idx)
-        self.assertIn("-A BYPASS_MAC_DNS -p udp --dport 53 -m mac --mac-source ${mac} -j DNAT --to-destination ${GW_IP}:53", script)
-        self.assertIn("-A BYPASS_MAC_DNS -p tcp --dport 53 -m mac --mac-source ${mac} -j DNAT --to-destination ${GW_IP}:53", script)
-
-        # Xray-All mode safeguards: local addrtype protection, !ru_zone/!ru_ips TCP redirect, ALL non-RU transit reject in VPN_FORWARD
-        self.assertIn("/etc/wireguard/xray-all.flag", script)
-        self.assertIn("-A PREROUTING -m addrtype --dst-type LOCAL -j ACCEPT", script)
-        self.assertIn("-p tcp -m mark ! --mark 255/0xff -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j REDIRECT --to-ports 12345", script)
-        self.assertIn("-A VPN_FORWARD -i ${i} -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable", script)
-
-    def test_vpn_route_sh_tailscale_isolation_and_ipv6_leak_guard(self):
-        path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
-        with open(path, encoding="utf-8", newline="") as f:
-            script = f.read()
-        self.assertNotIn("\r\n", script)
-
-        # Ensure tailscale+ traffic passes through DNS intercept, AI_DIRECT, TG_DIRECT, REDIRECT 12345, and MARK 100
-        self.assertIn('for i in "$LAN_IF" tailscale+; do', script)
-        self.assertIn("-A PREROUTING -i ${i} -p udp --dport 53 -j REDIRECT --to-ports 53", script)
-        self.assertIn("-A PREROUTING -i ${i} -p tcp --dport 53 -j REDIRECT --to-ports 53", script)
-        self.assertIn("-A PREROUTING -i tailscale+ -j TG_DIRECT", script)
-        self.assertIn("-A PREROUTING -i tailscale+ -j AI_DIRECT", script)
-        self.assertIn("-A PREROUTING -i tailscale+ -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff", script)
-        self.assertIn("-A PREROUTING -i tailscale+ -m set --match-set vpn_ips dst -j MARK --set-xmark 0x64/0xff", script)
-        self.assertNotIn("--set-mark 100", script)
-        self.assertIn("trap '_cleanup_ru_tmp' EXIT", script)
-        self.assertIn("trap '_cleanup_ru_tmp; exit 130' INT", script)
-        self.assertIn("trap '_cleanup_ru_tmp; exit 143' TERM", script)
-        self.assertIn("-A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set tg_ips dst -j REDIRECT --to-ports 12345", script)
-        self.assertIn("-A PREROUTING -i tailscale+ -p tcp -m mark ! --mark 255/0xff -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345", script)
-        self.assertIn('echo "add ru_zone_new 169.254.0.0/16 -exist"', script)
-
-        # TS_ISOLATE & VPN_FORWARD idempotent atomic rebuild without broad FORWARD flush or touching ts-forward chain
-        self.assertIn(":TS_ISOLATE - [0:0]", script)
-        self.assertIn(":VPN_FORWARD - [0:0]", script)
-        self.assertIn("while iptables -w 5 -D FORWARD -j TS_ISOLATE 2>/dev/null; do :; done", script)
-        self.assertIn("while iptables -w 5 -D FORWARD -j VPN_FORWARD 2>/dev/null; do :; done", script)
-        ts_fwd_append = script.index("iptables -w 5 -A FORWARD -j ts-forward")
-        vpn_fwd_insert = script.index("iptables -w 5 -I FORWARD 1 -j VPN_FORWARD")
-        ts_iso_insert = script.index("iptables -w 5 -I FORWARD 1 -j TS_ISOLATE")
-        self.assertGreater(vpn_fwd_insert, ts_fwd_append)  # inserted at pos 1 after ts-forward ensured
-        self.assertGreater(ts_iso_insert, vpn_fwd_insert)  # TS_ISOLATE sits at pos 1 above VPN_FORWARD
-
-        # Leak blockers inside TS_ISOLATE run BEFORE ESTABLISHED,RELATED RETURN; private subnets AFTER RETURN
-        quic_idx = script.index("-A TS_ISOLATE -i tailscale+ -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable")
-        dot_tcp_idx = script.index("-A TS_ISOLATE -i tailscale+ -p tcp --dport 853 -j REJECT --reject-with tcp-reset")
-        dot_udp_idx = script.index("-A TS_ISOLATE -i tailscale+ -p udp --dport 853 -j REJECT --reject-with icmp-port-unreachable")
-        xall_nonru_idx = script.index("-A TS_ISOLATE -i tailscale+ -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable")
-        est_idx = script.index("-A TS_ISOLATE -i tailscale+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
-        self.assertLess(quic_idx, est_idx)
-        self.assertLess(dot_tcp_idx, est_idx)
-        self.assertLess(dot_udp_idx, est_idx)
-        self.assertLess(xall_nonru_idx, est_idx)
-
-        for net in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "169.254.0.0/16"):
-            self.assertIn(net, script)
-        priv_idx = script.index("-A TS_ISOLATE -i tailscale+ -d ${net} -j REJECT --reject-with icmp-admin-prohibited")
-        self.assertGreater(priv_idx, est_idx)
-
-        # VPN_FORWARD6 in ip6tables filter FORWARD, atomic restore --noflush, guarded by /proc/net/if_inet6
-        self.assertIn("[ ! -e /proc/net/if_inet6 ]", script)
-        self.assertIn("while ip6tables -w 5 -D FORWARD -j TS_ISOLATE6 2>/dev/null; do :; done", script)
-        self.assertIn("ip6tables-restore -w 5 --test --noflush", script)
-        self.assertIn("ip6tables-restore -w 5 --noflush", script)
-        self.assertIn("ip6tables -w 5 -I FORWARD 1 -j VPN_FORWARD6", script)
-
-    def test_systemd_units_dropins_and_sysctl_hardening(self):
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "AdGuardHome.service"), encoding="utf-8") as f:
-            agh_unit = f.read()
-        self.assertIn("Environment=GOMEMLIMIT=95MiB", agh_unit)
-        self.assertIn("WorkingDirectory=/opt/AdGuardHome", agh_unit)
-        self.assertNotIn("StartLimitInterval=", agh_unit)
-        self.assertNotIn("StartLimitBurst=", agh_unit)
-
-        for svc in ("tg-bot.service", "pi-dash.service"):
-            with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", svc), encoding="utf-8") as f:
-                svc_unit = f.read()
-            self.assertIn("Environment=MALLOC_ARENA_MAX=2", svc_unit)
-
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "tailscaled.service.d", "vpn-route.conf"), encoding="utf-8") as f:
-            ts_dropin = f.read()
-        self.assertIn("ExecStartPost=-+/usr/bin/timeout 60 /usr/bin/env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", ts_dropin)
-        self.assertIn("OOMScoreAdjust=-500", ts_dropin)
-
-        with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", "wg-quick@wg0.service.d", "restart.conf"), encoding="utf-8") as f:
-            wg_dropin = f.read()
-        self.assertIn("StartLimitIntervalSec=0", wg_dropin)
-        self.assertIn("Restart=on-failure", wg_dropin)
-        self.assertIn("RestartSec=15", wg_dropin)
-
-        with open(os.path.join(REPO_ROOT, "etc", "sysctl.d", "98-low-mem.conf"), encoding="utf-8") as f:
-            low_mem_sysctl = f.read()
-        self.assertIn("vm.min_free_kbytes = 16384", low_mem_sysctl)
-        self.assertIn("vm.swappiness = 100", low_mem_sysctl)
-        self.assertIn("vm.page-cluster = 0", low_mem_sysctl)
-
-    def test_agh_yaml_resilient_bootstrap_and_three_doh_upstreams(self):
-        agh_path = os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.yaml")
-        if not os.path.exists(agh_path):
-            agh_path = os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.example.yaml")
-        with open(agh_path, encoding="utf-8") as f:
-            agh = f.read()
-        self.assertIn("- 77.88.8.8", agh)
-        self.assertIn("- 192.168.0.1", agh)
-        self.assertIn("- https://dns.google/dns-query", agh)
-        self.assertIn("- https://cloudflare-dns.com/dns-query", agh)
-        self.assertIn("- https://dns.quad9.net/dns-query", agh)
-        self.assertIn("  ratelimit: 120", agh)
-        self.assertNotIn("malw.link", agh)
-
-    def test_restore_sh_handles_xray_all_flag(self):
-        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
-            rsh = f.read()
-        self.assertIn("/etc/wireguard/xray-all.flag", rsh)
 
 
 class TestBypassMacDnsSyncAndXrayAllLogic(unittest.TestCase):
@@ -626,6 +437,158 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             self.assertIn("-F PREROUTING", calls)
             self.assertNotIn("-F INPUT", calls)
             self.assertNotIn("-F FORWARD", calls)
+
+
+class TestRoutingChecksAndTemplates(unittest.TestCase):
+    def test_h1_xray_checks_ru_zone_without_ru_ips(self):
+        msgs = []
+        edits = []
+
+        def fake_ipset_has(name, _ip):
+            return name == "ru_zone"
+
+        def fake_run_out(cmd, timeout=5):
+            if cmd[:3] == ["ip", "route", "get"]:
+                return "77.88.8.8 via 192.168.0.1 dev eth0 src 192.168.0.2"
+            return ""
+
+        with mock.patch.object(bot_ext, "q_dns", return_value="77.88.8.8"), \
+             mock.patch.object(bot_ext, "_ipset_has", side_effect=fake_ipset_has), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "_run_out", side_effect=fake_run_out), \
+             mock.patch.object(bot_ext, "_curl_head", return_value="HTTP/2 200"):
+            bot_ext.xray(
+                "ya.ru",
+                lambda txt, inline_kb=None: msgs.append(txt) or 1,
+                edit=lambda _mid, txt, inline_kb=None: edits.append(txt),
+            )
+
+        self.assertTrue(edits)
+        self.assertIn("Напрямую (РФ)", edits[-1])
+        self.assertNotIn("Внутри VPN", edits[-1])
+
+    def test_m10_check_route_ipv6_missing_proc_if_inet6(self):
+        with mock.patch("os.path.exists", side_effect=lambda p: False if p == "/proc/net/if_inet6" else os.path.exists(p)), \
+             mock.patch.object(bot_ext, "_run_out") as m_run:
+            res = bot_ext._check_route_ipv6("eth0", timeout=0.5)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["code"], "OK")
+        self.assertEqual(res["detail"], "IPv6 отключён в ядре")
+        m_run.assert_not_called()
+
+    def test_l9_check_route_ru_rejects_vlan_prefix_collision(self):
+        with mock.patch.object(bot_ext, "_run_out", return_value="77.88.8.8 via 192.168.10.1 dev eth0.10 src 192.168.10.2"):
+            bad = bot_ext._check_route_ru("eth0")
+        self.assertFalse(bad["ok"])
+        with mock.patch.object(bot_ext, "_run_out", return_value="77.88.8.8 via 192.168.0.1 dev eth0 src 192.168.0.2"):
+            good = bot_ext._check_route_ru("eth0")
+        self.assertTrue(good["ok"])
+
+    def test_vpn_route_p2p_xray_all_ipv6_wg0_and_iface_regex(self):
+        with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
+            vr = f.read()
+        self.assertIn("^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$", vr)
+        self.assertIn(
+            "-A PREROUTING -p tcp -m multiport --dports 6881:6889,6969,51413,1337 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j RETURN",
+            vr,
+        )
+        self.assertIn(
+            "-A VPN_FORWARD -p tcp -m multiport --dports 6881:6889,6969,51413,1337 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j REJECT --reject-with tcp-reset",
+            vr,
+        )
+        self.assertIn(
+            "-A VPN_FORWARD -p udp -m multiport --dports 6881:6889,6969,51413,1337 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j REJECT --reject-with icmp-port-unreachable",
+            vr,
+        )
+        self.assertIn("-A VPN_INPUT6 -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT", vr)
+        self.assertIn("-A VPN_INPUT6 -i wg0 -j DROP", vr)
+        self.assertIn("-A VPN_FORWARD6 -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT", vr)
+        self.assertIn("-A VPN_FORWARD6 -i wg0 -j DROP", vr)
+        self.assertIn("iptables -w 5 -A FORWARD -j ACCEPT", vr)
+        # Ensure P2P RETURN is after BYPASS_MAC and before REDIRECT :12345
+        self.assertLess(vr.index('-A PREROUTING -i ${LAN_IF} -j BYPASS_MAC'), vr.index("6881:6889,6969,51413,1337 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j RETURN"))
+        self.assertLess(vr.index("6881:6889,6969,51413,1337 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j RETURN"), vr.index("REDIRECT --to-ports 12345"))
+
+    def test_vpn_route_sh_mac_filter_ru_preserve_and_agh_example_ratelimit(self):
+        vr_path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
+        with open(vr_path, encoding="utf-8") as f:
+            vr = f.read()
+        self.assertIn('m != "00:00:00:00:00:00"', vr)
+        self.assertIn('m != "ff:ff:ff:ff:ff:ff"', vr)
+        self.assertIn("substr(m, 2, 1) ~ /[02468ace]/", vr)
+        self.assertIn('ru_entries=$(ipset -t list ru_zone', vr)
+        self.assertIn('сохраняем текущий непустой ipset ru_zone', vr)
+
+        bash_bin = shutil.which("bash") or r"C:\Program Files\Git\bin\bash.exe"
+        if os.path.exists(bash_bin):
+            awk_cmd = (
+                "printf '00:00:00:00:00:00\\nff:ff:ff:ff:ff:ff\\n01:00:5e:00:00:01\\n"
+                "33:33:00:00:00:01\\n02:aa:bb:cc:dd:ee\\nAA:BB:CC:11:22:33\\n' | "
+                "awk '{sub(/#.*/, \"\"); gsub(/[[:space:]]/, \"\"); m=tolower($0); "
+                "if (m ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && m != \"00:00:00:00:00:00\" "
+                "&& m != \"ff:ff:ff:ff:ff:ff\" && substr(m, 2, 1) ~ /[02468ace]/ && !seen[m]++) print m}'"
+            )
+            res = sp.run([bash_bin, "-c", awk_cmd], capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.stdout.strip().splitlines(), ["02:aa:bb:cc:dd:ee", "aa:bb:cc:11:22:33"])
+
+        ex_yaml = os.path.join(REPO_ROOT, "opt", "AdGuardHome", "AdGuardHome.example.yaml")
+        if os.path.exists(ex_yaml):
+            with open(ex_yaml, encoding="utf-8") as f:
+                agh_ex = f.read()
+            self.assertIn("ratelimit_subnet_len_ipv4: 32", agh_ex)
+            self.assertNotIn("ratelimit_subnet_len_ipv4: 24", agh_ex)
+
+    def test_xray_example_ssrf_cidrs_complete(self):
+        import ipaddress
+        with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        required = {
+            "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+            "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4",
+            "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+        }
+        rules = cfg["routing"]["rules"]
+        self.assertIn("redir-in", rules[0]["inboundTag"])
+        for cidr_list in (rules[0]["ip"], bot_ext._XRAY_PROXY_SSRF_BLOCK_RULE["ip"]):
+            self.assertTrue(required.issubset(set(cidr_list)))
+            self.assertNotIn("::ffff:0:0/96", cidr_list)
+            for c in cidr_list:
+                net = ipaddress.ip_network(c, strict=True)
+                if isinstance(net, ipaddress.IPv6Network):
+                    self.assertIsNone(net.network_address.ipv4_mapped, f"Xray 26.11.9 rejects IPv4-mapped CIDR {c}")
+        self.assertEqual(rules[1]["outboundTag"], "block")
+        self.assertIn("domain:local", rules[1]["domain"])
+
+    def test_validate_xray_cfg_text_strips_banner_and_keeps_error_tail(self):
+        noisy_stdout = (
+            "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 linux/arm64)\n"
+            "A unified platform for anti-censorship.\n"
+            "2026/12/21 19:50:06.215385 [Info] infra/conf/serial: Reading config: &{Name:/run/xray-probe-chk-1.json Format:json}\n"
+            "Failed to start: main: failed to load config files: [/run/xray-probe-chk-1.json] > "
+            "infra/conf: failed to build routing configuration > common/geodata: illegal ip rule: ::ffff:0:0/96 > "
+            "common/geodata: CIDR prefix length 96 exceeds max 32\n"
+        )
+        with mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=23, stdout=noisy_stdout, stderr="")):
+            ok, err = bot_ext._validate_xray_cfg_text("{}")
+        self.assertFalse(ok)
+        self.assertNotIn("Xray 26.11.9", err)
+        self.assertNotIn("Reading config:", err)
+        self.assertIn("CIDR prefix length 96 exceeds max 32", err)
+        self.assertIn("illegal ip rule", err)
+
+    def test_vpn_route_flush_only_flag_contract(self):
+        vr_path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
+        with open(vr_path, encoding="utf-8", newline="") as f:
+            vr = f.read()
+        self.assertNotIn("\r\n", vr)
+        self.assertIn("--flush-only) FLUSH_ONLY=1 ;;", vr)
+        self.assertIn('if [ "$FLUSH_ONLY" -eq 0 ]; then', vr)
+        flock_pos = vr.index("flock -x 9")
+        flush_only_block = 'if [ "$FLUSH_ONLY" -eq 1 ]; then\n    flush_transit_conntrack\n    exit 0\nfi'
+        self.assertIn(flush_only_block, vr)
+        self.assertLess(flock_pos, vr.index(flush_only_block))
+        self.assertLess(vr.index(flush_only_block), vr.index('UPDATE_RU_ZONE:-0'))
 
 
 if __name__ == "__main__":

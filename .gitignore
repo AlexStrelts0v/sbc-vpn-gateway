@@ -26,4 +26,10 @@ __pycache__/
 /etc/NetworkManager/system-connections/Wired connection 1.nmconnection
 /etc/wireguard/ag-ipset.txt
 /etc/wireguard/custom.sh
+GEMINI.md
+etc/wireguard/profiles/
+etc/wireguard/wg-profile.name
+etc/wireguard/xray-all*.flag
+etc/wireguard/p2p-block.flag
+etc/vpnpi-installed.env
 

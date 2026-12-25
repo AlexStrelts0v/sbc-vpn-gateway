@@ -1432,30 +1432,6 @@ def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
     return True, [item[2] for item in parsed], ""
 
 
-def get_logs_tail(lines=20, extra_secrets=()):
-    """Возвращает последние предупреждения/ошибки (warning..emerg) по 6 службам с маскировкой секретов."""
-    n_lines = max(5, min(30, int(lines or 20)))
-    cmd = [
-        "journalctl", "-p", "warning..emerg", "-n", str(n_lines),
-        "--no-pager", "-o", "short",
-    ]
-    for svc in SERVICES_LIST:
-        cmd.extend(["-u", svc])
-    env, secrets = _load_log_redact_context(extra_secrets=extra_secrets)
-    try:
-        res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True, errors="replace", timeout=6)
-        raw = (res.stdout or "").strip()
-        if res.returncode != 0 and not raw:
-            err = (res.stderr or "").strip() or f"код {res.returncode}"
-            return False, _mask_log_text(err, env=env, secrets=secrets)
-    except Exception as e:
-        return False, _mask_log_text(str(e), env=env, secrets=secrets)
-    if not raw or raw == "-- No entries --":
-        return True, ""
-    masked = _mask_log_text(raw, env=env, secrets=secrets)
-    return True, masked
-
-
 def _bak_meta(path):
     if not os.path.exists(path):
         return {"exists": False, "size": 0, "mtime": 0}

@@ -8,7 +8,7 @@
 
 **Без Docker, Nginx, Caddy и pip** — только Python 3 stdlib, системные пакеты и статические бинарники с проверкой SHA-256 (`AdGuardHome v1.0.3`, `Xray-core v26.12.22`).
 
-> **Новое в `v2.0.0`:** универсальный идемпотентный установщик [`install.sh`](install.sh), атомарный апдейтер [`update.sh`](update.sh) с пинами и SHA-256 в [`versions.env`](versions.env), переносимость ARM64 + `x86_64` и профили RAM через `/etc/vpnpi/install.env`, усиление безопасности `pi-dash` (`DASH_REQUIRE_AUTH_GET=1` и read-only `:8888` demo-режим), а также безопасный перенос на другое железо с [`restore.sh --keep-network`](restore.sh). Полный список изменений — в [`CHANGELOG.md`](CHANGELOG.md).
+> **Новое в `v2.0.0`:** универсальный идемпотентный установщик [`install.sh`](install.sh), атомарный апдейтер [`update.sh`](update.sh) с пинами и SHA-256 в [`versions.env`](versions.env), автомиграция VLESS `settings.vnext` → плоский `settings`, переносимость ARM64 + `x86_64` и профили RAM через `/etc/vpnpi/install.env`, усиление безопасности `pi-dash` (`DASH_REQUIRE_AUTH_GET=1` по умолчанию, `#confirm-modal`, IPC `service_restart`, неблокирующий `GET /api/updates` и изолированный read-only `:8888` demo-режим), а также безопасный перенос на другое железо с [`restore.sh --keep-network`](restore.sh). Полный список изменений — в [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Содержание
 
@@ -30,7 +30,7 @@
 | Параметр | Минимум (`low-mem`) | Стандарт (`standard`) |
 | --- | --- | --- |
 | **Архитектура** | ARM64 (`aarch64`): Raspberry Pi Zero 2 W / 3 / 4 / 5, Orange Pi Zero 2W / 3, NanoPi, Armbian | ARM64 или `x86_64` (`amd64`): мини-ПК и тонкие клиенты (например, HP t520), Proxmox / KVM VM |
-| **Оперативная память** | **512 МБ RAM** (`<= 1.5 GiB` + ZRAM (`lz4`/`zstd`); рабочий расход ~290–300 МБ, 256 МБ не хватит) | **> 1.5 GiB RAM** (2 ГБ+ рекомендовано) |
+| **Оперативная память** | **512 МБ RAM** (`<= 1.5 GiB` + ZRAM `zstd`; рабочий расход ~290–300 МБ, 256 МБ не хватит) | **> 1.5 GiB RAM** (2 ГБ+ рекомендовано) |
 | **ОС и ядро** | 64-bit **Debian 12–13**, **Ubuntu 22.04–24.04**, Raspberry Pi OS Lite, Armbian (`systemd`, `apt-get`, ядро с `wireguard` и `ipset`) | 64-bit **Debian 12–13**, **Ubuntu 22.04–24.04**, Armbian |
 | **Сеть** | Проводной Ethernet (в т.ч. USB-Ethernet; **кабель, не Wi-Fi**) | 1 Гбит/с Ethernet |
 | **Накопитель** | microSD 8–16 ГБ (Class 10 / A1) — volatile-журналы в RAM снижают износ | High Endurance microSD, eMMC, NVMe или SSD |
@@ -70,9 +70,10 @@ BYPASS_MAC (xt_mac)            ai_ips / tg_ips (TCP)             Все оста
 Ключевые инварианты маршрутизации ([`etc/wireguard/vpn-route.sh`](etc/wireguard/vpn-route.sh)):
 
 - **Разделение `ru_zone` и `ru_ips`:** российские подсети (`https://www.ipdeny.com/ipblocks/data/countries/ru.zone`) вместе с RFC1918/CGNAT/`169.254.0.0/16`/`127.0.0.0/8` загружаются в `ru_zone` (`maxelem 100000`) и обновляются атомарно через `ipset swap ru_zone_new ru_zone`. Динамический `ru_ips` (`maxelem 100000`) не свайпается и не сбрасывается, чтобы не терять записи из `ag-ipset.txt` и `custom.sh`. Все вызовы `ipset create` в [`vpn-route.sh`](etc/wireguard/vpn-route.sh) и systemd-юнитах защищены проверкой `ipset list -t <name>`. Загрузка `ru.zone` идёт только при отсутствии кэша или при `UPDATE_RU_ZONE=1` (ночной cron `04:00`) с `curl -4fsSL --http1.1 -m20`, строгой валидацией CIDR и записью статуса в `/run/ru-zone.status` (`logger -t ru-zone`).
-- **Остальной мир и Kill Switch (`table 100`):** трафик вне `ru_zone` (и из `vpn_ips`) маркируется `--set-xmark 0x64/0xff` (без затирания старших бит Tailscale) и уходит в `table 100` через `wg0` (`metric 100`). В `table 100` всегда держится `blackhole default metric 1000` — при падении `wg0` зарубежный трафик дропается без утечки в `<LAN_IF>`. Флаг `--flush-only` сбрасывает транзитный conntrack без пересоздания правил (используется при переключении профилей WG).
-- **Аварийный режим `xray-all` и авто-failover `wg0` → `xray-all`:** включается вручную из дашборда/бота или отдельным сторожем `wg_watchdog_loop()` (тик 20 с, проверка `isp_direct_ok()` отличает обрыв провайдера от падения `wg0`, гистерезис `fail = max(0, fail - 2)`, cooldown авто-рестартов 120 с, маркер `/etc/wireguard/xray-all-auto.flag`). В `xray-all` весь не-РФ TCP идёт через Xray `:12345` на быстрый безлимитный слот `fast` (`:10810`, fallback на `best`), AI-домены (`ag-ipset.txt`, `routeOnly: true`) остаются на `best`, а лишний не-РФ UDP (кроме `53, 123`, `224.0.0.0/4`) отклоняется. Ручной режим сторож не сбрасывает; авто-failover возвращается на `wg0` после 18/18 подряд успехов `wg_ok()` и ≥ 10 мин работы.
+- **Остальной мир, Kill Switch (`table 100`) и флаги сброса conntrack:** трафик вне `ru_zone` (и из `vpn_ips`) маркируется `--set-xmark 0x64/0xff` (без затирания старших бит Tailscale) и уходит в `table 100` через `wg0` (`metric 100`). В `table 100` всегда держится `blackhole default metric 1000` — при падении `wg0` зарубежный трафик дропается без утечки в `<LAN_IF>`. Флаг `--flush-conntrack` сбрасывает транзитный conntrack после пересборки таблиц (не затрагивая локальный SSH), а `--flush-only` выполняет только безопасный сброс транзитного conntrack без пересоздания правил (используется при переключении профилей WG).
+- **Аварийный режим `xray-all` и авто-failover `wg0` → `xray-all`:** включается вручную из дашборда/бота или отдельным сторожем `wg_watchdog_loop()` (тик 20 с, проверка `isp_direct_ok()` отличает обрыв провайдера от падения `wg0`, гистерезис `fail = max(0, fail - 2)`, cooldown авто-рестартов 120 с, маркер `/etc/wireguard/xray-all-auto.flag`). В `xray-all` весь не-РФ TCP идёт через Xray `:12345` на быстрый безлимитный слот `fast` (`:10810`, fallback на `best`), AI-домены (`ag-ipset.txt`, `routeOnly: true`) остаются на `best`, а лишний не-РФ транзит (кроме `mark 0x66/0xff` из `CUSTOM_MANGLE` и `224.0.0.0/4`) отклоняется. Ручной режим сторож не сбрасывает; авто-failover возвращается на «Штатный (WG)» после **≥ 10 мин выдержки и 6 мин стабильной работы** (18/18 подряд успехов `wg_ok()`).
 - **YouTube (`wg-direct`), ИИ (`best`) и Telegram (`bal-tg` + `:10809`):** YouTube отводится из `ai_ips` обратно в `wg0` (`routeOnly: true`, без рекламы). Нейросети идут через `best` (12-часовой сторож с авто-заменой из подписок), Telegram (9 подсетей `tg_ips` + HTTP CONNECT `:10809` самого бота) — через балансировщик `bal-tg` (`tg1`/`tg2`, 6-часовой сторож и быстрый TG-скан). Правило `block` выше `bal-tg`/`fast`/`best` защищает локальные прокси `:10808`/`:10809`/`:10810` от SSRF.
+- **Холодный `ai_ips` в проверке маршрутов:** существующий пустой ipset `ai_ips` (например, сразу после перезагрузки до первого DNS-запроса) при наличии правила `REDIRECT :12345` отдаёт статус **`warn`** / `WARN` (жёлтый маркер в боте и дашборде) вместо ложного сбоя; отсутствующий сет или правило по-прежнему считаются `fail`.
 - **Обход по MAC (`bypass-macs.txt`):** устройства из списка идут мимо `wg0` и Xray через `BYPASS_MAC` (`xt_mac`), а их DNS-запросы через `BYPASS_MAC_DNS` (первое правило `nat PREROUTING`) уходят напрямую на `<GW_IP>:53` без AdGuard Home и DoH.
 - **Периметр и Tailscale (`VPN_INPUT`, `TS_ISOLATE`, `VPN_FORWARD`, `VPN_INPUT6`, `VPN_FORWARD6`):** таблицы применяются одной транзакцией `iptables-restore -w 5 --noflush` / `ip6tables-restore -w 5 --noflush` с предпроверкой `--test --noflush` без сброса встроенных цепочек и правил Tailscale. На системах без IPv6 (`/proc/net/if_inet6` отсутствует) IPv6-правила корректно пропускаются. Блокируются прямые не-DNAT подключения к `:12345`, входящие пакеты с `wg0`, QUIC (`udp/443`), DoT/DoQ (`tcp,udp/853`), форвардинг с `tailscale+` в LAN и транзитный IPv6. Drop-in [`tailscaled.service.d/vpn-route.conf`](etc/systemd/system/tailscaled.service.d/vpn-route.conf) восстанавливает порядок цепочек при каждом рестарте `tailscaled`.
 
@@ -120,18 +121,18 @@ sudo ./install.sh --yes \
 | `--lan-cidr <cidr>` | Переопределить подсеть LAN в CIDR |
 | `--with-tailscale` | Разрешить установку Tailscale в неинтерактивном режиме (официальный HTTPS-скрипт) |
 | `--skip-tailscale` | Пропустить установку Tailscale |
-| `--with-ssh-hardening` | Установить [`00-no-password.conf`](etc/ssh/sshd_config.d/00-no-password.conf) (строго opt-in: только при непустом `authorized_keys` у `SUDO_USER`/`root` и успешном `sshd -t`, с автооткатом при ошибке) |
+| `--with-ssh-hardening` | Установить [`00-no-password.conf`](etc/ssh/sshd_config.d/00-no-password.conf) (строго opt-in: только при валидном ключе в `authorized_keys` у `SUDO_USER`/`root` и успешном `sshd -t`, с автооткатом при ошибке) |
 | `--from-dir <dir>` | Каталог с исходниками (по умолчанию каталог `install.sh`) |
 
 ### Что делает `install.sh` автоматически
 
 - **Идемпотентность и защита секретов:** при повторном запуске не затирает существующие пользовательские конфиги и секреты (`/opt/AdGuardHome/AdGuardHome.yaml`, `/etc/xray/config.json`, `/etc/default/{tg-bot,pi-dash,ai-sub}`, `/etc/wireguard/{custom.sh,ag-ipset.txt,bypass-macs.txt}`, `/etc/devices.json`, `/etc/bot-*.txt`). При передаче сетевых/профильных флагов старый `/etc/vpnpi/install.env` сохраняется в `/var/backups/vpnpi-install-*`.
-- **Генерация пароля и PIN:** при первом создании конфигов автоматически генерирует случайный `DASH_PIN` (`secrets.token_hex(8)`) в `/etc/default/pi-dash` (`0600`, `DASH_REQUIRE_AUTH_GET=1`, `DASH_HTTP_DEMO=0`) и пароль администратора AdGuard Home с bcrypt-хэшем через `python3-bcrypt` (однократно выводятся в консоль).
+- **Генерация пароля и PIN:** при первом создании конфигов автоматически генерирует случайный `DASH_PIN` (`secrets.token_hex(8)`) в `/etc/default/pi-dash` (`0600`, `DASH_REQUIRE_AUTH_GET=1`, `DASH_HTTP_DEMO=0`) и пароль администратора AdGuard Home с bcrypt-хэшем через `python3-bcrypt` (однократно выводятся в консоль; PIN не передаётся в `argv`).
 - **Безопасные дефолты AdGuard Home:** создаёт `/opt/AdGuardHome/AdGuardHome.yaml` (`0600`) со схемой `schema_version: 35`, **`dhcp.enabled: false`** (чтобы не конфликтовать с роутером до ручного переключения) и `allowed_clients` для RFC1918 + `100.64.0.0/10` + `127.0.0.0/8` (+ `LAN_CIDR`).
-- **Освобождение порта `:53`:** если `systemd-resolved` слушает `:53`, строго **после** загрузки пакетов и бинарников создаётся drop-in `/etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf` (`DNSStubListener=no`), служба перезапускается и при необходимости чинится битый симлинк `/etc/resolv.conf`.
-- **Бинарники с SHA-256:** скачивает `AdGuardHome` и `Xray-core` по пинам из [`versions.env`](versions.env) строго по HTTPS, сверяет SHA-256, безопасно распаковывает (с защитой от path traversal и симлинков) и проверяет `--version` / `version` до установки.
-- **Условный старт служб (`waiting for config`):** `AdGuardHome` (при успешном `--check-config`) и `pi-dash` стартуют сразу; `wg-quick@wg0`, `tg-bot` и `xray-ai` аккуратно остаются в статусе `waiting for config`, пока не будут заполнены реальные конфиги и токены.
-- **Идемпотентный cron:** создаёт `/etc/cron.d/vpnpi` (ежедневное обновление `ru.zone` в `04:00` с `logger -t ru-zone` и еженедельный бэкап в воскресенье `12:00`). Если в root-crontab уже есть `vpn-route.sh`, файл пропускается во избежание дублирования.
+- **Освобождение порта `:53`:** если `systemd-resolved` слушает `:53`, строго **после** загрузки пакетов и бинарников создаётся drop-in `/etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf` (`DNSStubListener=no`), служба перезапускается и при необходимости чинится битый или `stub-resolv.conf` симлинк `/etc/resolv.conf`.
+- **Бинарники с SHA-256 и учёт версии:** скачивает `AdGuardHome` и `Xray-core` по пинам из [`versions.env`](versions.env) строго по HTTPS, сверяет SHA-256, безопасно распаковывает (без path traversal и симлинков), проверяет `--version` / `version` и записывает установленную версию проекта из [`VERSION`](VERSION) в `/etc/vpnpi-installed.env`.
+- **Условный старт служб (`waiting for config`):** `AdGuardHome` (при успешном `--check-config -w /opt/AdGuardHome`) и `pi-dash` стартуют сразу; `wg-quick@wg0`, `tg-bot` и `xray-ai` аккуратно остаются в статусе `waiting for config`, пока не будут заполнены реальные конфиги и токены.
+- **Идемпотентный cron:** создаёт `/etc/cron.d/vpnpi` (ежедневное обновление `ru.zone` в `04:00` с `logger -t ru-zone` и еженедельный бэкап в воскресенье `12:00`). Если в root-crontab уже есть `vpn-route.sh` или `bot_ext.backup()`, дублирующие строки пропускаются.
 - **Безопасная настройка SSH и watchdog:** SSH-конфиг не трогается без `--with-ssh-hardening`; аппаратный watchdog ставится через drop-in [`etc/systemd/system.conf.d/10-watchdog.conf`](etc/systemd/system.conf.d/10-watchdog.conf) (`RuntimeWatchdogSec=15s`), не перезаписывая `/etc/systemd/system.conf`.
 
 > **Для Raspberry Pi OS:** чтобы лимиты `MemoryHigh`/`MemoryMax` реально применялись systemd, при необходимости добавьте `cgroup_memory=1 cgroup_enable=memory` в ту же единственную строку `/boot/firmware/cmdline.txt` и перезагрузите плату.
@@ -146,13 +147,27 @@ sudo ./install.sh --yes \
    ```bash
    sudo systemctl enable --now tg-bot
    ```
-3. **Xray-core:** добавьте VLESS-узел в `/etc/xray/config.json` (`chmod 600`, не удаляя `sockopt.mark: 255` и `wg-direct`) либо укажите `AI_SUB_URL` в `/etc/default/ai-sub` (`chmod 600`) и подберите узлы через бота (`⚡ Узлы Xray`). После заполнения запустите:
+3. **Полезные ссылки бота (`/links`):** скопируйте шаблон [`etc/bot-links.example.txt`](etc/bot-links.example.txt) в `/etc/bot-links.txt` (`chmod 644`) и подставьте свой домен Tailscale и LAN-адреса (без `http://...:8888`):
+   ```bash
+   sudo cp etc/bot-links.example.txt /etc/bot-links.txt
+   sudo chmod 644 /etc/bot-links.txt
+   sudo nano /etc/bot-links.txt
+   ```
+4. **Xray-core:** добавьте VLESS-узел (плоский формат `settings` для `Xray-core v26.12.22`) в `/etc/xray/config.json` (`chmod 600`, не удаляя `sockopt.mark: 255` и `wg-direct`) либо укажите `AI_SUB_URL` в `/etc/default/ai-sub` (`chmod 600`) и подберите узлы через бота (`⚡ Узлы Xray`). После заполнения запустите:
    ```bash
    sudo systemctl enable --now xray-ai
    ```
-4. **AdGuard Home:** откройте `http://<LAN_IP>` с выданным при установке логином и паролем. Если хотите перенести DHCP на шлюз, сначала отключите DHCP на роутере, затем включите его в интерфейсе AdGuard Home.
-5. **Tailscale и HTTPS (опционально):** выполните `sudo tailscale up --advertise-exit-node --accept-dns=false`, подтвердите Exit Node в консоли Tailscale и при необходимости выпустите сертификаты в `/etc/ssl/vpnpi/{cert,key}.pem` через `tailscale cert` (с ежемесячным продлением по cron).
-6. **Усиление SSH (опционально):** только после проверки входа по SSH-ключу в **новой** сессии выполните:
+5. **AdGuard Home:** откройте `http://<LAN_IP>` с выданным при установке логином и паролем. Если хотите перенести DHCP на шлюз, сначала отключите DHCP на роутере, затем включите его в интерфейсе AdGuard Home.
+6. **Tailscale и HTTPS (опционально):** выполните `sudo tailscale up --advertise-exit-node --accept-dns=false`, подтвердите Exit Node в консоли Tailscale и при необходимости выпустите сертификаты в `/etc/ssl/vpnpi/{cert,key}.pem` через `tailscale cert` (с ежемесячным продлением по cron).
+7. **GitHub PAT для проверки/самообновления из приватного форка (опционально):** создайте в GitHub **Fine-grained Personal Access Token** (`Settings → Developer settings → Personal access tokens → Fine-grained tokens`), ограничьте доступ **только своим репозиторием**, выдайте право **`Contents: Read-only`** и запишите токен в `/etc/default/tg-bot` (`chmod 600`):
+   ```ini
+   VPNPI_GIT_REPO=owner/repo
+   VPNPI_GIT_MODE=releases
+   VPNPI_GIT_REF=main
+   VPNPI_GIT_TOKEN=<fine-grained-token>
+   ```
+   *(Для публичного репозитория `VPNPI_GIT_TOKEN` не нужен. Токен передаётся строго через stdin `curl -K -` и не попадает в `argv`/`ps`/логи.)*
+8. **Усиление SSH (опционально):** только после проверки входа по SSH-ключу в **новой** сессии выполните:
    ```bash
    sudo ./install.sh --with-ssh-hardening
    ```
@@ -183,12 +198,13 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 ### Гарантии безопасности `update.sh`
 
 - **Pre-flight до любых правок:** проверка наличия всех файлов манифеста (без симлинков), `py_compile` во временном кэше и `bash -n`.
-- **Бэкап и автооткат:** все перезаписываемые файлы копируются в `/var/backups/vpnpi-update-<timestamp>` (`chmod 700`). Установка выполняется атомарно с повторной сверкой SHA-256; при любой ошибке (включая неуспешный запуск службы) выполняется автоматический откат файлов, `daemon-reload`, `sysctl --system`, `SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh` и рестарт затронутых служб.
-- **Жёсткая защита пользовательских данных и сети:** не трогает `wg0.conf`, `config.json`, `AdGuardHome.yaml`, `/etc/default/*`, `bypass-macs.txt`, `custom.sh`, `devices.json`, `install.env` и **никогда** не перезапускает `tailscaled` или `wg-quick@wg0`.
+- **Автомиграция VLESS `settings.vnext` → плоский `settings`:** в `--upgrade-bins` скрипт предварительно тестирует новый бинарник `xray run -test`, мигрирует legacy `settings.vnext` в плоский формат `Xray-core v26.12.22`, сохраняет старый `/etc/xray/config.json` в `$BACKUP_DIR` для полного отката и останавливается до записи на диск при ошибке проверки.
+- **Бэкап и автооткат:** все перезаписываемые файлы копируются в `/var/backups/vpnpi-update-<timestamp>` (`chmod 700`). Установка выполняется атомарно с повторной сверкой SHA-256; при любой ошибке (включая неуспешный запуск службы) выполняется автоматический откат файлов, `daemon-reload`, `sysctl --system`, `SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh` (если `wg0` настроен) и рестарт затронутых служб.
+- **Жёсткая защита пользовательских данных и сети:** не трогает `wg0.conf`, `config.json` (кроме согласованной миграции `vnext` в `--upgrade-bins`), `AdGuardHome.yaml`, `/etc/default/*` (при обновлении с `v1.x` старый `/etc/default/pi-dash` сохраняется без перезаписи), `bypass-macs.txt`, `custom.sh`, `devices.json`, `install.env` и **никогда** не перезапускает `tailscaled` или `wg-quick@wg0`.
 - **Закреплённые версии в [`versions.env`](versions.env)** (официальные SHA-256 для `arm64` и `amd64`):
   - `ADGUARD_VERSION=v1.0.3`
   - `XRAY_VERSION=v26.12.22`
-- **Проверка и самообновление проекта из GitHub (опционально):** задайте `VPNPI_GIT_REPO=owner/repo` (плюс `VPNPI_GIT_MODE=releases|branch`, `VPNPI_GIT_REF=main`, опциональный `VPNPI_GIT_TOKEN`) в `/etc/default/tg-bot` (поддерживается fallback `/etc/tg-bot.env`). Токен передаётся исключительно через stdin `curl -K -` (не попадает в `ps`/argv/логи). Установленная версия и SHA пишутся в `/etc/vpnpi-installed.env` (из [`VERSION`](VERSION) в `install.sh`/`update.sh`, с откатом при сбое). В Telegram-боте (`/updates`) работает двухшаговая установка: `update.sh --dry-run` → подтверждение → отвязанный запуск через `systemd-run` с отчётом после перезапуска; в веб-дашборде статус проекта отображается только для чтения.
+- **Проверка и самообновление проекта из GitHub (опционально):** задайте `VPNPI_GIT_REPO=owner/repo` (плюс `VPNPI_GIT_MODE=releases|branch`, `VPNPI_GIT_REF=main`, опциональный `VPNPI_GIT_TOKEN`) в `/etc/default/tg-bot` (поддерживается fallback `/etc/tg-bot.env`). Архив (`<= 15 МБ`) распаковывается потоково с запретом `..`, абсолютных путей, симлинков/хардлинков и спецфайлов. Установленная версия и SHA пишутся в `/etc/vpnpi-installed.env` (из [`VERSION`](VERSION)). В Telegram-боте (`/updates`) работает двухшаговая установка: `update.sh --dry-run` → подтверждение → отвязанный запуск через `systemd-run` с отчётом после перезапуска; в веб-дашборде статус проекта отображается только для чтения.
 
 ---
 
@@ -198,8 +214,8 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 - `LAN_IF`, `GW_IP`, `LAN_IP`, `LAN_CIDR` — сетевые параметры для `vpn-route.sh`, `bot_ext.py` и `pi-dash.py`.
 - `VPNPI_PROFILE` — профиль памяти:
-  - **`low-mem`** (`<= 1.5 GiB` RAM): применяет [`etc/sysctl.d/98-low-mem.conf`](etc/sysctl.d/98-low-mem.conf) (`vm.min_free_kbytes = 16384`, `vm.swappiness = 100`, `vm.page-cluster = 0`), настраивает `zram` (`lz4`/`zstd`) при наличии модуля/пакета, ставит volatile-журналы [`00-volatile.conf`](etc/systemd/journald.conf.d/00-volatile.conf) (`RuntimeMaxUse=16M`) и ограничивает временные процессы сканера/проб Xray значением **`XRAY_TEMP_GOMEMLIMIT=24MiB`**.
-  - **`standard`** (`> 1.5 GiB` RAM): пропускает `98-low-mem.conf` и ставит **`XRAY_TEMP_GOMEMLIMIT=64MiB`**.
+  - **`low-mem`** (`<= 1.5 GiB` RAM): применяет [`etc/sysctl.d/98-low-mem.conf`](etc/sysctl.d/98-low-mem.conf) (`vm.min_free_kbytes = 16384`, `vm.swappiness = 100`, `vm.page-cluster = 0`), настраивает `zram` (`zstd`, `PERCENT=50`) при наличии пакета, ставит volatile-журналы [`00-volatile.conf`](etc/systemd/journald.conf.d/00-volatile.conf) (`RuntimeMaxUse=16M`) и ограничивает временные процессы сканера/проб Xray значением **`XRAY_TEMP_GOMEMLIMIT=24MiB`**.
+  - **`standard`** (`> 1.5 GiB` RAM): пропускает `98-low-mem.conf`, добавляет drop-in `90-standard-mem.conf` и ставит **`XRAY_TEMP_GOMEMLIMIT=64MiB`**.
 - `DEVICE_MODEL` — отображаемое имя в заголовке дашборда (по умолчанию автоопределение: `install.env` → `/proc/device-tree/model` → DMI `/sys/devices/virtual/dmi/id/product_name` → `hostname` → `Linux Gateway`).
 
 ### Универсальная телеметрия и аппаратные особенности
@@ -214,47 +230,46 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 ## Ключевые возможности
 
-- **AdGuard Home:** `schema_version: 35`, `ratelimit: 120` (`ratelimit_subnet_len_ipv4: 32`), три DoH-апстрима (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`), `bootstrap_dns` с `77.88.8.8` первым, подавление `TYPE65 (HTTPS)` для ИИ-доменов (`$dnstype=HTTPS`), перехват `:53` (кроме `BYPASS_MAC_DNS`). В шаблоне [`AdGuardHome.example.yaml`](opt/AdGuardHome/AdGuardHome.example.yaml) `fallback_dns` содержит публичные DNS (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`), при необходимости его можно дополнить локальным или региональным DNS.
-- **Xray-сканер и подписки:** параллельная загрузка VLESS-подписок (`curl -K -` через stdin, фильтр `RU/BY/CN/HK/IR`, защита от приватных редиректов), бинарный отбор `_filter_valid_xray_batch()`, пакетная проверка во временном `xray` (`XRAY_TEMP_GOMEMLIMIT`), приоритет безлимитных узлов, разделение `clean` (`NotebookLM 301 + Gemini 200`) и `partial` (`Gemini 200 + ChatGPT/Claude`), быстрый TG-скан (`tcp/reality` в приоритете), двухэтапный подбор `fast` (RTT + потоковый замер скорости с учётом no-YT-ads стран) и автообновление подписок каждые 12 ч. Индикатор `fast` в дашборде учитывает, что узел реально настроен (а не заглушка из шаблона) и что служба `xray-ai` активна.
+- **AdGuard Home:** `schema_version: 35`, `ratelimit: 120` (`ratelimit_subnet_len_ipv4: 32`), три DoH-апстрима (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`), `bootstrap_dns` с `77.88.8.8` первым, подавление `TYPE65 (HTTPS)` для ИИ-доменов (`$dnstype=HTTPS`), перехват `:53` (кроме `BYPASS_MAC_DNS`). В шаблоне [`AdGuardHome.example.yaml`](opt/AdGuardHome/AdGuardHome.example.yaml) `fallback_dns` содержит публичные DNS (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`).
+- **Xray-core (`v26.12.22`), сканер и подписки:** плоский формат VLESS `settings` с автомиграцией `settings.vnext` в `bot_ext.py`/`update.sh`/`restore.sh`; параллельная загрузка подписок (`curl -K -` через stdin, фильтр `RU/BY/CN/HK/IR`, защита от приватных редиректов), бинарный отбор `_filter_valid_xray_batch()`, пакетная проверка во временном `xray` (`XRAY_TEMP_GOMEMLIMIT`), приоритет безлимитных узлов, разделение `clean` (`NotebookLM 301 + Gemini 200`) и `partial` (`Gemini 200 + ChatGPT/Claude`), быстрый TG-скан, двухэтапный подбор `fast` и автообновление подписок каждые 12 ч.
 - **Telegram-пульт ([`opt/tg-bot.py`](opt/tg-bot.py)):** вечный HTML inline-хаб «Статус» (хранит `hub_mid` в `/run/tg-hub.mid`, команды через `setMyCommands`), автоудаление ответов и подтверждённых алертов через 5 мин:
-  - **`📊 Статус`** — температура, RAM, аптайм, WireGuard (без утечки IP/ключей), ИИ-узел, TG-канал, база РФ (`ru.zone`), проверка связи и маршрутов, хвост логов, тест скорости.
-  - **`⚡ Узлы Xray`** — активные `best`/`fast`, переключение Telegram (`Xray` / `wg0`), сканер ИИ, подбор `fast`, быстрый поиск TG, пинг и обновление подписок.
-  - **`📱 Устройства`** — список активных и сохранённых LAN-устройств (DHCP + `ip neigh` + `/etc/devices.json`), переключение обхода VPN по MAC в 1 клик, подавление push для случайных MAC (`0x02`) и автоочистка старше 7 дн.
-  - **`🩺 Диагностика`** — проверка роутера/VPN/ИИ/питания, Smoke Probe (связь + `route_ru`, `route_world`, `route_ai`, `route_ipv6`), спидтест и **`📊 Кто шумит`** (топ-10 LAN-устройств по conntrack через pure-Python `AF_NETLINK`).
-  - **`📜 Правила`** — просмотр и удаление пользовательских правил (`впн site.com` / `мимо site.com`).
-  - **`⚙️ Управление`** — рестарт VPN, **переключатель профилей WireGuard** (`/etc/wireguard/profiles/*.conf`, загрузка `.conf` с подписью `профиль <имя>`, валидация/нормализация и автооткат), целевые рестарты `xray-ai`/`pi-dash`, откат из `.bak`, аварийный режим `xray-all`, **тумблер блокировки P2P на `wg0`** (`/etc/wireguard/p2p-block.flag`), **проверка обновлений `AdGuard Home` и `Xray-core`** (`/updates`, кнопка `🔄 Обновления`, фоновая проверка раз в 24 ч через GitHub Releases API, только read-only уведомление), пауза AdGuard Home, сброс DNS, ручной бэкап, перезагрузка и безопасное выключение с подтверждением.
-  - **`ℹ️ Справка`** — инструкция, возможности и ссылки.
-- **Разделение «лёг провайдер» vs «лёг VPN»:** `isp_direct_ok()` проверяет прямой TCP/443 до российских IP мимо `wg0`; при обрыве провайдера сторож не рестартит `wg0` и не включает `xray-all`, а по восстановлении шлёт одно уведомление с длительностью простоя.
-- **CLI-утилита ([`usr/local/bin/ai-node.sh`](usr/local/bin/ai-node.sh)):** `ai-node.sh {best|status}` (`status --raw` для скриптов) с проверкой прав и обработкой повреждённого `config.json`.
+  - **`📊 Статус` (`/status`)** — температура, RAM, аптайм, WireGuard (без утечки IP/ключей), ИИ-узел, TG-канал, база РФ (`ru.zone`), диск, отклонения флагов.
+  - **`⚡ Узлы Xray` (`/ai`)** — активные `best`/`fast`, переключение Telegram (`/tgxray` / `/tgwg0`), сканер ИИ (`/aiscan`), подбор `fast` (`/fastscan`), быстрый поиск TG (`/tgscan`), пинг (`/aiping`) и обновление подписок (`/aisub`, `подписка <ссылка>`, `подписка доп <ссылка>`, `подписка сброс подтвердить`).
+  - **`📱 Устройства` (`/devices`)** — объединённый список LAN-устройств (DHCP + `ip neigh` + `/etc/devices.json`), переключение обхода VPN по MAC в 1 клик, `имя IP|MAC Название`, `удалить устр IP|MAC`, подавление push для случайных MAC (`0x02`) и автоочистка старше 7 дн.
+  - **`🩺 Диагностика` (`/diag`)** — проверка роутера/провайдера/VPN/ИИ/питания, «Проверка связи» (связь + `route_ru`, `route_world`, `route_ai` с жёлтым `warn` для холодного `ai_ips`, `route_ipv6`), спидтест (`/speed`) и **`📊 Кто шумит`** (`/nettop`, pure-Python `AF_NETLINK` conntrack).
+  - **`📜 Правила` (`/rules`)** — просмотр и удаление пользовательских правил (`впн site.com` / `мимо site.com`).
+  - **`⚙️ Управление` (`/manage`)** — рестарт VPN, профили WireGuard (`/wgprofiles`, загрузка `.conf` с подписью `профиль <имя>`), «Штатный (WG)» / «Всё через Xray» (`/wgmode` / `/xrayall`, с двухшаговым подтверждением), **`🔄 Обновления`** (`/updates`, проверка AdGuard/Xray/Git и двухшаговое самообновление), блок торрентов на `wg0`, **`🔔 Новые устр.`**, пауза AdGuard (`15м / 30м / 1ч`), сброс DNS, логи (фильтр по службам вкл. `tailscaled`, уровень `Warn+/Все`), бэкап и подменю **`🔧 Службы и питание`** (рестарт `xray-ai`/`pi-dash`, откат конфигов, перезагрузка, выключение `/poweroff`).
+  - **`ℹ️ Справка` (`/help`)** — памятка (`/guide`), возможности (`/features`) и ссылки (`/links`).
+- **CLI-утилита ([`usr/local/bin/ai-node.sh`](usr/local/bin/ai-node.sh)):** `ai-node.sh {best|status}` (`status --raw` для скриптов).
 
 ---
 
 ## Веб-дашборд (`pi-dash`) и безопасность
 
-Автономный мобильный 4-вкладочный интерфейс **Liquid Glass** (**Обзор**, **Телеметрия**, **Устройства**, **Система**) без внешних CDN, с поддержкой **PWA** (`/manifest.webmanifest`, `/sw.js`, `/icon-192.png`, `/icon-512.png`), 2-уровневой 24-часовой SVG-историей в RAM (`?range=15m|1h|6h|24h`), тумблерами «Мимо VPN», переключателем профилей WG, блоком P2P, «Кто шумит» (`POST /api/net_top`), живым `journalctl` (`POST /api/logs`) и Smoke Probe (`POST /probe`).
+Автономный мобильный 4-вкладочный интерфейс **Liquid Glass** (**Обзор**, **Телеметрия**, **Устройства**, **Система**) без внешних CDN, с поддержкой **PWA** (`/manifest.webmanifest`, `/sw.js`, `/icon-192.png`, `/icon-512.png`), 2-уровневой 24-часовой SVG-историей в RAM (`?range=15m|1h|6h|24h`), кастомной модалкой подтверждения **`#confirm-modal`** (без нативных `confirm()`/`alert()`), рестартом служб (`POST /api/service/restart` через IPC `/run/vpnpi-ctl.sock` + отложенный саморестарт `pi-dash`), перезагрузкой (`POST /api/system/reboot`), неблокирующей проверкой обновлений (`GET /api/updates` читает только кэш в памяти; `POST /api/updates/check` запускает проверку), тумблерами «Мимо VPN», переключателем профилей WG, блоком P2P, «Кто шумит» (`POST /api/net_top`), живым `journalctl` (`POST /api/logs`) и «Проверкой связи» (`POST /probe`).
 
 ### Режимы HTTP / HTTPS и аутентификация
 
 | Ситуация | Переменные в `/etc/default/pi-dash` | Поведение `:443` (HTTPS) | Поведение `:8888` (HTTP) |
 | --- | --- | --- | --- |
-| Чистая установка (сертификатов ещё нет) | `DASH_REQUIRE_AUTH_GET=1` *(дефолт)*, `DASH_HTTP_DEMO=0` | не запущен | Доступен в LAN; `GET /api` и `GET /api/history` требуют `X-Auth-Token` (`DASH_PIN`) |
+| Чистая установка (сертификатов ещё нет) | `DASH_REQUIRE_AUTH_GET=1` *(дефолт)*, `DASH_HTTP_DEMO=0` | не запущен | Доступен в LAN; `GET /api`, `GET /api/history` и `GET /api/updates` требуют `X-Auth-Token` (`DASH_PIN`) |
 | Tailscale HTTPS настроен *(рекомендуется)* | `DASH_REQUIRE_AUTH_GET=1`, `DASH_HTTP_DEMO=0` *(дефолт)* | Активен (`ThreadedTLSServer`, `/etc/ssl/vpnpi/{cert,key}.pem`) | **Полностью отключён** |
-| Tailscale HTTPS + гостевая витрина | `DASH_REQUIRE_AUTH_GET=1`, `DASH_HTTP_DEMO=1` | Активен (полный функционал по PIN) | **Read-only demo-режим**: агрегаты и графики `/api/history` без секретов, MAC-адресов и кнопок управления; любой `POST` → `403 HTTPS Required` |
+| Tailscale HTTPS + гостевая витрина | `DASH_REQUIRE_AUTH_GET=1`, `DASH_HTTP_DEMO=1` | Активен (полный функционал по PIN) | **Read-only demo-режим**: изолирован независимо от `_tls_active`; отдаёт агрегаты и графики `/api/history` без секретов, MAC-адресов и кнопок управления; любой `POST` → `403 Demo Mode` |
 
-*(При необходимости `DASH_REQUIRE_AUTH_GET=0` отключает требование PIN на читающих `GET /api` и `GET /api/history`, но не рекомендуется вне доверенного сегмента.)*
+> **Примечание об обновлении с `v1.x`:** дефолт `DASH_REQUIRE_AUTH_GET=1` применяется к новым установкам и когда переменная отсутствует в окружении; существующий пользовательский `/etc/default/pi-dash` при `update.sh` не перезаписывается.
 
 ### Механизмы защиты
 
-- **Строгий CSP и отсутствие `innerHTML`:** заголовок `Content-Security-Policy` разрешает только `script-src 'sha256-...'` (без `'unsafe-inline'`), `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`; в коде фронтенда **`0` использований `innerHTML`** (всё собирается через безопасный DOM API). `X-Frame-Options: DENY` выставляется на всех ответах, включая `send_error()`.
-- **PIN и защита от перебора:** `DASH_PIN` извлекается из `os.environ.pop("DASH_PIN")` и валидируется при старте; сравнение через `hmac.compare_digest`, блокировка `429` на 5 мин после 5 ошибок (с защитой таблицы `_pin_fails` от вытеснения активных банов), смена PIN через `POST /change_pin` с атомарной записью `/etc/default/pi-dash` (`0600`).
-- **Защита HTTP/TLS-сервера:** строгая проверка единственного `Host`, `Origin`/`Sec-Fetch-Site` (с выравниванием схемы/порта и поддержкой `https://*.ts.net`), запрет дубликатов `X-Auth-Token` (`400`) и `Content-Length`/`Transfer-Encoding`, защита от Slowloris (таймауты `5.0` с, лимиты `64` строк / `8` КБ заголовков с `HTTP/1.0 431`), отдельные семафоры для TLS (`6`), HTTP (`8`) и мутаций, корректный `SIGTERM`-останов TLS-сервера.
-- **Fail-closed IPC (`/run/vpnpi-ctl.sock`):** мутирующие действия `/xray_all`, `/dns`, `/routes`, `/restart`, `/ag_pause`, `/wg_profile`, `/p2p_block` делегируются строго через Unix-сокет `0600` в `tg-bot` без локального fallback (`503` при недоступности, `409` при занятом локе, `504` по таймауту).
+- **Строгий CSP и отсутствие `innerHTML`:** заголовок `Content-Security-Policy` разрешает только `script-src 'sha256-...'` (без `'unsafe-inline'`), `base-uri 'none'`, `form-action 'self'`, `frame-ancestors 'none'`; в коде фронтенда **`0` использований `innerHTML`** и **`0` нативных `confirm()`/`alert()`**. `X-Frame-Options: DENY` выставляется на всех ответах, включая `send_error()`.
+- **PIN и защита от перебора:** `DASH_PIN` извлекается из `os.environ.pop("DASH_PIN")` и валидируется при старте; сравнение через `hmac.compare_digest`, блокировка `429` на 5 мин после 5 ошибок (с защитой активных банов), смена PIN через `POST /change_pin` с атомарной записью `/etc/default/pi-dash` (`0600`).
+- **Защита HTTP/TLS-сервера:** строгая проверка единственного `Host`, `Origin`/`Sec-Fetch-Site` (схема/порт и `https://*.ts.net`), запрет дубликатов `X-Auth-Token` (`400`) и `Content-Length`/`Transfer-Encoding`, защита от Slowloris (таймауты `5.0` с, лимиты `64` строк / `8` КБ с `HTTP/1.0 431`), отдельные семафоры TLS (`6`), HTTP (`8`) и мутаций, корректный `SIGTERM`-останов TLS-сервера.
+- **Fail-closed IPC (`/run/vpnpi-ctl.sock`):** мутирующие действия `/xray_all`, `/dns`, `/routes`, `/restart`, `/ag_pause`, `/wg_profile`, `/p2p_block` и `/api/service/restart` (кроме отложенного саморестарта `pi-dash`) делегируются строго через Unix-сокет `0600` в `tg-bot` без локального fallback (`503` при недоступности, `409` при занятом локе, `504` по таймауту).
 
 ---
 
 ## Бэкап, восстановление и перенос (`restore.sh`)
 
-- **Бэкап (`bot_ext.backup()`):** по кнопке `💾 Бэкап в чат` в боте или по расписанию (`/etc/cron.d/vpnpi`, воскресенье `12:00`) собирается `tar.gz`-архив (без пароля — храните безопасно!): `/etc/wireguard` (вкл. `profiles/*.conf`, `wg-profile.name`, `p2p-block.flag`, `bypass-macs.txt`, `custom.sh`, `ag-ipset.txt`, флаги, `ai-*-meta.json`, `ru.zone`, `wg0.conf`), `/etc/xray`, `/etc/ssl/vpnpi`, `/etc/vpnpi/install.env`, `/usr/local/bin/ai-node.sh`, `/opt/*.py`, `/opt/AdGuardHome/AdGuardHome.yaml`, `/opt/AdGuardHome/data/leases.json`, `/etc/devices.json`, `/etc/default/{tg-bot,pi-dash,ai-sub}`, сетевые профили, `sysctl.d/*` (вкл. `98-low-mem.conf`, `99-net-tune.conf`), `10-watchdog.conf`, `00-volatile.conf`, systemd-юниты и drop-in'ы, `00-no-password.conf`, `/var/lib/tailscale/tailscaled.state`, `/etc/bot-*.txt` и root-crontab.
+- **Бэкап (`bot_ext.backup()`):** по кнопке `💾 Бэкап в чат` в боте или по расписанию (`/etc/cron.d/vpnpi`, воскресенье `12:00`) собирается `tar.gz`-архив (без пароля — храните безопасно!): `/etc/wireguard` (вкл. `profiles/*.conf`, `wg-profile.name`, `p2p-block.flag`, `bypass-macs.txt`, `custom.sh`, `ag-ipset.txt`, флаги, `ai-*-meta.json`, `ru.zone`, `wg0.conf`), `/etc/xray`, `/etc/ssl/vpnpi`, `/etc/vpnpi/install.env`, `/etc/vpnpi-installed.env`, `/etc/cron.d/vpnpi`, `/etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf`, `/usr/local/bin/ai-node.sh`, `/opt/*.py`, `/opt/AdGuardHome/AdGuardHome.yaml`, `/opt/AdGuardHome/data/leases.json`, `/etc/devices.json`, `/etc/default/{tg-bot,pi-dash,ai-sub}`, сетевые профили, `sysctl.d/*` (вкл. `98-low-mem.conf`, `99-net-tune.conf`), `10-watchdog.conf`, `00-volatile.conf`, systemd-юниты и drop-in'ы, `00-no-password.conf`, `/var/lib/tailscale/tailscaled.state`, `/etc/bot-*.txt` и root-crontab.
 - **Восстановление на том же устройстве:**
   ```bash
   sudo ./restore.sh /путь/к/vpnpi-backup.tar.gz
@@ -263,8 +278,8 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
   ```bash
   sudo ./restore.sh --keep-network /путь/к/vpnpi-backup.tar.gz
   ```
-  Флаг `--keep-network` пропускает распаковку и перезагрузку сетевых конфигов хоста (**NetworkManager**, **netplan**, **systemd-networkd**, **ifupdown** `/etc/network/interfaces{,.d/*}`), чтобы не потерять сеть при миграции между разными платами, интерфейсами или дистрибутивами. В интерактивном режиме при расхождении `.nmconnection` скрипт также предлагает сохранить текущий профиль.
-- **Защита и проверка в `restore.sh`:** копирование архива в изолированный staging-каталог `0700` (защита от TOCTOU), строгий allowlist путей (запрет `..`, `/`, симлинков, устройств и лишних файлов вроде `/etc/shadow`), предпроверка `wg0.conf`/`config.json`/`AdGuardHome.yaml` и root-crontab до остановки служб, распаковка под `umask 077` с автооткатом при сбое. При перезапуске скрипт автоматически пропускает ненастроенные службы (`wg-quick@wg0`, `tg-bot`, `xray-ai`) и выводит точную итоговую сводку (`[OK]` / `[SKIP]` / `[FAIL]`).
+  Флаг `--keep-network` пропускает распаковку и перезагрузку сетевых конфигов хоста (**NetworkManager**, **netplan**, **systemd-networkd**, **ifupdown** `/etc/network/interfaces{,.d/*}`), а также хостовых `/etc/vpnpi/install.env` и `/etc/vpnpi-installed.env`, чтобы не потерять сеть и профиль новой платформы.
+- **Защита и автомиграция в `restore.sh`:** копирование архива в изолированный staging-каталог `0700` (TOCTOU-защита), строгий allowlist путей (запрет `..`, `/`, симлинков, устройств и лишних файлов вроде `/etc/shadow`), предпроверка `wg0.conf`/`config.json`/`AdGuardHome.yaml` и root-crontab (с дедупликацией против `/etc/cron.d/vpnpi`) до остановки служб, автомиграция VLESS `settings.vnext` → плоский `settings` (`0600` + `xray run -test`), распаковка под `umask 077` с автооткатом и пропуск ненастроенных служб (`[OK]` / `[SKIP]` / `[FAIL]`).
 
 > **Внимание:** `restore.sh` останавливает `tailscaled` и `wg-quick@wg0` — запускайте его только по локальному LAN SSH или с консоли.
 
@@ -274,10 +289,11 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 ```text
 .
-├── .github/workflows/ci.yml                 # GitHub Actions CI (LF, py_compile, YAML/JSON, versions.env, bash -n, shellcheck, unittest)
+├── .github/workflows/ci.yml                 # CI (LF, VERSION, 100755, Privacy Scan, heredoc AST, YAML/JSON, versions.env, bash -n, shellcheck, dry-run, unittest)
 ├── CHANGELOG.md                             # История релизов (v2.0.0 и ранние теги)
 ├── LICENSE                                  # Лицензия MIT
 ├── README.md                                # Документация проекта
+├── VERSION                                  # Версия релиза (2.0.0)
 ├── install.sh                               # Универсальный идемпотентный установщик (ARM64 / amd64)
 ├── update.sh                                # Атомарный апдейтер [CODE/SYSTEM] и бинарников
 ├── versions.env                             # Пины версий и SHA-256 (AdGuardHome v1.0.3, Xray-core v26.12.22)
@@ -291,7 +307,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 │   ├── default/
 │   │   ├── ai-sub.example                   # Шаблон URL подписок VLESS
 │   │   ├── pi-dash.example                  # Шаблон настроек дашборда (DASH_PIN, DASH_REQUIRE_AUTH_GET, DASH_HTTP_DEMO)
-│   │   └── tg-bot.example                   # Шаблон токена и ID админа Telegram-бота
+│   │   └── tg-bot.example                   # Шаблон токена, ID админа и VPNPI_GIT_*
 │   ├── modules-load.d/nf_conntrack.conf     # Автозагрузка модуля conntrack
 │   ├── ssh/sshd_config.d/00-no-password.conf # Запрет парольного входа по SSH (opt-in в install.sh)
 │   ├── sysctl.d/
@@ -307,13 +323,13 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 │   │   ├── bypass-macs.txt                  # Список MAC-адресов обхода VPN/Xray
 │   │   ├── custom.example.sh                # Шаблон пользовательских правил iptables/ipset
 │   │   └── vpn-route.sh                     # Основной скрипт маршрутизации iptables + ipset
-│   └── xray/config.example.json             # Шаблон конфига Xray-core (best, fast, tg1/tg2, wg-direct)
+│   └── xray/config.example.json             # Шаблон конфига Xray-core (плоский VLESS settings)
 ├── opt/
 │   ├── AdGuardHome/AdGuardHome.example.yaml # Шаблон конфига AdGuard Home (schema_version 35, DoH, фильтры)
-│   ├── bot_ext.py                           # Маршрутизация, Xray-сканеры, профили WG, телеметрия, бэкапы
+│   ├── bot_ext.py                           # Маршрутизация, Xray-сканеры, профили WG, обновления, телеметрия, бэкапы
 │   ├── pi-dash.py                           # Веб-дашборд (:443 / :8888), PWA и 24ч история в RAM
 │   └── tg-bot.py                            # Telegram-бот управления и IPC-сервер (/run/vpnpi-ctl.sock)
-├── tests/                                   # 31 тестовый модуль (409 unit-тестов, stdlib unittest)
+├── tests/                                   # 19 тестовых модулей (401 unit-тест, stdlib unittest)
 └── usr/local/bin/ai-node.sh                 # CLI-управление режимом ИИ (best | status [--raw])
 ```
 
@@ -321,15 +337,18 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 ## Тесты и CI
 
-Запуск полного набора unit-тестов (**409 тестов** в 31 файле, без сторонних библиотек):
+Запуск полного набора unit-тестов (**401 тест** в 19 модулях, без сторонних библиотек):
 
 ```bash
 python3 -B -m unittest discover -s tests
 ```
 
 GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) автоматически проверяет ветки `main` и `feat/*`:
-- окончания строк LF (0 CRLF) для кода, конфигов, `.env` и `.md`;
-- синтаксис Python (`py_compile`), валидность `etc/xray/config.example.json` и `opt/AdGuardHome/AdGuardHome.example.yaml` (PyYAML, без табуляции);
-- формат и контрольные суммы [`versions.env`](versions.env);
-- `bash -n` и `shellcheck -S warning` для всех shell-скриптов (`vpn-route.sh`, `custom.example.sh`, `ai-node.sh`, `restore.sh`, `update.sh`, `install.sh`);
+- окончания строк LF (0 CRLF, включая файлы без расширения `VERSION` и `LICENSE`);
+- соответствие `VERSION` (SemVer) заголовку `## [<VERSION>]` в [`CHANGELOG.md`](CHANGELOG.md);
+- права `100755` на всех отслеживаемых `*.sh` через `git ls-files -s "*.sh"`;
+- **Privacy & Secret Scan** (запрет реальных `*.ts.net`, приватных ссылок, внутренних файлов, токенов GitHub, приватных ключей PEM, личных IP/путей);
+- синтаксис Python (`py_compile`) и `ast.parse` всех встроенных Python heredoc-блоков в `install.sh`, `update.sh`, `restore.sh`, `usr/local/bin/ai-node.sh`;
+- валидность `etc/xray/config.example.json`, `opt/AdGuardHome/AdGuardHome.example.yaml` (PyYAML, без табуляции) и [`versions.env`](versions.env);
+- `bash -n`, `shellcheck -S warning` и `--dry-run --yes` smoke-проверки `install.sh` / `update.sh`;
 - полный прогон `unittest`.

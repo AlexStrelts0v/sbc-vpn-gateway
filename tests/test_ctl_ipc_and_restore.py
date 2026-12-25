@@ -545,5 +545,99 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             tg_bot._ctl_svc_lock.release()
 
 
+
+class TestBackupManifest(unittest.TestCase):
+    def test_backup_includes_tailscale_state_sysctl_98_and_00_no_password(self):
+        expected_present = {
+            "/etc/wireguard",
+            "/etc/xray",
+            "/opt/AdGuardHome/AdGuardHome.yaml",
+            "/opt/AdGuardHome/data/leases.json",
+            "/etc/sysctl.d/98-low-mem.conf",
+            "/etc/sysctl.d/99-net-tune.conf",
+            "/etc/systemd/system.conf.d/10-watchdog.conf",
+            "/etc/vpnpi/install.env",
+            "/etc/vpnpi-installed.env",
+            "/etc/systemd/system/tailscaled.service.d",
+            "/etc/systemd/system/wg-quick@wg0.service.d",
+            "/etc/ssh/sshd_config.d/00-no-password.conf",
+            "/etc/ssl/vpnpi",
+            "/var/lib/tailscale/tailscaled.state",
+        }
+        tar_calls = []
+
+        def fake_sp_run(cmd, **kwargs):
+            if cmd[:2] == ["crontab", "-l"]:
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            if cmd[0] == "tar":
+                tar_calls.append(cmd)
+                # Touch output archive so os.chmod and open(..., "rb") succeed
+                with open(cmd[2], "wb") as f:
+                    f.write(b"fake-tar")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        fake_conn = mock.Mock()
+        fake_conn.sock = mock.Mock()
+        fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda *a: b'{"ok":true}')
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             mock.patch("tempfile.TemporaryDirectory", return_value=mock.MagicMock(__enter__=lambda s: tmpdir, __exit__=lambda s, *a: False)), \
+             mock.patch("os.path.exists", side_effect=lambda p: p in expected_present), \
+             mock.patch("glob.glob", return_value=[]), \
+             mock.patch.object(bot_ext.sp, "run", side_effect=fake_sp_run), \
+             mock.patch.object(bot_ext, "tg_get_mode", return_value="wg0"), \
+             mock.patch.object(bot_ext, "IPv4HTTPSConnection", return_value=fake_conn):
+            bot_ext.backup(tok="123:ABC", adm="999")
+
+        self.assertEqual(len(tar_calls), 1)
+        tar_args = tar_calls[0]
+        self.assertIn("/var/lib/tailscale/tailscaled.state", tar_args)
+        self.assertIn("/etc/sysctl.d/98-low-mem.conf", tar_args)
+        self.assertIn("/etc/systemd/system.conf.d/10-watchdog.conf", tar_args)
+        self.assertIn("/etc/vpnpi/install.env", tar_args)
+        self.assertIn("/etc/vpnpi-installed.env", tar_args)
+        self.assertIn("/etc/systemd/system/tailscaled.service.d", tar_args)
+        self.assertIn("/etc/systemd/system/wg-quick@wg0.service.d", tar_args)
+        self.assertIn("/etc/ssh/sshd_config.d/00-no-password.conf", tar_args)
+        self.assertIn("/etc/ssl/vpnpi", tar_args)
+        self.assertNotIn("/etc/ssh/sshd_config.d/99-no-password.conf", tar_args)
+
+    def test_backup_picks_up_arbitrary_nmconnection_via_glob(self):
+        custom_nm = "/etc/NetworkManager/system-connections/lan-static.nmconnection"
+        tar_calls = []
+
+        def fake_glob(pattern):
+            if pattern == "/etc/NetworkManager/system-connections/*.nmconnection":
+                return [custom_nm]
+            return []
+
+        def fake_sp_run(cmd, **kwargs):
+            if cmd[:2] == ["crontab", "-l"]:
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            if cmd[0] == "tar":
+                tar_calls.append(cmd)
+                with open(cmd[2], "wb") as f:
+                    f.write(b"fake-tar")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        fake_conn = mock.Mock()
+        fake_conn.sock = mock.Mock()
+        fake_conn.getresponse.return_value = mock.Mock(status=200, read=lambda *a: b'{"ok":true}')
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             mock.patch("tempfile.TemporaryDirectory", return_value=mock.MagicMock(__enter__=lambda s: tmpdir, __exit__=lambda s, *a: False)), \
+             mock.patch("os.path.exists", side_effect=lambda p: p == custom_nm), \
+             mock.patch("glob.glob", side_effect=fake_glob), \
+             mock.patch.object(bot_ext.sp, "run", side_effect=fake_sp_run), \
+             mock.patch.object(bot_ext, "tg_get_mode", return_value="wg0"), \
+             mock.patch.object(bot_ext, "IPv4HTTPSConnection", return_value=fake_conn):
+            bot_ext.backup(tok="123:ABC", adm="999")
+
+        self.assertEqual(len(tar_calls), 1)
+        self.assertIn(custom_nm, tar_calls[0])
+
+
 if __name__ == "__main__":
     unittest.main()

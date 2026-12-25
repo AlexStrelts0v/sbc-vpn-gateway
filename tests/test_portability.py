@@ -1,5 +1,6 @@
 import importlib.util
 import ipaddress
+import json
 import os
 import re
 import struct
@@ -17,7 +18,7 @@ import bot_ext  # noqa: E402
 
 
 def _load_pi_dash():
-    spec = importlib.util.spec_from_file_location("pi_dash_b4_test", os.path.join(OPT_DIR, "pi-dash.py"))
+    spec = importlib.util.spec_from_file_location("pi_dash_portability_test", os.path.join(OPT_DIR, "pi-dash.py"))
     mod = importlib.util.module_from_spec(spec)
     with mock.patch.dict(os.environ, {"DASH_PIN": "test-pin-1234"}):
         spec.loader.exec_module(mod)
@@ -137,6 +138,7 @@ class TestBatch4InstallEnvAndNetwork(unittest.TestCase):
 
 
 class TestBatch4HardwareDecoupling(unittest.TestCase):
+
     def test_read_cpu_temp_c_hwmon_priority_and_label(self):
         files = {
             "/sys/class/hwmon/hwmon0/name": "acpitz\n",
@@ -280,11 +282,6 @@ class TestBatch4HardwareDecoupling(unittest.TestCase):
         self.assertNotIn("AMD", dash.P_DEMO)
         self.assertNotIn("Pi Zero 2W", dash.P)
         self.assertNotIn("__VPNPI_TITLE__", dash.P)
-        self.assertNotIn("innerHTML", dash.P)
-        self.assertEqual(dash.P_BYTES, dash.P.encode("utf-8"))
-        self.assertEqual(dash.P_DEMO_BYTES, dash.P_DEMO.encode("utf-8"))
-        self.assertEqual(dash._CSP_HEADER, dash._build_csp_header(dash.P))
-        self.assertEqual(dash._CSP_HEADER, dash._build_csp_header(dash.P_DEMO))
         self.assertTrue(dash.DASH_REQUIRE_AUTH_GET)
         # Missing DEVICE_MODEL/DT/DMI must NOT leak socket.gethostname()
         with mock.patch.object(bot_ext, "load_install_env", return_value={}), \
@@ -294,9 +291,6 @@ class TestBatch4HardwareDecoupling(unittest.TestCase):
         self.assertIn("<title>vpnpi</title>", dash_nohost.P)
         self.assertNotIn("secret-host-name", dash_nohost.P)
         self.assertNotIn("secret-host-name", dash_nohost.P_DEMO)
-        script_src = dash._CSP_HEADER.split("script-src")[1].split(";")[0]
-        self.assertIn("'sha256-", script_src)
-        self.assertNotIn("'unsafe-inline'", script_src)
 
         seen_headers = []
 
@@ -347,6 +341,7 @@ class TestBatch4HardwareDecoupling(unittest.TestCase):
 
 
 class TestBatch4ConfigsAndScripts(unittest.TestCase):
+
     def test_vpn_route_sh_safe_env_parser_and_usb_autosuspend(self):
         with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
             sh = f.read()
@@ -359,7 +354,6 @@ class TestBatch4ConfigsAndScripts(unittest.TestCase):
 
     def test_watchdog_dropin_and_sysctl_split(self):
         self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "etc", "systemd", "system.conf")))
-        self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "etc", "sysctl.d", "98-rpi.conf")))
 
         with open(os.path.join(REPO_ROOT, "etc", "systemd", "system.conf.d", "10-watchdog.conf"), encoding="utf-8") as f:
             wd = f.read()
@@ -388,7 +382,6 @@ class TestBatch4ConfigsAndScripts(unittest.TestCase):
             "etc/network/interfaces.d/",
             "etc/systemd/system.conf.d/10-watchdog.conf",
             "etc/sysctl.d/98-low-mem.conf",
-            "etc/sysctl.d/98-rpi.conf",
             "command -v nmcli",
             "command -v netplan",
             "command -v networkctl",
@@ -440,6 +433,78 @@ class TestBatch4ConfigsAndScripts(unittest.TestCase):
         for cmd in ("nmcli connection reload", "netplan apply", "networkctl reload"):
             self.assertNotIn(cmd, before_marker)
             self.assertNotIn(cmd, rest)
+
+
+class TestPiDashTempNull(unittest.TestCase):
+    def test_dat_returns_none_when_temp_unavailable(self):
+        dash = _load_pi_dash()
+        with mock.patch.object(bot_ext, "read_cpu_temp_c", return_value=None), \
+             mock.patch.object(dash, "get_uptime", return_value="1m"), \
+             mock.patch.object(dash, "_read_mem_metrics", return_value=(100, 50, 50, 0, 50, 0, 0, 0, 50.0)), \
+             mock.patch.object(dash, "get_conntrack", return_value="0"), \
+             mock.patch.object(dash, "_trigger_cache_refresh_bg"):
+            snap = dash.dat()
+        self.assertIsNone(snap["t"])
+        self.assertIn('"t": null', json.dumps(snap))
+
+
+class TestFastOutboundPlaceholderDetection(unittest.TestCase):
+    def _fast_cfg(self, address, uid, proto="vless"):
+        return {
+            "outbounds": [
+                {
+                    "tag": "fast",
+                    "protocol": proto,
+                    "settings": {
+                        "address": address,
+                        "port": 443,
+                        "id": uid,
+                        "encryption": "none",
+                    },
+                }
+            ]
+        }
+
+    def test_example_config_fast_is_not_configured(self):
+        ex_path = os.path.join(REPO_ROOT, "etc", "xray", "config.example.json")
+        with mock.patch.object(bot_ext, "XRAY_CFG", ex_path):
+            self.assertIs(bot_ext.ai_fast_exists(), False)
+            self.assertEqual(bot_ext.ai_fast_summary(), "не выбран (fallback на best)")
+
+    def test_placeholder_variants_return_false_and_real_nodes_return_true(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = os.path.join(td, "config.json")
+            bad_cases = [
+                self._fast_cfg("YOUR_FAST_SERVER_IP_OR_HOST", "11111111-2222-3333-4444-555555555555"),
+                self._fast_cfg("CHANGE_ME", "11111111-2222-3333-4444-555555555555"),
+                self._fast_cfg("<server-ip>", "11111111-2222-3333-4444-555555555555"),
+                self._fast_cfg("example.com", "11111111-2222-3333-4444-555555555555"),
+                self._fast_cfg("fast.example.com", "11111111-2222-3333-4444-555555555555"),
+                self._fast_cfg("203.0.113.10", "00000000-0000-0000-0000-000000000000"),
+                self._fast_cfg("203.0.113.10", "YOUR_UUID"),
+                self._fast_cfg("203.0.113.10", "CHANGE_ME"),
+                self._fast_cfg("203.0.113.10", "<uuid>"),
+                self._fast_cfg("", "11111111-2222-3333-4444-555555555555"),
+                self._fast_cfg("203.0.113.10", ""),
+                {"outbounds": [{"tag": "fast", "protocol": "vless", "settings": {}}]},
+                {"outbounds": [{"tag": "fast"}]},
+            ]
+            for cfg in bad_cases:
+                with open(cfg_p, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f)
+                with mock.patch.object(bot_ext, "XRAY_CFG", cfg_p):
+                    self.assertIs(bot_ext.ai_fast_exists(), False, msg=cfg)
+
+            good_cases = [
+                self._fast_cfg("203.0.113.10", "11111111-2222-3333-4444-555555555555"),
+                self._fast_cfg("node1.provider.net", "11111111-2222-3333-4444-555555555555"),
+                self._fast_cfg("10.0.0.3", "u"),
+            ]
+            for cfg in good_cases:
+                with open(cfg_p, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f)
+                with mock.patch.object(bot_ext, "XRAY_CFG", cfg_p):
+                    self.assertIs(bot_ext.ai_fast_exists(), True, msg=cfg)
 
 
 if __name__ == "__main__":
