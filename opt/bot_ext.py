@@ -9209,6 +9209,47 @@ def _redact_self_update_tail(tail):
     return _redact_sub_secrets(str(tail or ""), env=sub_env, extra_secrets=secrets)
 
 
+def _write_self_update_runner(runner_path, content):
+    """Атомарно записывает runner-скрипт самообновления с правами 0700 (root:root, O_NOFOLLOW)."""
+    if os.path.islink(runner_path):
+        raise OSError("Runner path is a symlink")
+    dname = os.path.dirname(runner_path) or "."
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_path = ""
+    fd = None
+    for _ in range(8):
+        cand = os.path.join(dname, f".runner-{os.urandom(6).hex()}.tmp")
+        try:
+            fd = os.open(cand, flags, 0o700)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if fd is None:
+        raise OSError("Failed to allocate unique temporary runner path")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            fd = None
+            if hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), 0o700)
+            if hasattr(os, "fchown") and hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.fchown(f.fileno(), 0, 0)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, runner_path)
+        _fsync_dir(dname)
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path:
+            _remove_path_safe(tmp_path)
+        raise
+
+
 def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None):
     """Запускает подготовленный update.sh отвязанно через systemd-run с сохранением итога в /run."""
     if not _project_prep_lock.acquire(blocking=False):
@@ -9263,14 +9304,21 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
         sha = _sanitize_install_meta_val(meta.get("sha"), allow_sha=True)
         ref = _sanitize_install_meta_val(meta.get("ref"))
         upd_flag = "1" if upgrade_bins else "0"
+        runner_path = os.path.join(stage_real, "vpnpi-self-update-runner.sh")
 
+        # Важно: не передавать скрипт инлайном в systemd-run (/bin/bash -c ...),
+        # т.к. systemd сам раскрывает $VAR / ${VAR} в ExecStart до запуска bash.
         runner_script = (
+            '#!/bin/bash\n'
             'set +e\n'
-            'STAGE_DIR="$1"; UPD_DIR="$2"; RES_FILE="$3"; VER="$4"; SHA="$5"; UPB="$6"\n'
-            'LOG_FILE=$(mktemp /run/vpnpi-self-update-log.XXXXXX)\n'
-            'ARGS="--yes"\n'
-            'if [ "$UPB" = "1" ]; then ARGS="--yes --upgrade-bins"; fi\n'
-            '(cd -- "$UPD_DIR" && "./update.sh" $ARGS) >"$LOG_FILE" 2>&1\n'
+            'RUNNER_PATH="$1"; STAGE_DIR="$2"; UPD_DIR="$3"; RES_FILE="$4"; VER="$5"; SHA="$6"; UPB="$7"\n'
+            'LOG_FILE=""\n'
+            'trap \'rm -f -- "$RUNNER_PATH" ${LOG_FILE:+"$LOG_FILE"}; rm -rf -- "$STAGE_DIR"\' EXIT\n'
+            'RES_DIR=$(dirname -- "$RES_FILE")\n'
+            'LOG_FILE=$(mktemp "${RES_DIR}/vpnpi-self-update-log.XXXXXX")\n'
+            'ARGS=(--yes)\n'
+            'if [ "$UPB" = "1" ]; then ARGS=(--yes --upgrade-bins); fi\n'
+            '(cd -- "$UPD_DIR" && ./update.sh "${ARGS[@]}") >"$LOG_FILE" 2>&1\n'
             'RC=$?\n'
             'python3 - "$RES_FILE" "$RC" "$VER" "$SHA" "$UPB" "$LOG_FILE" <<\'PY\'\n'
             'import json, os, re, sys, tempfile, time\n'
@@ -9332,7 +9380,8 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             '        pass\n'
             '    raise\n'
             'PY\n'
-            'rm -rf -- "$LOG_FILE" "$STAGE_DIR"\n'
+            'rm -f -- "$RUNNER_PATH" "$LOG_FILE"\n'
+            'rm -rf -- "$STAGE_DIR"\n'
         )
         cmd = [
             systemd_run,
@@ -9342,21 +9391,37 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             f"--setenv=VPNPI_INSTALL_SHA={sha}",
             f"--setenv=VPNPI_INSTALL_REF={ref}",
             f"--setenv=VPNPI_INSTALL_VERSION={ver}",
-            "/bin/bash", "-c", runner_script, "--",
-            stage_real, meta_dir, PROJECT_RESULT_FILE,
-            ver, sha, upd_flag,
+            "--",
+            "/bin/bash",
+            runner_path,
+            runner_path,
+            stage_real,
+            meta_dir,
+            PROJECT_RESULT_FILE,
+            ver,
+            sha,
+            upd_flag,
         ]
+        if any("$" in arg for arg in cmd):
+            return {"ok": False, "error": "Недопустимый символ '$' в аргументах запуска systemd-run."}
+        try:
+            _write_self_update_runner(runner_path, runner_script)
+        except OSError as e:
+            _remove_path_safe(runner_path)
+            return {"ok": False, "error": f"Не удалось записать runner-скрипт обновления: {e}"}
         # Атомарно забираем PROJECT_PREP_FILE до запуска systemd-run (и восстанавливаем при ошибке старта)
         _remove_path_safe(PROJECT_PREP_FILE)
         try:
             proc = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, check=False)
         except (OSError, sp.TimeoutExpired) as e:
+            _remove_path_safe(runner_path)
             try:
                 _atomic_write(PROJECT_PREP_FILE, raw_meta, mode=0o600, root_own=True)
             except OSError:
                 pass
             return {"ok": False, "error": f"Не удалось запустить systemd-run: {e}"}
         if proc.returncode != 0:
+            _remove_path_safe(runner_path)
             try:
                 _atomic_write(PROJECT_PREP_FILE, raw_meta, mode=0o600, root_own=True)
             except OSError:

@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess as sp
 import sys
 import tarfile
@@ -430,7 +431,8 @@ class TestProjectSelfUpdate(unittest.TestCase):
             self.assertFalse(bad_nonce["ok"])
             m_bad_sr.assert_not_called()
 
-            # systemd-run failure restores PROJECT_PREP_FILE
+            # systemd-run failure restores PROJECT_PREP_FILE and removes runner script
+            runner_expected = os.path.join(os.path.realpath(prep_meta["stage_dir"]), "vpnpi-self-update-runner.sh")
             with mock.patch.object(bot_ext, "_project_upd_root", return_value=os.path.realpath(td)), \
                  mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
                  mock.patch.object(bot_ext, "_self_update_active", return_value=False), \
@@ -440,14 +442,23 @@ class TestProjectSelfUpdate(unittest.TestCase):
                 fail_ap = bot_ext.apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=prep["prepared_at"])
             self.assertFalse(fail_ap["ok"])
             self.assertTrue(os.path.isfile(prep_f))
+            self.assertFalse(os.path.exists(runner_expected))
 
-            # Apply removes PROJECT_PREP_FILE before invoking systemd-run and uses cd && ./update.sh
+            # Apply writes 0700 runner script file (no inline -c, zero '$' in systemd-run argv)
             sr_cmds = []
             prep_exists_during_sr = []
+            runner_snapshot = {}
 
             def fake_sr(cmd, **_kw):
                 prep_exists_during_sr.append(os.path.exists(prep_f))
                 sr_cmds.append(cmd)
+                idx = cmd.index("/bin/bash")
+                rp = cmd[idx + 1]
+                runner_snapshot["path"] = rp
+                runner_snapshot["exists"] = os.path.isfile(rp) and not os.path.islink(rp)
+                with open(rp, "rb") as rf:
+                    runner_snapshot["raw"] = rf.read()
+                runner_snapshot["mode"] = os.stat(rp).st_mode & 0o777
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             with mock.patch.object(bot_ext, "_project_upd_root", return_value=os.path.realpath(td)), \
@@ -460,12 +471,36 @@ class TestProjectSelfUpdate(unittest.TestCase):
             self.assertTrue(ap["ok"])
             self.assertEqual(prep_exists_during_sr, [False])
             self.assertFalse(os.path.exists(prep_f))
-            self.assertIn("--unit=vpnpi-self-update", sr_cmds[0])
-            self.assertIn("--collect", sr_cmds[0])
-            self.assertIn("--no-block", sr_cmds[0])
-            self.assertIn("--setenv=VPNPI_INSTALL_VERSION=v2.1.0", sr_cmds[0])
-            self.assertIn('(cd -- "$UPD_DIR" && "./update.sh" $ARGS)', sr_cmds[0][sr_cmds[0].index("-c") + 1])
-            self.assertEqual(sr_cmds[0][-1], "1")
+            cmd0 = sr_cmds[0]
+            self.assertIn("--unit=vpnpi-self-update", cmd0)
+            self.assertIn("--collect", cmd0)
+            self.assertIn("--no-block", cmd0)
+            self.assertIn("--setenv=VPNPI_INSTALL_VERSION=v2.1.0", cmd0)
+            self.assertNotIn("-c", cmd0)
+            self.assertFalse(any("$" in arg for arg in cmd0), f"Unexpected '$' in systemd-run argv: {cmd0}")
+            self.assertTrue(runner_snapshot["exists"])
+            self.assertNotIn(b"\r", runner_snapshot["raw"])
+            self.assertTrue(runner_snapshot["raw"].startswith(b"#!/bin/bash\n"))
+            if os.name != "nt":
+                self.assertEqual(runner_snapshot["mode"], 0o700)
+            bash_idx = cmd0.index("/bin/bash")
+            self.assertEqual(
+                cmd0[bash_idx:],
+                [
+                    "/bin/bash",
+                    runner_expected,
+                    runner_expected,
+                    os.path.realpath(prep_meta["stage_dir"]),
+                    os.path.realpath(prep_meta["dir"]),
+                    res_f,
+                    "v2.1.0",
+                    "",
+                    "1",
+                ],
+            )
+            # Clean up snapshot file left by mocked systemd-run before next test step
+            self.assertTrue(os.path.isfile(runner_expected))
+            os.unlink(runner_expected)
 
             # Active self-update refuses prepare/apply/cancel
             with mock.patch.object(bot_ext, "_self_update_active", return_value=True):
@@ -505,6 +540,124 @@ class TestProjectSelfUpdate(unittest.TestCase):
             self.assertNotIn("123456:TEST_TOKEN", rep)
             self.assertIsNone(rep2)
             self.assertFalse(os.path.exists(res_f))
+
+    def test_runner_script_executes_update_sh_writes_result_and_cleans_up(self):
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            for cand in (r"C:\Program Files\Git\bin\bash.exe", "/bin/bash", "/usr/bin/bash"):
+                if os.path.exists(cand):
+                    bash_bin = cand
+                    break
+        if not bash_bin:
+            self.skipTest("bash binary not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            root_real = os.path.realpath(td)
+            stage_dir = os.path.join(root_real, "vpnpi-upd-inttest")
+            upd_dir = os.path.join(stage_dir, "src")
+            os.makedirs(upd_dir, exist_ok=True)
+            prep_f = os.path.join(root_real, "prep.json")
+            res_f = os.path.join(root_real, "res.json")
+            record_f = os.path.join(root_real, "recorded.json")
+            fake_bin = os.path.join(root_real, "fakebin")
+            os.makedirs(fake_bin, exist_ok=True)
+            # Ensure python3 is callable inside Git Bash / minimal PATH
+            if os.name == "nt":
+                py_fwd = sys.executable.replace("\\", "/")
+                py3_shim = os.path.join(fake_bin, "python3")
+                with open(py3_shim, "w", encoding="utf-8", newline="\n") as sf:
+                    sf.write(f'#!/bin/bash\nexec "{py_fwd}" "$@"\n')
+                os.chmod(py3_shim, 0o755)
+            else:
+                os.symlink(sys.executable, os.path.join(fake_bin, "python3"))
+
+            rec_posix = record_f.replace("\\", "/")
+            fake_update = os.path.join(upd_dir, "update.sh")
+            with open(fake_update, "w", encoding="utf-8", newline="\n") as uf:
+                uf.write(
+                    "#!/bin/bash\n"
+                    f'python3 - "{rec_posix}" "$VPNPI_INSTALL_SHA" "$VPNPI_INSTALL_REF" "$VPNPI_INSTALL_VERSION" "$@" <<\'PY\'\n'
+                    "import json, os, sys\n"
+                    "with open(sys.argv[1], 'w', encoding='utf-8') as out:\n"
+                    "    json.dump({'cwd': os.getcwd(), 'sha': sys.argv[2], 'ref': sys.argv[3], 'ver': sys.argv[4], 'args': sys.argv[5:]}, out)\n"
+                    "PY\n"
+                    'echo "update OK token=ghp_FAKEINTEGRATION99"\n'
+                )
+            os.chmod(fake_update, 0o755)
+
+            meta = {
+                "repo": "acme/gw",
+                "mode": "releases",
+                "ref": "v2.1.0",
+                "version": "v2.1.0",
+                "sha": "a" * 40,
+                "stage_dir": stage_dir,
+                "dir": upd_dir,
+                "prepared_at": int(time.time()),
+            }
+            with open(prep_f, "w", encoding="utf-8") as pf:
+                json.dump(meta, pf)
+
+            captured = []
+
+            def fake_sr(cmd, **_kw):
+                captured.append(cmd)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(bot_ext, "_project_upd_root", return_value=root_real), \
+                 mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
+                 mock.patch.object(bot_ext, "PROJECT_RESULT_FILE", res_f), \
+                 mock.patch.object(bot_ext, "_self_update_active", return_value=False), \
+                 mock.patch.object(bot_ext.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                 mock.patch.object(bot_ext.sp, "run", side_effect=fake_sr):
+                ap = bot_ext.apply_prepared_project_update(upgrade_bins=True, expected_prepared_at=meta["prepared_at"])
+
+            self.assertTrue(ap["ok"], ap)
+            cmd = captured[0]
+            self.assertNotIn("-c", cmd)
+            self.assertFalse(any("$" in a for a in cmd), cmd)
+
+            env = dict(os.environ)
+            env["PATH"] = fake_bin + os.pathsep + env.get("PATH", "")
+            for tok in cmd:
+                if tok.startswith("--setenv="):
+                    k, v = tok[len("--setenv="):].split("=", 1)
+                    env[k] = v
+            env["VPNPI_GIT_TOKEN"] = "ghp_FAKEINTEGRATION99"
+
+            bash_idx = cmd.index("/bin/bash")
+            run_args = [a.replace("\\", "/") for a in cmd[bash_idx + 1:]]
+            runner_path = cmd[bash_idx + 1]
+            self.assertTrue(os.path.isfile(runner_path))
+            proc = sp.run([bash_bin, *run_args], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+            # Verify update.sh received exact cwd, flags, and VPNPI_INSTALL_* env vars
+            with open(record_f, encoding="utf-8") as rf:
+                rec = json.load(rf)
+            self.assertEqual(os.path.realpath(rec["cwd"]), os.path.realpath(upd_dir))
+            self.assertEqual(rec["args"], ["--yes", "--upgrade-bins"])
+            self.assertEqual(rec["sha"], "a" * 40)
+            self.assertEqual(rec["ref"], "v2.1.0")
+            self.assertEqual(rec["ver"], "v2.1.0")
+
+            # Verify result JSON written cleanly and secret redacted
+            self.assertTrue(os.path.isfile(res_f))
+            with open(res_f, encoding="utf-8") as rf:
+                res = json.load(rf)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["rc"], 0)
+            self.assertEqual(res["version"], "v2.1.0")
+            self.assertEqual(res["sha"], "a" * 40)
+            self.assertTrue(res["upgrade_bins"])
+            self.assertIn("update OK", res["output_tail"])
+            self.assertNotIn("ghp_FAKEINTEGRATION99", res["output_tail"])
+
+            # Verify runner script, staging dir, and temp log were all cleaned up
+            self.assertFalse(os.path.exists(runner_path))
+            self.assertFalse(os.path.exists(stage_dir))
+            leftover_logs = [n for n in os.listdir(root_real) if n.startswith("vpnpi-self-update-log.")]
+            self.assertEqual(leftover_logs, [])
 
     def test_bin_updates_tick_deduplicates_project_alert(self):
         with tempfile.TemporaryDirectory() as td:
