@@ -255,7 +255,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 | --- | --- | --- | --- |
 | Чистая установка (сертификатов ещё нет) | `DASH_REQUIRE_AUTH_GET=1` *(дефолт)*, `DASH_HTTP_DEMO=0` | не запущен | Доступен в LAN; `GET /api`, `GET /api/history` и `GET /api/updates` требуют `X-Auth-Token` (`DASH_PIN`) |
 | Tailscale HTTPS настроен *(рекомендуется)* | `DASH_REQUIRE_AUTH_GET=1`, `DASH_HTTP_DEMO=0` *(дефолт)* | Активен (`ThreadedTLSServer`, `/etc/ssl/vpnpi/{cert,key}.pem`) | **Полностью отключён** |
-| Tailscale HTTPS + гостевая витрина | `DASH_REQUIRE_AUTH_GET=1`, `DASH_HTTP_DEMO=1` | Активен (полный функционал по PIN) | **Read-only demo-режим**: изолирован независимо от `_tls_active`; отдаёт агрегаты и графики `/api/history` без секретов, MAC-адресов и кнопок управления; любой `POST` → `403 Demo Mode` |
+| Tailscale HTTPS + гостевая витрина | `DASH_REQUIRE_AUTH_GET=1`, `DASH_HTTP_DEMO=1` | Активен (полный функционал по PIN) | **Read-only витрина**: изолирована независимо от `_tls_active`; отдаёт живую телеметрию, графики `/api/history`, статусы служб/узлов и список устройств без MAC-адресов и `wg_profiles`, разрешает `POST /probe` без PIN (cooldown `10` с → `429`); все остальные `POST` → `403 Demo Mode` |
 
 > **Примечание об обновлении с `v1.x`:** дефолт `DASH_REQUIRE_AUTH_GET=1` применяется к новым установкам и когда переменная отсутствует в окружении; существующий пользовательский `/etc/default/pi-dash` при `update.sh` не перезаписывается.
 

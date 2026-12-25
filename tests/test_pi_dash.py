@@ -2098,6 +2098,8 @@ class TestBatch3DashSecurity(unittest.TestCase):
         pi_dash.DASH_REQUIRE_AUTH_GET = self._orig_req_auth
         with pi_dash._pin_fail_lock:
             pi_dash._pin_fails.clear()
+        with pi_dash._demo_probe_lock:
+            pi_dash._demo_probe_last_ts = -999.0
 
     def test_http_demo_startup_and_example_env(self):
         self.assertFalse(pi_dash._should_start_http_server(tls_active=True, http_demo=False))
@@ -2120,33 +2122,57 @@ class TestBatch3DashSecurity(unittest.TestCase):
         sample_dat = {
             "t": 45.0,
             "up": "1d",
-            "devices": [{"name": "Phone", "ip": "192.168.0.10", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False}],
+            "cpu": 12.5,
+            "services": {"wg-quick@wg0": True, "AdGuardHome": True, "xray-ai": True},
+            "xray_all": False,
+            "xray_all_auto": False,
+            "p2p_block": True,
+            "wg_info": {"active": True, "handshake": "10 seconds ago", "rx_total": "1 MiB", "tx_total": "2 MiB"},
+            "dl": ["Phone (192.168.0.10)"],
+            "devices": [{"name": "Phone", "ip": "192.168.0.10", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": True, "is_gw": False}],
             "wg_profile": "main-prof",
             "wg_profiles": ["main-prof", "backup-prof"],
-            "ai": {"mode": "best", "node": "SecretNode1", "limited": False},
-            "tg": {"mode": "xray", "nodes": ["TgNode1", "TgNode2"], "limited": False},
-            "fast": {"exists": True, "remark": "FastSecret", "country": "NL", "limited": False, "no_yt_ads": False, "ms": 50, "mbps": 40.0},
+            "ai": {"mode": "best", "node": "DE Frankfurt", "limited": False},
+            "tg": {"mode": "xray", "nodes": ["NL-1", "FI-2"], "limited": False},
+            "fast": {"exists": True, "remark": "FI Fast", "country": "FI", "limited": False, "no_yt_ads": True, "ms": 50, "mbps": 40.0},
         }
         with mock.patch.object(pi_dash, "dat", return_value=sample_dat) as m_dat:
             hg = _b3_mk_handler("GET", "/api", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             hg.do_GET()
         self.assertEqual(hg._status, 200)
-        m_dat.assert_not_called()
+        m_dat.assert_called_once()
         d = _b3_resp_json(hg)
         self.assertTrue(d.get("http_demo"))
-        self.assertEqual(d["devices"], [])
-        self.assertEqual(d["dl"], [])
-        self.assertEqual(d["devices_summary"], {"online": 0, "total": 0, "bypass": 0})
+        self.assertEqual(d["t"], 45.0)
+        self.assertEqual(d["cpu"], 12.5)
+        self.assertEqual(d["services"]["wg-quick@wg0"], True)
+        self.assertEqual(d["wg_info"]["active"], True)
+        self.assertEqual(d["p2p_block"], True)
+        self.assertEqual(d["devices"], [{"name": "Phone", "ip": "192.168.0.10", "mac": "", "online": True, "bypass": True, "is_gw": False}])
+        self.assertEqual(d["dl"], ["Phone (192.168.0.10)"])
+        self.assertEqual(d["devices_summary"], {"online": 1, "total": 1, "bypass": 1})
+        self.assertNotIn("aa:bb:cc:dd:ee:01", json.dumps(d, ensure_ascii=False))
         self.assertEqual(d["wg_profile"], "")
         self.assertEqual(d["wg_profiles"], [])
-        self.assertEqual(d["ai"]["node"], "")
-        self.assertEqual(d["tg"]["nodes"], [])
-        self.assertEqual(d["fast"], None)
+        self.assertEqual(d["ai"]["node"], "DE Frankfurt")
+        self.assertEqual(d["tg"]["nodes"], ["NL-1", "FI-2"])
+        self.assertEqual(d["fast"]["remark"], "FI Fast")
 
-        hp = _b3_mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
-        hp.do_POST()
-        self.assertEqual(hp._status, 403)
-        self.assertEqual(_b3_resp_json(hp)["error"], "Demo Mode")
+        # POST /probe allowed without PIN in demo mode, with 10s cooldown -> 429
+        fake_probe = {"ok": True, "all_ok": True, "ts": 123, "results": [{"id": "dns", "label": "DNS", "ok": True, "ms": 2.0, "detail": "OK"}]}
+        with pi_dash._demo_probe_lock:
+            pi_dash._demo_probe_last_ts = -999.0
+        with mock.patch.object(pi_dash, "run_smoke_probe", side_effect=lambda release_lock=None: (release_lock.release() if release_lock else None) or fake_probe) as m_probe:
+            hp1 = _b3_mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
+            hp1.do_POST()
+            hp2 = _b3_mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
+            hp2.do_POST()
+        self.assertEqual(hp1._status, 200)
+        self.assertTrue(_b3_resp_json(hp1)["ok"])
+        self.assertEqual(m_probe.call_count, 1)
+        self.assertEqual(hp2._status, 429)
+        self.assertIn("retry-after", hp2._resp_headers)
+        self.assertEqual(_b3_resp_json(hp2)["error"], "Too Many Requests")
 
         # JS blocks PIN/mutations and checks location.protocol === "http:"
         self.assertIn('location.protocol==="http:"', pi_dash.P)
@@ -2210,25 +2236,57 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertNotIn("HTTPS Required", uh_body)
         self.assertIn("renderAllCharts();", uh_body)
 
-        # 2) Access card badge shows Демо (read-only) without clearing localStorage
+        # 2) Header badge & access card badge show Витрина without clearing localStorage or mentioning PIN
+        self.assertIn('<span id=demobadge class="badge gw" style="display:none">Витрина</span>', html)
         m_auth = re.search(r"function updateAuthUi\(\)\{(.*?)\n\}", html, re.S)
         self.assertIsNotNone(m_auth)
         auth_body = m_auth.group(1)
         self.assertIn("const demo=isHttpDemo();", auth_body)
-        self.assertIn('ps.textContent="Демо (read-only)";', auth_body)
+        self.assertIn('ps.textContent="Витрина";', auth_body)
+        self.assertNotIn("Демо (read-only)", html)
         self.assertNotIn("clearStoredPin", auth_body)
         self.assertNotIn("removeItem", auth_body)
 
-        # 3) Control card hidden on overview and grid collapses cleanly to 1 column
-        self.assertIn(".ov-bottom.single{grid-template-columns:1fr}", html)
-        self.assertIn("<div id=ovbottom class=ov-bottom>", html)
+        # 3) Control card stays visible with #prbbtn/#probemin; mutating controls hidden; search/filter/disabled switches stay active
         self.assertIn("<div id=ctrlcard class=card>", html)
         m_demo = re.search(r"function applyHttpDemoUi\(on\)\{(.*?)\n\}", html, re.S)
         self.assertIsNotNone(m_demo)
         demo_body = m_demo.group(1)
-        self.assertIn('"ctrlcard"', demo_body)
-        self.assertIn('ovb.classList.toggle("single",next);', demo_body)
+        m_hide = re.search(r"const hideIds=\[(.*?)\];", demo_body)
+        self.assertIsNotNone(m_hide)
+        hide_ids_str = m_hide.group(1)
+        for hidden_id in ('"xallbtn"', '"p2pbtn"', '"dnsbtn"', '"rtbtn"', '"nettopcard"', '"updcard"', '"svcmgrcard"', '"expbtn"'):
+            self.assertIn(hidden_id, hide_ids_str)
+        for kept_id in ('"ctrlcard"', '"prbbtn"', '"prbbtn2"', '"devsearch"', '"devflt"'):
+            self.assertNotIn(kept_id, hide_ids_str)
+        self.assertNotIn(".sw-wrap", demo_body)
+        self.assertIn('db.style.display=next?"inline-flex":"none";', demo_body)
+        self.assertIn("Гостевая витрина:", demo_body)
+        self.assertNotIn("PIN.", demo_body.split("Гостевая витрина:", 1)[1].split(":", 1)[0])
         self.assertIn("updateAuthUi();", demo_body)
+        self.assertIn("renderDevices();", demo_body)
+
+        # 4) runProbe works in demo mode without PIN
+        m_probe = re.search(r"async function runProbe\(triggerBtn\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_probe)
+        self.assertIn("if(isHttpDemo()){", m_probe.group(1))
+        self.assertIn('fetchWithTimeout("/probe",{method:"POST"},15000)', m_probe.group(1))
+
+        # 5) Command palette allows Диагностика (probe) and excludes Система (export) in demo mode
+        self.assertIn('const allowedGrps=new Set(["Раздел","Вид","Графики","Диагностика"]);', html)
+
+        # 6) Minor polish: Russian legend Temp label and handshake detail in run_smoke_probe
+        self.assertIn("></span>Темп. (°C)</button>", html)
+        self.assertNotIn("Temp (°C)", html)
+        self.assertEqual(pi_dash._fmt_wg_handshake_ru("1 minute, 23 seconds ago"), "1м 23с назад")
+        self.assertEqual(pi_dash._fmt_wg_handshake_ru("now"), "только что")
+        self.assertEqual(pi_dash._fmt_wg_handshake_ru("(none)"), "нет данных")
+        with mock.patch.object(pi_dash.bot_ext, "_run_out", return_value="interface: wg0\n  latest handshake: 42 seconds ago\n"), \
+             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=18.5):
+            ok_w, rtt_w, det_w = pi_dash._probe_wg0_circuit()
+        self.assertTrue(ok_w)
+        self.assertEqual(rtt_w, 18.5)
+        self.assertEqual(det_w, "обновление ключа 42с назад")
 
     def test_wait_for_shutdown_sigterm_stops_tls_server(self):
         fake_tls = mock.MagicMock()
@@ -2312,43 +2370,61 @@ class TestBatch3DashSecurity(unittest.TestCase):
 
         # 5) Simultaneously DASH_REQUIRE_AUTH_GET=1 + DASH_HTTP_DEMO=1 over HTTP with TLS active
         pi_dash.DASH_HTTP_DEMO = True
-        with mock.patch.object(pi_dash, "dat") as m_dat:
+        live_demo_dat = {
+            "t": 42.0,
+            "cpu": 10.0,
+            "services": {"wg-quick@wg0": True},
+            "dl": ["Phone (192.168.0.10)"],
+            "devices": [{"name": "Phone", "ip": "192.168.0.10", "mac": "aa:bb:cc:dd:ee:01", "online": True, "bypass": False, "is_gw": False}],
+            "wg_profile": "main",
+            "wg_profiles": ["main", "alt"],
+            "ai": {"mode": "best", "node": "DE-1", "limited": False},
+            "tg": {"mode": "xray", "nodes": ["NL-1"], "limited": False},
+        }
+        with mock.patch.object(pi_dash, "dat", return_value=live_demo_dat) as m_dat:
             h_demo = _b3_mk_handler("GET", "/api", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             h_demo.do_GET()
         self.assertEqual(h_demo._status, 200)
-        m_dat.assert_not_called()
+        m_dat.assert_called_once()
         dd = _b3_resp_json(h_demo)
         self.assertTrue(dd["http_demo"])
-        self.assertEqual(dd["devices"], [])
-        self.assertEqual(dd["dl"], [])
-        self.assertEqual(dd["devices_summary"], {"online": 0, "total": 0, "bypass": 0})
+        self.assertEqual(dd["t"], 42.0)
+        self.assertEqual(dd["devices"], [{"name": "Phone", "ip": "192.168.0.10", "mac": "", "online": True, "bypass": False, "is_gw": False}])
+        self.assertEqual(dd["dl"], ["Phone (192.168.0.10)"])
+        self.assertEqual(dd["devices_summary"], {"online": 1, "total": 1, "bypass": 0})
+        self.assertEqual(dd["wg_profile"], "")
         self.assertEqual(dd["wg_profiles"], [])
-        self.assertEqual(dd["ai"]["node"], "")
-        self.assertEqual(dd["tg"]["nodes"], [])
+        self.assertEqual(dd["ai"]["node"], "DE-1")
+        self.assertEqual(dd["tg"]["nodes"], ["NL-1"])
 
-        with mock.patch.object(pi_dash._history, "snapshot") as m_snap:
+        fake_pts = [{"ts": 100, "cpu": 10.0, "temp": 41.0, "ram": 30.0}]
+        with mock.patch.object(pi_dash._history, "snapshot", return_value=fake_pts) as m_snap:
             h_demo_h = _b3_mk_handler("GET", "/api/history", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             h_demo_h.do_GET()
         self.assertEqual(h_demo_h._status, 200)
-        m_snap.assert_not_called()
+        m_snap.assert_called_once()
         hd = _b3_resp_json(h_demo_h)
         self.assertTrue(hd["http_demo"])
-        self.assertEqual(hd["points"], [])
+        self.assertEqual(hd["points"], fake_pts)
 
-        with mock.patch.object(pi_dash._history, "query") as m_qry:
+        with mock.patch.object(pi_dash._history, "query", return_value=("1h", 30, fake_pts)) as m_qry:
             h_demo_hr = _b3_mk_handler("GET", "/api/history?range=1h", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             h_demo_hr.do_GET()
         self.assertEqual(h_demo_hr._status, 200)
-        m_qry.assert_not_called()
+        m_qry.assert_called_once_with("1h")
         hdr = _b3_resp_json(h_demo_hr)
         self.assertTrue(hdr["http_demo"])
         self.assertEqual(hdr["range"], "1h")
         self.assertEqual(hdr["step_sec"], 30)
-        self.assertEqual(hdr["points"], [])
+        self.assertEqual(hdr["points"], fake_pts)
 
-        # 5b) Demo mode isolates regardless of _tls_active=False and returns 403 Demo Mode for ALL POST routes
+        # 5b) Demo mode isolates regardless of _tls_active=False and returns 403 Demo Mode for ALL mutating POST routes
         pi_dash._tls_active = False
-        for post_p in ("/xray_all", "/restart", "/dns", "/routes", "/bypass", "/probe", "/api/logs", "/api/net_top"):
+        for post_p in (
+            "/xray_all", "/wg_profile", "/p2p_block", "/bypass", "/ag_pause",
+            "/restart", "/dns", "/routes", "/change_pin", "/api/service/restart",
+            "/api/system/reboot", "/api/updates/check", "/api/logs", "/api/net_top",
+        ):
             h_dp = _b3_mk_handler("POST", post_p, headers={"Host": "192.168.0.2:8888", "X-Auth-Token": pin}, is_tls=False)
             h_dp.do_POST()
             self.assertEqual(h_dp._status, 403, msg=post_p)
@@ -2421,6 +2497,8 @@ class TestBatch3DashConcurrencyAndBugs(unittest.TestCase):
         pi_dash.DASH_REQUIRE_AUTH_GET = self._orig_req_auth
         with pi_dash._pin_fail_lock:
             pi_dash._pin_fails.clear()
+        with pi_dash._demo_probe_lock:
+            pi_dash._demo_probe_last_ts = -999.0
 
     def test_mut_sem_isolation_from_get_api(self):
         self.assertLess(pi_dash._mut_sem._value, pi_dash.ThreadedTLSServer._req_sem._value)
@@ -3517,7 +3595,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
             snap = pi_dash.dat()
         self.assertEqual(snap["pw"], "Н/Д")
 
-    def test_m1_sanitize_api_for_demo_hides_devices_and_dl(self):
+    def test_m1_sanitize_api_for_demo_hides_mac_and_wg_profiles(self):
         payload = {
             "dl": ["🟢 SecretLaptop (192.168.0.55)"],
             "devices": [
@@ -3527,21 +3605,28 @@ class TestPiDashMiscRegressions(unittest.TestCase):
             ],
             "wg_profile": "main",
             "wg_profiles": ["main", "alt"],
-            "ai": {"mode": "best", "node": "SecretNode", "limited": True},
+            "ai": {"mode": "best", "node": "DE Node", "limited": True},
             "tg": {"mode": "xray", "nodes": ["TG1"], "limited": False},
             "fast": {"exists": True, "remark": "FastNode", "country": "NL", "limited": False, "no_yt_ads": False, "ms": 40, "mbps": 50.0},
         }
         out = pi_dash._sanitize_api_for_demo(payload)
         self.assertTrue(out["http_demo"])
-        self.assertEqual(out["dl"], [])
-        self.assertEqual(out["devices"], [])
+        self.assertEqual(out["dl"], payload["dl"])
+        self.assertEqual(len(out["devices"]), 3)
+        self.assertEqual(out["devices"][0], {"name": "SecretLaptop", "ip": "192.168.0.55", "mac": "", "online": True, "bypass": True, "is_gw": False})
+        self.assertEqual(out["devices"][1]["is_gw"], True)
         self.assertEqual(out["devices_summary"], {"online": 2, "total": 3, "bypass": 1})
+        self.assertEqual(out["wg_profile"], "")
+        self.assertEqual(out["wg_profiles"], [])
+        self.assertEqual(out["ai"]["node"], "DE Node")
+        self.assertEqual(out["tg"]["nodes"], ["TG1"])
+        self.assertEqual(out["fast"]["remark"], "FastNode")
         dumped = json.dumps(out, ensure_ascii=False)
-        for leak in ("SecretLaptop", "OldPhone", "192.168.0.55", "192.168.0.77", "aa:bb:cc:dd:ee:01", "SecretNode", "FastNode"):
+        for leak in ("aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"):
             self.assertNotIn(leak, dumped, leak)
-        # Frontend handles devices_summary cleanly
+        # Frontend renders live devices with empty MAC hidden and disabled switches in demo
         self.assertIn("renderDevices(d.devices||[],d.devices_summary)", pi_dash.P)
-        self.assertIn("lastApiData.devices_summary", pi_dash.P)
+        self.assertIn("if(d.mac||demo){", pi_dash.P)
         self.assertEqual(pi_dash._CSP_HEADER, pi_dash._build_csp_header(pi_dash.P))
 
     def test_ui_polish_contrast_mobile_demo_copy_and_safety(self):
@@ -3565,13 +3650,16 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertNotIn(".brand-name{display:none}", html)
         self.assertIn("display:inline-flex;align-items:center", html)
 
-        # Demo mode hides devsearch, devflt, expbtn and shows neutral copy/dots
+        # Demo mode keeps live gateway/devices/search/filter/probe and hides expbtn/mutating controls
         m_demo = re.search(r"function applyHttpDemoUi\(on\)\{(.*?)\n\}", html, re.S)
         self.assertIsNotNone(m_demo)
-        for dom_id in ('"devsearch"', '"devflt"', '"expbtn"'):
-            self.assertIn(dom_id, m_demo.group(1))
-        self.assertIn('wgs.textContent="скрыто (демо)";', html)
-        self.assertIn('demo?"Демо":', html)
+        m_hide = re.search(r"const hideIds=\[(.*?)\];", m_demo.group(1))
+        self.assertIsNotNone(m_hide)
+        self.assertIn('"expbtn"', m_hide.group(1))
+        self.assertNotIn('"devsearch"', m_hide.group(1))
+        self.assertNotIn('"devflt"', m_hide.group(1))
+        self.assertNotIn("скрыто (демо)", html)
+        self.assertIn('.mode-pill.demo-live:disabled{opacity:1;cursor:default}', html)
 
         # Unified human Russian copy & UX polish
         for phrase in (
