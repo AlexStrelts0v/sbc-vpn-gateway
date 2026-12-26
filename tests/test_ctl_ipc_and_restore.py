@@ -541,7 +541,9 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         with mock.patch.object(tg_bot, "_spawn_power_cmd") as m_sp:
             st, body = tg_bot._handle_ctl_payload({"action": "service_restart", "service": "tg-bot"})
         self.assertEqual(st, 200)
-        m_sp.assert_called_once_with("sleep 1 && systemctl restart tg-bot")
+        m_sp.assert_called_once()
+        self.assertEqual(m_sp.call_args.args[0], "sleep 1 && systemctl restart tg-bot")
+        self.assertIn("on_done", m_sp.call_args.kwargs)
         if tg_bot._ctl_svc_lock.locked():
             tg_bot._ctl_svc_lock.release()
 

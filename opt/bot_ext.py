@@ -4,6 +4,7 @@ import contextlib
 import copy
 import errno
 import glob
+import gzip
 import hashlib
 import html
 import http.client
@@ -152,7 +153,8 @@ _SUB_MAX_BYTES = 2 * 1024 * 1024
 _MAX_DECODED_SUB_BYTES = 4 * 1024 * 1024
 _MAX_NODES_PER_SOURCE = 1000
 _MAX_EXTRA_SUBS = 20
-_BACKUP_MAX_BYTES = 50 * 1024 * 1024
+_BACKUP_MAX_BYTES = 49 * 1000 * 1000
+_BACKUP_SRC_MAX_BYTES = _BACKUP_MAX_BYTES * 4
 _MAX_STREAM_DEPTH = 16
 _ALLOWED_XRAY_NETWORKS = frozenset({"tcp", "raw", "ws", "grpc", "xhttp", "splithttp", "httpupgrade"})
 _STRIP_STREAM_KEYS = frozenset({"allowinsecure", "sockopt", "dssettings", "proxysettings", "sendthrough"})
@@ -980,11 +982,11 @@ def _check_route_world(timeout=2.5, nat_out=None):
     has_bh = "blackhole default" in t100
     ok = via_wg and has_bh
     if ok:
-        detail = "wg0 + blackhole"
+        detail = "VPN + защита от утечек"
     elif not via_wg:
         detail = "не через wg0"
     else:
-        detail = "нет blackhole в table 100"
+        detail = "нет защиты от утечек (blackhole)"
     return {"id": "route_world", "name": "Маршрут мир", "label": "Маршрут мир", "ok": ok, "ms": ms, "code": "OK" if ok else "FAIL", "detail": detail}
 
 
@@ -1029,7 +1031,7 @@ def _check_route_ai(timeout=2.5, nat_out=None):
         ok = True
         status = "ok"
         code = "OK"
-        detail = f"ai_ips={entries} -> :12345"
+        detail = f"ИИ-доменов: {entries}"
     return {
         "id": "route_ai",
         "name": "Маршрут ИИ",
@@ -1073,7 +1075,7 @@ def _check_route_ipv6(lan_if, timeout=2.5):
     )
     ok = (fwd_off and has_rej and has_ts_rej)
     if ok:
-        detail = f"fwd=0 + REJECT {lan_if}" + (" + tailscale+" if ts_active else "")
+        detail = "IPv6 закрыт"
     elif not fwd_off:
         detail = f"ipv6.forwarding={fwd_val or 'н/д'}"
     elif not has_rej:
@@ -1156,7 +1158,7 @@ def smoke_probe():
                 if cid == "wg0" and not ok and xall_active:
                     results[idx] = {
                         "id": cid, "name": name, "ok": True, "status": "warn",
-                        "ms": int(ms), "code": "WARN", "detail": "ожидаемо в «Всё через Xray»",
+                        "ms": int(ms), "code": "WARN", "detail": "выключен (идёт Xray)",
                     }
                 else:
                     results[idx] = {"id": cid, "name": name, "ok": bool(ok), "ms": int(ms), "code": str(code)}
@@ -1368,14 +1370,18 @@ def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
         if timer is not None:
             timer.cancel()
         if proc is not None:
-            for strm in (proc.stdout, proc.stderr):
-                if strm is not None:
-                    try:
-                        strm.close()
-                    except Exception:
-                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
         if t_err is not None:
             t_err.join(timeout=1.0)
+        if proc is not None and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
 
     if timed_out[0] and not raw_lines:
         return False, [], _mask_log_text("таймаут чтения journalctl", env=env, secrets=secrets)
@@ -1663,8 +1669,14 @@ def diag(msg, edit=None, mid=None, include_probe=False):
         edit(mid, chr(0x23f3) + " Проверяю связь...")
     else:
         mid = msg(chr(0x23f3) + " Проверяю связь...")
+    xall_active = bool(xray_all_get_mode())
     r1 = "🟢 ОК" if gateway_ok() else "🔴 СБОЙ"
-    r2 = "🟢 ОК" if wg_ok() else "🔴 СБОЙ"
+    if wg_ok():
+        r2 = "🟢 ОК"
+    elif xall_active:
+        r2 = "🟡 выключен (идёт Xray)"
+    else:
+        r2 = "🔴 СБОЙ"
     isp_ok = isp_direct_ok()
     isp_s = "🟢 ОК" if isp_ok else "🔴 СБОЙ"
     mode = ai_get_mode()
@@ -1737,9 +1749,8 @@ def diag(msg, edit=None, mid=None, include_probe=False):
             lines.append(f"{N}<b>🧭 Маршруты</b>")
             lines.append(f"<blockquote>{N.join(r_lines)}</blockquote>")
     btns = [
-        [{"text": "🧪 Проверка связи", "callback_data": "st:probe"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
-        [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "🔄 Повторить", "callback_data": "st:diag"}],
-        [{"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        [{"text": "🔄 Повторить", "callback_data": "st:diag"}, {"text": "🌍 Скорость", "callback_data": "st:speed"}],
+        [{"text": "📊 Кто шумит", "callback_data": "st:nettop"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     out = N.join(lines)
     (edit(mid, out, inline_kb=btns) if (edit and mid) else msg(out, inline_kb=btns))
@@ -2000,7 +2011,7 @@ def _split_tg_chunks(text, limit=4000):
     """Разбивает текст для Telegram Bot API на фрагменты <= 4096 UTF-16 code units без разрыва HTML-тегов и сущностей."""
     s = str(text or "")
     max_len = max(100, min(4000, int(limit or 4000)))
-    if _utf16_len(s) <= 4096:
+    if _utf16_len(s) <= max_len:
         return [s]
 
     if "<" not in s and "&" not in s:
@@ -2062,8 +2073,14 @@ def _split_tg_chunks(text, limit=4000):
     for kind, tok in tokens:
         tok_len = _utf16_len(tok)
         if kind == "tag":
-            need = tok_len + _close_budget() + 16
-            if cur and cur_len + need > 4096 and cur_len > _utf16_len(_html_open_tags(stack)):
+            m_tag = _TG_HTML_TAG_RE.fullmatch(tok)
+            extra_close = 0
+            if m_tag and not m_tag.group(1) and not tok.endswith("/>"):
+                t_name = m_tag.group(2).lower()
+                if t_name in _TG_SUPPORTED_HTML_TAGS:
+                    extra_close = _utf16_len(t_name) + 3
+            need = tok_len + _close_budget() + extra_close
+            if cur and cur_len + need > max_len and cur_len > _utf16_len(_html_open_tags(stack)):
                 _flush()
             cur.append(tok)
             cur_len += tok_len
@@ -2080,10 +2097,10 @@ def _split_tg_chunks(text, limit=4000):
         rem = tok
         while rem:
             avail = max_len - cur_len - _close_budget()
-            if avail < 32 and cur_len > _utf16_len(_html_open_tags(stack)):
+            if avail <= 0 and cur_len > _utf16_len(_html_open_tags(stack)):
                 _flush()
                 avail = max_len - cur_len - _close_budget()
-            budget = max(32, avail)
+            budget = avail if avail > 0 else 1
             if _utf16_len(rem) <= budget:
                 cur.append(rem)
                 cur_len += _utf16_len(rem)
@@ -2099,7 +2116,8 @@ def _split_tg_chunks(text, limit=4000):
             else:
                 if cur_len > _utf16_len(_html_open_tags(stack)):
                     _flush()
-                    budget = max(32, max_len - cur_len - _close_budget())
+                    avail = max_len - cur_len - _close_budget()
+                    budget = avail if avail > 0 else 1
                     pref, _ = _slice_utf16(rem, budget)
                 sp_idx = pref.rfind(" ")
                 cut = sp_idx + 1 if sp_idx > len(pref) // 2 else len(pref)
@@ -2385,7 +2403,7 @@ def send_tg_alert(text, k=True, inline_kb=None, silent=False, tok=None, adm=None
     try:
         for idx, chunk in enumerate(chunks):
             is_last = idx == len(chunks) - 1
-            payload = {"chat_id": adm, "text": chunk[:4096], "parse_mode": "HTML"}
+            payload = {"chat_id": adm, "text": _slice_utf16(chunk, 4096)[0], "parse_mode": "HTML"}
             if is_last:
                 payload["reply_markup"] = json.dumps({"inline_keyboard": build_alert_inline_kb(inline_kb)})
             if silent:
@@ -2419,6 +2437,7 @@ def backup(tok=None, adm=None):
         "/opt/AdGuardHome/AdGuardHome.yaml",
         "/opt/AdGuardHome/data/leases.json",
         *glob.glob("/opt/*.py"),
+        "/etc/tg-bot.env",
         "/etc/default/tg-bot",
         "/etc/default/pi-dash",
         "/etc/default/ai-sub",
@@ -2476,6 +2495,17 @@ def backup(tok=None, adm=None):
             targets.append(p)
     if not targets:
         return False
+    total_src_bytes = 0
+    for tp in targets:
+        try:
+            total_src_bytes += os.path.getsize(tp)
+        except OSError:
+            pass
+    if total_src_bytes > _BACKUP_SRC_MAX_BYTES:
+        err_src = f"суммарный размер файлов бэкапа {total_src_bytes} байт превышает лимит"
+        sys.stderr.write(f"[backup] {err_src}\n")
+        send_tg_alert(f"⚠️ Ошибка создания бэкапа: {err_src}", tok=tok, adm=adm)
+        return False
     try:
         with tempfile.TemporaryDirectory(prefix="vpnpi-bak-", dir="/tmp") as tmpdir:
             f = os.path.join(tmpdir, "vpnpi-backup.tar.gz")
@@ -2506,7 +2536,7 @@ def backup(tok=None, adm=None):
                 return False
             arc_size = os.path.getsize(f)
             if arc_size > _BACKUP_MAX_BYTES:
-                err_sz = f"размер архива {arc_size} байт превышает лимит 50 МиБ"
+                err_sz = f"размер архива {arc_size} байт превышает лимит 49 МБ"
                 sys.stderr.write(f"[backup] {err_sz}\n")
                 send_tg_alert(f"⚠️ Ошибка создания бэкапа: {err_sz}", tok=tok, adm=adm)
                 return False
@@ -2520,7 +2550,7 @@ def backup(tok=None, adm=None):
             tail = f"\r\n--{boundary}--\r\n".encode()
             mp_size = len(head) + arc_size + len(tail)
             if mp_size > _BACKUP_MAX_BYTES + 4096:
-                err_sz = f"размер запроса {mp_size} байт превышает лимит 50 МиБ"
+                err_sz = f"размер запроса {mp_size} байт превышает лимит 49 МБ"
                 sys.stderr.write(f"[backup] {err_sz}\n")
                 send_tg_alert(f"⚠️ Ошибка отправки бэкапа: {err_sz}", tok=tok, adm=adm)
                 return False
@@ -6344,8 +6374,9 @@ def _collect_scan_candidates():
     skipped_country = 0
 
     if len(jobs) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:
-            fetched = list(pool.map(lambda j: _fetch_sub_nodes(j["url"], env), jobs))
+        fetched = []
+        for j in jobs:
+            fetched.append(_fetch_sub_nodes(j["url"], env))
     else:
         fetched = [_fetch_sub_nodes(j["url"], env) for j in jobs]
 
@@ -6662,6 +6693,11 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=3, speed_timeout=_FAST_SP
         batch_size = max(1, min(16, int(batch_size)))
         max_workers = max(1, min(6, int(max_workers)))
 
+        def _rank_key(cand):
+            gpt_score = 2 if cand["chatgpt_ok"] else (1 if cand.get("chatgpt_status") == "cf" else 0)
+            score = gpt_score + (1 if cand["claude_ok"] else 0)
+            return (bool(cand.get("limited")), 0 if cand.get("google_ok") else 1, -score, int(cand.get("ms") or 99999))
+
         for start in range(0, total, batch_size):
             raw_batch = pool_cands[start:start + batch_size]
             valid_batch = _filter_valid_xray_batch(raw_batch)
@@ -6815,6 +6851,11 @@ def ai_scan_nodes(progress_cb=None, timeout=4, batch_size=12, connect_timeout=2,
         timeout = max(1, int(timeout))
         tg_timeout = min(4, timeout)
 
+        def _rank_key(cand):
+            gpt_score = 2 if cand["chatgpt_ok"] else (1 if cand.get("chatgpt_status") == "cf" else 0)
+            score = gpt_score + (1 if cand["claude_ok"] else 0)
+            return (bool(cand.get("limited")), 0 if cand.get("google_ok") else 1, -score, int(cand.get("ms") or 99999))
+
         for start in range(0, total, batch_size):
             raw_batch = candidates[start:start + batch_size]
             valid_batch = _filter_valid_xray_batch(raw_batch)
@@ -6913,13 +6954,14 @@ def ai_scan_nodes(progress_cb=None, timeout=4, batch_size=12, connect_timeout=2,
                     _stop_temp_xray(proc, tmp_cfg)
 
             tested += len(raw_batch)
+            if len(ai_pool) > 20:
+                ai_pool.sort(key=_rank_key)
+                del ai_pool[20:]
+            if len(tg_pool) > 10:
+                tg_pool.sort(key=lambda c: (bool(c.get("limited")), int(c.get("tg_ms") or 99999)))
+                del tg_pool[10:]
             if progress_cb:
                 progress_cb(tested, total, len(ai_pool))
-
-        def _rank_key(cand):
-            gpt_score = 2 if cand["chatgpt_ok"] else (1 if cand.get("chatgpt_status") == "cf" else 0)
-            score = gpt_score + (1 if cand["claude_ok"] else 0)
-            return (bool(cand.get("limited")), 0 if cand.get("google_ok") else 1, -score, int(cand.get("ms") or 99999))
 
         ai_pool.sort(key=_rank_key)
         top5 = []
@@ -7081,6 +7123,9 @@ def ai_scan_tg_fast(progress_cb=None, timeout=3, batch_size=12, target_tags=None
                         _stop_temp_xray(proc, tmp_cfg)
 
                 tested += len(raw_batch)
+                if len(pool_res) > 10:
+                    pool_res.sort(key=lambda c: (bool(c.get("limited")), int(c.get("tg_ms") or 99999)))
+                    del pool_res[10:]
                 if progress_cb:
                     progress_cb(tested, phase_total, len(pool_res))
                 if is_partial:
@@ -7687,7 +7732,7 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
     elif q2["google_captcha"]:
         reason = "Капча/блок Google"
     else:
-        reason = f"обрыв/сбой (nb:{q2['nb_code']}, gem:{q2['gem_code']})"
+        reason = f"обрыв/сбой (NotebookLM {q2['nb_code']}, Gemini {q2['gem_code']})"
 
     old_lbl = ai_best_label()
     scan_kb = [[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]]
@@ -7729,8 +7774,8 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
                 _ai_fail_alert_ts = 0.0
             new_rem = str(cand.get("remark") or "новый узел").strip()
             lim_s = " ⚠️ лимит" if cand.get("limited") else ""
-            g_mark = "Google ✅" if cand.get("google_ok") else "NLM ⚠️, Gem ✅"
-            gpt_mark = "✅" if cand.get("chatgpt_ok") else ("CF" if cand.get("chatgpt_status") == "cf" else "❌")
+            g_mark = "Google ✅" if cand.get("google_ok") else "NotebookLM ⚠️, Gemini ✅"
+            gpt_mark = "✅" if cand.get("chatgpt_ok") else ("капча" if cand.get("chatgpt_status") == "cf" else "❌")
             cl_mark = "✅" if cand.get("claude_ok") else "❌"
             notify_fn(
                 f"{chr(0x267b)}{chr(0xfe0f)} Автозамена ИИ-узла: {old_lbl} дважды провалил проверку ({reason}).{N}"
@@ -8692,10 +8737,11 @@ def _self_update_active():
     """Возвращает True, если юнит vpnpi-self-update активен или занят /run/vpnpi-update.lock."""
     try:
         res = sp.run(
-            ["systemctl", "is-active", "--quiet", _SELF_UPDATE_UNIT],
-            stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=3,
+            ["systemctl", "show", "-p", "ActiveState", "--value", _SELF_UPDATE_UNIT],
+            stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=3,
         )
-        if res.returncode == 0:
+        state = (res.stdout or "").strip().lower()
+        if res.returncode == 0 and state in ("active", "activating", "deactivating", "reloading"):
             return True
     except Exception:
         pass
@@ -8847,6 +8893,12 @@ def _download_github_tarball(api_url, dest_path, token="", timeout=60):
             last_err = "таймаут загрузки архива GitHub"
             continue
         except OSError as e:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             last_err = _redact_project_token(str(e), token) or "ошибка загрузки архива GitHub"
             continue
         finally:
@@ -8858,7 +8910,7 @@ def _download_github_tarball(api_url, dest_path, token="", timeout=60):
                 except OSError:
                     pass
             if proc is not None:
-                for strm in (proc.stdin, proc.stdout, proc.stderr):
+                for strm in (proc.stdin, proc.stdout):
                     if strm is not None:
                         try:
                             strm.close()
@@ -8866,6 +8918,11 @@ def _download_github_tarball(api_url, dest_path, token="", timeout=60):
                             pass
             if t_err is not None:
                 t_err.join(timeout=1.0)
+            if proc is not None and proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
             http_code = _parse_last_http_code_from_headers(hdr_path) if hdr_path else 0
             if hdr_path:
                 _remove_path_safe(hdr_path)
@@ -8928,6 +8985,131 @@ def _ensure_within_dir(dest_abs, path):
         raise ValueError("Обнаружен выход пути за пределы каталога распаковки")
 
 
+_PROJECT_GZIP_MAX_BYTES = 96 * 1024 * 1024
+_SELF_UPDATE_LOG_TTL = 3600.0
+
+
+class _BoundedReadStream:
+    """Обёртка над потоком GzipFile с жёстким лимитом распакованных байт (защита от gzip-бомбы)."""
+
+    def __init__(self, stream, max_bytes):
+        self._stream = stream
+        self._max_bytes = int(max_bytes)
+        self._total = 0
+
+    def read(self, size=-1):
+        data = self._stream.read(size)
+        if data:
+            self._total += len(data)
+            if self._total > self._max_bytes:
+                raise ValueError("Распакованный поток gzip превышает допустимый лимит 96 МБ")
+        return data
+
+
+def _cleanup_stale_project_update_artifacts(now_ts=None):
+    """Удаляет осиротевшие каталоги vpnpi-upd-* и логи vpnpi-self-update-log.* старше TTL."""
+    if _self_update_active():
+        return
+    now_v = time.time() if now_ts is None else float(now_ts)
+    try:
+        root = _project_upd_root()
+        for entry in os.listdir(root):
+            if not entry.startswith("vpnpi-upd-"):
+                continue
+            cand = os.path.join(root, entry)
+            if not _is_safe_project_stage_dir(cand):
+                continue
+            try:
+                if (now_v - os.path.getmtime(cand)) > _PROJECT_PREP_TTL:
+                    _remove_path_safe(cand)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        res_dir = os.path.dirname(PROJECT_RESULT_FILE) or "/run"
+        if os.path.isdir(res_dir) and not os.path.islink(res_dir):
+            for entry in os.listdir(res_dir):
+                if not entry.startswith("vpnpi-self-update-log."):
+                    continue
+                cand = os.path.join(res_dir, entry)
+                if os.path.islink(cand) or not os.path.isfile(cand):
+                    continue
+                try:
+                    if (now_v - os.path.getmtime(cand)) > _SELF_UPDATE_LOG_TTL:
+                        _remove_path_safe(cand)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _extract_single_tar_member(tf, member, dest_abs, state, nofollow):
+    """Извлекает одну проверенную запись tarball внутри dest_abs с учётом лимитов."""
+    try:
+        state["count"] += 1
+        if state["count"] > _PROJECT_EXTRACT_MAX_MEMBERS:
+            raise ValueError("Слишком много файлов в архиве обновления")
+        if member.issym() or member.islnk() or member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+            raise ValueError("Запрещённый тип файла (symlink/hardlink/device/fifo) в архиве")
+        raw_name = member.name or ""
+        if "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
+            raise ValueError("Небезопасный путь в архиве обновления")
+        parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+        if not parts:
+            return
+        if any(p == ".." for p in parts):
+            raise ValueError("Обнаружен path traversal (..) в архиве обновления")
+        if state["root_prefix"] is None:
+            state["root_prefix"] = parts[0]
+        elif parts[0] != state["root_prefix"]:
+            raise ValueError("Архив содержит несколько корневых каталогов")
+        rel_parts = parts[1:]
+        if not rel_parts:
+            if member.isdir():
+                return
+            raise ValueError("Неожиданный файл на верхнем уровне архива")
+
+        target = os.path.join(dest_abs, *rel_parts)
+        target_norm = os.path.normpath(target)
+        if os.path.commonpath([dest_abs, target_norm]) != dest_abs:
+            raise ValueError("Выход пути за пределы каталога распаковки")
+        parent_dir = os.path.dirname(target_norm)
+        if os.path.exists(parent_dir):
+            _ensure_within_dir(dest_abs, parent_dir)
+
+        if member.isdir():
+            os.makedirs(target_norm, mode=0o755, exist_ok=True)
+            _ensure_within_dir(dest_abs, target_norm)
+        elif member.isreg():
+            if member.size < 0 or (state["bytes"] + member.size) > _PROJECT_EXTRACT_MAX_BYTES:
+                raise ValueError("Распакованный архив превышает допустимый размер")
+            os.makedirs(parent_dir, mode=0o755, exist_ok=True)
+            _ensure_within_dir(dest_abs, parent_dir)
+            if os.path.islink(target_norm):
+                raise ValueError("Запрещена перезапись через симлинк")
+            src_f = tf.extractfile(member)
+            if src_f is None:
+                raise ValueError("Не удалось прочитать файл из архива")
+            safe_mode = 0o755 if (member.mode & 0o111) else 0o644
+            out_fd = os.open(target_norm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, safe_mode)
+            with src_f, os.fdopen(out_fd, "wb") as out_f:
+                while True:
+                    chunk = src_f.read(65536)
+                    if not chunk:
+                        break
+                    state["bytes"] += len(chunk)
+                    if state["bytes"] > _PROJECT_EXTRACT_MAX_BYTES:
+                        raise ValueError("Распакованный архив превышает допустимый размер")
+                    out_f.write(chunk)
+            if hasattr(os, "chmod"):
+                os.chmod(target_norm, safe_mode)
+        else:
+            raise ValueError("Неподдерживаемый тип записи в архиве обновления")
+    finally:
+        tf.members.clear()
+
+
 def _safe_extract_github_tarball(tar_path, dest_dir):
     """Потоково и безопасно распаковывает GitHub tarball: без .., абсолютных путей, ссылок и device/fifo."""
     if not os.path.isfile(tar_path) or os.path.islink(tar_path):
@@ -8935,75 +9117,14 @@ def _safe_extract_github_tarball(tar_path, dest_dir):
     _remove_path_safe(dest_dir)
     os.makedirs(dest_dir, mode=0o700, exist_ok=False)
     dest_abs = os.path.realpath(dest_dir)
-    root_prefix = None
-    total_bytes = 0
-    member_count = 0
+    state = {"root_prefix": None, "bytes": 0, "count": 0}
     nofollow = getattr(os, "O_NOFOLLOW", 0)
 
-    with tarfile.open(tar_path, "r:gz") as tf:
-        for member in tf:
-            try:
-                member_count += 1
-                if member_count > _PROJECT_EXTRACT_MAX_MEMBERS:
-                    raise ValueError("Слишком много файлов в архиве обновления")
-                if member.issym() or member.islnk() or member.isdev() or member.ischr() or member.isblk() or member.isfifo():
-                    raise ValueError("Запрещённый тип файла (symlink/hardlink/device/fifo) в архиве")
-                raw_name = member.name or ""
-                if "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
-                    raise ValueError("Небезопасный путь в архиве обновления")
-                parts = [p for p in raw_name.split("/") if p not in ("", ".")]
-                if not parts:
-                    continue
-                if any(p == ".." for p in parts):
-                    raise ValueError("Обнаружен path traversal (..) в архиве обновления")
-                if root_prefix is None:
-                    root_prefix = parts[0]
-                elif parts[0] != root_prefix:
-                    raise ValueError("Архив содержит несколько корневых каталогов")
-                rel_parts = parts[1:]
-                if not rel_parts:
-                    if member.isdir():
-                        continue
-                    raise ValueError("Неожиданный файл на верхнем уровне архива")
-
-                target = os.path.join(dest_abs, *rel_parts)
-                target_norm = os.path.normpath(target)
-                if os.path.commonpath([dest_abs, target_norm]) != dest_abs:
-                    raise ValueError("Выход пути за пределы каталога распаковки")
-                parent_dir = os.path.dirname(target_norm)
-                if os.path.exists(parent_dir):
-                    _ensure_within_dir(dest_abs, parent_dir)
-
-                if member.isdir():
-                    os.makedirs(target_norm, mode=0o755, exist_ok=True)
-                    _ensure_within_dir(dest_abs, target_norm)
-                elif member.isreg():
-                    if member.size < 0 or (total_bytes + member.size) > _PROJECT_EXTRACT_MAX_BYTES:
-                        raise ValueError("Распакованный архив превышает допустимый размер")
-                    os.makedirs(parent_dir, mode=0o755, exist_ok=True)
-                    _ensure_within_dir(dest_abs, parent_dir)
-                    if os.path.islink(target_norm):
-                        raise ValueError("Запрещена перезапись через симлинк")
-                    src_f = tf.extractfile(member)
-                    if src_f is None:
-                        raise ValueError("Не удалось прочитать файл из архива")
-                    safe_mode = 0o755 if (member.mode & 0o111) else 0o644
-                    out_fd = os.open(target_norm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, safe_mode)
-                    with src_f, os.fdopen(out_fd, "wb") as out_f:
-                        while True:
-                            chunk = src_f.read(65536)
-                            if not chunk:
-                                break
-                            total_bytes += len(chunk)
-                            if total_bytes > _PROJECT_EXTRACT_MAX_BYTES:
-                                raise ValueError("Распакованный архив превышает допустимый размер")
-                            out_f.write(chunk)
-                    if hasattr(os, "chmod"):
-                        os.chmod(target_norm, safe_mode)
-                else:
-                    raise ValueError("Неподдерживаемый тип записи в архиве обновления")
-            finally:
-                tf.members.clear()
+    with open(tar_path, "rb") as raw_f, gzip.GzipFile(fileobj=raw_f, mode="rb") as gz_f:
+        bounded_gz = _BoundedReadStream(gz_f, _PROJECT_GZIP_MAX_BYTES)
+        with tarfile.open(fileobj=bounded_gz, mode="r|") as tf:
+            for member in tf:
+                _extract_single_tar_member(tf, member, dest_abs, state, nofollow)
 
     update_sh = os.path.join(dest_abs, "update.sh")
     if not os.path.isfile(update_sh) or os.path.islink(update_sh):
@@ -9108,6 +9229,7 @@ def prepare_project_update():
             return {"ok": False, "error": upd.get("error") or "Не удалось определить целевую версию или коммит."}
 
         _cancel_prepared_project_update_unlocked()
+        _cleanup_stale_project_update_artifacts()
         base_dir = _project_upd_root()
         stage_dir = tempfile.mkdtemp(prefix="vpnpi-upd-", dir=base_dir)
         if hasattr(os, "chmod"):
@@ -9129,7 +9251,13 @@ def prepare_project_update():
             _cancel_prepared_project_update_unlocked(stage_dir=stage_dir)
             stage_dir = ""
             return {"ok": False, "error": f"Ошибка распаковки: {_redact_project_token(e, cfg['token'])}"}
+        _remove_path_safe(tarball_path)
 
+        dry_env = {
+            "PATH": os.environ.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": os.environ.get("HOME") or "/root",
+            "LANG": os.environ.get("LANG") or "C.UTF-8",
+        }
         try:
             proc = sp.run(
                 [update_sh, "--dry-run"],
@@ -9139,6 +9267,7 @@ def prepare_project_update():
                 text=True,
                 timeout=60,
                 check=False,
+                env=dry_env,
             )
             raw_out = _redact_project_token(proc.stdout or "", cfg["token"]).strip()
             rc = proc.returncode
@@ -9325,14 +9454,24 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             'LOG_FILE=$(mktemp "${RES_DIR}/vpnpi-self-update-log.XXXXXX")\n'
             'ARGS=(--yes)\n'
             'if [ "$UPB" = "1" ]; then ARGS=(--yes --upgrade-bins); fi\n'
-            '(cd -- "$UPD_DIR" && ./update.sh "${ARGS[@]}") >"$LOG_FILE" 2>&1\n'
+            'if [ -n "$LOG_FILE" ]; then\n'
+            '  (cd -- "$UPD_DIR" && ./update.sh "${ARGS[@]}") >"$LOG_FILE" 2>&1\n'
+            'else\n'
+            '  (cd -- "$UPD_DIR" && ./update.sh "${ARGS[@]}") >/dev/null 2>&1\n'
+            'fi\n'
             'RC=$?\n'
             'python3 - "$RES_FILE" "$RC" "$VER" "$SHA" "$UPB" "$LOG_FILE" <<\'PY\'\n'
             'import json, os, re, sys, tempfile, time\n'
             'res_file, rc_s, ver, sha, upb, log_file = sys.argv[1:7]\n'
             'try:\n'
-            '    with open(log_file, "r", encoding="utf-8", errors="replace") as f:\n'
-            '        tail = f.read()[-2400:]\n'
+            '    if log_file:\n'
+            '        with open(log_file, "rb") as f:\n'
+            '            f.seek(0, os.SEEK_END)\n'
+            '            size = f.tell()\n'
+            '            f.seek(max(0, size - 8192))\n'
+            '            tail = f.read().decode("utf-8", errors="replace")[-2400:]\n'
+            '    else:\n'
+            '        tail = ""\n'
             'except OSError:\n'
             '    tail = ""\n'
             'secrets = []\n'
@@ -9450,6 +9589,7 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
 
 def pop_self_update_result():
     """Атомарно забирает и удаляет итог самообновления, возвращая готовый HTML-отчёт или None."""
+    _cleanup_stale_project_update_artifacts()
     if not os.path.isfile(PROJECT_RESULT_FILE) or os.path.islink(PROJECT_RESULT_FILE):
         return None
     claim_path = f"{PROJECT_RESULT_FILE}.{os.getpid()}.{threading.get_ident()}.claim"
@@ -10924,6 +11064,37 @@ def wg_switch_profile(name):
         bak_path = None
         has_old = os.path.isfile(WG_CONF)
         old_bytes = None
+        applied = False
+
+        def _rollback(reason):
+            if bak_path and os.path.isfile(bak_path):
+                try:
+                    with open(bak_path, "r", encoding="utf-8") as rf:
+                        _atomic_write(WG_CONF, rf.read(), mode=0o600, root_own=True)
+                except Exception as rb_err:
+                    sys.stderr.write(f"[wg_switch_profile] Ошибка восстановления wg0.conf: {rb_err}\n")
+            elif old_bytes is not None:
+                try:
+                    _atomic_write(WG_CONF, old_bytes, mode=0o600, root_own=True)
+                except Exception as rb_err:
+                    sys.stderr.write(f"[wg_switch_profile] Ошибка восстановления wg0.conf: {rb_err}\n")
+            else:
+                try:
+                    os.unlink(WG_CONF)
+                except OSError:
+                    pass
+            try:
+                sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
+            except Exception:
+                pass
+            env_rb = dict(os.environ)
+            env_rb["SKIP_RU_DOWNLOAD"] = "1"
+            try:
+                sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=45, env=env_rb)
+            except Exception:
+                pass
+            return False, _redact_sub_secrets(reason)
+
         try:
             if has_old:
                 with open(WG_CONF, "r", encoding="utf-8") as f:
@@ -10944,35 +11115,7 @@ def wg_switch_profile(name):
                         os.close(fd)
 
             _atomic_write(WG_CONF, normalized, mode=0o600, root_own=True)
-
-            def _rollback(reason):
-                if bak_path and os.path.isfile(bak_path):
-                    try:
-                        with open(bak_path, "r", encoding="utf-8") as rf:
-                            _atomic_write(WG_CONF, rf.read(), mode=0o600, root_own=True)
-                    except Exception as rb_err:
-                        sys.stderr.write(f"[wg_switch_profile] Ошибка восстановления wg0.conf: {rb_err}\n")
-                elif old_bytes is not None:
-                    try:
-                        _atomic_write(WG_CONF, old_bytes, mode=0o600, root_own=True)
-                    except Exception as rb_err:
-                        sys.stderr.write(f"[wg_switch_profile] Ошибка восстановления wg0.conf: {rb_err}\n")
-                else:
-                    try:
-                        os.unlink(WG_CONF)
-                    except OSError:
-                        pass
-                try:
-                    sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
-                except Exception:
-                    pass
-                env_rb = dict(os.environ)
-                env_rb["SKIP_RU_DOWNLOAD"] = "1"
-                try:
-                    sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=45, env=env_rb)
-                except Exception:
-                    pass
-                return False, _redact_sub_secrets(reason)
+            applied = True
 
             try:
                 res = sp.run(
@@ -11007,6 +11150,8 @@ def wg_switch_profile(name):
                 return _rollback(f"Ошибка записи wg-profile.name ({_redact_sub_secrets(e)}) — выполнен откат.")
             return True, f"Профиль WireGuard переключён на {name}."
         except Exception as e:
+            if applied:
+                return _rollback(f"Ошибка переключения профиля WireGuard ({_redact_sub_secrets(e)}) — выполнен откат.")
             return False, f"Ошибка переключения профиля WireGuard: {_redact_sub_secrets(e)}"
         finally:
             if bak_path and os.path.exists(bak_path):

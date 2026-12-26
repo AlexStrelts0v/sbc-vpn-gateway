@@ -2865,7 +2865,7 @@ class TestPiDashConfirmModalAndColdAi(unittest.TestCase):
         self.assertTrue(res_ok["ok"])
         self.assertEqual(res_ok["status"], "ok")
         self.assertEqual(res_ok["code"], "OK")
-        self.assertEqual(res_ok["detail"], "ai_ips=17 -> :12345")
+        self.assertEqual(res_ok["detail"], "ИИ-доменов: 17")
 
     def test_dash_run_smoke_probe_keeps_warn_route_ai(self):
         warn_item = {

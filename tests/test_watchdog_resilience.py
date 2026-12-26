@@ -383,7 +383,7 @@ class TestAiWatchdogAutoReplace(unittest.TestCase):
         self.assertTrue(sent[0][1])
         self.assertIn("Автозамена ИИ-узла", sent[0][0])
         self.assertIn("NewUS", sent[0][0])
-        self.assertIn("NLM ⚠️", sent[0][0])
+        self.assertIn("NotebookLM ⚠️", sent[0][0])
 
     def test_ai_watchdog_alerts_with_cooldown_when_no_live_nodes(self):
         fail_probe = {

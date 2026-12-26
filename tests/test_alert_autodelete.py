@@ -236,7 +236,8 @@ class TestAlertTrackerAndPostReadDeletion(unittest.TestCase):
         api_calls.clear()
         with mock.patch.object(tg_bot, "api", side_effect=fake_api), \
              mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \
-             mock.patch.object(tg_bot, "_heavy"):
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(bot_ext, "ai_scan_nodes", return_value=(False, {"err": "stop"})):
             tg_bot.handle_callback({
                 "id": "cq-scan",
                 "from": {"id": 99999999},

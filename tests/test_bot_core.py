@@ -353,7 +353,7 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
              mock.patch.object(tg_bot.time, "sleep"), \
              mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
              mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
-            tg_bot.handle_callback({"id": "c3", "from": {"id": tg_bot.ADM}, "data": "vpn:restart", "message": {"message_id": 16}})
+            tg_bot.handle_callback({"id": "c3", "from": {"id": tg_bot.ADM}, "data": "vpn:restart", "message": {"message_id": 16, "date": int(tg_bot.time.time())}})
         m_rst.assert_called_once()
 
 
@@ -2812,7 +2812,7 @@ class TestBotBatch6Fixes(unittest.TestCase):
     def test_l11_run_ai_sub_retry_uses_ai_state_lock(self):
         with open(os.path.join(OPT_DIR, "tg-bot.py"), encoding="utf-8") as f:
             src = f.read()
-        m = re.search(r"def _run_ai_sub_retry\(cq_mid\):.*?(?=\ndef )", src, re.S)
+        m = re.search(r"def _run_ai_sub_retry\(cq_mid.*?\):.*?(?=\ndef )", src, re.S)
         self.assertIsNotNone(m)
         self.assertIn("with bot_ext._ai_state_lock:\n                bot_ext._ai_sub_err_ts = 0.0", m.group(0))
 

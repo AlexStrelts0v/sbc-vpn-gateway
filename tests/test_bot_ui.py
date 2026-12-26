@@ -209,7 +209,9 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
             m_rst.assert_not_called()
             self.assertIn("Xray", edits[-1][1])
             # Execute allowed restart
-            tg_bot.handle_callback(self._cq("svc:restart:xray-ai"))
+            cq_xr = self._cq("svc:restart:xray-ai")
+            cq_xr["message"]["date"] = int(tg_bot.time.time())
+            tg_bot.handle_callback(cq_xr)
             m_rst.assert_called_once_with("xray-ai")
             m_reset.assert_called_once()
         self.assertTrue(m_api.called)
@@ -224,7 +226,9 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
              mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_wg_reset, \
              mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()) as m_wg_lock, \
              mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
-            tg_bot.handle_callback(self._cq("svc:restart:wg-quick@wg0"))
+            cq_wg = self._cq("svc:restart:wg-quick@wg0")
+            cq_wg["message"]["date"] = int(tg_bot.time.time())
+            tg_bot.handle_callback(cq_wg)
             m_wg_lock.assert_called_once()
             m_wg_reset.assert_called_once()
         self.assertIn("SVC", wg_edits[-1][1])
@@ -235,8 +239,10 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
             with mock.patch.object(tg_bot, "api"), \
                  mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: order.append(("edit", t))), \
                  mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
-                 mock.patch.object(tg_bot, "_spawn_power_cmd", side_effect=lambda cmd: order.append(("spawn", cmd))):
-                tg_bot.handle_callback(self._cq("svc:restart:tg-bot"))
+                 mock.patch.object(tg_bot, "_spawn_power_cmd", side_effect=lambda cmd, on_done=None: order.append(("spawn", cmd))):
+                cq_tg = self._cq("svc:restart:tg-bot")
+                cq_tg["message"]["date"] = int(tg_bot.time.time())
+                tg_bot.handle_callback(cq_tg)
         finally:
             if tg_bot._ctl_svc_lock.locked():
                 tg_bot._ctl_svc_lock.release()
@@ -539,7 +545,8 @@ class TestMenusStatusAndPagination(unittest.TestCase):
             t2, kb2 = tg_bot.devices_menu_data(page=2)
 
         self.assertIn("Стр. <code>1/2</code>", t1)
-        self.assertIn("<code>имя IP Название</code>", t1)
+        self.assertIn("<code>имя IP|MAC Название</code>", t1)
+        self.assertIn("Мимо VPN идёт через DNS роутера", t1)
         # Dev11 and Dev12 are online -> must appear first on page 1
         self.assertIn("🟢 Dev11 (<code>192.168.0.61</code>)", t1)
         self.assertIn("🟢 Dev12 (<code>192.168.0.62</code>)", t1)
@@ -592,7 +599,7 @@ class TestMenusStatusAndPagination(unittest.TestCase):
              mock.patch.object(bot_ext, "ai_tg_meta", return_value={}):
             _, ai_kb_inact = tg_bot.ai_menu_data()
         self.assertEqual(len(ai_kb_inact), 5)
-        self.assertEqual(ai_kb_inact[0][0]["callback_data"], "ai:node:best")
+        self.assertEqual(ai_kb_inact[-2][0]["callback_data"], "ai:node:best")
 
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(bot_ext, "p2p_block_enabled", return_value=False), \
@@ -657,13 +664,13 @@ class TestGuideAndFeaturesDocs(unittest.TestCase):
             "/tgxray", "/tgwg0", "/xrayall", "/wgmode", "/links", "/guide", "/features", "/poweroff",
         ):
             self.assertIn(cmd, guide, f"Missing {cmd} in bot-guide.txt")
-        for phrase in ("подписка доп", "подписка сброс подтвердить", "имя MAC Название", "Службы и питание", "Новые устр.", "tailscaled", "Важные / Все логи", "«Инструкция»", "«Полезные ссылки»", "🔌 Выключить"):
+        for phrase in ("подписка доп", "подписка сброс подтвердить", "имя MAC Название", "Службы и питание", "Новые устр.", "tailscaled", "→ Все логи / → Только важные", "«Инструкция»", "«Полезные ссылки»", "🔌 Выключить"):
             self.assertIn(phrase, guide, f"Missing {phrase!r} in bot-guide.txt")
 
         feats_low = feats.lower()
         for token in (
             "проверка связи", "откат", "лог", "wg0", "adguard", "xray-ai", "tg-bot", "pi-dash", "tailscaled",
-            "важные / все логи", "15м / 30м / 1ч", "кто шумит", "профил", "торрент",
+            "→ все логи / → только важные", "15м / 30м / 1ч", "кто шумит", "профил", "торрент",
             "обновлен", "10 мин", "6 мин", "службы и питание", "новые устр.",
             "штатный (wg)", "всё через xray", "vpn и dns", "система", "🔌 выключить",
         ):
@@ -975,7 +982,9 @@ class TestBotPolish(unittest.TestCase):
             cbs = [b["callback_data"] for row in edits[-1][2] for b in row]
             self.assertIn("wg:prof:go:home-de", cbs)
             self.assertIn("wg:profiles", cbs)
-            tg_bot.handle_callback(self._cq("wg:prof:go:home-de", mid=601))
+            cq_go = self._cq("wg:prof:go:home-de", mid=601)
+            cq_go["message"]["date"] = int(tg_bot.time.time())
+            tg_bot.handle_callback(cq_go)
             m_sw.assert_called_once_with("home-de")
 
     def test_diag_outputs_html_with_best_label_isp_and_ru_age(self):
@@ -1192,7 +1201,7 @@ class TestBotUiPolishPass(unittest.TestCase):
         self.assertIn("tailscaled", ltxt)
         flat = [b["text"] for r in lkb for b in r]
         self.assertIn("✅ tailscaled", flat)
-        self.assertIn("Важные", flat)
+        self.assertIn("→ Все логи", flat)
 
     def test_device_buttons_short_and_no_missing_fe0f(self):
         long_dev = {"name": "VeryLongDeviceNameHere", "ip": "192.168.0.42", "mac": "aa:bb:cc:dd:ee:42", "online": True, "bypass": True}
@@ -1270,6 +1279,223 @@ class TestBotUiPolishPass(unittest.TestCase):
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"):
             tg_bot.handle_callback(self._cq("pi:ask"))
         self.assertEqual(kb_edits[-1][0][0]["text"], "✅ Да, перезагрузить")
+
+
+class TestStressAndUxFixes(unittest.TestCase):
+    def _fresh_cq(self, data, mid=900):
+        return {
+            "id": f"cq-{data}",
+            "from": {"id": tg_bot.ADM},
+            "data": data,
+            "message": {"message_id": mid, "date": int(tg_bot.time.time()), "chat": {"id": tg_bot.ADM}},
+        }
+
+    def test_backup_max_bytes_strictly_under_50m(self):
+        self.assertLess(bot_ext._BACKUP_MAX_BYTES, 50_000_000)
+
+    def test_split_tg_chunks_nested_tags_and_limit_2000(self):
+        doc = "<blockquote expandable><code>" + ("😀" * 1600 + "\n") * 2 + "</code></blockquote>"
+        chunks = bot_ext._split_tg_chunks(doc, limit=2000)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertLessEqual(bot_ext._utf16_len(ch), 2000)
+        # Short doc exceeding limit=2000 (but < 4096) must still split
+        mid_doc = "<b>" + ("а" * 2600) + "</b>"
+        mid_chunks = bot_ext._split_tg_chunks(mid_doc, limit=2000)
+        self.assertGreater(len(mid_chunks), 1)
+        for ch in mid_chunks:
+            self.assertLessEqual(bot_ext._utf16_len(ch), 2000)
+
+    def test_logs_menu_data_emoji_utf16_within_4096(self):
+        entries = [
+            {"ts": 1734940800 + i, "unit": "tg-bot", "level": "warn", "msg": "🔥🚀⚠️ " * 60 + "<&>"}
+            for i in range(25)
+        ]
+        with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, entries, "")):
+            txt, kb = tg_bot.logs_menu_data(unit="all", level="warn")
+        self.assertLessEqual(bot_ext._utf16_len(txt), 4096)
+        flat = [b["text"] for r in kb for b in r]
+        self.assertIn("→ Все логи", flat)
+        with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, [], "")):
+            _t2, kb2 = tg_bot.logs_menu_data(unit="all", level="info")
+        self.assertIn("→ Только важные", [b["text"] for r in kb2 for b in r])
+
+    def test_delayed_power_and_svc_locks_release_on_nonzero_rc(self):
+        lock = tg_bot._ctl_svc_lock
+        tg_bot._unlock_lock_safe(lock)
+        self.assertTrue(lock.acquire(blocking=False))
+        fake_proc = mock.Mock()
+        fake_proc.wait.return_value = 1
+        with mock.patch.object(tg_bot.subprocess, "Popen", return_value=fake_proc):
+            tg_bot._spawn_power_cmd("sleep 1 && systemctl restart tg-bot", on_done=tg_bot._make_delayed_lock_reaper(lock))
+        deadline = tg_bot.time.time() + 2.0
+        while lock.locked() and tg_bot.time.time() < deadline:
+            tg_bot.time.sleep(0.01)
+        self.assertFalse(lock.locked())
+
+    def test_reset_tg_conn_pool_shuts_down_active_poll_socket(self):
+        fake_sock = mock.Mock()
+        fake_conn = mock.Mock()
+        fake_conn.sock = fake_sock
+        with tg_bot._POLL_LOCK:
+            tg_bot._POLL_ACTIVE_CONN = fake_conn
+        tg_bot.reset_tg_conn_pool()
+        fake_sock.shutdown.assert_called_once_with(tg_bot.socket.SHUT_RDWR)
+        fake_conn.close.assert_called_once()
+        with tg_bot._POLL_LOCK:
+            self.assertIsNone(tg_bot._POLL_ACTIVE_CONN)
+
+    def test_edit_msg_hub_multichunk_keeps_kb_and_no_autodl(self):
+        calls = []
+        tail_calls = []
+
+        def fake_api(m, d=None):
+            calls.append((m, dict(d or {})))
+            return {"ok": True, "result": {"message_id": 100}}
+
+        kb = [[{"text": "OK", "callback_data": "st:refresh"}]]
+        with mock.patch.object(tg_bot, "_is_hub_mid", return_value=True), \
+             mock.patch.object(bot_ext, "_split_tg_chunks", return_value=["chunk1", "chunk2"]), \
+             mock.patch.object(tg_bot, "api", side_effect=fake_api), \
+             mock.patch.object(tg_bot, "_send_tail_chunks", side_effect=lambda *a, **kw: tail_calls.append((a, kw))), \
+             mock.patch.object(bot_ext, "ack_tg_alerts"), \
+             mock.patch.object(tg_bot, "cancel_dl"):
+            tg_bot.edit_msg(100, "body", inline_kb=kb)
+        self.assertIn("reply_markup", calls[0][1])
+        self.assertEqual(tail_calls[0][1].get("auto_dl"), False)
+        self.assertIsNone(tail_calls[0][1].get("inline_kb"))
+
+    def test_heavy_full_does_not_erase_keyboard_and_releases_lock(self):
+        edits = []
+        api_calls = []
+        with mock.patch.object(tg_bot, "api", side_effect=lambda m, d=None: api_calls.append((m, d or {}))), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda *a, **kw: edits.append((a, kw))), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot, "_heavy", return_value=False):
+            tg_bot.handle_callback(self._fresh_cq("vpn:restart"))
+            tg_bot.handle_callback(self._fresh_cq("ai:scan:fast"))
+            tg_bot.handle_callback(self._fresh_cq("devmac:swp:1:aa:bb:cc:dd:ee:01"))
+        self.assertEqual(edits, [])
+        self.assertFalse(tg_bot._ctl_restart_lock.locked())
+        self.assertFalse(tg_bot._ctl_ai_scan_lock.locked())
+        self.assertFalse(tg_bot._ctl_devmac_lock.locked())
+        self.assertTrue(all(c[1].get("show_alert") for c in api_calls))
+
+    def test_stale_confirm_callbacks_rejected(self):
+        stale_ts = int(tg_bot.time.time()) - 300
+        for cb in ("vpn:restart", "wg:prof:go:home-de", "svc:restart:xray-ai"):
+            api_calls = []
+            cq = {
+                "id": "old",
+                "from": {"id": tg_bot.ADM},
+                "data": cb,
+                "message": {"message_id": 500, "date": stale_ts, "chat": {"id": tg_bot.ADM}},
+            }
+            with mock.patch.object(tg_bot, "api", side_effect=lambda m, d=None: api_calls.append((m, d or {}))), \
+                 mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+                 mock.patch.object(tg_bot, "_heavy") as m_hv:
+                tg_bot.handle_callback(cq)
+            m_hv.assert_not_called()
+            self.assertTrue(api_calls and api_calls[0][1].get("show_alert"))
+
+    def test_ux_hints_pause_ag_nav_and_new_dev_preset_keeps_route(self):
+        # pause_ag success has return row; error keeps inline_kb
+        edits = []
+        with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(True, "", 9999999999)), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: edits.append((t, inline_kb))):
+            tg_bot.pause_ag(900, mid=10)
+        cbs = [b["callback_data"] for r in edits[-1][1] for b in r]
+        self.assertEqual(cbs, ["ag:resume", "net:menu", "st:refresh"])
+
+        edits.clear()
+        with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(False, "ipt fail", 0)), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: edits.append((t, inline_kb))):
+            tg_bot.pause_ag(900, mid=10)
+        self.assertIsNotNone(edits[-1][1])
+
+        # wg_profiles_menu_data hides raw path and shows upload hint
+        with mock.patch.object(bot_ext, "wg_list_profiles", return_value={"active": "", "profiles": []}):
+            wgt, _ = tg_bot.wg_profiles_menu_data()
+        self.assertNotIn("/etc/wireguard/profiles/", wgt)
+        self.assertIn("профиль имя", wgt)
+
+        # ai_menu_data always shows subscription hint
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+             mock.patch.object(bot_ext, "ai_best_exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="DE"), \
+             mock.patch.object(bot_ext, "ai_best_is_limited", return_value=False), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=True), \
+             mock.patch.object(bot_ext, "ai_sub_describe", return_value="1"), \
+             mock.patch.object(bot_ext, "ai_sub_status", return_value={}), \
+             mock.patch.object(bot_ext, "tg_get_mode", return_value="wg0"), \
+             mock.patch.object(bot_ext, "ai_tg_meta", return_value={}):
+            ait, _ = tg_bot.ai_menu_data()
+        self.assertIn("подписка сброс подтвердить", ait)
+
+        # rules menu mentions checking domain in chat
+        with mock.patch.object(bot_ext, "get_rules", return_value=[]):
+            rt, _ = tg_bot.get_rules_data(page=1)
+        self.assertIn("проверить сайт: просто отправьте домен в чат", rt)
+
+        # devices menu shows DHCP: роутер when disabled
+        with mock.patch.object(bot_ext, "get_dhcp_enabled", return_value=False), \
+             mock.patch.object(bot_ext, "get_lan_devices", return_value=[]), \
+             mock.patch.object(bot_ext, "new_devices_muted", return_value=False):
+            dt, _ = tg_bot.devices_menu_data(page=1)
+        self.assertIn("DHCP: роутер", dt)
+        self.assertIn("Мимо VPN идёт через DNS роутера", dt)
+
+        # new device preset keeps route choice buttons visible
+        nd_edits = []
+        with mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot, "load_devices", return_value={"aa:bb:cc:dd:ee:01": {"name": "Телефон", "manual": True}}), \
+             mock.patch.object(bot_ext, "_read_agh_leases", return_value={}), \
+             mock.patch.object(bot_ext, "get_bypass_macs", return_value=set()), \
+             mock.patch.object(bot_ext, "save_device_record"), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: nd_edits.append((t, inline_kb))):
+            tg_bot.handle_callback(self._fresh_cq("nd:p1:aabbccddee01"))
+        nd_cbs = [b["callback_data"] for r in nd_edits[-1][1] for b in r]
+        self.assertIn("nd:byp:aabbccddee01", nd_cbs)
+        self.assertIn("nd:vpn:aabbccddee01", nd_cbs)
+
+    def test_status_xray_dot_and_diag_xall_no_dup_probe(self):
+        with mock.patch.object(bot_ext, "read_cpu_temp_c", return_value=45), \
+             mock.patch.object(tg_bot, "_read_uptime", return_value="1 ч"), \
+             mock.patch.object(tg_bot, "_read_mem_mb", return_value=("100", "462")), \
+             mock.patch.object(tg_bot, "_read_wg_and_ru", return_value={"active": False, "hs": "", "rx": "0", "tx": "0", "ru": "100", "ru_health": {}}), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", return_value=False), \
+             mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_summary", return_value="F"), \
+             mock.patch.object(bot_ext, "get_services_status", return_value=(6, 6, [], [])), \
+             mock.patch.object(tg_bot, "_ag_pause_remaining_sec", return_value=0), \
+             mock.patch.object(bot_ext, "p2p_block_enabled", return_value=False), \
+             mock.patch.object(bot_ext, "wg_list_profiles", return_value={"profiles": [], "active": ""}), \
+             mock.patch.object(bot_ext, "new_devices_muted", return_value=False), \
+             mock.patch.object(bot_ext, "get_disk_usage", return_value={"free_pct": 80.0, "free_gb": 10.0}):
+            st = tg_bot.get_status_text()
+        self.assertIn("🟡 выключен (идёт Xray)", st)
+        self.assertIn("ИИ (Xray): 🟢 ", st)
+
+        diag_out = []
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "wg_ok", return_value=False), \
+             mock.patch.object(bot_ext, "isp_direct_ok", return_value=True), \
+             mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_exists", return_value=False), \
+             mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+             mock.patch.object(bot_ext, "ru_zone_health", return_value={"ok": True}), \
+             mock.patch.object(bot_ext, "format_ru_zone_age", return_value="сегодня"), \
+             mock.patch.object(bot_ext, "_run_out", return_value="HTTP/2 200"), \
+             mock.patch.object(bot_ext, "smoke_probe", return_value=[]):
+            bot_ext.diag(lambda t, inline_kb=None: diag_out.append((t, inline_kb)))
+        self.assertIn("🟡 выключен (идёт Xray)", diag_out[-1][0])
+        diag_cbs = [b["callback_data"] for r in diag_out[-1][1] for b in r]
+        self.assertNotIn("st:probe", diag_cbs)
 
 
 if __name__ == "__main__":
