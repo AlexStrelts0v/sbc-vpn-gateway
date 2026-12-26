@@ -604,8 +604,10 @@ class TestRoutingChecksAndTemplates(unittest.TestCase):
             vr = f.read()
         self.assertIn("ip rule add fwmark 0x64/0xff table 100 pref 5102", vr)
         self.assertNotIn("ip rule add fwmark 100 table 100 pref 5102", vr)
-        self.assertIn("grep -qE 'fwmark 0x64 lookup 100([[:space:]]|$)'", vr)
-        self.assertIn("grep -cE 'fwmark 0x64/0xff lookup 100([[:space:]]|$)'", vr)
+        self.assertIn("rules=$(ip -4 rule show 2>/dev/null || true)", vr)
+        self.assertIn("grep -E 'fwmark 0x64 lookup 100([[:space:]]|$)' <<< \"$rules\" >/dev/null", vr)
+        self.assertNotIn("ip -4 rule show 2>/dev/null | grep -qE", vr)
+        self.assertIn("grep -cE 'fwmark 0x64/0xff lookup 100([[:space:]]|$)' <<< \"$rules\"", vr)
         self.assertIn(
             '-A OUTPUT -m mark ! --mark 255/0xff -m mark --mark 0/0xff0000 -p tcp --dport 443 -d ${ip} -j MARK --set-xmark 0x64/0xff',
             vr,

@@ -737,22 +737,23 @@ else
     log_vpn_route "ERROR: ip6tables or ip6tables-restore not found; IPv6 firewall rules NOT applied!"
 fi
 
+rules=$(ip -4 rule show 2>/dev/null || true)
 if [ "$VPN_KILLSWITCH_ACTIVE" -eq 1 ]; then
-    if ip -4 rule show 2>/dev/null | grep -qE 'lookup 200([[:space:]]|$)'; then
+    if grep -E 'lookup 200([[:space:]]|$)' <<< "$rules" >/dev/null; then
         _del_bounded ip -4 rule del lookup 200
     fi
     # Удаляем старое правило без маски /0xff (чтобы пакеты Tailscale с битами 0xff0000 не обходили table 100)
-    if ip -4 rule show 2>/dev/null | grep -qE 'fwmark 0x64 lookup 100([[:space:]]|$)'; then
+    if grep -E 'fwmark 0x64 lookup 100([[:space:]]|$)' <<< "$rules" >/dev/null; then
         _del_bounded ip -4 rule del fwmark 100 table 100
     fi
-    fw_total=$(ip -4 rule show | grep -cE 'fwmark 0x64/0xff lookup 100([[:space:]]|$)' || true)
-    fw_pref=$(ip -4 rule show | grep -cE '^5102:[[:space:]].*fwmark 0x64/0xff lookup 100([[:space:]]|$)' || true)
+    fw_total=$(grep -cE 'fwmark 0x64/0xff lookup 100([[:space:]]|$)' <<< "$rules" || true)
+    fw_pref=$(grep -cE '^5102:[[:space:]].*fwmark 0x64/0xff lookup 100([[:space:]]|$)' <<< "$rules" || true)
     if [ "$fw_total" -ne 1 ] || [ "$fw_pref" -ne 1 ]; then
         _del_bounded ip -4 rule del fwmark 0x64/0xff table 100
         ip rule add fwmark 0x64/0xff table 100 pref 5102
     fi
-    oif_total=$(ip -4 rule show | grep -cE 'oif wg0 lookup 100([[:space:]]|$)' || true)
-    oif_pref=$(ip -4 rule show | grep -cE '^5101:[[:space:]].*oif wg0 lookup 100([[:space:]]|$)' || true)
+    oif_total=$(grep -cE 'oif wg0 lookup 100([[:space:]]|$)' <<< "$rules" || true)
+    oif_pref=$(grep -cE '^5101:[[:space:]].*oif wg0 lookup 100([[:space:]]|$)' <<< "$rules" || true)
     if [ "$oif_total" -ne 1 ] || [ "$oif_pref" -ne 1 ]; then
         _del_bounded ip -4 rule del oif wg0 table 100
         ip rule add oif wg0 table 100 pref 5101
@@ -763,10 +764,10 @@ if [ "$VPN_KILLSWITCH_ACTIVE" -eq 1 ]; then
         if [ -n "$stale_from" ] && { [ -z "$WG_IP" ] || [ "$stale_ip" != "$WG_IP" ]; }; then
             _del_bounded ip -4 rule del from "$stale_from" table 100
         fi
-    done < <(ip -4 rule show | awk '/lookup 100([[:space:]]|$)/ && /from / {for (i = 1; i <= NF; i++) if ($i == "from" && $(i + 1) != "all") print $(i + 1)}' || true)
+    done < <(awk '/lookup 100([[:space:]]|$)/ && /from / {for (i = 1; i <= NF; i++) if ($i == "from" && $(i + 1) != "all") print $(i + 1)}' <<< "$rules" || true)
     if [ -n "$WG_IP" ]; then
-        src_total=$(ip -4 rule show | awk -v ip="$WG_IP" '($0 ~ /lookup 100([[:space:]]|$)/) {for (i = 1; i <= NF; i++) if ($i == "from" && ($(i + 1) == ip || $(i + 1) == ip "/32")) c++} END {print c + 0}')
-        src_pref=$(ip -4 rule show | awk -v ip="$WG_IP" '($1 == "5100:") && ($0 ~ /lookup 100([[:space:]]|$)/) {for (i = 1; i <= NF; i++) if ($i == "from" && ($(i + 1) == ip || $(i + 1) == ip "/32")) c++} END {print c + 0}')
+        src_total=$(awk -v ip="$WG_IP" '($0 ~ /lookup 100([[:space:]]|$)/) {for (i = 1; i <= NF; i++) if ($i == "from" && ($(i + 1) == ip || $(i + 1) == ip "/32")) c++} END {print c + 0}' <<< "$rules")
+        src_pref=$(awk -v ip="$WG_IP" '($1 == "5100:") && ($0 ~ /lookup 100([[:space:]]|$)/) {for (i = 1; i <= NF; i++) if ($i == "from" && ($(i + 1) == ip || $(i + 1) == ip "/32")) c++} END {print c + 0}' <<< "$rules")
         if [ "$src_total" -ne 1 ] || [ "$src_pref" -ne 1 ]; then
             _del_bounded ip -4 rule del from "${WG_IP}/32" table 100
             ip rule add from "${WG_IP}/32" table 100 pref 5100
@@ -780,18 +781,18 @@ if [ "$VPN_KILLSWITCH_ACTIVE" -eq 1 ]; then
         ip route del default dev wg0 metric 100 table 100 2>/dev/null || true
     fi
 else
-    if ip -4 rule show 2>/dev/null | grep -qE 'fwmark 0x64/0xff lookup 100([[:space:]]|$)'; then
+    if grep -E 'fwmark 0x64/0xff lookup 100([[:space:]]|$)' <<< "$rules" >/dev/null; then
         _del_bounded ip -4 rule del fwmark 0x64/0xff table 100
     fi
-    if ip -4 rule show 2>/dev/null | grep -qE 'fwmark 0x64 lookup 100([[:space:]]|$)'; then
+    if grep -E 'fwmark 0x64 lookup 100([[:space:]]|$)' <<< "$rules" >/dev/null; then
         _del_bounded ip -4 rule del fwmark 100 table 100
     fi
-    if ip -4 rule show 2>/dev/null | grep -qE 'oif wg0 lookup 100([[:space:]]|$)'; then
+    if grep -E 'oif wg0 lookup 100([[:space:]]|$)' <<< "$rules" >/dev/null; then
         _del_bounded ip -4 rule del oif wg0 table 100
     fi
     while IFS= read -r stale_from; do
         [ -n "$stale_from" ] && _del_bounded ip -4 rule del from "$stale_from" table 100
-    done < <(ip -4 rule show | awk '/lookup 100([[:space:]]|$)/ && /from / {for (i = 1; i <= NF; i++) if ($i == "from" && $(i + 1) != "all") print $(i + 1)}' || true)
+    done < <(awk '/lookup 100([[:space:]]|$)/ && /from / {for (i = 1; i <= NF; i++) if ($i == "from" && $(i + 1) != "all") print $(i + 1)}' <<< "$rules" || true)
     ip route del blackhole default metric 1000 table 100 2>/dev/null || true
     ip route del default dev wg0 metric 100 table 100 2>/dev/null || true
 fi

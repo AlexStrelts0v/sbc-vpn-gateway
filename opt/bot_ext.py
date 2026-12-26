@@ -2097,7 +2097,9 @@ def _split_tg_chunks(text, limit=4000):
         rem = tok
         while rem:
             avail = max_len - cur_len - _close_budget()
-            if avail <= 0 and cur_len > _utf16_len(_html_open_tags(stack)):
+            open_len = _utf16_len(_html_open_tags(stack))
+            need_first = 2 if ord(rem[0]) > 0xFFFF else 1
+            if avail < need_first and cur_len > open_len:
                 _flush()
                 avail = max_len - cur_len - _close_budget()
             budget = avail if avail > 0 else 1
@@ -2114,7 +2116,7 @@ def _split_tg_chunks(text, limit=4000):
                 rem = rem[len(part):]
                 _flush()
             else:
-                if cur_len > _utf16_len(_html_open_tags(stack)):
+                if cur_len > open_len:
                     _flush()
                     avail = max_len - cur_len - _close_budget()
                     budget = avail if avail > 0 else 1

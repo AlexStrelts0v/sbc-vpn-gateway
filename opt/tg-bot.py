@@ -185,7 +185,7 @@ def _close_conn(conn):
 
 
 def _abort_conn(conn):
-    """Аварийно прерывает активный сокет getUpdates (shutdown + close), чтобы не ждать 35 с."""
+    """Аварийно прерывает активный сокет getUpdates через shutdown (close выполняет владеющий поток в api())."""
     if conn is None:
         return
     sock = getattr(conn, "sock", None)
@@ -194,7 +194,6 @@ def _abort_conn(conn):
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-    _close_conn(conn)
 
 
 def reset_tg_conn_pool():
@@ -719,6 +718,8 @@ def msg(t, k=False, inline_kb=None, silent=False, alert=None, remove_kb=False):
                     bot_ext.register_tg_alert(mid, base_kb=inline_kb if is_last else None, has_btn=is_last, sent_ts=sent_ts)
                 elif not k:
                     dl(mid, sent_ts=sent_ts)
+                if is_last and inline_kb:
+                    _track_confirm_kb(mid, inline_kb)
                 last_mid = mid
         return last_mid
     except Exception as e:
@@ -749,6 +750,7 @@ def edit_msg(mid, t, inline_kb=None, is_html=True):
         desc = str(r_dict.get("description") or "").lower()
         if r_dict.get("ok") or "not modified" in desc:
             bot_ext.ack_tg_alerts(mids=[mid])
+            _track_confirm_kb(mid, inline_kb)
             if is_hub:
                 cancel_dl(mid)
             else:
@@ -770,6 +772,7 @@ def edit_msg(mid, t, inline_kb=None, is_html=True):
             rp_desc = str(rp_dict.get("description") or "").lower()
             if rp_dict.get("ok") or "not modified" in rp_desc:
                 bot_ext.ack_tg_alerts(mids=[mid])
+                _track_confirm_kb(mid, inline_kb)
                 if is_hub:
                     cancel_dl(mid)
                 else:
@@ -3126,17 +3129,87 @@ def _run_backup_bg(notify_busy=None):
 
 
 _CQ_CONFIRM_TTL_SEC = 120
+_CQ_CONFIRM_MONO_MAX = 64
+_CQ_CONFIRM_MONO_LOCK = threading.Lock()
+_CQ_CONFIRM_MONO = {}
+_CQ_CONFIRM_EXACT = frozenset((
+    "vpn:restart", "vpn:xall:confirm:on", "vpn:xall:confirm:off",
+    "pi:reboot", "sys:poweroff:confirm",
+))
+_CQ_CONFIRM_PREFIXES = ("wg:prof:go:", "svc:restart:", "rb:do:")
+
+
+def _kb_has_confirm_cb(inline_kb):
+    if not isinstance(inline_kb, list):
+        return False
+    for row in inline_kb:
+        if not isinstance(row, list):
+            continue
+        for btn in row:
+            if not isinstance(btn, dict):
+                continue
+            cb = btn.get("callback_data")
+            if isinstance(cb, str) and (cb in _CQ_CONFIRM_EXACT or cb.startswith(_CQ_CONFIRM_PREFIXES)):
+                return True
+    return False
+
+
+def _mark_cq_confirm(mid, now_m=None):
+    """Запоминает monotonic-метку показа экрана подтверждения (защита от скачка NTP)."""
+    if isinstance(mid, bool) or not isinstance(mid, (int, float)):
+        return
+    key = int(mid)
+    ts_m = time.monotonic() if now_m is None else float(now_m)
+    ttl_f = float(_CQ_CONFIRM_TTL_SEC)
+    with _CQ_CONFIRM_MONO_LOCK:
+        _CQ_CONFIRM_MONO[key] = ts_m
+        if len(_CQ_CONFIRM_MONO) > _CQ_CONFIRM_MONO_MAX:
+            stale = [k for k, t_val in _CQ_CONFIRM_MONO.items() if (ts_m - t_val) > ttl_f or (t_val - ts_m) > ttl_f]
+            for k in stale:
+                _CQ_CONFIRM_MONO.pop(k, None)
+            while len(_CQ_CONFIRM_MONO) > _CQ_CONFIRM_MONO_MAX:
+                oldest = min(_CQ_CONFIRM_MONO, key=_CQ_CONFIRM_MONO.get)
+                _CQ_CONFIRM_MONO.pop(oldest, None)
+
+
+def _clear_cq_confirm(mid):
+    """Удаляет monotonic-метку экрана подтверждения при переходе на другой экран."""
+    if isinstance(mid, bool) or not isinstance(mid, (int, float)):
+        return
+    with _CQ_CONFIRM_MONO_LOCK:
+        _CQ_CONFIRM_MONO.pop(int(mid), None)
+
+
+def _track_confirm_kb(mid, inline_kb):
+    if _kb_has_confirm_cb(inline_kb):
+        _mark_cq_confirm(mid)
+    else:
+        _clear_cq_confirm(mid)
 
 
 def _is_cq_fresh(cq_msg, ttl=_CQ_CONFIRM_TTL_SEC):
-    """Проверяет свежесть сообщения с кнопкой подтверждения (по message.date, TTL 120 с)."""
+    """Проверяет свежесть кнопки подтверждения: сначала monotonic-метка показа, затем edit_date/date."""
     if not isinstance(cq_msg, dict):
         return False
-    msg_date = cq_msg.get("date")
+    ttl_f = float(ttl)
+    cq_mid = cq_msg.get("message_id")
+    if not isinstance(cq_mid, bool) and isinstance(cq_mid, (int, float)):
+        key = int(cq_mid)
+        now_m = time.monotonic()
+        with _CQ_CONFIRM_MONO_LOCK:
+            shown_m = _CQ_CONFIRM_MONO.get(key)
+            if shown_m is not None:
+                age_m = now_m - shown_m
+                if 0.0 <= age_m <= ttl_f:
+                    return True
+                _CQ_CONFIRM_MONO.pop(key, None)
+    msg_date = cq_msg.get("edit_date")
+    if isinstance(msg_date, bool) or not isinstance(msg_date, (int, float)):
+        msg_date = cq_msg.get("date")
     if isinstance(msg_date, bool) or not isinstance(msg_date, (int, float)):
         return False
     age = time.time() - float(msg_date)
-    return -30.0 <= age <= float(ttl)
+    return -30.0 <= age <= ttl_f
 
 
 def _svc_lock_for(svc):

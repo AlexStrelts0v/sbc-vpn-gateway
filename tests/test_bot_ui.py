@@ -1364,7 +1364,7 @@ class TestStressAndUxFixes(unittest.TestCase):
             tg_bot._POLL_ACTIVE_CONN = fake_conn
         tg_bot.reset_tg_conn_pool()
         fake_sock.shutdown.assert_called_once_with(tg_bot.socket.SHUT_RDWR)
-        fake_conn.close.assert_called_once()
+        fake_conn.close.assert_not_called()
         with tg_bot._POLL_LOCK:
             self.assertIsNone(tg_bot._POLL_ACTIVE_CONN)
 
@@ -1519,6 +1519,75 @@ class TestStressAndUxFixes(unittest.TestCase):
         self.assertIn("🟡 выключен (идёт Xray)", diag_out[-1][0])
         diag_cbs = [b["callback_data"] for r in diag_out[-1][1] for b in r]
         self.assertNotIn("st:probe", diag_cbs)
+
+    def test_is_cq_fresh_edit_date_fallback_and_monotonic(self):
+        now = 1_800_000_000.0
+        with mock.patch.object(tg_bot, "_CQ_CONFIRM_MONO", {}):
+            with mock.patch.object(tg_bot.time, "time", return_value=now):
+                # Old date (permanent hub) + fresh edit_date -> True
+                self.assertTrue(tg_bot._is_cq_fresh({"message_id": 10, "date": now - 86400, "edit_date": now - 5}))
+                # Stale edit_date (even if date is fresh) -> False
+                self.assertFalse(tg_bot._is_cq_fresh({"message_id": 11, "date": now - 5, "edit_date": now - 300}))
+                # Invalid edit_date (bool/str/None) falls back to date
+                self.assertTrue(tg_bot._is_cq_fresh({"message_id": 12, "date": now - 5, "edit_date": True}))
+                self.assertFalse(tg_bot._is_cq_fresh({"message_id": 13, "date": now - 300, "edit_date": None}))
+                # Without edit_date: fresh date -> True, stale date -> False
+                self.assertTrue(tg_bot._is_cq_fresh({"message_id": 14, "date": now - 10}))
+                self.assertFalse(tg_bot._is_cq_fresh({"message_id": 15, "date": now - 300}))
+
+            # Monotonic mark survives NTP wall-clock jump (both backward and forward)
+            with mock.patch.object(tg_bot.time, "monotonic", return_value=1000.0):
+                tg_bot._mark_cq_confirm(42)
+            with mock.patch.object(tg_bot.time, "monotonic", return_value=1030.0), \
+                 mock.patch.object(tg_bot.time, "time", return_value=now + 3600):
+                self.assertTrue(tg_bot._is_cq_fresh({"message_id": 42, "date": now - 86400, "edit_date": now - 500}))
+            # After monotonic TTL expires, expired entry is evicted and wall-clock edit_date/date is checked
+            with mock.patch.object(tg_bot.time, "monotonic", return_value=1200.0), \
+                 mock.patch.object(tg_bot.time, "time", return_value=now):
+                self.assertFalse(tg_bot._is_cq_fresh({"message_id": 42, "date": now - 86400, "edit_date": now - 500}))
+                self.assertNotIn(42, tg_bot._CQ_CONFIRM_MONO)
+            # Capacity bounded at _CQ_CONFIRM_MONO_MAX (~64)
+            with mock.patch.object(tg_bot.time, "monotonic", side_effect=[float(i) for i in range(1, 100)]):
+                for mid_i in range(1, 90):
+                    tg_bot._mark_cq_confirm(1000 + mid_i)
+            self.assertLessEqual(len(tg_bot._CQ_CONFIRM_MONO), tg_bot._CQ_CONFIRM_MONO_MAX)
+            # Clearing on non-confirm screen removes mark
+            tg_bot._mark_cq_confirm(777)
+            tg_bot._track_confirm_kb(777, [[{"text": "OK", "callback_data": "net:menu"}]])
+            self.assertNotIn(777, tg_bot._CQ_CONFIRM_MONO)
+            tg_bot._track_confirm_kb(777, [[{"text": "Yes", "callback_data": "vpn:restart"}]])
+            self.assertIn(777, tg_bot._CQ_CONFIRM_MONO)
+
+    def test_abort_conn_only_calls_shutdown_not_close(self):
+        fake_sock = mock.Mock()
+        fake_conn = mock.Mock(sock=fake_sock)
+        tg_bot._abort_conn(fake_conn)
+        fake_sock.shutdown.assert_called_once_with(tg_bot.socket.SHUT_RDWR)
+        fake_conn.close.assert_not_called()
+        # OSError in shutdown is suppressed and close is still not called
+        fake_sock.shutdown.side_effect = OSError("not connected")
+        tg_bot._abort_conn(fake_conn)
+        fake_conn.close.assert_not_called()
+
+    def test_split_tg_chunks_surrogate_pair_at_budget_one(self):
+        # 94 ASCII + "&amp;" (5) = 99 UTF-16 units; next token starts with non-BMP emoji (2 UTF-16 units)
+        doc = ("a" * 94) + "&amp;" + ("😀" * 5)
+        chunks = bot_ext._split_tg_chunks(doc, limit=100)
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertEqual(chunks[0], ("a" * 94) + "&amp;")
+        self.assertEqual("".join(chunks), doc)
+        for ch in chunks:
+            self.assertLessEqual(bot_ext._utf16_len(ch), 100)
+        # With open/close tags leaving avail == 1 before emoji: <b> (3) + 88 a + &amp; (5) = 96, wait close </b> (4) => 100!
+        # So 87 a -> cur_len=95, close_budget=4 => avail=1 right before emoji
+        tagged = "<b>" + ("a" * 87) + "&amp;" + "😀" + "z</b>"
+        t_chunks = bot_ext._split_tg_chunks(tagged, limit=100)
+        self.assertGreaterEqual(len(t_chunks), 2)
+        for ch in t_chunks:
+            self.assertLessEqual(bot_ext._utf16_len(ch), 100)
+            self.assertEqual(ch.count("<b>"), ch.count("</b>"))
+        self.assertEqual(t_chunks[0], "<b>" + ("a" * 87) + "&amp;</b>")
+        self.assertEqual(t_chunks[1], "<b>😀z</b>")
 
 
 if __name__ == "__main__":

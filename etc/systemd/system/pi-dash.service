@@ -9,7 +9,7 @@ ExecStart=/usr/bin/python3 /opt/pi-dash.py
 Restart=always
 RestartSec=5
 TimeoutStopSec=15s
-MemoryHigh=56M
-MemoryMax=72M
+MemoryHigh=72M
+MemoryMax=96M
 [Install]
 WantedBy=multi-user.target

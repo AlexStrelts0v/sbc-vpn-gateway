@@ -581,8 +581,8 @@ class TestPiDashEndpoints(unittest.TestCase):
         with open(svc_path, encoding="utf-8") as f:
             txt = f.read()
         self.assertIn("Environment=MALLOC_ARENA_MAX=2", txt)
-        self.assertIn("MemoryHigh=56M", txt)
-        self.assertIn("MemoryMax=72M", txt)
+        self.assertIn("MemoryHigh=72M", txt)
+        self.assertIn("MemoryMax=96M", txt)
 
     def test_post_change_pin_auth_validation_lock_atomic_write_and_memory_update(self):
         orig_pin = pi_dash._get_dash_pin()

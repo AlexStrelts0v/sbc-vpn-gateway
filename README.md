@@ -223,7 +223,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 - **Температура CPU:** чтение из `/sys/class/hwmon` (AMD/Intel/ARM, приоритет package/cpu) с откатом на `thermal_zone*`. В VM без датчиков API возвращает `null`, а дашборд нейтрально отображает `н/д`.
 - **Опциональный `vcgencmd`:** на платах без Raspberry Pi утилита пропускается без ошибок (флаг питания отображается как `н/д`).
 - **`usbcore.autosuspend`:** отключается (`-1`) в [`vpn-route.sh`](etc/wireguard/vpn-route.sh) только если `LAN_IF` является USB-сетевым адаптером.
-- **Лимиты памяти служб:** `AdGuardHome` (`GOMEMLIMIT=95MiB`, `MemoryHigh=120M` / `MemoryMax=180M`), `xray-ai` (`GOMEMLIMIT=56MiB`, `64M` / `96M`), `tg-bot` (`MALLOC_ARENA_MAX=2`, `96M` / `128M`), `pi-dash` (`MALLOC_ARENA_MAX=2`, `56M` / `72M`).
+- **Лимиты памяти служб:** `AdGuardHome` (`GOMEMLIMIT=95MiB`, `MemoryHigh=120M` / `MemoryMax=180M`), `xray-ai` (`GOMEMLIMIT=56MiB`, `64M` / `96M`), `tg-bot` (`MALLOC_ARENA_MAX=2`, `96M` / `128M`), `pi-dash` (`MALLOC_ARENA_MAX=2`, `72M` / `96M`).
 - **Сетевой тюнинг:** [`etc/sysctl.d/99-net-tune.conf`](etc/sysctl.d/99-net-tune.conf) (`fq_codel`, `TCP BBR`, `tcp_mtu_probing=1`, `rp_filter=2`, `nf_conntrack_max=32768`, `ipv4.ip_forward=1`, `ipv6.forwarding=0`).
 
 ---
