@@ -776,6 +776,7 @@ XRAY_BIN="/usr/local/bin/xray"
 VERSIONS_FILE="${SRC_DIR}/versions.env"
 CRON_FILE="/etc/cron.d/vpnpi"
 RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf"
+LAN_IPV6_SYSCTL="/etc/sysctl.d/99-vpnpi-lan-ipv6.conf"
 SSH_HARDENING_DST="/etc/ssh/sshd_config.d/00-no-password.conf"
 
 require_cmd sha256sum
@@ -1104,6 +1105,11 @@ print_plan() {
         if [ -e /etc/sysctl.d/98-rpi.conf ] || [ -L /etc/sysctl.d/98-rpi.conf ]; then
             echo "  [REMOVE] /etc/sysctl.d/98-rpi.conf (replaced by 98-low-mem.conf)"
         fi
+    fi
+    if [ -e "$LAN_IPV6_SYSCTL" ] || [ -L "$LAN_IPV6_SYSCTL" ]; then
+        echo "  [UPDATE] ${LAN_IPV6_SYSCTL} (root:root 644, net.ipv6.conf.${LAN_IF}.accept_ra=0)"
+    else
+        echo "  [CREATE] ${LAN_IPV6_SYSCTL} (root:root 644, net.ipv6.conf.${LAN_IF}.accept_ra=0)"
     fi
     echo ""
     echo "Configs and secrets (not overwritten on re-run):"
@@ -1548,6 +1554,22 @@ elif [ "$VPNPI_PROFILE" = "low-mem" ]; then
     fi
 fi
 
+# Disable IPv6 Router Advertisements on LAN interface (accept_ra=0)
+sysctl_lan_if="${LAN_IF//./\/}"
+lan_ipv6_tmp="${TMP_DIR}/99-vpnpi-lan-ipv6.conf"
+{
+    echo "# Disable IPv6 Router Advertisements on LAN interface (managed by install.sh)"
+    echo "net.ipv6.conf.${sysctl_lan_if}.accept_ra = 0"
+} > "$lan_ipv6_tmp"
+if [ -f "$LAN_IPV6_SYSCTL" ] && [ ! -L "$LAN_IPV6_SYSCTL" ] && [ "$(sha256_file "$lan_ipv6_tmp")" = "$(sha256_file "$LAN_IPV6_SYSCTL")" ]; then
+    chmod 644 "$LAN_IPV6_SYSCTL"
+    chown root:root "$LAN_IPV6_SYSCTL"
+    echo "  [OK] ${LAN_IPV6_SYSCTL}"
+else
+    atomic_install_file "$lan_ipv6_tmp" "$LAN_IPV6_SYSCTL" "644"
+    echo "  [INSTALL] ${LAN_IPV6_SYSCTL} (root:root 644, net.ipv6.conf.${sysctl_lan_if}.accept_ra=0)"
+fi
+
 # ==============================================================================
 # Шаг 3: Идемпотентное создание пользовательских конфигов и секретов
 # ==============================================================================
@@ -1585,11 +1607,46 @@ required_allowed = [
     "192.168.0.0/16",
     "100.64.0.0/10",
 ]
+dhcp_range_start = None
+dhcp_range_end = None
+dhcp_subnet_mask = None
 if lan_cidr:
     try:
         net = ipaddress.IPv4Network(lan_cidr, strict=False)
         if not any(net.subnet_of(ipaddress.IPv4Network(r)) for r in required_allowed):
             required_allowed.append(str(net))
+        dhcp_subnet_mask = str(net.netmask)
+        num = net.num_addresses
+        if num >= 16:
+            net_int = int(net.network_address)
+            bcast_int = int(net.broadcast_address)
+            if num >= 256:
+                s_int = net_int + 50
+                e_int = net_int + 200
+            else:
+                first_h = net_int + 1
+                last_h = bcast_int - 1
+                span = last_h - first_h + 1
+                s_int = first_h + max(1, span // 4)
+                e_int = last_h - max(1, span // 6)
+            s_int = max(net_int + 2, min(s_int, bcast_int - 2))
+            e_int = max(s_int, min(e_int, bcast_int - 1))
+            excluded = set()
+            for x in (gw_ip, lan_ip):
+                if x:
+                    try:
+                        excluded.add(int(ipaddress.IPv4Address(x)))
+                    except ValueError:
+                        pass
+            while s_int in excluded and s_int < e_int:
+                s_int += 1
+            while e_int in excluded and e_int > s_int:
+                e_int -= 1
+            dhcp_range_start = str(ipaddress.IPv4Address(s_int))
+            dhcp_range_end = str(ipaddress.IPv4Address(e_int))
+        else:
+            dhcp_range_start = ""
+            dhcp_range_end = ""
     except ValueError:
         pass
 
@@ -1693,6 +1750,18 @@ for line in lines:
 
     elif is_content and top == "dhcp" and sub == "dhcpv4" and indent == 4 and stripped.startswith("gateway_ip:") and lan_ip:
         out.append(f"    gateway_ip: {lan_ip}")
+        continue
+
+    elif is_content and top == "dhcp" and sub == "dhcpv4" and indent == 4 and stripped.startswith("range_start:") and dhcp_range_start is not None:
+        out.append(f'    range_start: "{dhcp_range_start}"' if dhcp_range_start == "" else f"    range_start: {dhcp_range_start}")
+        continue
+
+    elif is_content and top == "dhcp" and sub == "dhcpv4" and indent == 4 and stripped.startswith("range_end:") and dhcp_range_end is not None:
+        out.append(f'    range_end: "{dhcp_range_end}"' if dhcp_range_end == "" else f"    range_end: {dhcp_range_end}")
+        continue
+
+    elif is_content and top == "dhcp" and sub == "dhcpv4" and indent == 4 and stripped.startswith("subnet_mask:") and dhcp_subnet_mask is not None:
+        out.append(f"    subnet_mask: {dhcp_subnet_mask}")
         continue
 
     out.append(line)
@@ -1994,6 +2063,47 @@ PY
                 fi
                 ;;
         esac
+    elif [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+        if grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.5[34]([[:space:]]|$)' /etc/resolv.conf; then
+            if [ -s /run/systemd/resolve/resolv.conf ]; then
+                resolv_rc=0
+                python3 - <<'PY' || resolv_rc=$?
+import os, shutil, tempfile
+target = "/run/systemd/resolve/resolv.conf"
+link_path = "/etc/resolv.conf"
+bak_path = "/etc/resolv.conf.vpnpi-bak"
+with open(link_path, "r", encoding="utf-8", errors="replace") as f:
+    ns_lines = [ln.strip().split() for ln in f if ln.strip().startswith("nameserver ")]
+non_stub = [parts[1] for parts in ns_lines if len(parts) >= 2 and parts[1] not in ("127.0.0.53", "127.0.0.54")]
+if non_stub:
+    raise SystemExit(2)
+if not os.path.exists(bak_path):
+    shutil.copy2(link_path, bak_path)
+fd, tmp_name = tempfile.mkstemp(prefix=".resolv-link-", dir="/etc")
+os.close(fd)
+os.unlink(tmp_name)
+try:
+    os.symlink(target, tmp_name)
+    os.replace(tmp_name, link_path)
+except Exception:
+    try:
+        if os.path.lexists(tmp_name):
+            os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+                if [ "$resolv_rc" -eq 0 ]; then
+                    echo "  [OK] Replaced regular file /etc/resolv.conf (127.0.0.53) with symlink -> /run/systemd/resolve/resolv.conf (backup: /etc/resolv.conf.vpnpi-bak)"
+                elif [ "$resolv_rc" -eq 2 ]; then
+                    echo "[WARN] Regular file /etc/resolv.conf contains 127.0.0.53 and additional nameservers; leaving untouched - check DNS manually" >&2
+                else
+                    echo "[WARN] Failed to switch regular file /etc/resolv.conf to /run/systemd/resolve/resolv.conf; check DNS manually" >&2
+                fi
+            else
+                echo "[WARN] Regular file /etc/resolv.conf points to 127.0.0.53 but /run/systemd/resolve/resolv.conf is missing; check DNS manually" >&2
+            fi
+        fi
     fi
 fi
 
@@ -2011,6 +2121,9 @@ systemctl daemon-reload
 modprobe nf_conntrack 2>/dev/null || true
 modprobe tcp_bbr 2>/dev/null || true
 sysctl --system >/dev/null || echo "[WARN] sysctl --system finished with warnings" >&2
+if [ -e "/proc/sys/net/ipv6/conf/${LAN_IF}/accept_ra" ]; then
+    sysctl -q -w "net.ipv6.conf.${sysctl_lan_if}.accept_ra=0" 2>/dev/null || true
+fi
 
 SVC_STATUS_AGH="inactive"
 SVC_STATUS_DASH="inactive"
@@ -2116,7 +2229,7 @@ fi
 echo ""
 echo "Next steps:"
 echo "  1. Place /etc/wireguard/wg0.conf (chmod 600, Table = off, MTU = 1280,"
-echo "     PostUp = /etc/wireguard/vpn-route.sh) and run:"
+echo "     PostUp = SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh) and run:"
 echo "       sudo systemctl enable --now wg-quick@wg0"
 echo "  2. Set TG_BOT_TOKEN and TG_ADMIN_ID in /etc/default/tg-bot (chmod 600) and run:"
 echo "       sudo systemctl enable --now tg-bot"

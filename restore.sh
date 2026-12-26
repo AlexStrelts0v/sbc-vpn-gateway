@@ -4,7 +4,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # ==============================================================================
 # vpnpi: Скрипт аварийного восстановления из бэкапа
-# Использование: sudo ./restore.sh [--keep-network] [путь_к_архиву.tar.gz]
+# Использование: sudo ./restore.sh [--keep-network] [--overwrite-network] [--with-tailscale-state] [путь_к_архиву.tar.gz]
 # ==============================================================================
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -13,14 +13,22 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 KEEP_NETWORK=0
+OVERWRITE_NETWORK=0
+WITH_TAILSCALE_STATE=0
 ARCHIVE=""
 for arg in "$@"; do
     case "$arg" in
         --keep-network)
             KEEP_NETWORK=1
             ;;
+        --overwrite-network)
+            OVERWRITE_NETWORK=1
+            ;;
+        --with-tailscale-state)
+            WITH_TAILSCALE_STATE=1
+            ;;
         -h|--help)
-            echo "Usage: sudo ./restore.sh [--keep-network] [path_to_archive.tar.gz]"
+            echo "Usage: sudo ./restore.sh [--keep-network] [--overwrite-network] [--with-tailscale-state] [path_to_archive.tar.gz]"
             exit 0
             ;;
         -*)
@@ -52,9 +60,14 @@ if [ -z "$ARCHIVE" ]; then
     done
 fi
 
+if [ "$KEEP_NETWORK" -eq 1 ] && [ "$OVERWRITE_NETWORK" -eq 1 ]; then
+    echo "[FAIL] Error: cannot combine --keep-network and --overwrite-network" >&2
+    exit 1
+fi
+
 if [ -z "$ARCHIVE" ] || [ ! -f "$ARCHIVE" ]; then
     echo "[FAIL] Backup archive not found" >&2
-    echo "Specify archive path: sudo ./restore.sh [--keep-network] /path/to/vpnpi-backup.tar.gz" >&2
+    echo "Specify archive path: sudo ./restore.sh [--keep-network] [--overwrite-network] [--with-tailscale-state] /path/to/vpnpi-backup.tar.gz" >&2
     exit 1
 fi
 
@@ -67,6 +80,9 @@ ROLLBACK_DONE=0
 SERVICES_STOPPED=0
 RESTORE_OK=0
 XRAY_BIN="/usr/local/bin/xray"
+AGH_BIN="/opt/AdGuardHome/AdGuardHome"
+AGH_ADAPTED=0
+AGH_ADAPTED_FILE=""
 
 _read_env_value() {
     local file="$1"
@@ -119,6 +135,47 @@ unit_load_state() {
     else
         printf '%s' "$ls"
     fi
+}
+
+_has_authorized_key_file() {
+    local keyfile="$1"
+    [ -f "$keyfile" ] && [ ! -L "$keyfile" ] && [ -s "$keyfile" ] || return 1
+    if command -v ssh-keygen >/dev/null 2>&1; then
+        ssh-keygen -l -f "$keyfile" >/dev/null 2>&1 && return 0
+        return 1
+    fi
+    awk '
+        {
+            sub(/\r$/, "")
+            sub(/^[[:space:]]+/, "")
+            if ($0 == "" || substr($0, 1, 1) == "#") next
+            if ($0 ~ /(^|[[:space:]])(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+\/=]{16,}/) {
+                found = 1
+                exit
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$keyfile"
+}
+
+find_ssh_authorized_keys() {
+    local sudo_user="${SUDO_USER:-}"
+    local passwd_entry="" user_home=""
+    if [ -n "$sudo_user" ] && [ "$sudo_user" != "root" ] && [[ "$sudo_user" =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]]; then
+        passwd_entry=$(getent passwd "$sudo_user" 2>/dev/null || true)
+        if [ -n "$passwd_entry" ]; then
+            user_home=$(printf '%s' "$passwd_entry" | cut -d: -f6)
+            if [ -n "$user_home" ] && [ -d "$user_home" ] && _has_authorized_key_file "${user_home}/.ssh/authorized_keys"; then
+                printf '%s' "${user_home}/.ssh/authorized_keys"
+                return 0
+            fi
+        fi
+    fi
+    if _has_authorized_key_file "/root/.ssh/authorized_keys"; then
+        printf '%s' "/root/.ssh/authorized_keys"
+        return 0
+    fi
+    return 1
 }
 
 wg0_is_configured() {
@@ -497,6 +554,16 @@ PY
         echo "[FAIL] Error: opt/AdGuardHome/AdGuardHome.yaml in archive is corrupt" >&2
         exit 1
     fi
+    if [ -x "$AGH_BIN" ]; then
+        agh_chk_err=""
+        if ! agh_chk_err=$("$AGH_BIN" --check-config -c "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml" 2>&1); then
+            echo "[FAIL] Error: AdGuardHome --check-config failed for opt/AdGuardHome/AdGuardHome.yaml in archive" >&2
+            if [ -n "$agh_chk_err" ]; then
+                printf '%s\n' "$agh_chk_err" >&2
+            fi
+            exit 1
+        fi
+    fi
 fi
 
 # Защита сетевого профиля при переносе на другое железо
@@ -516,7 +583,7 @@ other_net_entries=$(printf '%s\n' "$tar_list" | awk '{
     n = $0; sub(/^(\.\/)+/, "", n)
     if (n ~ /^etc\/netplan\/.*\.yaml$/ || n ~ /^etc\/systemd\/network\/.*\.network$/ || n == "etc/network/interfaces" || n ~ /^etc\/network\/interfaces\.d\/.+/) print n
 }' || true)
-if [ "$KEEP_NETWORK" -eq 0 ] && { [ -n "$nm_entries" ] || [ -n "$other_net_entries" ]; } && [ -t 0 ]; then
+if [ "$KEEP_NETWORK" -eq 0 ] && [ "$OVERWRITE_NETWORK" -eq 0 ] && { [ -n "$nm_entries" ] || [ -n "$other_net_entries" ]; }; then
     mismatch=0
     def_route_line=""
     def_if=""
@@ -596,13 +663,187 @@ if [ "$KEEP_NETWORK" -eq 0 ] && { [ -n "$nm_entries" ] || [ -n "$other_net_entri
         mismatch=1
     fi
     if [ "$mismatch" -eq 1 ]; then
-        read -r -p "Overwrite network configs from archive? [y/N]: " ans
-        ans=$(_trim_reply "${ans:-}")
-        case "${ans:-}" in
-            [yY]|[yY][eE][sS]) ;;
-            *) KEEP_NETWORK=1; echo "[INFO] Keeping current network configs (--keep-network)." ;;
-        esac
+        if [ -t 0 ]; then
+            read -r -p "Overwrite network configs from archive? [y/N]: " ans
+            ans=$(_trim_reply "${ans:-}")
+            case "${ans:-}" in
+                [yY]|[yY][eE][sS]) ;;
+                *) KEEP_NETWORK=1; echo "[INFO] Keeping current network configs (--keep-network)." ;;
+            esac
+        else
+            KEEP_NETWORK=1
+            echo "[WARN] Non-interactive mode and network mismatch detected; enabling --keep-network (pass --overwrite-network to force)."
+        fi
     fi
+fi
+
+# При --keep-network адаптируем staged AdGuardHome.yaml ДО остановки служб
+if [ "$KEEP_NETWORK" -eq 1 ] && [ -f "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml" ]; then
+    HOST_LAN_IF=""
+    HOST_LAN_IP=""
+    HOST_LAN_CIDR=""
+    if [ -f /etc/vpnpi/install.env ] && [ -r /etc/vpnpi/install.env ]; then
+        env_if=$(_read_env_value /etc/vpnpi/install.env "LAN_IF" || true)
+        env_ip=$(_read_env_value /etc/vpnpi/install.env "LAN_IP" || true)
+        env_cidr=$(_read_env_value /etc/vpnpi/install.env "LAN_CIDR" || true)
+        if [ -n "$env_if" ] && [[ "$env_if" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
+            HOST_LAN_IF="$env_if"
+        fi
+        HOST_LAN_IP="$env_ip"
+        HOST_LAN_CIDR="$env_cidr"
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        if [ -z "$HOST_LAN_IF" ]; then
+            HOST_LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
+                {
+                    dev = ""; has_via = 0
+                    for (i = 1; i <= NF; i++) {
+                        if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                        if ($i == "via") has_via = 1
+                    }
+                    if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+                    if (has_via) { print dev; found = 1; exit }
+                    if (!fallback) fallback = dev
+                }
+                END { if (!found && fallback) print fallback }
+            ' || true)
+        fi
+        if [ -n "$HOST_LAN_IF" ]; then
+            host_addr_cidr=$(ip -4 -o addr show dev "$HOST_LAN_IF" scope global 2>/dev/null | awk 'NR==1 {print $4; exit}' || true)
+            if [ -n "$host_addr_cidr" ]; then
+                [ -z "$HOST_LAN_IP" ] && HOST_LAN_IP="${host_addr_cidr%/*}"
+                [ -z "$HOST_LAN_CIDR" ] && HOST_LAN_CIDR="$host_addr_cidr"
+            fi
+        fi
+    fi
+    AGH_ADAPTED_FILE="$STAGE_DIR/opt/AdGuardHome/AdGuardHome.adapted.yaml"
+    agh_adapt_rc=0
+    python3 - "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml" "$AGH_ADAPTED_FILE" "$HOST_LAN_IF" "$HOST_LAN_IP" "$HOST_LAN_CIDR" <<'PY' || agh_adapt_rc=$?
+import ipaddress, os, sys
+
+src_path, dst_path, host_if, host_ip, host_cidr = sys.argv[1:6]
+
+host_net = None
+if host_cidr:
+    try:
+        host_net = ipaddress.IPv4Network(host_cidr, strict=False)
+    except ValueError:
+        host_net = None
+
+def _strip_val(raw_v):
+    return raw_v.split("#", 1)[0].strip().strip("'\"")
+
+with open(src_path, "r", encoding="utf-8", newline="") as f:
+    raw = f.read().replace("\r\n", "\n").replace("\r", "\n")
+
+lines = raw.split("\n")
+top = ""
+sub = ""
+cfg_if = ""
+cfg_enabled = False
+cfg_gw = ""
+cfg_start = ""
+cfg_end = ""
+cfg_mask = ""
+dhcp_if_idx = None
+dhcp_en_idx = None
+
+for idx, line in enumerate(lines):
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    ind = len(line) - len(line.lstrip(" "))
+    if ind == 0 and ":" in s:
+        top = s.split(":", 1)[0].strip()
+        sub = ""
+    elif ind == 2 and top == "dhcp" and ":" in s and not s.startswith("- "):
+        k, v = s.split(":", 1)
+        sub = k.strip()
+        val = _strip_val(v)
+        if sub == "interface_name":
+            cfg_if = val
+            dhcp_if_idx = idx
+        elif sub == "enabled":
+            cfg_enabled = val.lower() == "true"
+            dhcp_en_idx = idx
+    elif ind == 4 and top == "dhcp" and sub == "dhcpv4" and ":" in s and not s.startswith("- "):
+        k, v = s.split(":", 1)
+        dk = k.strip()
+        val = _strip_val(v)
+        if dk == "gateway_ip":
+            cfg_gw = val
+        elif dk == "range_start":
+            cfg_start = val
+        elif dk == "range_end":
+            cfg_end = val
+        elif dk == "subnet_mask":
+            cfg_mask = val
+
+subnet_mismatch = False
+if host_net is not None:
+    if cfg_mask and cfg_mask != str(host_net.netmask):
+        subnet_mismatch = True
+    for ip_s in (cfg_gw, cfg_start, cfg_end):
+        if ip_s:
+            try:
+                if ipaddress.IPv4Address(ip_s) not in host_net:
+                    subnet_mismatch = True
+            except ValueError:
+                subnet_mismatch = True
+elif host_ip and cfg_gw:
+    if host_ip.rsplit(".", 1)[0] != cfg_gw.rsplit(".", 1)[0]:
+        subnet_mismatch = True
+
+changed = False
+if host_if and cfg_if and cfg_if != host_if and dhcp_if_idx is not None:
+    lines[dhcp_if_idx] = f"  interface_name: {host_if}"
+    print(f"[WARN] AdGuardHome.yaml dhcp.interface_name updated: {cfg_if} -> {host_if}", file=sys.stderr)
+    changed = True
+
+if subnet_mismatch:
+    if cfg_enabled and dhcp_en_idx is not None:
+        lines[dhcp_en_idx] = "  enabled: false"
+        print("[WARN] AdGuardHome.yaml DHCP subnet mismatches current host; disabled dhcp.enabled=false", file=sys.stderr)
+        changed = True
+    else:
+        print("[WARN] AdGuardHome.yaml DHCPv4 subnet mismatches current host (dhcp remains disabled)", file=sys.stderr)
+elif cfg_enabled and not host_if and cfg_if:
+    if dhcp_en_idx is not None:
+        lines[dhcp_en_idx] = "  enabled: false"
+        print("[WARN] AdGuardHome.yaml DHCP enabled in archive but host LAN interface could not be detected; disabled dhcp.enabled=false", file=sys.stderr)
+        changed = True
+
+if changed:
+    out_txt = "\n".join(lines)
+    if not out_txt.endswith("\n"):
+        out_txt += "\n"
+    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+        out.write(out_txt)
+    raise SystemExit(10)
+PY
+    if [ "$agh_adapt_rc" -eq 10 ]; then
+        if [ -x "$AGH_BIN" ]; then
+            agh_chk_err=""
+            if ! agh_chk_err=$("$AGH_BIN" --check-config -c "$AGH_ADAPTED_FILE" 2>&1); then
+                echo "[FAIL] Error: AdGuardHome --check-config failed for adapted AdGuardHome.yaml" >&2
+                if [ -n "$agh_chk_err" ]; then
+                    printf '%s\n' "$agh_chk_err" >&2
+                fi
+                exit 1
+            fi
+        fi
+        AGH_ADAPTED=1
+    elif [ "$agh_adapt_rc" -ne 0 ]; then
+        echo "[FAIL] Error: failed to adapt AdGuardHome.yaml for --keep-network" >&2
+        exit 1
+    fi
+fi
+
+# Извлекаем etc/ssh/sshd_config.d/00-no-password.conf только в staging (запись после проверки authorized_keys и sshd -t)
+SSH_HARDEN_STAGED=0
+if extract_staged "etc/ssh/sshd_config.d/00-no-password.conf"; then
+    SSH_HARDEN_STAGED=1
 fi
 
 # Сохраняем текущие версии перезаписываемых файлов для автоматического отката при сбое
@@ -621,13 +862,16 @@ while IFS= read -r raw_entry; do
                 continue
                 ;;
         esac
-        if [ "$HOST_IS_STANDARD" -eq 1 ]; then
-            case "$rel" in
-                etc/sysctl.d/98-low-mem.conf|etc/sysctl.d/98-rpi.conf|etc/systemd/journald.conf.d/00-volatile.conf)
-                    continue
-                    ;;
-            esac
+        if [ "$WITH_TAILSCALE_STATE" -eq 0 ] && [ "$rel" = "var/lib/tailscale/tailscaled.state" ]; then
+            continue
         fi
+    fi
+    if [ "$HOST_IS_STANDARD" -eq 1 ]; then
+        case "$rel" in
+            etc/sysctl.d/98-low-mem.conf|etc/sysctl.d/98-rpi.conf|etc/systemd/journald.conf.d/00-volatile.conf)
+                continue
+                ;;
+        esac
     fi
     if { [ -e "/$rel" ] || [ -L "/$rel" ]; } && [ ! -d "/$rel" ]; then
         mkdir -p "$(dirname "$ROLLBACK_DIR/$rel")"
@@ -651,32 +895,100 @@ echo "[WARN] Stopping services includes tailscaled and wg-quick@wg0; Tailscale S
 SERVICES_STOPPED=1
 systemctl stop tg-bot pi-dash xray-ai AdGuardHome wg-quick@wg0 tailscaled 2>/dev/null || true
 
-# Распаковка файлов в корень файловой системы строго под umask 077 (без окна 0644 на секретах)
-TAR_EXCLUDES=()
+# Формируем список извлекаемых элементов с полной нормализацией ведущих ./ (закрывает обход ././)
 if [ "$KEEP_NETWORK" -eq 1 ]; then
     echo "[SKIP] --keep-network: skipping network configs (NM, netplan, systemd-networkd, ifupdown) and host env files"
-    TAR_EXCLUDES+=(
-        --exclude='etc/NetworkManager/system-connections/*' --exclude='./etc/NetworkManager/system-connections/*'
-        --exclude='etc/netplan/*' --exclude='./etc/netplan/*'
-        --exclude='etc/systemd/network/*' --exclude='./etc/systemd/network/*'
-        --exclude='etc/network/interfaces' --exclude='./etc/network/interfaces'
-        --exclude='etc/network/interfaces.d/*' --exclude='./etc/network/interfaces.d/*'
-        --exclude='etc/vpnpi/install.env' --exclude='./etc/vpnpi/install.env'
-        --exclude='etc/vpnpi-installed.env' --exclude='./etc/vpnpi-installed.env'
-    )
     if [ ! -f /etc/vpnpi/install.env ]; then
         echo "[WARN] --keep-network: /etc/vpnpi/install.env not found on host; configure it manually or run install.sh" >&2
     fi
-    if [ "$HOST_IS_STANDARD" -eq 1 ]; then
-        echo "[SKIP] --keep-network on standard host (MemTotal > 1572864 KiB): skipping low-mem sysctl/journald files"
-        TAR_EXCLUDES+=(
-            --exclude='etc/sysctl.d/98-low-mem.conf' --exclude='./etc/sysctl.d/98-low-mem.conf'
-            --exclude='etc/sysctl.d/98-rpi.conf' --exclude='./etc/sysctl.d/98-rpi.conf'
-            --exclude='etc/systemd/journald.conf.d/00-volatile.conf' --exclude='./etc/systemd/journald.conf.d/00-volatile.conf'
-        )
+    if [ "$WITH_TAILSCALE_STATE" -eq 0 ]; then
+        echo "[SKIP] --keep-network: skipping var/lib/tailscale/tailscaled.state (pass --with-tailscale-state to restore)"
     fi
 fi
-(umask 077 && tar --no-same-owner --no-same-permissions "${TAR_EXCLUDES[@]}" -xzf "$WORK_ARCHIVE" -C /)
+if [ "$HOST_IS_STANDARD" -eq 1 ]; then
+    echo "[SKIP] Standard host (MemTotal > 1572864 KiB): skipping low-mem sysctl/journald files"
+fi
+EXTRACT_LIST="$STAGE_DIR/extract.list"
+extract_count=$(python3 - "$tar_list" "$tar_verbose" "$EXTRACT_LIST" "$KEEP_NETWORK" "$WITH_TAILSCALE_STATE" "$HOST_IS_STANDARD" "$AGH_ADAPTED" <<'PY'
+import sys
+
+raw_list = sys.argv[1].splitlines()
+raw_verbose = sys.argv[2].splitlines()
+out_path = sys.argv[3]
+keep_net = sys.argv[4] == "1"
+with_ts_state = sys.argv[5] == "1"
+is_std = sys.argv[6] == "1"
+agh_adapted = sys.argv[7] == "1"
+
+NET_PREFIXES = (
+    "etc/NetworkManager/system-connections/",
+    "etc/netplan/",
+    "etc/systemd/network/",
+    "etc/network/interfaces.d/",
+)
+NET_EXACT = {
+    "etc/network/interfaces",
+    "etc/vpnpi/install.env",
+    "etc/vpnpi-installed.env",
+}
+LOW_MEM_EXACT = {
+    "etc/sysctl.d/98-low-mem.conf",
+    "etc/sysctl.d/98-rpi.conf",
+    "etc/systemd/journald.conf.d/00-volatile.conf",
+}
+
+def norm_path(p):
+    while p.startswith("./"):
+        p = p[2:]
+    if p == ".":
+        return ""
+    return p.rstrip("/")
+
+def is_excluded(np):
+    if not np:
+        return True
+    if np == "etc/ssh/sshd_config.d/00-no-password.conf":
+        return True
+    if agh_adapted and np == "opt/AdGuardHome/AdGuardHome.yaml":
+        return True
+    if keep_net:
+        if np in NET_EXACT or any(np.startswith(pref) for pref in NET_PREFIXES):
+            return True
+        if not with_ts_state and np == "var/lib/tailscale/tailscaled.state":
+            return True
+    if is_std and np in LOW_MEM_EXACT:
+        return True
+    return False
+
+selected = []
+for raw, vline in zip(raw_list, raw_verbose):
+    if vline.startswith("d"):
+        continue
+    np = norm_path(raw)
+    if is_excluded(np):
+        continue
+    selected.append(raw)
+
+with open(out_path, "wb") as f:
+    for item in selected:
+        f.write(item.encode("utf-8") + b"\x00")
+print(len(selected))
+PY
+)
+if [ "${extract_count:-0}" -gt 0 ]; then
+    (umask 077 && tar --no-same-owner --no-same-permissions --no-wildcards --no-recursion --null -T "$EXTRACT_LIST" -xzf "$WORK_ARCHIVE" -C /)
+fi
+if [ "$AGH_ADAPTED" -eq 1 ] && [ -f "$AGH_ADAPTED_FILE" ]; then
+    mkdir -p /opt/AdGuardHome
+    agh_dst_tmp=$(mktemp /opt/AdGuardHome/.vpnpi-agh.XXXXXX)
+    if cp -- "$AGH_ADAPTED_FILE" "$agh_dst_tmp" && chmod 600 "$agh_dst_tmp" && chown root:root "$agh_dst_tmp" && mv -f -- "$agh_dst_tmp" /opt/AdGuardHome/AdGuardHome.yaml; then
+        echo "[INFO] Installed adapted /opt/AdGuardHome/AdGuardHome.yaml"
+    else
+        rm -f -- "$agh_dst_tmp"
+        echo "[FAIL] Failed to install adapted /opt/AdGuardHome/AdGuardHome.yaml" >&2
+        exit 1
+    fi
+fi
 
 echo "[INFO] Setting permissions on files and secrets..."
 # Non-secret system parent directories extracted under umask 077
@@ -906,11 +1218,46 @@ if [ "$KEEP_NETWORK" -eq 0 ]; then
     fi
     command -v networkctl >/dev/null 2>&1 && networkctl reload 2>/dev/null || true
 fi
-if [ -f /etc/ssh/sshd_config.d/00-no-password.conf ]; then
-    chmod 644 /etc/ssh/sshd_config.d/00-no-password.conf && chown root:root /etc/ssh/sshd_config.d/00-no-password.conf
-    rm -f /etc/ssh/sshd_config.d/99-no-password.conf
-    if sshd -t 2>/dev/null; then
-        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+if [ "$SSH_HARDEN_STAGED" -eq 1 ] && [ -f "$STAGE_DIR/etc/ssh/sshd_config.d/00-no-password.conf" ]; then
+    ak_path=""
+    ak_path=$(find_ssh_authorized_keys || true)
+    if [ -z "$ak_path" ]; then
+        echo "[WARN] Skipping etc/ssh/sshd_config.d/00-no-password.conf: no non-empty authorized_keys found for SUDO_USER/root" >&2
+    elif ! command -v sshd >/dev/null 2>&1; then
+        echo "[WARN] Skipping etc/ssh/sshd_config.d/00-no-password.conf: sshd binary not found" >&2
+    else
+        ssh_bak=""
+        ssh_old_bak=""
+        if [ -e /etc/ssh/sshd_config.d/00-no-password.conf ] || [ -L /etc/ssh/sshd_config.d/00-no-password.conf ]; then
+            ssh_bak="$STAGE_DIR/00-no-password.conf.bak"
+            cp -a -- /etc/ssh/sshd_config.d/00-no-password.conf "$ssh_bak"
+        fi
+        if [ -e /etc/ssh/sshd_config.d/99-no-password.conf ] || [ -L /etc/ssh/sshd_config.d/99-no-password.conf ]; then
+            ssh_old_bak="$STAGE_DIR/99-no-password.conf.bak"
+            cp -a -- /etc/ssh/sshd_config.d/99-no-password.conf "$ssh_old_bak"
+        fi
+        mkdir -p /etc/ssh/sshd_config.d
+        ssh_dst_tmp=$(mktemp /etc/ssh/sshd_config.d/.vpnpi-ssh.XXXXXX)
+        if cp -- "$STAGE_DIR/etc/ssh/sshd_config.d/00-no-password.conf" "$ssh_dst_tmp" && chmod 644 "$ssh_dst_tmp" && chown root:root "$ssh_dst_tmp" && mv -f -- "$ssh_dst_tmp" /etc/ssh/sshd_config.d/00-no-password.conf; then
+            rm -f /etc/ssh/sshd_config.d/99-no-password.conf
+            if sshd -t 2>/dev/null; then
+                systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+                echo "[INFO] Installed /etc/ssh/sshd_config.d/00-no-password.conf (validated with sshd -t)"
+            else
+                if [ -n "$ssh_bak" ]; then
+                    cp -a -- "$ssh_bak" /etc/ssh/sshd_config.d/00-no-password.conf 2>/dev/null || rm -f -- /etc/ssh/sshd_config.d/00-no-password.conf
+                else
+                    rm -f -- /etc/ssh/sshd_config.d/00-no-password.conf
+                fi
+                if [ -n "$ssh_old_bak" ]; then
+                    cp -a -- "$ssh_old_bak" /etc/ssh/sshd_config.d/99-no-password.conf 2>/dev/null || true
+                fi
+                echo "[WARN] sshd -t failed; rolled back /etc/ssh/sshd_config.d/00-no-password.conf" >&2
+            fi
+        else
+            rm -f -- "$ssh_dst_tmp"
+            echo "[WARN] Failed to write /etc/ssh/sshd_config.d/00-no-password.conf" >&2
+        fi
     fi
 fi
 [ -d /var/lib/tailscale ] && chmod 700 /var/lib/tailscale && chown root:root /var/lib/tailscale
@@ -978,12 +1325,21 @@ for idx, line in enumerate(raw.decode("utf-8").splitlines(), 1):
 PY
     then
         filtered_cron="$STAGE_DIR/filtered.crontab"
+        host_cron="$STAGE_DIR/host.crontab"
+        (umask 077 && : > "$host_cron")
+        if command -v crontab >/dev/null 2>&1; then
+            crontab -l > "$host_cron" 2>/dev/null || : > "$host_cron"
+        fi
         cron_rc=0
-        python3 - /etc/vpnpi-root.crontab /etc/cron.d/vpnpi "$filtered_cron" <<'PY' || cron_rc=$?
+        python3 - /etc/vpnpi-root.crontab /etc/cron.d/vpnpi "$filtered_cron" "$host_cron" <<'PY' || cron_rc=$?
 import os, re, sys
 
 ct_path, crond_path, out_path = sys.argv[1:4]
+host_ct_path = sys.argv[4] if len(sys.argv) > 4 else ""
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+
+def _norm_line(s):
+    return " ".join(s.strip().split())
 
 has_vr = False
 has_bk = False
@@ -998,29 +1354,63 @@ if os.path.isfile(crond_path) and not os.path.islink(crond_path):
             if "bot_ext.backup()" in s:
                 has_bk = True
 
+host_lines = []
+host_active_norm = set()
+if host_ct_path and os.path.isfile(host_ct_path) and not os.path.islink(host_ct_path):
+    with open(host_ct_path, "r", encoding="utf-8", errors="replace") as hf:
+        host_lines = hf.read().splitlines()
+    for raw in host_lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        host_active_norm.add(_norm_line(s))
+        if "vpn-route.sh" in s:
+            has_vr = True
+        if "bot_ext.backup()" in s:
+            has_bk = True
+
+has_host_content = any(ln.strip() and not ln.strip().startswith("#") for ln in host_lines)
 kept = []
 active_kept = 0
 with open(ct_path, "r", encoding="utf-8") as f:
     for line in f.read().splitlines():
         s = line.strip()
         if s and not s.startswith("#"):
+            norm = _norm_line(s)
+            if norm in host_active_norm:
+                continue
             if has_vr and "vpn-route.sh" in s:
-                print("[WARN] Skipping duplicate vpn-route.sh entry from etc/vpnpi-root.crontab (already in /etc/cron.d/vpnpi)", file=sys.stderr)
+                print("[WARN] Skipping duplicate vpn-route.sh entry from etc/vpnpi-root.crontab (already present)", file=sys.stderr)
                 continue
             if has_bk and "bot_ext.backup()" in s:
-                print("[WARN] Skipping duplicate bot_ext.backup() entry from etc/vpnpi-root.crontab (already in /etc/cron.d/vpnpi)", file=sys.stderr)
+                print("[WARN] Skipping duplicate bot_ext.backup() entry from etc/vpnpi-root.crontab (already present)", file=sys.stderr)
                 continue
-            if not ENV_RE.match(s):
-                active_kept += 1
-        kept.append(line)
+            if ENV_RE.match(s):
+                if not has_host_content:
+                    kept.append(line)
+                continue
+            host_active_norm.add(norm)
+            active_kept += 1
+            kept.append(line)
+        elif not has_host_content:
+            kept.append(line)
 
 if active_kept == 0:
-    print("[WARN] Skipped etc/vpnpi-root.crontab: all cron jobs already present in /etc/cron.d/vpnpi", file=sys.stderr)
+    print("[WARN] Skipped etc/vpnpi-root.crontab: no new cron jobs to merge", file=sys.stderr)
     raise SystemExit(10)
+
+if has_host_content:
+    merged = list(host_lines)
+    while merged and merged[-1] == "":
+        merged.pop()
+    merged.append("# vpnpi restored jobs")
+    merged.extend(kept)
+else:
+    merged = kept
 
 fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
-    out.write("\n".join(kept).rstrip("\n") + "\n")
+    out.write("\n".join(merged).rstrip("\n") + "\n")
 PY
         if [ "$cron_rc" -eq 0 ]; then
             crontab "$filtered_cron" || echo "[WARN] Failed to install crontab" >&2
@@ -1080,8 +1470,6 @@ for svc in tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash; do
     fi
 done
 
-RESTORE_OK=1
-
 FAIL_COUNT=0
 echo "[INFO] Checking service status:"
 for svc in wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled; do
@@ -1116,4 +1504,5 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "[WARN] Restore finished with ${FAIL_COUNT} failing service(s); check journalctl -u <service>." >&2
     exit 1
 fi
+RESTORE_OK=1
 echo "[OK] vpnpi restore completed successfully!"

@@ -400,12 +400,15 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             fake_if_inet6 = os.path.join(run_dir, "if_inet6")
             with open(fake_if_inet6, "w", encoding="utf-8") as fh:
                 fh.write("00000000000000000000000000000001 01 80 10 80 lo\n")
+            fake_sys_net = os.path.join(tmpdir, "sys_net")
+            os.makedirs(os.path.join(fake_sys_net, "eth0"), exist_ok=True)
             patched = (
                 script
                 .replace("/etc/wireguard", wg_dir)
                 .replace("/run/ag-pause.ts", os.path.join(run_dir, "ag-pause.ts"))
                 .replace("/run/vpn-route.lock", os.path.join(run_dir, "vpn-route.lock"))
                 .replace("/proc/net/if_inet6", fake_if_inet6)
+                .replace("/sys/class/net/", fake_sys_net + "/")
                 .replace('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"', f'export PATH="{bin_dir}:$PATH"')
             )
             test_sh = os.path.join(tmpdir, "vpn-route-smoke.sh")
@@ -424,6 +427,8 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
                 with open(log_file, encoding="utf-8") as lf:
                     calls = lf.read()
             self.assertIn("ipset swap ru_zone_new ru_zone", calls)
+            self.assertIn("ip rule add fwmark 0x64/0xff table 100 pref 5102", calls)
+            self.assertIn("-m mark --mark 0/0xff0000", calls)
             self.assertIn("blackhole default metric 1000 table 100", calls)
             self.assertIn("VPN_FORWARD6", calls)
             self.assertIn("iptables-restore -w 5 --test --noflush", calls)
@@ -584,11 +589,43 @@ class TestRoutingChecksAndTemplates(unittest.TestCase):
         self.assertNotIn("\r\n", vr)
         self.assertIn("--flush-only) FLUSH_ONLY=1 ;;", vr)
         self.assertIn('if [ "$FLUSH_ONLY" -eq 0 ]; then', vr)
-        flock_pos = vr.index("flock -x 9")
+        flock_pos = vr.index("flock -w 30 -x 9")
+        update_pos = vr.index('UPDATE_RU_ZONE:-0')
+        swap_pos = vr.index("ipset swap ru_zone_new ru_zone")
         flush_only_block = 'if [ "$FLUSH_ONLY" -eq 1 ]; then\n    flush_transit_conntrack\n    exit 0\nfi'
         self.assertIn(flush_only_block, vr)
+        self.assertLess(update_pos, flock_pos)
         self.assertLess(flock_pos, vr.index(flush_only_block))
-        self.assertLess(vr.index(flush_only_block), vr.index('UPDATE_RU_ZONE:-0'))
+        self.assertLess(vr.index(flush_only_block), swap_pos)
+
+    def test_vpn_route_fwmark_mask_tailscale_output_killswitch_off_and_clean_wg(self):
+        vr_path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
+        with open(vr_path, encoding="utf-8", newline="") as f:
+            vr = f.read()
+        self.assertIn("ip rule add fwmark 0x64/0xff table 100 pref 5102", vr)
+        self.assertNotIn("ip rule add fwmark 100 table 100 pref 5102", vr)
+        self.assertIn("grep -qE 'fwmark 0x64 lookup 100([[:space:]]|$)'", vr)
+        self.assertIn("grep -cE 'fwmark 0x64/0xff lookup 100([[:space:]]|$)'", vr)
+        self.assertIn(
+            '-A OUTPUT -m mark ! --mark 255/0xff -m mark --mark 0/0xff0000 -p tcp --dport 443 -d ${ip} -j MARK --set-xmark 0x64/0xff',
+            vr,
+        )
+        self.assertIn(
+            '-A OUTPUT -m mark ! --mark 255/0xff -m mark --mark 0/0xff0000 -m set --match-set tg_ips dst -j MARK --set-xmark 0x64/0xff',
+            vr,
+        )
+        self.assertIn('if [ ! -d "/sys/class/net/${LAN_IF}" ]; then', vr)
+        self.assertIn("ERROR: ip6tables or ip6tables-restore not found; IPv6 firewall rules NOT applied!", vr)
+        self.assertIn("timeout 5 conntrack", vr)
+        self.assertIn("xargs -r -P 4 -n 1 timeout 5 conntrack -D -f ipv4 -d", vr)
+        self.assertIn("_del_bounded iptables -w 5 -t nat -D POSTROUTING -j VPN_POSTROUTING", vr)
+        # Ensure clean_wg writes SKIP_RU_DOWNLOAD=1 in PostUp
+        raw_wg = "[Interface]\nPrivateKey = AAAA=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = BBBB=\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n"
+        cleaned = bot_ext.clean_wg(raw_wg)
+        self.assertIn("PostUp = SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", cleaned)
+        self.assertNotIn("PostUp = /etc/wireguard/vpn-route.sh", cleaned)
+        # Ensure no VPN_OUTPUT6 was introduced
+        self.assertNotIn("VPN_OUTPUT6", vr)
 
 
 if __name__ == "__main__":

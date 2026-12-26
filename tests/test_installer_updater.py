@@ -263,7 +263,44 @@ class TestInstallShStaticAndContracts(unittest.TestCase):
             self.assertNotIn("  enabled: true\n  filtering", agh_txt)
             self.assertIn("  interface_name: enp1s0\n", agh_txt)
             self.assertIn("    gateway_ip: 10.0.5.2\n", agh_txt)
+            if "range_start:" in agh_txt:
+                self.assertIn("    range_start: 10.0.5.50\n", agh_txt)
+                self.assertIn("    range_end: 10.0.5.200\n", agh_txt)
+                self.assertIn("    subnet_mask: 255.255.255.0\n", agh_txt)
             self.assertIn("    - 10.0.5.1\n", agh_txt)
+            # Non-/24 subnets recalculate DHCP range_start/range_end/subnet_mask properly
+            small_in = os.path.join(td, "small.yaml")
+            small_out = os.path.join(td, "small_out.yaml")
+            with open(small_in, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "dns:\n  port: 53\ndhcp:\n  dhcpv4:\n"
+                    "    gateway_ip: 192.168.0.2\n    range_start: 192.168.0.50\n"
+                    "    range_end: 192.168.0.200\n    subnet_mask: 255.255.255.0\n"
+                    "  interface_name: eth0\n  enabled: false\n"
+                )
+            subprocess.run(
+                [sys.executable, "-c", agh_code, small_in, small_out, "enp2s0", "172.20.1.2", "172.20.1.1", "172.20.1.0/28", os.path.join(td, "s.pw"), os.path.join(td, "s.u")],
+                check=True,
+                timeout=15,
+            )
+            with open(small_out, encoding="utf-8") as rf:
+                small_txt = rf.read()
+            self.assertNotIn("192.168.0.50", small_txt)
+            self.assertIn("    range_start: 172.20.1.4\n", small_txt)
+            self.assertIn("    range_end: 172.20.1.12\n", small_txt)
+            self.assertIn("    subnet_mask: 255.255.255.240\n", small_txt)
+
+            tiny_out = os.path.join(td, "tiny_out.yaml")
+            subprocess.run(
+                [sys.executable, "-c", agh_code, small_in, tiny_out, "enp2s0", "10.9.9.2", "10.9.9.1", "10.9.9.0/30", os.path.join(td, "t.pw"), os.path.join(td, "t.u")],
+                check=True,
+                timeout=15,
+            )
+            with open(tiny_out, encoding="utf-8") as rf:
+                tiny_txt = rf.read()
+            self.assertIn('    range_start: ""\n', tiny_txt)
+            self.assertIn('    range_end: ""\n', tiny_txt)
+            self.assertIn("    subnet_mask: 255.255.255.252\n", tiny_txt)
             for net in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"):
                 self.assertIn(f"    - {net}\n", agh_txt)
             with open(agh_tmpl, encoding="utf-8") as f:
@@ -411,8 +448,8 @@ class TestInstallShStaticAndContracts(unittest.TestCase):
                 __import__("json").dump(tpl_data, f)
             r_real = subprocess.run([sys.executable, "-c", code, real_cfg], capture_output=True, text=True, timeout=10)
             self.assertEqual(r_real.returncode, 0, f"real config must pass python snippet: {r_real.stderr}")
-        # Key Batch 5A protections (zram, standard dropin, installed.env, sshd reload)
-        for tok in ("zramswap", "90-standard-mem.conf", "/etc/vpnpi-installed.env", "reload sshd"):
+        # Key protections (zram, standard dropin, installed.env, sshd reload, accept_ra=0, regular resolv.conf)
+        for tok in ("zramswap", "90-standard-mem.conf", "/etc/vpnpi-installed.env", "reload sshd", "99-vpnpi-lan-ipv6.conf", "accept_ra = 0", "resolv.conf.vpnpi-bak", "SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh"):
             self.assertIn(tok, self.text)
 
 
@@ -669,11 +706,12 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
         self.assertIn("! systemctl is-active --quiet NetworkManager", rsh)
         self.assertIn("if [ -x /etc/wireguard/vpn-route.sh ] && systemctl is-active --quiet wg-quick@wg0", rsh)
 
-        # Runtime test of restore.sh crontab dedup helper
-        dedup_code = _extract_python_heredoc(rsh, r'python3 - /etc/vpnpi-root\.crontab /etc/cron\.d/vpnpi "\$filtered_cron"')
+        # Runtime test of restore.sh crontab dedup + merge helper
+        dedup_code = _extract_python_heredoc(rsh, r'python3 - /etc/vpnpi-root\.crontab /etc/cron\.d/vpnpi "\$filtered_cron" "\$host_cron"')
         with tempfile.TemporaryDirectory() as td:
             ct = os.path.join(td, "root.ct")
             cd = os.path.join(td, "vpnpi.cron")
+            hc = os.path.join(td, "host.ct")
             out = os.path.join(td, "filtered.ct")
             with open(cd, "w", encoding="utf-8", newline="\n") as f:
                 f.write("0 4 * * * root UPDATE_RU_ZONE=1 /etc/wireguard/vpn-route.sh\n0 12 * * 0 root python3 -c \"import bot_ext; bot_ext.backup()\"\n")
@@ -685,12 +723,21 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
 
             with open(ct, "w", encoding="utf-8", newline="\n") as f:
                 f.write("0 4 * * * /etc/wireguard/vpn-route.sh\n0 3 1 * * /usr/local/bin/custom-job\n")
-            res_partial = subprocess.run([sys.executable, "-c", dedup_code, ct, cd, out], capture_output=True, text=True, timeout=10)
+            with open(hc, "w", encoding="utf-8", newline="\n") as f:
+                f.write("15 * * * * /usr/local/bin/host-only-job\n")
+            res_partial = subprocess.run([sys.executable, "-c", dedup_code, ct, cd, out, hc], capture_output=True, text=True, timeout=10)
             self.assertEqual(res_partial.returncode, 0, res_partial.stderr)
             with open(out, encoding="utf-8") as f:
                 filtered_txt = f.read()
             self.assertNotIn("vpn-route.sh", filtered_txt)
+            self.assertIn("host-only-job", filtered_txt)
             self.assertIn("custom-job", filtered_txt)
+
+            # Duplicate already in host crontab is skipped (rc 10)
+            with open(hc, "w", encoding="utf-8", newline="\n") as f:
+                f.write("0 3 1 * *  /usr/local/bin/custom-job\n")
+            res_host_dup = subprocess.run([sys.executable, "-c", dedup_code, ct, cd, out, hc], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res_host_dup.returncode, 10)
 
     def test_update_sh_warnings_skip_inactive_strict_versions_and_tarfile(self):
         with open(os.path.join(REPO_ROOT, "update.sh"), encoding="utf-8") as f:
@@ -701,6 +748,16 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
         self.assertIn("[SKIP]", ush)
         self.assertIn("tarfile.open", ush)
         self.assertIn("_validate_versions_env", ush)
+        # Standard profile removes legacy low-mem files and restarts systemd-journald
+        self.assertIn("REMOVE_LEGACY_98_LOW_MEM=1", ush)
+        self.assertIn("REMOVE_LEGACY_00_VOLATILE=1", ush)
+        self.assertIn("rm -f -- /etc/sysctl.d/98-low-mem.conf", ush)
+        self.assertIn("rm -f -- /etc/systemd/journald.conf.d/00-volatile.conf", ush)
+        self.assertIn("systemctl restart systemd-journald", ush)
+        # Restart order: AdGuardHome / xray-ai strictly before tg-bot / pi-dash, with 2s settle before is-active
+        self.assertLess(ush.index('_maybe_add_restart_svc "AdGuardHome"'), ush.index('_maybe_add_restart_svc "tg-bot"'))
+        self.assertLess(ush.index('_maybe_add_restart_svc "xray-ai"'), ush.index('_maybe_add_restart_svc "tg-bot"'))
+        self.assertIn("    sleep 2\n    for svc in \"${RESTART_SVCS[@]}\"; do", ush)
 
         bash = _find_bash()
         if not bash:

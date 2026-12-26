@@ -9518,7 +9518,7 @@ def clean_wg(raw):
             seen_interface = True
             skip_dup_interface = False
             o.append(l)
-            o += ["Table = off", "PostUp = /etc/wireguard/vpn-route.sh", "MTU = 1280"]
+            o += ["Table = off", "PostUp = SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", "MTU = 1280"]
             continue
         if sec_hdr.startswith("[") and sec_hdr.endswith("]"):
             skip_dup_interface = False

@@ -233,7 +233,7 @@ class TestWgProfiles(unittest.TestCase):
             with open(wg_conf, encoding="utf-8") as f:
                 written = f.read()
             self.assertIn("Table = off", written)
-            self.assertIn("PostUp = /etc/wireguard/vpn-route.sh", written)
+            self.assertIn("PostUp = SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", written)
             self.assertNotIn("DNS =", written)
             # Original profile file remains untouched
             with open(good_path, encoding="utf-8") as f:

@@ -194,10 +194,13 @@ class TestBatch1RestoreSh(unittest.TestCase):
                     + loop_sh
                     + "\n"
                 )
+                harness_sh = os.path.join(td, "harness.sh")
+                with open(harness_sh, "w", encoding="utf-8", newline="\n") as hf:
+                    hf.write(harness)
                 env = dict(os.environ)
                 env["MOCK_LOAD"] = json.dumps(load_states)
                 env["MOCK_ACTIVE"] = json.dumps(active_states)
-                res = subprocess.run([bash, "-c", harness], capture_output=True, text=True, env=env, timeout=15)
+                res = subprocess.run([bash, harness_sh], capture_output=True, text=True, env=env, timeout=15)
                 calls = ""
                 if os.path.exists(log_file):
                     with open(log_file, encoding="utf-8") as lf:
@@ -266,6 +269,159 @@ class TestBatch1RestoreSh(unittest.TestCase):
         self.assertNotIn("completed successfully!", res2.stdout)
         self.assertIn("2 failing service(s)", res2.stderr)
 
+    def test_restore_sh_safety_contracts_and_rollback_order(self):
+        rsh = self._read_restore()
+        # 1) AdGuardHome --check-config runs strictly before stopping services
+        agh_chk_pos = rsh.index('"$AGH_BIN" --check-config -c "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml"')
+        stop_pos = rsh.index("SERVICES_STOPPED=1")
+        self.assertLess(agh_chk_pos, stop_pos)
+        # 2) RESTORE_OK=1 is set strictly after FAIL_COUNT -gt 0 exit 1
+        fail_guard_pos = rsh.index('if [ "$FAIL_COUNT" -gt 0 ]; then')
+        restore_ok_pos = rsh.index("RESTORE_OK=1", fail_guard_pos)
+        self.assertEqual(rsh.count("RESTORE_OK=1"), 1)
+        self.assertLess(fail_guard_pos, restore_ok_pos)
+        # 3) HOST_IS_STANDARD is not nested inside KEEP_NETWORK
+        self.assertIn('--overwrite-network)', rsh)
+        self.assertIn('--with-tailscale-state)', rsh)
+        self.assertIn('Non-interactive mode and network mismatch detected; enabling --keep-network', rsh)
+        self.assertIn('if [ "$HOST_IS_STANDARD" -eq 1 ]; then\n    echo "[SKIP] Standard host', rsh)
+        # 4) SSH hardening staged check & rollback on sshd -t failure
+        self.assertIn('find_ssh_authorized_keys', rsh)
+        self.assertIn('sshd -t failed; rolled back /etc/ssh/sshd_config.d/00-no-password.conf', rsh)
+        self.assertNotIn('if [ -f /etc/ssh/sshd_config.d/00-no-password.conf ]; then', rsh)
+
+        # 5) Runtime test of normalized archive exclusion list (closes ././ bypass)
+        m_ex = re.search(
+            r'extract_count=\$\(python3 - "\$tar_list" "\$tar_verbose" "\$EXTRACT_LIST" "\$KEEP_NETWORK" "\$WITH_TAILSCALE_STATE" "\$HOST_IS_STANDARD" "\$AGH_ADAPTED" <<\'PY\'\n(.*?)\nPY',
+            rsh,
+            re.S,
+        )
+        self.assertIsNotNone(m_ex)
+        raw_list = "\n".join([
+            "././etc/sysctl.d/98-low-mem.conf",
+            "././etc/sysctl.d/98-rpi.conf",
+            "././etc/systemd/journald.conf.d/00-volatile.conf",
+            "././etc/netplan/01.yaml",
+            "././etc/NetworkManager/system-connections/Wired connection 1.nmconnection",
+            "././var/lib/tailscale/tailscaled.state",
+            "././etc/ssh/sshd_config.d/00-no-password.conf",
+            "././opt/AdGuardHome/AdGuardHome.yaml",
+            "././opt/bot_ext.py",
+        ])
+        raw_verb = "\n".join(f"-rw------- 0/0 10 2026-01-01 00:00 {ln}" for ln in raw_list.splitlines())
+        with tempfile.TemporaryDirectory() as td:
+            out_l = os.path.join(td, "ex.list")
+            # standard host, keep_net=0: low-mem & 00-no-password excluded even without --keep-network
+            r1 = subprocess.run([sys.executable, "-c", m_ex.group(1), raw_list, raw_verb, out_l, "0", "0", "1", "0"], capture_output=True, text=True, check=True)
+            self.assertEqual(r1.returncode, 0)
+            with open(out_l, "rb") as rf:
+                items1 = [x for x in rf.read().decode("utf-8").split("\x00") if x]
+            self.assertNotIn("././etc/sysctl.d/98-low-mem.conf", items1)
+            self.assertNotIn("././etc/sysctl.d/98-rpi.conf", items1)
+            self.assertNotIn("././etc/systemd/journald.conf.d/00-volatile.conf", items1)
+            self.assertNotIn("././etc/ssh/sshd_config.d/00-no-password.conf", items1)
+            self.assertIn("././etc/netplan/01.yaml", items1)
+            self.assertIn("././var/lib/tailscale/tailscaled.state", items1)
+            self.assertIn("././opt/bot_ext.py", items1)
+
+            # keep_net=1, with_ts_state=0, agh_adapted=1
+            subprocess.run([sys.executable, "-c", m_ex.group(1), raw_list, raw_verb, out_l, "1", "0", "0", "1"], capture_output=True, text=True, check=True)
+            with open(out_l, "rb") as rf:
+                items2 = [x for x in rf.read().decode("utf-8").split("\x00") if x]
+            self.assertNotIn("././etc/netplan/01.yaml", items2)
+            self.assertNotIn("././etc/NetworkManager/system-connections/Wired connection 1.nmconnection", items2)
+            self.assertNotIn("././var/lib/tailscale/tailscaled.state", items2)
+            self.assertNotIn("././opt/AdGuardHome/AdGuardHome.yaml", items2)
+            self.assertIn("././etc/sysctl.d/98-low-mem.conf", items2)
+
+            # keep_net=1, with_ts_state=1 -> tailscaled.state included
+            subprocess.run([sys.executable, "-c", m_ex.group(1), raw_list, raw_verb, out_l, "1", "1", "1", "0"], capture_output=True, text=True, check=True)
+            with open(out_l, "rb") as rf:
+                items3 = [x for x in rf.read().decode("utf-8").split("\x00") if x]
+            self.assertIn("././var/lib/tailscale/tailscaled.state", items3)
+            self.assertNotIn("././etc/netplan/01.yaml", items3)
+
+        # 6) Runtime test of AdGuardHome.yaml --keep-network adapter
+        m_ad = re.search(
+            r'python3 - "\$STAGE_DIR/opt/AdGuardHome/AdGuardHome\.yaml" "\$AGH_ADAPTED_FILE" "\$HOST_LAN_IF" "\$HOST_LAN_IP" "\$HOST_LAN_CIDR" <<\'PY\'[^\n]*\n(.*?)\nPY',
+            rsh,
+            re.S,
+        )
+        self.assertIsNotNone(m_ad)
+        sample_yaml = (
+            "dns:\n  port: 53\n"
+            "dhcp:\n"
+            "  dhcpv4:\n"
+            "    gateway_ip: 192.168.0.2\n"
+            "    range_start: 192.168.0.50\n"
+            "    range_end: 192.168.0.200\n"
+            "    subnet_mask: 255.255.255.0\n"
+            "  interface_name: eth0\n"
+            "  enabled: true\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            src_y = os.path.join(td, "in.yaml")
+            dst_y = os.path.join(td, "out.yaml")
+            with open(src_y, "w", encoding="utf-8", newline="\n") as f:
+                f.write(sample_yaml)
+            ra = subprocess.run([sys.executable, "-c", m_ad.group(1), src_y, dst_y, "enp1s0", "10.0.5.2", "10.0.5.0/24"], capture_output=True, text=True)
+            self.assertEqual(ra.returncode, 10, ra.stderr)
+            with open(dst_y, encoding="utf-8") as rf:
+                out_txt = rf.read()
+            self.assertIn("  interface_name: enp1s0\n", out_txt)
+            self.assertIn("  enabled: false\n", out_txt)
+            self.assertIn("disabled dhcp.enabled=false", ra.stderr)
+
+            # Matching host -> unchanged (rc 0)
+            rb = subprocess.run([sys.executable, "-c", m_ad.group(1), src_y, dst_y, "eth0", "192.168.0.2", "192.168.0.0/24"], capture_output=True, text=True)
+            self.assertEqual(rb.returncode, 0, rb.stderr)
+
+        # 7) Runtime rollback test when restart fails under cleanup_tmp trap
+        bash = _find_bash()
+        if bash:
+            start_h = rsh.index("_read_env_value()")
+            end_h = rsh.index("trap 'cleanup_tmp' EXIT")
+            helpers_with_cleanup = rsh[start_h:end_h]
+            start_loop = rsh.index('echo "[INFO] Restarting services..."')
+            loop_sh = rsh[start_loop:]
+            with tempfile.TemporaryDirectory() as td:
+                rb_dir = os.path.join(td, "rb")
+                os.makedirs(rb_dir, exist_ok=True)
+                rb_flag = os.path.join(td, "rolled_back")
+                rb_posix = rb_dir.replace("\\", "/")
+                flag_posix = rb_flag.replace("\\", "/")
+                harness = (
+                    "set -euo pipefail\n"
+                    "RESTORE_OK=0\nROLLBACK_READY=1\nROLLBACK_DONE=0\nSERVICES_STOPPED=1\n"
+                    f'ROLLBACK_DIR="{rb_posix}"\nROLLBACK_NEW_LIST="{flag_posix}.new"\nSTAGE_DIR=""\n'
+                    ': > "$ROLLBACK_NEW_LIST"\n'
+                    "systemctl() {\n"
+                    '  if [ "${1:-}" = "show" ]; then echo "loaded"; return 0; fi\n'
+                    '  if [ "${1:-}" = "is-active" ]; then\n'
+                    f'    if [ "${{2:-}}" = "AdGuardHome" ]; then echo "failed"; touch "{flag_posix}.chk"; return 3; fi\n'
+                    '    echo "active"; return 0\n'
+                    '  fi\n'
+                    '  if [ "${1:-}" = "restart" ] && [ "${2:-}" = "AdGuardHome" ]; then\n'
+                    f'    if [ -f "{flag_posix}.chk" ]; then touch "{flag_posix}"; fi\n'
+                    '    return 1\n'
+                    '  fi\n'
+                    '  return 0\n'
+                    "}\n"
+                    + helpers_with_cleanup + "\n"
+                    + "trap 'cleanup_tmp' EXIT\n"
+                    + "wg0_is_configured() { return 1; }\n"
+                    + "tg_bot_is_configured() { return 1; }\n"
+                    + "xray_is_configured() { return 1; }\n"
+                    + loop_sh + "\n"
+                )
+                harness_sh = os.path.join(td, "rb_harness.sh")
+                with open(harness_sh, "w", encoding="utf-8", newline="\n") as hf:
+                    hf.write(harness)
+                rr = subprocess.run([bash, harness_sh], capture_output=True, text=True, timeout=15)
+                self.assertEqual(rr.returncode, 1, rr.stdout + rr.stderr)
+                self.assertIn("rolling back files", rr.stderr)
+                self.assertTrue(os.path.isfile(rb_flag), "cleanup_tmp must trigger rollback restart after FAIL_COUNT > 0")
+
 
 class TestBatch1VpnRouteSh(unittest.TestCase):
 
@@ -323,31 +479,36 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
                     fh.write("#!/bin/bash\n" + body + "\n")
                 os.chmod(p, 0o755)
 
-            _mk("ip", 'for a in "$@"; do if [ "$a" = "del" ]; then exit 1; fi; done\nif [ "$1" = "-4" ] && [ "$2" = "route" ]; then echo "default dev wg0"; echo "default via 192.168.0.1 dev eth0"; exit 0; fi\nif [ "$1" = "-4" ] && [ "$2" = "-o" ]; then echo "2: eth0 inet 192.168.0.2/24 brd 192.168.0.255 scope global eth0"; exit 0; fi\nexit 0')
+            _mk("ip", f'echo "ip $*" >> "{log_file}"\nfor a in "$@"; do if [ "$a" = "del" ]; then exit 1; fi; done\nif [ "$1" = "-4" ] && [ "$2" = "route" ]; then echo "default dev wg0"; echo "default via 192.168.0.1 dev eth0"; exit 0; fi\nif [ "$1" = "-4" ] && [ "$2" = "rule" ]; then echo "5102: from all fwmark 0x64 lookup 100"; exit 0; fi\nif [ "$1" = "-4" ] && [ "$2" = "-o" ]; then echo "2: eth0 inet 192.168.0.2/24 brd 192.168.0.255 scope global eth0"; exit 0; fi\nexit 0')
             _mk("iptables", 'for a in "$@"; do if [ "$a" = "-D" ]; then exit 1; fi; done\nexit 0')
             _mk("iptables-restore", 'cat >/dev/null\nexit 0')
             _mk("ip6tables", f'echo "ip6tables $*" >> "{log_file}"\nexit 1')
             _mk("ip6tables-restore", f'echo "ip6tables-restore $*" >> "{log_file}"\nexit 1')
             _mk("ipset", 'if [ "$1" = "restore" ]; then cat >/dev/null; fi\nexit 0')
-            _mk("conntrack", f'echo "conntrack $*" >> "{log_file}"\nif [ "$1" = "-L" ]; then\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.50 dst=192.168.0.2 sport=55555 dport=22"\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.50 dst=1.1.1.1 sport=50000 dport=443"\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.2 dst=203.0.113.9 sport=40000 dport=22"\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.50 dst=203.0.113.9 sport=51111 dport=443"\nfi\nexit 0')
+            _mk("conntrack", f'echo "conntrack $*" >> "{log_file}"\nif [ "$1" = "-L" ]; then\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.50 dst=192.168.0.2 sport=55555 dport=22"\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.50 dst=1.1.1.1 sport=50000 dport=443"\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.2 dst=203.0.113.9 sport=40000 dport=22"\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.2 dst=203.0.113.10 sport=40001 dport=443"\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.50 dst=203.0.113.11 sport=51112 dport=443 mark=255"\n  echo "udp 17 120 src=192.168.0.50 dst=203.0.113.12 sport=41641 dport=3478 mark=524288"\n  echo "tcp 6 431999 ESTABLISHED src=192.168.0.50 dst=203.0.113.9 sport=51111 dport=443"\nfi\nexit 0')
             _mk("sysctl", "exit 0")
             _mk("tc", "exit 0")
             _mk("flock", "exit 0")
             _mk("logger", "exit 0")
 
+            fake_sys_net = os.path.join(tmpdir, "sys_net")
+            os.makedirs(os.path.join(fake_sys_net, "eth0"), exist_ok=True)
             wg_posix = wg_dir.replace(os.sep, "/")
             run_posix = run_dir.replace(os.sep, "/")
             bin_posix = bin_dir.replace(os.sep, "/")
+            sys_net_posix = fake_sys_net.replace(os.sep, "/")
             if os.name == "nt":
                 wg_posix = subprocess.run([bash, "-c", f'cygpath -u "{wg_posix}"'], capture_output=True, text=True, check=True).stdout.strip()
                 run_posix = subprocess.run([bash, "-c", f'cygpath -u "{run_posix}"'], capture_output=True, text=True, check=True).stdout.strip()
                 bin_posix = subprocess.run([bash, "-c", f'cygpath -u "{bin_posix}"'], capture_output=True, text=True, check=True).stdout.strip()
+                sys_net_posix = subprocess.run([bash, "-c", f'cygpath -u "{sys_net_posix}"'], capture_output=True, text=True, check=True).stdout.strip()
             patched = (
                 vr
                 .replace("/etc/wireguard", wg_posix)
                 .replace("/run/ag-pause.ts", run_posix + "/ag-pause.ts")
                 .replace("/run/vpn-route.lock", run_posix + "/vpn-route.lock")
                 .replace("/proc/net/if_inet6", run_posix + "/no_if_inet6")
+                .replace("/sys/class/net/", sys_net_posix + "/")
                 .replace('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"', f'export PATH="{bin_posix}:$PATH"')
             )
             test_sh = os.path.join(tmpdir, "vr.sh")
@@ -383,11 +544,51 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
             self.assertEqual(res_no_ct.returncode, 0, msg=res_no_ct.stderr)
 
             # Local SSH to Pi must NOT be deleted; transit 1.1.1.1 flushed by DST;
-            # shared remote 203.0.113.9 (has Pi outbound SSH) flushed only by transit tuple!
+            # shared remote 203.0.113.9 (has Pi outbound SSH) flushed only by transit tuple;
+            # Pi outbound (443), Xray mark=255, and Tailscale mark=0x80000 (524288) must NOT be deleted.
             self.assertNotIn("192.168.0.2", calls)
             self.assertIn("conntrack -D -f ipv4 -d 1.1.1.1", calls)
             self.assertNotIn("conntrack -D -f ipv4 -d 203.0.113.9", calls)
+            self.assertNotIn("203.0.113.10", calls)
+            self.assertNotIn("203.0.113.11", calls)
+            self.assertNotIn("203.0.113.12", calls)
             self.assertIn("conntrack -D -f ipv4 -p tcp -s 192.168.0.50 -d 203.0.113.9 --sport 51111 --dport 443", calls)
+            # Legacy unmasked fwmark rule cleaned and replaced with masked fwmark 0x64/0xff
+            self.assertIn("ip -4 rule del fwmark 100 table 100", calls)
+            self.assertIn("ip rule add fwmark 0x64/0xff table 100 pref 5102", calls)
+
+            # Missing LAN_IF directory must fail loudly with exit 1
+            os.rmdir(os.path.join(fake_sys_net, "eth0"))
+            res_dead = subprocess.run([bash, test_sh], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res_dead.returncode, 1)
+            self.assertIn("does not exist", res_dead.stderr)
+
+            # Restore eth0, remove ip6tables stubs, and drop wg0 -> killswitch=0 flushes *nat and logs missing ip6tables
+            os.makedirs(os.path.join(fake_sys_net, "eth0"), exist_ok=True)
+            _mk("ip", 'for a in "$@"; do if [ "$a" = "del" ]; then exit 1; fi; done\nif [ "$1" = "-4" ] && [ "$2" = "route" ]; then echo "default via 192.168.0.1 dev eth0"; exit 0; fi\nif [ "$1" = "link" ]; then exit 1; fi\nexit 0')
+            ipt_log = os.path.join(tmpdir, "ipt_off.log")
+            _mk("iptables-restore", f'cat >> "{ipt_log}"\nexit 0')
+            _mk("iptables", f'echo "iptables $*" >> "{ipt_log}"\nfor a in "$@"; do if [ "$a" = "-D" ]; then exit 1; fi; done\nexit 0')
+            os.remove(os.path.join(bin_dir, "ip6tables"))
+            os.remove(os.path.join(bin_dir, "ip6tables-restore"))
+            patched_no_ip6 = patched.replace(
+                "set -euo pipefail\n",
+                'set -euo pipefail\ncommand() {\n  if [ "${1:-}" = "-v" ] && { [ "${2:-}" = "ip6tables" ] || [ "${2:-}" = "ip6tables-restore" ]; }; then return 1; fi\n  builtin command "$@"\n}\n',
+                1,
+            )
+            no_ip6_sh = os.path.join(tmpdir, "vr_off.sh")
+            with open(no_ip6_sh, "w", encoding="utf-8", newline="\n") as f:
+                f.write(patched_no_ip6)
+            os.chmod(no_ip6_sh, 0o755)
+            res_off = subprocess.run([bash, no_ip6_sh], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res_off.returncode, 0, msg=res_off.stderr)
+            self.assertIn("ip6tables or ip6tables-restore not found", res_off.stderr)
+            with open(ipt_log, encoding="utf-8") as lf:
+                off_txt = lf.read()
+            self.assertIn("*nat", off_txt)
+            self.assertIn("-F BYPASS_MAC_DNS", off_txt)
+            self.assertIn("-F VPN_POSTROUTING", off_txt)
+            self.assertIn("iptables -w 5 -t nat -D POSTROUTING -j VPN_POSTROUTING", off_txt)
 
 
 class TestAiNodeShRuntime(unittest.TestCase):

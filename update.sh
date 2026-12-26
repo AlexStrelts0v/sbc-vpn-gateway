@@ -166,6 +166,9 @@ rollback_changes() {
     fi
     systemctl daemon-reload 2>/dev/null || true
     sysctl --system >/dev/null 2>&1 || true
+    if [ -n "$BACKED_UP_LIST" ] && [ -f "$BACKED_UP_LIST" ] && grep -q '00-volatile\.conf' "$BACKED_UP_LIST" 2>/dev/null; then
+        systemctl restart systemd-journald 2>/dev/null || true
+    fi
     if should_run_vpn_route; then
         SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh >/dev/null 2>&1 || true
     fi
@@ -537,6 +540,8 @@ CHANGED_ENTRIES=()
 AGH_UNIT_CHANGED=0
 XRAY_UNIT_CHANGED=0
 REMOVE_LEGACY_98_RPI=0
+REMOVE_LEGACY_98_LOW_MEM=0
+REMOVE_LEGACY_00_VOLATILE=0
 STD_MEM_DROPIN_REL="etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"
 STD_MEM_DROPIN_DST="/${STD_MEM_DROPIN_REL}"
 STD_MEM_DROPIN_SRC="${TMP_DIR}/90-standard-mem.conf"
@@ -584,6 +589,15 @@ EOF
     if [ "$std_src_sha" != "$std_dst_sha" ] || [ "$std_dst_meta" != "644:0:0" ]; then
         INSTALL_STD_MEM=1
     fi
+    if [ -e /etc/sysctl.d/98-low-mem.conf ] || [ -L /etc/sysctl.d/98-low-mem.conf ]; then
+        REMOVE_LEGACY_98_LOW_MEM=1
+    fi
+    if [ -e /etc/sysctl.d/98-rpi.conf ] || [ -L /etc/sysctl.d/98-rpi.conf ]; then
+        REMOVE_LEGACY_98_RPI=1
+    fi
+    if [ -e /etc/systemd/journald.conf.d/00-volatile.conf ] || [ -L /etc/systemd/journald.conf.d/00-volatile.conf ]; then
+        REMOVE_LEGACY_00_VOLATILE=1
+    fi
 elif [ "$VPNPI_PROFILE" = "low-mem" ]; then
     if [ -e /etc/sysctl.d/98-rpi.conf ] || [ -L /etc/sysctl.d/98-rpi.conf ]; then
         REMOVE_LEGACY_98_RPI=1
@@ -593,7 +607,7 @@ elif [ "$VPNPI_PROFILE" = "low-mem" ]; then
     fi
 fi
 
-TOTAL_CHANGES=$(( ${#CHANGED_ENTRIES[@]} + REMOVE_LEGACY_98_RPI + INSTALL_STD_MEM + REMOVE_STD_MEM + NEED_AGH_UPGRADE + NEED_XRAY_UPGRADE ))
+TOTAL_CHANGES=$(( ${#CHANGED_ENTRIES[@]} + REMOVE_LEGACY_98_RPI + REMOVE_LEGACY_98_LOW_MEM + REMOVE_LEGACY_00_VOLATILE + INSTALL_STD_MEM + REMOVE_STD_MEM + NEED_AGH_UPGRADE + NEED_XRAY_UPGRADE ))
 
 SKIPPED_SVCS=()
 _maybe_add_restart_svc() {
@@ -606,14 +620,14 @@ _maybe_add_restart_svc() {
 }
 
 if [ "$NO_RESTART" -eq 0 ] && [ "$TOTAL_CHANGES" -gt 0 ]; then
-    _maybe_add_restart_svc "tg-bot"
-    _maybe_add_restart_svc "pi-dash"
     if [ "$AGH_UNIT_CHANGED" -eq 1 ] || [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
         _maybe_add_restart_svc "AdGuardHome"
     fi
     if [ "$XRAY_UNIT_CHANGED" -eq 1 ] || [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
         _maybe_add_restart_svc "xray-ai"
     fi
+    _maybe_add_restart_svc "tg-bot"
+    _maybe_add_restart_svc "pi-dash"
 fi
 
 _sanitize_env_val() {
@@ -690,8 +704,14 @@ fi
 if [ "$REMOVE_STD_MEM" -eq 1 ]; then
     echo "  [REMOVE] ${STD_MEM_DROPIN_DST} (low-mem profile uses 96M/128M)"
 fi
+if [ "$REMOVE_LEGACY_98_LOW_MEM" -eq 1 ]; then
+    echo "  [REMOVE] /etc/sysctl.d/98-low-mem.conf (not used in standard profile)"
+fi
 if [ "$REMOVE_LEGACY_98_RPI" -eq 1 ]; then
-    echo "  [REMOVE] /etc/sysctl.d/98-rpi.conf (replaced by 98-low-mem.conf)"
+    echo "  [REMOVE] /etc/sysctl.d/98-rpi.conf (replaced/unused in current profile)"
+fi
+if [ "$REMOVE_LEGACY_00_VOLATILE" -eq 1 ]; then
+    echo "  [REMOVE] /etc/systemd/journald.conf.d/00-volatile.conf (not used in standard profile; will restart systemd-journald)"
 fi
 if [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
     echo "  [BINARY] AdGuardHome (${ARCH}): ${AGH_CURR_VER:-unknown} -> ${ADGUARD_VERSION}"
@@ -1001,8 +1021,14 @@ done
 if [ "$INSTALL_STD_MEM" -eq 1 ] || [ "$REMOVE_STD_MEM" -eq 1 ]; then
     backup_target_if_present "$STD_MEM_DROPIN_REL"
 fi
+if [ "$REMOVE_LEGACY_98_LOW_MEM" -eq 1 ]; then
+    backup_target_if_present "etc/sysctl.d/98-low-mem.conf"
+fi
 if [ "$REMOVE_LEGACY_98_RPI" -eq 1 ]; then
     backup_target_if_present "etc/sysctl.d/98-rpi.conf"
+fi
+if [ "$REMOVE_LEGACY_00_VOLATILE" -eq 1 ]; then
+    backup_target_if_present "etc/systemd/journald.conf.d/00-volatile.conf"
 fi
 if [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
     backup_target_if_present "opt/AdGuardHome/AdGuardHome"
@@ -1032,8 +1058,14 @@ fi
 if [ "$REMOVE_STD_MEM" -eq 1 ]; then
     rm -f -- "$STD_MEM_DROPIN_DST"
 fi
+if [ "$REMOVE_LEGACY_98_LOW_MEM" -eq 1 ]; then
+    rm -f -- /etc/sysctl.d/98-low-mem.conf
+fi
 if [ "$REMOVE_LEGACY_98_RPI" -eq 1 ]; then
     rm -f -- /etc/sysctl.d/98-rpi.conf
+fi
+if [ "$REMOVE_LEGACY_00_VOLATILE" -eq 1 ]; then
+    rm -f -- /etc/systemd/journald.conf.d/00-volatile.conf
 fi
 
 if [ "$NEED_AGH_UPGRADE" -eq 1 ]; then
@@ -1048,6 +1080,9 @@ if [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
 fi
 
 systemctl daemon-reload
+if [ "$REMOVE_LEGACY_00_VOLATILE" -eq 1 ]; then
+    systemctl restart systemd-journald 2>/dev/null || echo "[WARN] Failed to restart systemd-journald" >&2
+fi
 modprobe tcp_bbr 2>/dev/null || true
 sysctl --system >/dev/null || echo "[WARN] sysctl --system finished with warnings" >&2
 if should_run_vpn_route; then
@@ -1061,6 +1096,7 @@ if [ "$NO_RESTART" -eq 0 ] && [ "${#RESTART_SVCS[@]}" -gt 0 ]; then
         echo "Restarting ${svc}..."
         systemctl restart "$svc"
     done
+    sleep 2
     for svc in "${RESTART_SVCS[@]}"; do
         active=0
         for _attempt in 1 2 3 4 5 6 7 8 9 10; do
