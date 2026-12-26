@@ -5,6 +5,8 @@ import io
 import json
 import os
 import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -314,12 +316,23 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
     def test_ai_watchdog_loop_runs_6h_tg_and_12h_ai_independently(self):
         events = []
         clock = [1000.0]
+        main_tid = threading.get_ident()
+        real_sleep = time.sleep
+        real_monotonic = time.monotonic
 
         class _StopLoop(BaseException):
             pass
 
         def fake_sleep(sec):
-            clock[0] += sec
+            if threading.get_ident() == main_tid:
+                clock[0] += sec
+            else:
+                real_sleep(sec)
+
+        def fake_monotonic():
+            if threading.get_ident() == main_tid:
+                return clock[0]
+            return real_monotonic()
 
         def fake_tg_step():
             events.append(("tg", round(clock[0] - 1000.0)))
@@ -334,11 +347,16 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
         with mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
              mock.patch.object(bot_ext, "ai_tg_health_step", side_effect=fake_tg_step), \
              mock.patch.object(bot_ext, "ai_watchdog_step", side_effect=fake_ai_step), \
+             mock.patch.object(bot_ext, "pop_self_update_result", return_value=None), \
+             mock.patch.object(bot_ext, "ru_zone_health", return_value={"ok": True}), \
+             mock.patch.object(bot_ext, "bin_updates_tick", return_value=None), \
+             mock.patch.object(tg_bot, "send_alert") as m_alert, \
              mock.patch("time.sleep", side_effect=fake_sleep), \
-             mock.patch("time.monotonic", side_effect=lambda: clock[0]):
+             mock.patch("time.monotonic", side_effect=fake_monotonic):
             with self.assertRaises(_StopLoop):
                 tg_bot.ai_watchdog_loop()
 
+        m_alert.assert_not_called()
         self.assertEqual(
             events,
             [("tg", 21615), ("tg", 43215), ("ai", 43215), ("tg", 64815)],
