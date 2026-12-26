@@ -877,6 +877,61 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
                 )
                 self.assertEqual(r_good.returncode, 0, r_good.stderr)
 
+    def test_wg0_postup_skip_ru_download_adguard_0700_and_systemd_tuning(self):
+        for name in ("install.sh", "update.sh", "restore.sh"):
+            with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("ensure_wg0_postup_skip_ru_download", txt, name)
+            self.assertIn("chmod 700", txt, name)
+            self.assertNotIn("chmod 755 /opt/AdGuardHome", txt, name)
+            self.assertIn("/opt/AdGuardHome", txt, name)
+
+        with open(os.path.join(REPO_ROOT, "update.sh"), encoding="utf-8") as f:
+            upd_txt = f.read()
+        py_code = _extract_python_heredoc(upd_txt, r'python3 - "\$conf"')
+        with tempfile.TemporaryDirectory() as td:
+            conf = os.path.join(td, "wg0.conf")
+            orig = (
+                "[Interface]\n"
+                "Address = 10.0.0.2/32\n"
+                "MTU = 1280\n"
+                "PostUp = /etc/wireguard/vpn-route.sh\n"
+                "PostDown = /etc/wireguard/vpn-route.sh down\n"
+                "[Peer]\n"
+                "AllowedIPs = 0.0.0.0/0\n"
+            )
+            with open(conf, "w", encoding="utf-8", newline="\n") as f:
+                f.write(orig)
+            r1 = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r1.returncode, 10, r1.stderr)
+            self.assertEqual(r1.stdout, "")
+            with open(conf, encoding="utf-8") as f:
+                after = f.read()
+            self.assertIn("PostUp = SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh\n", after)
+            self.assertIn("PostDown = /etc/wireguard/vpn-route.sh down\n", after)
+            self.assertIn("Address = 10.0.0.2/32\n", after)
+            # Idempotent on second run
+            r2 = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            # Handles /usr/bin/env prefix too
+            with open(conf, "w", encoding="utf-8", newline="\n") as f:
+                f.write("[Interface]\nPostUp = /usr/bin/env /etc/wireguard/vpn-route.sh\n")
+            r3 = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r3.returncode, 10, r3.stderr)
+            with open(conf, encoding="utf-8") as f:
+                self.assertIn("PostUp = /usr/bin/env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh\n", f.read())
+
+        for unit, expected in (
+            ("AdGuardHome.service", ("TimeoutStopSec=15s", "OOMScoreAdjust=-100")),
+            ("xray-ai.service", ("TimeoutStopSec=15s", "OOMScoreAdjust=-100")),
+            ("tg-bot.service", ("wg-quick@wg0.service", "TimeoutStopSec=15s", "OOMScoreAdjust=200")),
+            ("pi-dash.service", ("TimeoutStopSec=15s", "OOMScoreAdjust=200")),
+        ):
+            with open(os.path.join(REPO_ROOT, "etc", "systemd", "system", unit), encoding="utf-8") as f:
+                utxt = f.read()
+            for tok in expected:
+                self.assertIn(tok, utxt, f"{unit}: missing {tok}")
+
 
 if __name__ == "__main__":
     unittest.main()

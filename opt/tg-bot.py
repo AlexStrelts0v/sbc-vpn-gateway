@@ -2037,6 +2037,46 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
 
 
 _WG_GUARD_INTERVAL = 20.0
+_COLD_BOOT_UPTIME_SEC = 90.0
+_WG_GUARD_BOOT_DELAY = 45.0
+_AI_WATCHDOG_BOOT_DELAY = 35.0
+_DNS_WAIT_BOOT_SEC = 6.0
+
+
+def _read_uptime_sec():
+    """Читает uptime ядра в секундах из /proc/uptime (или None при ошибке)."""
+    try:
+        with open("/proc/uptime", encoding="utf-8") as f:
+            raw = f.read(64).strip().split()
+        if not raw:
+            return None
+        val = float(raw[0])
+        return val if math.isfinite(val) and val >= 0.0 else None
+    except Exception:
+        return None
+
+
+def _cold_boot_delay(normal_delay, boot_delay, uptime_threshold=_COLD_BOOT_UPTIME_SEC):
+    """Возвращает увеличенную стартовую паузу на холодном старте (uptime < threshold)."""
+    up = _read_uptime_sec()
+    if up is not None and up < float(uptime_threshold):
+        return float(boot_delay)
+    return float(normal_delay)
+
+
+def _wait_for_local_dns(host="127.0.0.1", port=53, timeout=_DNS_WAIT_BOOT_SEC):
+    """Короткое ожидание готовности локального DNS на холодном старте (<= timeout с)."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        try:
+            with socket.create_connection((host, int(port)), timeout=0.5):
+                return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+
+
 _WG_RESTART_FAIL = 2
 _WG_RETRY_RESTART_FAIL = 6
 _WG_FAILOVER_FAIL = 10
@@ -2306,9 +2346,9 @@ def _guard_wg_step(state, now_m, notify_fn=None):
 
 
 def wg_watchdog_loop():
-    """Отдельный лёгкий поток мониторинга wg0 с тиком 20 секунд."""
+    """Отдельный лёгкий поток мониторинга wg0 с тиком 20 секунд (и увеличенной стартовой паузой на холодном старте)."""
     wg_state = _new_wg_guard_state()
-    next_tick = time.monotonic() + _WG_GUARD_INTERVAL
+    next_tick = time.monotonic() + _cold_boot_delay(_WG_GUARD_INTERVAL, _WG_GUARD_BOOT_DELAY)
 
     def _notify_async(text):
         _ui(send_alert, text)
@@ -2464,7 +2504,7 @@ def _updates_kb(proj_res=None):
 def ai_watchdog_loop():
     """Независимые монотонные циклы: 6 ч автолечение TG и 12 ч сторож ИИ-узла."""
     try:
-        time.sleep(15)
+        time.sleep(_cold_boot_delay(15.0, _AI_WATCHDOG_BOOT_DELAY))
         if not os.path.exists(bot_ext.AI_SUB_FP_FILE) and bot_ext.ai_sub_configured():
             bot_ext.refresh_sub_fingerprint()
     except Exception as e:
@@ -5198,6 +5238,9 @@ def run_bot():
     threading.Thread(target=wg_watchdog_loop, daemon=True).start()
     threading.Thread(target=ai_watchdog_loop, daemon=True).start()
     _init_ag_pause()
+    _up = _read_uptime_sec()
+    if _up is not None and _up < _COLD_BOOT_UPTIME_SEC:
+        _wait_for_local_dns(timeout=_DNS_WAIT_BOOT_SEC)
     _ui(_register_bot_commands)
     _ui(_check_self_update_result)
     _ui(_send_start_hub)

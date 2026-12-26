@@ -3889,6 +3889,65 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         ):
             self.assertIn(needle, html, needle)
 
+    def test_wg0_tcp_rtt_fallback_binding_and_cold_boot_delay(self):
+        # 1) ICMP blocked + 1.1.1.1:443 fails -> falls back to 8.8.8.8:443 via wg0 with src='wg0'
+        with pi_dash._icmp_state_lock:
+            pi_dash._icmp_fail_streak = 0
+            pi_dash._icmp_skip_until = 0.0
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.7 if t == "192.168.0.1" else None), \
+             mock.patch.object(pi_dash, "_tcp_rtt_ms", side_effect=[None, 19.3]) as m_tcp:
+            self.assertEqual(pi_dash.probe_pings(), (0.7, 19.3))
+            self.assertEqual(pi_dash._last_pext_src, "wg0")
+            self.assertEqual(m_tcp.call_args_list[0].args, ("1.1.1.1", 443))
+            self.assertEqual(m_tcp.call_args_list[0].kwargs.get("iface"), "wg0")
+            self.assertEqual(m_tcp.call_args_list[1].args, ("8.8.8.8", 443))
+            self.assertEqual(m_tcp.call_args_list[1].kwargs.get("iface"), "wg0")
+
+        # 2) Both TCP probes fail while wg0 is active -> returns None and keeps src='wg0' (never 'direct')
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.7 if t == "192.168.0.1" else None), \
+             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=None):
+            self.assertEqual(pi_dash.probe_pings(), (0.7, None))
+            self.assertEqual(pi_dash._last_pext_src, "wg0")
+
+        # 3) _tcp_rtt_ms binds SO_BINDTODEVICE and never calls connect() if binding fails
+        fake_sock = mock.MagicMock()
+        with mock.patch.object(pi_dash.socket, "socket", return_value=fake_sock), \
+             mock.patch.object(pi_dash.socket, "SO_BINDTODEVICE", 25, create=True):
+            rtt = pi_dash._tcp_rtt_ms("1.1.1.1", 443, timeout=1.5, iface="wg0")
+            self.assertIsNotNone(rtt)
+            fake_sock.setsockopt.assert_called_once_with(pi_dash.socket.SOL_SOCKET, 25, b"wg0")
+            fake_sock.connect.assert_called_once_with(("1.1.1.1", 443))
+
+        bad_sock = mock.MagicMock()
+        bad_sock.setsockopt.side_effect = OSError("EPERM")
+        with mock.patch.object(pi_dash.socket, "socket", return_value=bad_sock), \
+             mock.patch.object(pi_dash.socket, "SO_BINDTODEVICE", 25, create=True):
+            self.assertIsNone(pi_dash._tcp_rtt_ms("1.1.1.1", 443, timeout=1.5, iface="wg0"))
+            bad_sock.connect.assert_not_called()
+
+        # 4) Cold-boot delay helper and ping_loop initial_delay
+        with mock.patch.object(pi_dash, "_read_uptime_sec", return_value=22.5):
+            self.assertEqual(pi_dash._cold_boot_delay(0.0, 15.0), 15.0)
+        with mock.patch.object(pi_dash, "_read_uptime_sec", return_value=600.0):
+            self.assertEqual(pi_dash._cold_boot_delay(0.0, 15.0), 0.0)
+        with mock.patch.object(pi_dash, "_read_uptime_sec", return_value=None):
+            self.assertEqual(pi_dash._cold_boot_delay(0.0, 15.0), 0.0)
+
+        calls = []
+        class _StopPing(BaseException):
+            pass
+        with mock.patch.object(pi_dash.time, "sleep", side_effect=lambda s: calls.append(("sleep", s))), \
+             mock.patch.object(pi_dash, "probe_pings", side_effect=_StopPing):
+            with self.assertRaises(_StopPing):
+                pi_dash.ping_loop(initial_delay=15.0)
+        self.assertEqual(calls, [("sleep", 15.0)])
+
 
 if __name__ == "__main__":
     unittest.main()

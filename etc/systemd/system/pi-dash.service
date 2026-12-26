@@ -9,6 +9,7 @@ ExecStart=/usr/bin/python3 /opt/pi-dash.py
 Restart=always
 RestartSec=5
 TimeoutStopSec=15s
+OOMScoreAdjust=200
 MemoryHigh=72M
 MemoryMax=96M
 [Install]

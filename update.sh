@@ -132,6 +132,77 @@ wg0_is_configured() {
     return 0
 }
 
+ensure_wg0_postup_skip_ru_download() {
+    local conf="/etc/wireguard/wg0.conf"
+    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -s "$conf" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    local rc=0
+    python3 - "$conf" <<'PY' || rc=$?
+import os, re, sys
+
+path = sys.argv[1]
+if os.path.islink(path) or not os.path.isfile(path):
+    raise SystemExit(0)
+
+postup_re = re.compile(r"^([ \t]*PostUp[ \t]*=[ \t]*)(.*)$", re.IGNORECASE)
+script_re = re.compile(r"(?<!\S)/etc/wireguard/vpn-route\.sh(?!\S)")
+skip_re = re.compile(r"(?<!\S)SKIP_RU_DOWNLOAD=1(?!\S)")
+
+with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+    raw = f.read()
+
+out_lines = []
+changed = False
+for line in raw.splitlines(keepends=True):
+    nl = ""
+    body = line
+    if body.endswith("\r\n"):
+        nl = "\r\n"
+        body = body[:-2]
+    elif body.endswith("\n"):
+        nl = "\n"
+        body = body[:-1]
+    m = postup_re.match(body)
+    if m:
+        prefix, rhs = m.group(1), m.group(2)
+        if script_re.search(rhs) and not skip_re.search(rhs):
+            new_rhs = script_re.sub("SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", rhs, count=1)
+            if new_rhs != rhs:
+                body = prefix + new_rhs
+                changed = True
+    out_lines.append(body + nl)
+
+if not changed:
+    raise SystemExit(0)
+
+parent = os.path.dirname(path) or "."
+tmp_path = os.path.join(parent, f".wg0-postup.{os.getpid()}.tmp")
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as wf:
+        wf.write("".join(out_lines))
+        wf.flush()
+        os.fsync(wf.fileno())
+    os.chmod(tmp_path, 0o600)
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "chown"):
+        os.chown(tmp_path, 0, 0)
+    os.replace(tmp_path, path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+raise SystemExit(10)
+PY
+    if [ "$rc" -eq 10 ]; then
+        echo "  [OK] /etc/wireguard/wg0.conf: added SKIP_RU_DOWNLOAD=1 to PostUp (0600 root:root)"
+    elif [ "$rc" -ne 0 ]; then
+        echo "[WARN] Failed to update PostUp in /etc/wireguard/wg0.conf (rc=$rc)" >&2
+    fi
+    return 0
+}
+
 should_run_vpn_route() {
     [ -x /etc/wireguard/vpn-route.sh ] || return 1
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
@@ -1078,6 +1149,12 @@ fi
 if [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
     atomic_install_file "$NEW_XRAY_BIN" "$XRAY_BIN" "755"
 fi
+
+if [ -d /opt/AdGuardHome ] && [ ! -L /opt/AdGuardHome ]; then
+    chmod 700 /opt/AdGuardHome
+    chown root:root /opt/AdGuardHome
+fi
+ensure_wg0_postup_skip_ru_download
 
 systemctl daemon-reload
 if [ "$REMOVE_LEGACY_00_VOLATILE" -eq 1 ]; then

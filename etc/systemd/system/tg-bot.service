@@ -1,7 +1,7 @@
 [Unit]
 Description=Pi Telegram Bot
 Wants=network-online.target
-After=network-online.target AdGuardHome.service xray-ai.service
+After=network-online.target wg-quick@wg0.service AdGuardHome.service xray-ai.service
 
 [Service]
 Environment=MALLOC_ARENA_MAX=2
@@ -10,6 +10,7 @@ ExecStart=/usr/bin/python3 /opt/tg-bot.py
 Restart=always
 RestartSec=5
 TimeoutStopSec=15s
+OOMScoreAdjust=200
 MemoryHigh=96M
 MemoryMax=128M
 

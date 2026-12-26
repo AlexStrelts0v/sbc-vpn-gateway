@@ -121,6 +121,9 @@ _HIST_RANGES = {
     "24h": ("long", 288, _HIST_LONG_STEP_SEC),
 }
 _PING_INTERVAL_SEC = 30.0
+_COLD_BOOT_UPTIME_SEC = 90.0
+_CACHE_BOOT_DELAY_SEC = 6.0
+_PING_BOOT_DELAY_SEC = 15.0
 _ICMP_FAIL_THRESHOLD = 2
 _ICMP_SKIP_SEC = 600.0
 _icmp_fail_streak = 0
@@ -641,8 +644,31 @@ def probe_pings():
     return pgw, pext
 
 
-def ping_loop():
+def _read_uptime_sec():
+    """Читает uptime ядра в секундах из /proc/uptime (или None при ошибке)."""
+    try:
+        with open("/proc/uptime", encoding="utf-8") as f:
+            raw = f.read(64).strip().split()
+        if not raw:
+            return None
+        val = float(raw[0])
+        return val if math.isfinite(val) and val >= 0.0 else None
+    except Exception:
+        return None
+
+
+def _cold_boot_delay(normal_delay, boot_delay, uptime_threshold=_COLD_BOOT_UPTIME_SEC):
+    """Возвращает увеличенную стартовую паузу на холодном старте (uptime < threshold)."""
+    up = _read_uptime_sec()
+    if up is not None and up < float(uptime_threshold):
+        return float(boot_delay)
+    return float(normal_delay)
+
+
+def ping_loop(initial_delay=0.0):
     """Отдельный поток замера пингов с фиксированным шагом 30 с — не блокирует mon() и HTTP."""
+    if initial_delay and float(initial_delay) > 0:
+        time.sleep(float(initial_delay))
     while True:
         next_tick = time.monotonic() + _PING_INTERVAL_SEC
         try:
@@ -6909,8 +6935,15 @@ def _wait_for_shutdown(tls_srv=None, http_srv=None, stop_event=None):
 
 
 if __name__ == "__main__":
-    _trigger_cache_refresh_bg()
-    threading.Thread(target=ping_loop, daemon=True).start()
+    _cache_delay = _cold_boot_delay(0.0, _CACHE_BOOT_DELAY_SEC)
+    if _cache_delay > 0:
+        _cache_timer = threading.Timer(_cache_delay, _trigger_cache_refresh_bg)
+        _cache_timer.daemon = True
+        _cache_timer.start()
+    else:
+        _trigger_cache_refresh_bg()
+    _ping_delay = _cold_boot_delay(0.0, _PING_BOOT_DELAY_SEC)
+    threading.Thread(target=ping_loop, kwargs={"initial_delay": _ping_delay}, daemon=True).start()
     threading.Thread(target=mon, daemon=True).start()
     _tls_srv = _start_tls_server_if_configured()
     _http_srv = None

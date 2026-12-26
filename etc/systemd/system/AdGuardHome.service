@@ -24,6 +24,8 @@ StandardError=journal
 Restart=always
 
 RestartSec=10
+TimeoutStopSec=15s
+OOMScoreAdjust=-100
 MemoryHigh=120M
 MemoryMax=180M
 

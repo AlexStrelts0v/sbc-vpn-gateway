@@ -460,6 +460,48 @@ class TestAiWatchdogAutoReplace(unittest.TestCase):
             res_b = bot_ext.ai_watchdog_step(lambda t, **kw: sent.append(t), sleep_fn=lambda _s: None)
         self.assertEqual(res_b, "scan_busy")
 
+    def test_cold_boot_stagger_and_local_dns_wait(self):
+        with mock.patch.object(tg_bot, "_read_uptime_sec", return_value=18.0):
+            self.assertEqual(tg_bot._cold_boot_delay(tg_bot._WG_GUARD_INTERVAL, tg_bot._WG_GUARD_BOOT_DELAY), 45.0)
+            self.assertEqual(tg_bot._cold_boot_delay(15.0, tg_bot._AI_WATCHDOG_BOOT_DELAY), 35.0)
+        with mock.patch.object(tg_bot, "_read_uptime_sec", return_value=3600.0):
+            self.assertEqual(tg_bot._cold_boot_delay(tg_bot._WG_GUARD_INTERVAL, tg_bot._WG_GUARD_BOOT_DELAY), 20.0)
+            self.assertEqual(tg_bot._cold_boot_delay(15.0, tg_bot._AI_WATCHDOG_BOOT_DELAY), 15.0)
+
+        # wg_watchdog_loop waits _WG_GUARD_BOOT_DELAY on cold boot
+        sleeps = []
+        class _StopLoop(BaseException):
+            pass
+        clock = [100.0]
+        def _fake_sleep(sec):
+            sleeps.append(sec)
+            clock[0] += sec
+        with mock.patch.object(tg_bot, "_read_uptime_sec", return_value=12.0), \
+             mock.patch.object(tg_bot.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(tg_bot.time, "sleep", side_effect=_fake_sleep), \
+             mock.patch.object(tg_bot, "_guard_wg_step", side_effect=_StopLoop):
+            with self.assertRaises(_StopLoop):
+                tg_bot.wg_watchdog_loop()
+        self.assertEqual(sleeps, [45.0])
+
+        # _wait_for_local_dns returns True when port becomes ready, False on timeout
+        attempts = [0]
+        def _fake_conn(_addr, timeout=0.5):
+            attempts[0] += 1
+            if attempts[0] < 2:
+                raise OSError("refused")
+            return mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: False)
+        with mock.patch.object(tg_bot.socket, "create_connection", side_effect=_fake_conn), \
+             mock.patch.object(tg_bot.time, "sleep", return_value=None):
+            self.assertTrue(tg_bot._wait_for_local_dns(timeout=2.0))
+        self.assertEqual(attempts[0], 2)
+
+        t_vals = iter([0.0, 0.5, 1.1])
+        with mock.patch.object(tg_bot.socket, "create_connection", side_effect=OSError("refused")), \
+             mock.patch.object(tg_bot.time, "monotonic", side_effect=lambda: next(t_vals, 5.0)), \
+             mock.patch.object(tg_bot.time, "sleep", return_value=None):
+            self.assertFalse(tg_bot._wait_for_local_dns(timeout=1.0))
+
 
 if __name__ == "__main__":
     unittest.main()
