@@ -344,7 +344,8 @@ class TestTgHealthStepAndLoop(unittest.TestCase):
             events.append(("ai", round(clock[0] - 1000.0)))
             return "xray_ok"
 
-        with mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
+        with mock.patch.object(tg_bot, "_read_uptime_sec", return_value=600.0), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
              mock.patch.object(bot_ext, "ai_tg_health_step", side_effect=fake_tg_step), \
              mock.patch.object(bot_ext, "ai_watchdog_step", side_effect=fake_ai_step), \
              mock.patch.object(bot_ext, "pop_self_update_result", return_value=None), \
