@@ -776,6 +776,7 @@ class TestPoweroffFlow(unittest.TestCase):
         with mock.patch.object(tg_bot, "api") as m_api, \
              mock.patch.object(tg_bot, "edit_msg", side_effect=fake_edit), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot.shutil, "which", return_value="/usr/bin/systemd-run"), \
              mock.patch.object(tg_bot.subprocess, "Popen", side_effect=fake_popen):
             cq_ok = self._make_cq("sys:poweroff:confirm", mid=777)
             cq_ok["message"]["date"] = int(tg_bot.time.time())
@@ -788,17 +789,39 @@ class TestPoweroffFlow(unittest.TestCase):
             self.assertEqual(events[0][1], 777)
             self.assertIn("15–20 секунд", events[0][2])
             self.assertIn("индикатор", events[0][2])
-            self.assertEqual(events[1], ("popen", ["sh", "-c", "sleep 2 && systemctl poweroff"]))
+            self.assertEqual(
+                events[1],
+                ("popen", ["/usr/bin/systemd-run", "--no-block", "--collect", "--", "/bin/sh", "-c", "sleep 2 && systemctl poweroff"]),
+            )
 
             # Second click hits one-shot _ctl_power_lock and does NOT spawn another poweroff
             with mock.patch.object(tg_bot, "api"), \
                  mock.patch.object(tg_bot, "edit_msg"), \
                  mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+                 mock.patch.object(tg_bot.shutil, "which", return_value="/usr/bin/systemd-run"), \
                  mock.patch.object(tg_bot.subprocess, "Popen") as m_popen_dup:
                 cq_dup = self._make_cq("sys:poweroff:confirm", mid=777)
                 cq_dup["message"]["date"] = int(tg_bot.time.time())
                 tg_bot.handle_callback(cq_dup)
             m_popen_dup.assert_not_called()
+        finally:
+            if tg_bot._ctl_power_lock.locked():
+                tg_bot._ctl_power_lock.release()
+
+        # Fallback branch when systemd-run is unavailable
+        events.clear()
+        with mock.patch.object(tg_bot, "api") as m_api_fb, \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=fake_edit), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot.shutil, "which", return_value=None), \
+             mock.patch.object(tg_bot.subprocess, "Popen", side_effect=fake_popen):
+            cq_fb = self._make_cq("sys:poweroff:confirm", mid=779)
+            cq_fb["message"]["date"] = int(tg_bot.time.time())
+            tg_bot.handle_callback(cq_fb)
+        try:
+            m_api_fb.assert_called_once()
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[1], ("popen", ["sh", "-c", "sleep 2 && systemctl poweroff"]))
         finally:
             if tg_bot._ctl_power_lock.locked():
                 tg_bot._ctl_power_lock.release()

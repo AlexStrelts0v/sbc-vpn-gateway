@@ -1484,7 +1484,7 @@ class TestPiDashAuditRound2(unittest.TestCase):
         self.assertIsNone(re.search(r"\bconfirm\s*\(", pi_dash.P))
         self.assertIsNone(re.search(r"\balert\s*\(", pi_dash.P))
         self.assertNotIn('getElementById("devmsg")', pi_dash.P)
-        self.assertIn("«Проверка связи»", pi_dash.P)
+        self.assertIn("«Проверить»", pi_dash.P)
         self.assertIn("else if(savedNodes)restoreChildren(btn,savedNodes);", pi_dash.P)
 
     def test_duplicate_origin_sec_fetch_site_and_auth_token_rejected(self):
@@ -2895,6 +2895,8 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         self._orig_self_rst_ts = pi_dash._self_restart_last_ts
         self._orig_upd_cache = pi_dash._updates_cache
         self._orig_upd_cache_ts = pi_dash._updates_cache_ts
+        self._orig_upd_last_attempt = pi_dash._updates_last_attempt_ts
+        self._orig_shutdown_sched = pi_dash._shutdown_scheduled
         pi_dash._tls_active = True
         pi_dash.DASH_HTTP_DEMO = False
         pi_dash.DASH_REQUIRE_AUTH_GET = False
@@ -2903,6 +2905,8 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         pi_dash._self_restart_last_ts = 0.0
         pi_dash._updates_cache = None
         pi_dash._updates_cache_ts = 0.0
+        pi_dash._updates_last_attempt_ts = 0.0
+        pi_dash._shutdown_scheduled = False
         pi_dash._pin_fails.clear()
 
     def tearDown(self):
@@ -2914,6 +2918,8 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         pi_dash._self_restart_last_ts = self._orig_self_rst_ts
         pi_dash._updates_cache = self._orig_upd_cache
         pi_dash._updates_cache_ts = self._orig_upd_cache_ts
+        pi_dash._updates_last_attempt_ts = self._orig_upd_last_attempt
+        pi_dash._shutdown_scheduled = self._orig_shutdown_sched
         pi_dash._pin_fails.clear()
 
     def test_service_restart_whitelist_auth_csrf_and_demo_block(self):
@@ -2993,8 +2999,18 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][1:4], ("restart", "pi-dash", 1.5))
         self.assertEqual(events[0][4], 0, "Timer must start before sending HTTP 200")
+        self.assertTrue(pi_dash._shutdown_scheduled)
+
+        # 1a) Mutations during the 1.5s shutdown window return 503
+        h_mut_503 = _b1_mk_handler("POST", "/dns", headers={"X-Auth-Token": "654321"}, body={})
+        with mock.patch.object(bot_ext, "ctl_request") as m_ctl_blocked:
+            h_mut_503.do_POST()
+        self.assertEqual(h_mut_503._status, 503)
+        self.assertEqual(_b3_resp_json(h_mut_503)["error"], "Shutting Down")
+        m_ctl_blocked.assert_not_called()
 
         # 1b) Immediate second pi-dash self-restart hits 15s cooldown -> 409
+        pi_dash._shutdown_scheduled = False
         h_sr_409 = _b1_mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "pi-dash"})
         with mock.patch.object(pi_dash, "_schedule_delayed_systemctl") as m_sr2:
             h_sr_409.do_POST()
@@ -3003,11 +3019,13 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
 
         # 1c) RuntimeError from Timer.start resets self-restart cooldown and returns 500
         pi_dash._self_restart_last_ts = 0.0
+        pi_dash._shutdown_scheduled = False
         h_sr_500 = _b1_mk_handler("POST", "/api/service/restart", headers={"X-Auth-Token": "654321"}, body={"service": "pi-dash"})
         with mock.patch.object(pi_dash, "_schedule_delayed_systemctl", side_effect=RuntimeError("no threads")):
             h_sr_500.do_POST()
         self.assertEqual(h_sr_500._status, 500)
         self.assertEqual(pi_dash._self_restart_last_ts, 0.0)
+        self.assertFalse(pi_dash._shutdown_scheduled)
 
         # 1d) Active mutation blocks pi-dash self-restart -> 409
         self.assertTrue(pi_dash._mut_sem.acquire(blocking=False))
@@ -3080,6 +3098,7 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         self.assertEqual(events[0][4], 0, "Timer must start before sending HTTP 200")
 
         # 5) Immediate second reboot hits 30s cooldown -> 409
+        self.assertTrue(pi_dash._shutdown_scheduled)
         h_409 = _b1_mk_handler("POST", "/api/system/reboot", headers={"X-Auth-Token": "654321"}, body={})
         with mock.patch.object(pi_dash, "_schedule_delayed_systemctl") as m_del2:
             h_409.do_POST()
@@ -3204,7 +3223,18 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
         m_get2.assert_not_called()
         m_pget2.assert_not_called()
 
+        # Cooldown within 60s returns cached payload without hitting bot_ext
+        with mock.patch.object(bot_ext, "check_bin_updates") as m_cd_bin, \
+             mock.patch.object(bot_ext, "check_project_update") as m_cd_proj:
+            h_cd = _b1_mk_handler("POST", "/api/updates/check", headers={"X-Auth-Token": "654321"}, body={})
+            h_cd.do_POST()
+        self.assertEqual(h_cd._status, 200)
+        self.assertTrue(_b3_resp_json(h_cd)["cooldown"])
+        m_cd_bin.assert_not_called()
+        m_cd_proj.assert_not_called()
+
         # Exception in check_project_update() is isolated -> 200 with bin results intact
+        pi_dash._updates_last_attempt_ts = 0.0
         with mock.patch.object(bot_ext, "check_bin_updates", return_value=dict(fake_res, cooldown=False)), \
              mock.patch.object(bot_ext, "check_project_update", side_effect=RuntimeError("git boom")):
             h_iso = _b1_mk_handler("POST", "/api/updates/check", headers={"X-Auth-Token": "654321"}, body={})
@@ -3624,9 +3654,10 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         dumped = json.dumps(out, ensure_ascii=False)
         for leak in ("aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"):
             self.assertNotIn(leak, dumped, leak)
-        # Frontend renders live devices with empty MAC hidden and disabled switches in demo
+        # Frontend renders live devices with empty MAC hidden and badge instead of disabled switch in demo
         self.assertIn("renderDevices(d.devices||[],d.devices_summary)", pi_dash.P)
-        self.assertIn("if(d.mac||demo){", pi_dash.P)
+        self.assertIn('swWrap.appendChild(mkEl("span",d.bypass?"badge":"badge ok",d.bypass?"Мимо":"VPN"));', pi_dash.P)
+        self.assertIn("}else if(d.mac){", pi_dash.P)
         self.assertEqual(pi_dash._CSP_HEADER, pi_dash._build_csp_header(pi_dash.P))
 
     def test_ui_polish_contrast_mobile_demo_copy_and_safety(self):
@@ -3664,7 +3695,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         # Unified human Russian copy & UX polish
         for phrase in (
             "Блок торрентов: ВЫКЛ",
-            "Обновление ключа: ",
+            "Связь с VPN: ",
             "Прочие UDP: ",
             'a.textContent="О релизе";',
             ">Важные</button>",
@@ -3675,6 +3706,15 @@ class TestPiDashMiscRegressions(unittest.TestCase):
             "Проверяю обновления...",
             "confirmLogoutPin()",
             'const dur=(kind==="err"||kind==="warn"||String(text||"").length>60)?5000:2800;',
+            "Обновить маршруты",
+            "Опрос",
+            "Темп. пик:",
+            "Мбит/с",
+            "Проверить",
+            "Снимок отладки (JSON)",
+            "Правила сайтов, узлы Xray, подписки и переименование устройств — в Telegram-боте.",
+            "Гостевая витрина: просмотр статуса, графиков и тест сети. Изменение настроек недоступно.",
+            "Гостевой режим",
         ):
             self.assertIn(phrase, html)
         for banned_copy in (
@@ -3686,6 +3726,9 @@ class TestPiDashMiscRegressions(unittest.TestCase):
             "Торренты (wg0): ОК",
             "Release Notes",
             "Нест.: ",
+            "Temp пик:",
+            "Обновление ключа: ",
+            "Экспорт снимка JSON",
         ):
             self.assertNotIn(banned_copy, html)
 
@@ -3715,6 +3758,136 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         h.path = "/bypass"
         h.do_POST()
         self.assertEqual(h._send_json.call_args[0][0]["info"], "Некорректный MAC-адрес.")
+
+    def test_dash_demo_attr_updates_read_sem_ctl_timeout_and_ux_contracts(self):
+        # 1) P_DEMO sets data-http-demo="1" on <body>, P does not, CSP identical
+        self.assertIn('<body data-http-demo="1">', pi_dash.P_DEMO)
+        self.assertNotIn('data-http-demo="1">', pi_dash.P)
+        self.assertEqual(pi_dash._build_csp_header(pi_dash.P), pi_dash._build_csp_header(pi_dash.P_DEMO))
+        self.assertIn('body[data-http-demo="1"] #demobanner{display:flex}', pi_dash.P)
+        self.assertIn('body[data-http-demo="1"] #sysbottom,', pi_dash.P)
+        self.assertIn('body[data-http-demo="1"] #demoinfocard{display:block}', pi_dash.P)
+
+        # 2) POST /api/updates/check does NOT acquire _read_sem (even when _read_sem is fully exhausted)
+        orig_upd_ts = pi_dash._updates_last_attempt_ts
+        orig_upd_cache = pi_dash._updates_cache
+        orig_tls = pi_dash._tls_active
+        orig_demo = pi_dash.DASH_HTTP_DEMO
+        pi_dash._updates_last_attempt_ts = 0.0
+        pi_dash._updates_cache = None
+        pi_dash._tls_active = True
+        pi_dash.DASH_HTTP_DEMO = False
+        read_tokens = [pi_dash._read_sem.acquire(blocking=False) for _ in range(2)]
+        try:
+            self.assertTrue(all(read_tokens))
+            fake_bin = {
+                "checked_at": 1700000010,
+                "cached": False,
+                "cooldown": False,
+                "adguard": {"name": "AdGuard Home", "installed": "v1", "latest": "v1", "status": "up_to_date", "url": "", "published_at": "", "error": ""},
+                "xray": {"name": "Xray-core", "installed": "v1", "latest": "v1", "status": "up_to_date", "url": "", "published_at": "", "error": ""},
+            }
+            fake_proj = {"configured": False, "mode": "releases", "repo": "", "ref": "", "installed_version": None, "installed_sha": None, "latest_version": None, "latest_sha": None, "status": "unconfigured", "url": "", "published_at": "", "error": "", "cooldown": False}
+            with mock.patch.object(bot_ext, "check_bin_updates", return_value=fake_bin), \
+                 mock.patch.object(bot_ext, "check_project_update", return_value=fake_proj):
+                h_u = _b1_mk_handler("POST", "/api/updates/check", headers={"X-Auth-Token": pi_dash._get_dash_pin()}, body={})
+                h_u.do_POST()
+            self.assertEqual(h_u._status, 200)
+        finally:
+            for tok in read_tokens:
+                if tok:
+                    pi_dash._read_sem.release()
+            pi_dash._updates_last_attempt_ts = orig_upd_ts
+            pi_dash._updates_cache = orig_upd_cache
+            pi_dash._tls_active = orig_tls
+            pi_dash.DASH_HTTP_DEMO = orig_demo
+
+        # 3) _call_ctl restores socket timeout 5.0 BEFORE _send_json and invalidates cache on TimeoutError
+        events = []
+        h_c = pi_dash.H.__new__(pi_dash.H)
+        h_c.request = mock.Mock()
+        h_c.request.settimeout.side_effect = lambda v: events.append(("timeout", v))
+        h_c._send_json = lambda body, status=200: events.append(("send", status))
+        with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True})), \
+             mock.patch.object(pi_dash, "_invalidate_cache", side_effect=lambda: events.append(("inv", None))):
+            h_c._call_ctl({"action": "dns"}, ctl_timeout=55.0, sock_timeout=60.0, label="dns")
+        self.assertEqual(events, [("timeout", 60.0), ("timeout", 5.0), ("inv", None), ("send", 200)])
+
+        events.clear()
+        with mock.patch.object(bot_ext, "ctl_request", side_effect=TimeoutError("late")), \
+             mock.patch.object(pi_dash, "_invalidate_cache", side_effect=lambda: events.append(("inv", None))):
+            h_c._call_ctl({"action": "dns"}, ctl_timeout=55.0, sock_timeout=60.0, label="dns")
+        self.assertEqual(events, [("timeout", 60.0), ("timeout", 5.0), ("inv", None), ("send", 504)])
+
+        # 4) run_smoke_probe marks wg0 as warn in xray-all mode and humanizes route details
+        raw_routes = [
+            {"id": "route_ru", "label": "Маршрут РФ", "ok": True, "ms": 2, "detail": "via eth0"},
+            {"id": "route_world", "label": "Маршрут мир", "ok": True, "ms": 3, "detail": "wg0 + blackhole"},
+            {"id": "route_ai", "label": "Маршрут ИИ", "ok": True, "ms": 4, "detail": "ai_ips=25 -> :12345"},
+            {"id": "route_ipv6", "label": "Защита IPv6", "ok": True, "ms": 1, "detail": "fwd=0 + REJECT eth0 + tailscale+"},
+        ]
+        with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(pi_dash, "_probe_dns_udp", return_value=(True, 1.0, "OK")), \
+             mock.patch.object(pi_dash, "_probe_wg0_circuit", return_value=(False, None, "интерфейс не активен")), \
+             mock.patch.object(pi_dash, "_probe_socks_slot", return_value=(True, 40.0, "HTTP OK")), \
+             mock.patch.object(pi_dash, "_probe_http_connect_rtt_ms", return_value=(True, 60.0, "HTTP 200")), \
+             mock.patch.object(bot_ext, "probe_routes", return_value=raw_routes):
+            res_p = pi_dash.run_smoke_probe()
+        self.assertTrue(res_p["all_ok"])
+        by_id = {r["id"]: r for r in res_p["results"]}
+        self.assertEqual(by_id["wg0"]["status"], "warn")
+        self.assertEqual(by_id["wg0"]["code"], "WARN")
+        self.assertEqual(by_id["wg0"]["detail"], "выключен (идёт Xray)")
+        self.assertEqual(by_id["route_world"]["detail"], "VPN + защита от утечек")
+        self.assertEqual(by_id["route_ai"]["detail"], "ИИ-доменов: 25")
+        self.assertEqual(by_id["route_ipv6"]["detail"], "IPv6 закрыт")
+        for lbl in (by_id["dns"]["label"], by_id["best"]["label"], by_id["fast"]["label"], by_id["tg"]["label"]):
+            self.assertNotIn(":", lbl)
+
+        # 5) probe_pings tracks _last_pext_src accurately (wg0 / xray / direct)
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", return_value=12.0):
+            pi_dash.probe_pings()
+            self.assertEqual(pi_dash._last_pext_src, "wg0")
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(pi_dash, "_ping_once", return_value=1.0), \
+             mock.patch.object(pi_dash, "_socks5_tcp_rtt_ms", return_value=30.0):
+            pi_dash.probe_pings()
+            self.assertEqual(pi_dash._last_pext_src, "xray")
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=False), \
+             mock.patch.object(pi_dash, "_ping_once", return_value=1.0):
+            pi_dash.probe_pings()
+            self.assertEqual(pi_dash._last_pext_src, "direct")
+
+        # 6) Mobile CSS, System card order, expbtn location, and frontend reliability guards
+        html = pi_dash.P
+        self.assertIn(".live-strip .live-box.live-ping{grid-column:1 / -1}", html)
+        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}", html)
+        self.assertLess(html.index("id=svcmgrcard"), html.index("id=sysbottom"))
+        self.assertLess(html.index("id=sysbottom"), html.index("id=updcard"))
+        log_ctrls = re.search(r"<div class=log-ctrls>(.*?)</div>", html, re.S).group(1)
+        self.assertNotIn("id=expbtn", log_ctrls)
+        self.assertIn("id=expbtn", html.split("id=pinstate", 1)[1].split("</div>", 3)[2])
+        for needle in (
+            'scrollIntoView({behavior:"smooth",block:"start"})',
+            "if(authResolver){const prev=authResolver;authResolver=null;prev(null);}",
+            'if(btn.id==="agresbtn")updateAgTimerUi();',
+            "let lastApiData=null,offlineStreak=0,tm=null,htm=null,pollCtrl=null,pollGen=0;",
+            "let updatesLoadedAt=0,lastUpdatesData=null,updatesCtrl=null,updatesGen=0;",
+            "parseRetryAfterSec(resp,15)",
+            'fetchWithTimeout("/api",{headers:{"X-Auth-Token":val}},8000)',
+            "closeCmd();",
+            'document.getElementById("authmodal").classList.contains("open")',
+            'document.getElementById("pinmodal").classList.contains("open")',
+            "Интернет (прямой)",
+            "Внешний (wg0)",
+        ):
+            self.assertIn(needle, html, needle)
 
 
 if __name__ == "__main__":
