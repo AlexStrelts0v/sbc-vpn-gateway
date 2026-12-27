@@ -6,6 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Always exits 0 so non-USB/x86 hosts are unaffected and boot never stalls.
 
 ENV_FILE="${USB_ETH_RECOVER_ENV:-/etc/vpnpi/install.env}"
+MODEL_FILE="${USB_ETH_RECOVER_MODEL_FILE:-/proc/device-tree/model}"
 SYS_NET="${USB_ETH_RECOVER_SYS_NET:-/sys/class/net}"
 SYS_USB="${USB_ETH_RECOVER_SYS_USB:-/sys/bus/usb/devices}"
 WAIT_INIT="${USB_ETH_RECOVER_WAIT_INIT:-5}"
@@ -78,8 +79,17 @@ _to_uint() {
 }
 
 main() {
-    local lan_if="" attempt=1 auth="" found_bus=0
+    local model="" lan_if="" attempt=1 auth="" found_bus=0
     local wait_init wait_after reset_sleep max_attempts
+
+    if [ ! -r "$MODEL_FILE" ]; then
+        return 0
+    fi
+    model=$(tr -d '\0' < "$MODEL_FILE" 2>/dev/null || true)
+    case "$model" in
+        *"Raspberry Pi Zero"*) ;;
+        *) return 0 ;;
+    esac
 
     wait_init=$(_to_uint "$WAIT_INIT" 5)
     wait_after=$(_to_uint "$WAIT_AFTER" 8)

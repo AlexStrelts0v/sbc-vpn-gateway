@@ -877,49 +877,110 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
                 )
                 self.assertEqual(r_good.returncode, 0, r_good.stderr)
 
-    def test_wg0_postup_skip_ru_download_adguard_0700_and_systemd_tuning(self):
+    def test_wg0_postup_skip_ru_download_adguard_0755_and_systemd_tuning(self):
+        fn_bodies = {}
         for name in ("install.sh", "update.sh", "restore.sh"):
             with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
                 txt = f.read()
-            self.assertIn("ensure_wg0_postup_skip_ru_download", txt, name)
-            self.assertIn("chmod 700", txt, name)
-            self.assertNotIn("chmod 755 /opt/AdGuardHome", txt, name)
-            self.assertIn("/opt/AdGuardHome", txt, name)
+            m_fn = re.search(r"(ensure_wg0_postup_skip_ru_download\(\)\s*\{.*?\n\})", txt, re.S)
+            self.assertIsNotNone(m_fn, name)
+            fn_bodies[name] = m_fn.group(1)
+            self.assertIn("chmod 755 /opt/AdGuardHome", txt, name)
+            self.assertNotRegex(txt, r"chmod\s+700[^;&\n]*/opt/AdGuardHome(?:\s|$|;|&)", name)
+            # AdGuardHome.yaml (0600) and /opt/AdGuardHome/data (0700) stay protected
+            if name == "install.sh":
+                self.assertIn("chmod 700 /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome/data", txt)
+                self.assertIn('atomic_install_file "$agh_yaml_tmp" "/opt/AdGuardHome/AdGuardHome.yaml" "600"', txt)
+            elif name == "restore.sh":
+                self.assertIn("chmod 600 /opt/AdGuardHome/AdGuardHome.yaml", txt)
+                self.assertIn("chmod 700 /opt/AdGuardHome/data", txt)
+
+        self.assertEqual(fn_bodies["install.sh"], fn_bodies["update.sh"])
+        self.assertEqual(fn_bodies["install.sh"], fn_bodies["restore.sh"])
 
         with open(os.path.join(REPO_ROOT, "update.sh"), encoding="utf-8") as f:
             upd_txt = f.read()
         py_code = _extract_python_heredoc(upd_txt, r'python3 - "\$conf"')
         with tempfile.TemporaryDirectory() as td:
             conf = os.path.join(td, "wg0.conf")
-            orig = (
-                "[Interface]\n"
-                "Address = 10.0.0.2/32\n"
-                "MTU = 1280\n"
-                "PostUp = /etc/wireguard/vpn-route.sh\n"
-                "PostDown = /etc/wireguard/vpn-route.sh down\n"
-                "[Peer]\n"
-                "AllowedIPs = 0.0.0.0/0\n"
-            )
+            cases = [
+                (
+                    "direct",
+                    "[Interface]\nAddress = 10.0.0.2/32\nMTU = 1280\n"
+                    "PostUp = /etc/wireguard/vpn-route.sh\n"
+                    "PostDown = /etc/wireguard/vpn-route.sh down\n[Peer]\nAllowedIPs = 0.0.0.0/0\n",
+                    "PostUp = SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh\n",
+                    "PostDown = /etc/wireguard/vpn-route.sh down\n",
+                ),
+                (
+                    "bash_wrapper",
+                    "[Interface]\nPostUp = /bin/bash /etc/wireguard/vpn-route.sh\n",
+                    "PostUp = SKIP_RU_DOWNLOAD=1 /bin/bash /etc/wireguard/vpn-route.sh\n",
+                    None,
+                ),
+                (
+                    "timeout_wrapper",
+                    "[Interface]\nPostUp = /usr/bin/timeout 60 /etc/wireguard/vpn-route.sh\n",
+                    "PostUp = SKIP_RU_DOWNLOAD=1 /usr/bin/timeout 60 /etc/wireguard/vpn-route.sh\n",
+                    None,
+                ),
+                (
+                    "env_wrapper",
+                    "[Interface]\nPostUp = /usr/bin/env /etc/wireguard/vpn-route.sh\n",
+                    "PostUp = SKIP_RU_DOWNLOAD=1 /usr/bin/env /etc/wireguard/vpn-route.sh\n",
+                    None,
+                ),
+                (
+                    "nohup_setsid_wrappers",
+                    "[Interface]\nPostUp = nohup /etc/wireguard/vpn-route.sh && setsid /etc/wireguard/vpn-route.sh\n",
+                    "PostUp = SKIP_RU_DOWNLOAD=1 nohup /etc/wireguard/vpn-route.sh && SKIP_RU_DOWNLOAD=1 setsid /etc/wireguard/vpn-route.sh\n",
+                    None,
+                ),
+                (
+                    "and_chain_and_segment_scope",
+                    "[Interface]\nPostUp = SKIP_RU_DOWNLOAD=1 echo init && /usr/bin/timeout 60 /etc/wireguard/vpn-route.sh\n",
+                    "PostUp = SKIP_RU_DOWNLOAD=1 echo init && SKIP_RU_DOWNLOAD=1 /usr/bin/timeout 60 /etc/wireguard/vpn-route.sh\n",
+                    None,
+                ),
+                (
+                    "semicolon_or_chain",
+                    "[Interface]\nPostUp = true; false || /bin/bash /etc/wireguard/vpn-route.sh\n",
+                    "PostUp = true; false || SKIP_RU_DOWNLOAD=1 /bin/bash /etc/wireguard/vpn-route.sh\n",
+                    None,
+                ),
+                (
+                    "quoted_shell_c",
+                    '[Interface]\nPostUp = /bin/sh -c "echo hi && /etc/wireguard/vpn-route.sh"\n',
+                    'PostUp = SKIP_RU_DOWNLOAD=1 /bin/sh -c "echo hi && /etc/wireguard/vpn-route.sh"\n',
+                    None,
+                ),
+            ]
+            for label, src_txt, expected_postup, extra_expected in cases:
+                with self.subTest(case=label):
+                    with open(conf, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(src_txt)
+                    r1 = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(r1.returncode, 10, f"{label}: {r1.stderr}")
+                    self.assertEqual(r1.stdout, "")
+                    with open(conf, encoding="utf-8") as f:
+                        after = f.read()
+                    self.assertIn(expected_postup, after)
+                    if extra_expected:
+                        self.assertIn(extra_expected, after)
+                    # Strict idempotency on second run
+                    r2 = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(r2.returncode, 0, f"{label} rerun: {r2.stderr}")
+                    with open(conf, encoding="utf-8") as f:
+                        self.assertEqual(f.read(), after)
+
+            # Already-prefixed env wrapper stays untouched
+            env_already = "[Interface]\nPostUp = /usr/bin/env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh\n"
             with open(conf, "w", encoding="utf-8", newline="\n") as f:
-                f.write(orig)
-            r1 = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
-            self.assertEqual(r1.returncode, 10, r1.stderr)
-            self.assertEqual(r1.stdout, "")
+                f.write(env_already)
+            r_pre = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
             with open(conf, encoding="utf-8") as f:
-                after = f.read()
-            self.assertIn("PostUp = SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh\n", after)
-            self.assertIn("PostDown = /etc/wireguard/vpn-route.sh down\n", after)
-            self.assertIn("Address = 10.0.0.2/32\n", after)
-            # Idempotent on second run
-            r2 = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            # Handles /usr/bin/env prefix too
-            with open(conf, "w", encoding="utf-8", newline="\n") as f:
-                f.write("[Interface]\nPostUp = /usr/bin/env /etc/wireguard/vpn-route.sh\n")
-            r3 = subprocess.run([sys.executable, "-c", py_code, conf], capture_output=True, text=True, timeout=10)
-            self.assertEqual(r3.returncode, 10, r3.stderr)
-            with open(conf, encoding="utf-8") as f:
-                self.assertIn("PostUp = /usr/bin/env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh\n", f.read())
+                self.assertEqual(f.read(), env_already)
 
         for unit, expected in (
             ("AdGuardHome.service", ("TimeoutStopSec=15s", "OOMScoreAdjust=-100")),
@@ -931,6 +992,198 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
                 utxt = f.read()
             for tok in expected:
                 self.assertIn(tok, utxt, f"{unit}: missing {tok}")
+
+    def test_restore_sh_standard_host_creates_90_standard_mem_dropin(self):
+        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
+            rsh = f.read()
+        self.assertIn("ensure_standard_mem_dropin", rsh)
+        self.assertIn('std_mem_rel="etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"', rsh)
+
+        # Verify Pi Zero backup low-mem files are excluded on HOST_IS_STANDARD=1
+        ext_code = _extract_python_heredoc(rsh, r'extract_count=\$\(python3 - "\$tar_list"')
+        with tempfile.TemporaryDirectory() as td:
+            out_list = os.path.join(td, "extract.list")
+            tar_list = "\n".join([
+                "etc/sysctl.d/98-low-mem.conf",
+                "etc/sysctl.d/98-rpi.conf",
+                "etc/systemd/journald.conf.d/00-volatile.conf",
+                "opt/tg-bot.py",
+                "etc/wireguard/wg0.conf",
+            ])
+            tar_verbose = "\n".join(["-rw-r--r-- root/root 1 2026-01-01 00:00 " + ln for ln in tar_list.splitlines()])
+            r = subprocess.run(
+                [sys.executable, "-c", ext_code, tar_list, tar_verbose, out_list, "0", "0", "1", "0"],
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+            self.assertEqual(r.stdout.strip(), "2")
+            with open(out_list, "rb") as f:
+                picked = [x.decode("utf-8") for x in f.read().split(b"\x00") if x]
+            self.assertEqual(picked, ["opt/tg-bot.py", "etc/wireguard/wg0.conf"])
+
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash not available")
+        m_fn = re.search(r"(ensure_standard_mem_dropin\(\)\s*\{.*?\n\})", rsh, re.S)
+        self.assertIsNotNone(m_fn)
+        fn_std = m_fn.group(1)
+        with tempfile.TemporaryDirectory() as td:
+            dst_std = os.path.join(td, "std", "90-standard-mem.conf")
+            dst_low = os.path.join(td, "low", "90-standard-mem.conf")
+            # standard host -> creates 256M/384M drop-in
+            harness_std = f'chown() {{ :; }}\nHOST_IS_STANDARD=1\nVPNPI_STD_MEM_DROPIN_DST="{dst_std.replace(os.sep, "/")}"\n{fn_std}\nensure_standard_mem_dropin\n'
+            rs = subprocess.run([bash, "-c", harness_std], capture_output=True, text=True, timeout=10)
+            self.assertEqual(rs.returncode, 0, rs.stderr)
+            self.assertTrue(os.path.isfile(dst_std))
+            with open(dst_std, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "[Service]\nMemoryHigh=256M\nMemoryMax=384M\n")
+            if os.name != "nt":
+                self.assertEqual(os.stat(dst_std).st_mode & 0o777, 0o644)
+
+            # low-mem host -> does not create drop-in
+            harness_low = f'chown() {{ :; }}\nHOST_IS_STANDARD=0\nVPNPI_STD_MEM_DROPIN_DST="{dst_low.replace(os.sep, "/")}"\n{fn_std}\nensure_standard_mem_dropin\n'
+            rl = subprocess.run([bash, "-c", harness_low], capture_output=True, text=True, timeout=10)
+            self.assertEqual(rl.returncode, 0, rl.stderr)
+            self.assertFalse(os.path.exists(dst_low))
+
+    def test_update_sh_rollback_reverts_wg0_dwc2_agh_meta_and_usb_unit(self):
+        with open(UPDATE_SH_PATH, encoding="utf-8") as f:
+            ush = f.read()
+        self.assertIn("AGH_DIR_PREV_META=", ush)
+        self.assertIn("USB_ETH_RECOVER_TOUCHED=", ush)
+        self.assertIn("VPNPI_UPDATE_BACKUP_DIR", ush)
+        self.assertIn("VPNPI_UPDATE_BACKED_UP_LIST", ush)
+        self.assertIn("VPNPI_UPDATE_NEW_FILES_LIST", ush)
+
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash not available")
+
+        def _extract_fn(text, name):
+            m = re.search(rf"({name}\(\)\s*\{{.*?\n\}})", text, re.S)
+            self.assertIsNotNone(m, f"function {name} not found")
+            return m.group(1)
+
+        fn_postup = _extract_fn(ush, "ensure_wg0_postup_skip_ru_download")
+        fn_dwc2 = _extract_fn(ush, "ensure_rpi_zero_dwc2")
+        fn_rb = _extract_fn(ush, "rollback_changes")
+        fn_env = _extract_fn(ush, "_read_env_value")
+        fn_zero = _extract_fn(ush, "_is_rpi_zero")
+        fn_usb = _extract_fn(ush, "manage_usb_eth_recover_service")
+        py_exe = sys.executable.replace(os.sep, "/")
+
+        with tempfile.TemporaryDirectory() as td:
+            wg_rel = "etc/wireguard/wg0.conf"
+            cfg_rel = "boot/firmware/config.txt"
+            wg_path = os.path.join(td, wg_rel)
+            cfg_path = os.path.join(td, cfg_rel)
+            bak_dir = os.path.join(td, "backup")
+            os.makedirs(os.path.dirname(wg_path), exist_ok=True)
+            os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+            os.makedirs(os.path.join(td, "cdc_ether"), exist_ok=True)
+            os.makedirs(os.path.join(td, "net"), exist_ok=True)
+            os.makedirs(bak_dir, exist_ok=True)
+            model_f = os.path.join(td, "model")
+            mods_f = os.path.join(td, "modules")
+            env_f = os.path.join(td, "install.env")
+            bak_list = os.path.join(bak_dir, ".backed-up")
+            new_list = os.path.join(bak_dir, ".new-files")
+            unit_f = os.path.join(td, "usb-eth-recover.service")
+            sc_log = os.path.join(td, "systemctl.log")
+
+            orig_wg = "[Interface]\nPostUp = /bin/bash /etc/wireguard/vpn-route.sh\n"
+            orig_cfg = "[all]\ngpu_mem=16\n"
+            with open(wg_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(orig_wg)
+            with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(orig_cfg)
+            with open(model_f, "wb") as f:
+                f.write(b"Raspberry Pi Zero 2 W Rev 1.0\x00")
+            with open(mods_f, "w", encoding="utf-8", newline="\n") as f:
+                f.write("")
+            with open(env_f, "w", encoding="utf-8", newline="\n") as f:
+                f.write("LAN_IF=eth0\n")
+            with open(unit_f, "w", encoding="utf-8", newline="\n") as f:
+                f.write("[Unit]\nDescription=test\n")
+            with open(bak_list, "w", encoding="utf-8", newline="\n") as f:
+                f.write("")
+            with open(new_list, "w", encoding="utf-8", newline="\n") as f:
+                f.write("")
+
+            harness = "\n".join([
+                "set -euo pipefail",
+                f'python3() {{ "{py_exe}" "$@"; }}',
+                "should_run_vpn_route() { return 1; }",
+                "sysctl() { return 0; }",
+                f'systemctl() {{ printf "%s\\n" "$*" >> "{sc_log.replace(os.sep, "/")}"; if [ "$1" = "is-enabled" ]; then echo "disabled"; fi; return 0; }}',
+                f'atomic_copy_meta() {{ local src="$1" dst="$2"; dst="${{dst#/}}"; mkdir -p "$(dirname "$dst")"; cp -f -- "$src" "$dst"; }}',
+                'rm() { local a args=(); for a in "$@"; do if [[ "$a" == /boot/* ]]; then a="${a#/}"; fi; args+=("$a"); done; command rm "${args[@]}"; }',
+                'BACKUP_DIR="backup"',
+                'BACKED_UP_LIST="backup/.backed-up"',
+                'NEW_FILES_LIST="backup/.new-files"',
+                "NO_RESTART=1",
+                "RESTART_SVCS=()",
+                "ROLLBACK_DONE=0",
+                'AGH_DIR_PREV_META=""',
+                "USB_ETH_RECOVER_TOUCHED=0",
+                "USB_ETH_RECOVER_WAS_ENABLED=0",
+                fn_env,
+                fn_zero,
+                fn_usb,
+                fn_postup,
+                fn_dwc2,
+                fn_rb,
+                'APPLY_STARTED=1',
+                'VPNPI_WG0_CONF="etc/wireguard/wg0.conf" VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LIST" VPNPI_UPDATE_NEW_FILES_LIST="$NEW_FILES_LIST" ensure_wg0_postup_skip_ru_download',
+                'grep -q "SKIP_RU_DOWNLOAD=1 /bin/bash /etc/wireguard/vpn-route.sh" "etc/wireguard/wg0.conf"',
+                'VPNPI_DT_MODEL_FILE="model" VPNPI_BOOT_CONFIG="boot/firmware/config.txt" VPNPI_SYS_CLASS_NET="net" VPNPI_CDC_ETHER_DRV="cdc_ether" VPNPI_PROC_MODULES="modules" VPNPI_INSTALL_ENV_FILE="install.env" VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LIST" VPNPI_UPDATE_NEW_FILES_LIST="$NEW_FILES_LIST" ensure_rpi_zero_dwc2',
+                'grep -q "dtoverlay=dwc2,dr_mode=host" "boot/firmware/config.txt"',
+                'test -f "boot/firmware/config.txt.pre-dwc2"',
+                'VPNPI_DT_MODEL_FILE="model" VPNPI_USB_ETH_RECOVER_UNIT="usb-eth-recover.service" manage_usb_eth_recover_service',
+                'test "$USB_ETH_RECOVER_TOUCHED" -eq 1',
+                'test "$USB_ETH_RECOVER_WAS_ENABLED" -eq 0',
+                "rollback_changes",
+            ])
+            harness_path = os.path.join(td, "harness.sh")
+            with open(harness_path, "w", encoding="utf-8", newline="\n") as hf:
+                hf.write(harness + "\n")
+            res = subprocess.run([bash, harness_path.replace(os.sep, "/")], cwd=td, capture_output=True, text=True, timeout=20)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            with open(bak_list, encoding="utf-8") as f:
+                backed = f.read().splitlines()
+            self.assertIn(os.path.normpath(wg_rel), [os.path.normpath(x) for x in backed])
+            self.assertIn(os.path.normpath(cfg_rel), [os.path.normpath(x) for x in backed])
+            # Rollback restored both files and removed .pre-dwc2 and disabled usb-eth-recover.service
+            with open(wg_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), orig_wg)
+            with open(cfg_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), orig_cfg)
+            self.assertFalse(os.path.exists(cfg_path + ".pre-dwc2"))
+            with open(sc_log, encoding="utf-8") as f:
+                calls = f.read().splitlines()
+            self.assertIn("enable usb-eth-recover.service", calls)
+            self.assertIn("disable usb-eth-recover.service", calls)
+
+            self.assertIn('IFS=: read -r agh_prev_mode agh_prev_uid agh_prev_gid <<< "$AGH_DIR_PREV_META"', ush)
+            self.assertIn('chmod "$agh_prev_mode" /opt/AdGuardHome', ush)
+            self.assertIn('chown "${agh_prev_uid}:${agh_prev_gid}" /opt/AdGuardHome', ush)
+
+            # Unchanged wg0.conf must NOT be added to BACKED_UP_LIST
+            with open(bak_list, "w", encoding="utf-8", newline="\n") as f:
+                f.write("")
+            with open(wg_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write("[Interface]\nPostUp = SKIP_RU_DOWNLOAD=1 /bin/bash /etc/wireguard/vpn-route.sh\n")
+            harness2_path = os.path.join(td, "harness2.sh")
+            with open(harness2_path, "w", encoding="utf-8", newline="\n") as hf:
+                hf.write("\n".join([
+                    "set -euo pipefail",
+                    f'python3() {{ "{py_exe}" "$@"; }}',
+                    fn_postup,
+                    'VPNPI_WG0_CONF="etc/wireguard/wg0.conf" VPNPI_UPDATE_BACKUP_DIR="backup" VPNPI_UPDATE_BACKED_UP_LIST="backup/.backed-up" ensure_wg0_postup_skip_ru_download',
+                ]) + "\n")
+            res2 = subprocess.run([bash, harness2_path.replace(os.sep, "/")], cwd=td, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            with open(bak_list, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "")
 
 
 class TestUsbEthRecoverAndDwc2(unittest.TestCase):
@@ -966,18 +1219,29 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             script_raw = f.read()
         self.assertNotIn(b"\r\n", script_raw)
         script_txt = script_raw.decode("utf-8")
+        self.assertIn("USB_ETH_RECOVER_MODEL_FILE:-/proc/device-tree/model", script_txt)
+        self.assertIn("Raspberry Pi Zero", script_txt)
         self.assertIn("logger -t usb-eth-recover", script_txt)
         self.assertIn("usb*/authorized", script_txt)
         self.assertIn("exit 0", script_txt)
+        self.assertLess(script_txt.index("MODEL_FILE"), script_txt.index("_wait_iface \"$lan_if\""))
 
         for name in ("install.sh", "update.sh", "restore.sh"):
             with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
                 txt = f.read()
+            self.assertIn("_is_rpi_zero()", txt, name)
             self.assertIn("ensure_rpi_zero_dwc2()", txt, name)
             self.assertIn("usb-eth-recover.service", txt, name)
+        with open(os.path.join(REPO_ROOT, "install.sh"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"if _is_rpi_zero;\s*then\s*systemctl enable usb-eth-recover\.service")
+        with open(os.path.join(REPO_ROOT, "update.sh"), encoding="utf-8") as f:
+            utxt = f.read()
+            self.assertIn("manage_usb_eth_recover_service", utxt)
+            self.assertIn("systemctl disable usb-eth-recover.service", utxt)
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
             rsh = f.read()
-        self.assertIn("chmod 755 /usr/local/bin/usb-eth-recover.sh", rsh)
+            self.assertIn("chmod 755 /usr/local/bin/usb-eth-recover.sh", rsh)
+            self.assertIn("systemctl disable usb-eth-recover.service", rsh)
 
     def test_usb_eth_recover_script_runtime(self):
         bash = _find_bash()
@@ -986,6 +1250,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         script_path = self._to_bash_path(bash, os.path.join(REPO_ROOT, "usr", "local", "bin", "usb-eth-recover.sh"))
 
         with tempfile.TemporaryDirectory() as td:
+            model_file = os.path.join(td, "model")
             env_file = os.path.join(td, "install.env")
             sys_net = os.path.join(td, "net")
             sys_usb = os.path.join(td, "usb")
@@ -995,6 +1260,8 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             os.makedirs(os.path.join(sys_usb, "usb1"), exist_ok=True)
             os.makedirs(bin_dir, exist_ok=True)
 
+            with open(model_file, "wb") as f:
+                f.write(b"Raspberry Pi Zero 2 W Rev 1.0\x00")
             with open(env_file, "w", encoding="utf-8", newline="\n") as f:
                 f.write('LAN_IF="enx01"\n')
 
@@ -1010,6 +1277,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             base_env = dict(os.environ)
             base_env["USB_ETH_RECOVER_LOGGER"] = self._to_bash_path(bash, logger_sh)
             base_env["MOCK_LOG"] = self._to_bash_path(bash, log_file)
+            base_env["USB_ETH_RECOVER_MODEL_FILE"] = self._to_bash_path(bash, model_file)
             base_env["USB_ETH_RECOVER_ENV"] = self._to_bash_path(bash, env_file)
             base_env["USB_ETH_RECOVER_SYS_NET"] = self._to_bash_path(bash, sys_net)
             base_env["USB_ETH_RECOVER_SYS_USB"] = self._to_bash_path(bash, sys_usb)
@@ -1017,6 +1285,37 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             base_env["USB_ETH_RECOVER_WAIT_AFTER"] = "0"
             base_env["USB_ETH_RECOVER_RESET_SLEEP"] = "0"
             base_env["USB_ETH_RECOVER_MAX_ATTEMPTS"] = "3"
+
+            # 0) Non-Zero / missing model file -> exits 0 immediately without touching USB or logging
+            for label, model_bytes in (
+                ("hp_t520", b"HP t520 Flexible Series TC\x00"),
+                ("rpi4", b"Raspberry Pi 4 Model B Rev 1.4\x00"),
+                ("missing", None),
+            ):
+                with self.subTest(model=label):
+                    if model_bytes is None:
+                        if os.path.exists(model_file):
+                            os.remove(model_file)
+                    else:
+                        with open(model_file, "wb") as f:
+                            f.write(model_bytes)
+                    with open(auth_file, "w", encoding="utf-8", newline="\n") as f:
+                        f.write("untouched\n")
+                    with open(log_file, "w", encoding="utf-8", newline="\n") as f:
+                        f.write("")
+                    env_nz = dict(base_env)
+                    env_nz["USB_ETH_RECOVER_WAIT_INIT"] = "30"
+                    res_nz = subprocess.run([bash, script_path], env=env_nz, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(res_nz.returncode, 0, res_nz.stderr)
+                    with open(auth_file, encoding="utf-8") as f:
+                        self.assertEqual(f.read().strip(), "untouched")
+                    with open(log_file, encoding="utf-8") as f:
+                        self.assertEqual(f.read(), "")
+
+            with open(model_file, "wb") as f:
+                f.write(b"Raspberry Pi Zero 2 W Rev 1.0\x00")
+            with open(auth_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write("1\n")
 
             # 1) Missing iface -> 3 reset attempts, still exits 0 and leaves authorized=1
             res1 = subprocess.run([bash, script_path], env=base_env, capture_output=True, text=True, timeout=15)
@@ -1050,6 +1349,149 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             with open(log_file, encoding="utf-8") as f:
                 logs3 = f.read()
             self.assertIn("interface eth0 missing, no writable USB buses found", logs3)
+
+    def test_usb_eth_recover_enable_disable_gate_in_scripts(self):
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash not available")
+
+        def _extract_fn(text, name):
+            m = re.search(rf"({name}\(\)\s*\{{.*?\n\}})", text, re.S)
+            self.assertIsNotNone(m, f"function {name} not found")
+            return m.group(1)
+
+        with open(INSTALL_SH_PATH, encoding="utf-8") as f:
+            ish = f.read()
+        with open(UPDATE_SH_PATH, encoding="utf-8") as f:
+            ush = f.read()
+        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
+            rsh = f.read()
+
+        fn_z_i = _extract_fn(ish, "_is_rpi_zero")
+        fn_z_u = _extract_fn(ush, "_is_rpi_zero")
+        fn_z_r = _extract_fn(rsh, "_is_rpi_zero")
+        self.assertEqual(fn_z_i, fn_z_u)
+        self.assertEqual(fn_z_i, fn_z_r)
+        fn_usb = _extract_fn(ush, "manage_usb_eth_recover_service")
+
+        with tempfile.TemporaryDirectory() as td:
+            model_f = os.path.join(td, "model")
+            unit_f = os.path.join(td, "usb-eth-recover.service")
+            log_f = os.path.join(td, "sc.log")
+            with open(unit_f, "w", encoding="utf-8", newline="\n") as f:
+                f.write("[Unit]\nDescription=test\n")
+
+            def _run_manage(model_bytes, initial_state):
+                if model_bytes is None:
+                    if os.path.exists(model_f):
+                        os.remove(model_f)
+                else:
+                    with open(model_f, "wb") as f:
+                        f.write(model_bytes)
+                with open(log_f, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("")
+                harness = "\n".join([
+                    "set -euo pipefail",
+                    f'systemctl() {{ printf "%s\\n" "$*" >> "{log_f.replace(os.sep, "/")}"; if [ "$1" = "is-enabled" ]; then echo "{initial_state}"; fi; return 0; }}',
+                    "USB_ETH_RECOVER_TOUCHED=0",
+                    "USB_ETH_RECOVER_WAS_ENABLED=0",
+                    fn_z_u,
+                    fn_usb,
+                    f'VPNPI_DT_MODEL_FILE="{model_f.replace(os.sep, "/")}" VPNPI_USB_ETH_RECOVER_UNIT="{unit_f.replace(os.sep, "/")}" manage_usb_eth_recover_service',
+                    'echo "${USB_ETH_RECOVER_TOUCHED}:${USB_ETH_RECOVER_WAS_ENABLED}"',
+                ])
+                r = subprocess.run([bash, "-c", harness], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(log_f, encoding="utf-8") as f:
+                    return r.stdout.strip().splitlines()[-1], f.read().splitlines()
+
+            # Non-Zero host with disabled unit -> neither enable nor disable
+            flags, calls = _run_manage(b"HP t520 Flexible Series TC\x00", "disabled")
+            self.assertEqual(flags, "0:0")
+            self.assertNotIn("enable usb-eth-recover.service", calls)
+            self.assertNotIn("disable usb-eth-recover.service", calls)
+
+            # Non-Zero host with stale enabled unit -> disabled and tracked for rollback
+            flags, calls = _run_manage(b"HP t520 Flexible Series TC\x00", "enabled")
+            self.assertEqual(flags, "1:1")
+            self.assertIn("disable usb-eth-recover.service", calls)
+            self.assertNotIn("enable usb-eth-recover.service", calls)
+
+            # Missing model file with enabled-runtime -> disabled and tracked
+            flags, calls = _run_manage(None, "enabled-runtime")
+            self.assertEqual(flags, "1:1")
+            self.assertIn("disable usb-eth-recover.service", calls)
+
+            # Pi Zero host with disabled unit -> enabled and tracked
+            flags, calls = _run_manage(b"Raspberry Pi Zero 2 W Rev 1.0\x00", "disabled")
+            self.assertEqual(flags, "1:0")
+            self.assertIn("enable usb-eth-recover.service", calls)
+            self.assertNotIn("disable usb-eth-recover.service", calls)
+
+            # Pi Zero host already enabled -> untouched
+            flags, calls = _run_manage(b"Raspberry Pi Zero 2 W Rev 1.0\x00", "enabled")
+            self.assertEqual(flags, "0:0")
+            self.assertNotIn("enable usb-eth-recover.service", calls)
+            self.assertNotIn("disable usb-eth-recover.service", calls)
+
+            # Check restore.sh and install.sh block snippets directly
+            m_r = re.search(r'(if \[ "\$\(unit_load_state "usb-eth-recover\.service"\)" != "not-found" \]; then.*?\nfi)', rsh, re.S)
+            self.assertIsNotNone(m_r)
+            restore_block = m_r.group(1)
+            for model_bytes, state, want, forbid in (
+                (b"HP t520 Flexible Series TC\x00", "enabled", "disable usb-eth-recover.service", "enable usb-eth-recover.service"),
+                (b"HP t520 Flexible Series TC\x00", "disabled", None, "enable usb-eth-recover.service"),
+                (b"Raspberry Pi Zero 2 W Rev 1.0\x00", "disabled", "enable usb-eth-recover.service", "disable usb-eth-recover.service"),
+            ):
+                with open(model_f, "wb") as f:
+                    f.write(model_bytes)
+                with open(log_f, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("")
+                rh = "\n".join([
+                    "set -euo pipefail",
+                    'unit_load_state() { echo "loaded"; }',
+                    f'systemctl() {{ printf "%s\\n" "$*" >> "{log_f.replace(os.sep, "/")}"; if [ "$1" = "is-enabled" ]; then echo "{state}"; fi; return 0; }}',
+                    fn_z_r,
+                    f'VPNPI_DT_MODEL_FILE="{model_f.replace(os.sep, "/")}"',
+                    "export VPNPI_DT_MODEL_FILE",
+                    restore_block,
+                ])
+                rr = subprocess.run([bash, "-c", rh], capture_output=True, text=True, timeout=10)
+                self.assertEqual(rr.returncode, 0, rr.stderr)
+                with open(log_f, encoding="utf-8") as f:
+                    rcalls = f.read().splitlines()
+                if want:
+                    self.assertIn(want, rcalls)
+                self.assertNotIn(forbid, rcalls)
+
+            # install.sh snippet: non-Zero skips enable, Pi Zero enables
+            m_i = re.search(r'(if \[ -f /etc/systemd/system/usb-eth-recover\.service \]; then.*?\nfi)', ish, re.S)
+            self.assertIsNotNone(m_i)
+            inst_block = m_i.group(1).replace("/etc/systemd/system/usb-eth-recover.service", unit_f.replace(os.sep, "/"))
+            for model_bytes, expect_enable in (
+                (b"HP t520 Flexible Series TC\x00", False),
+                (b"Raspberry Pi Zero 2 W Rev 1.0\x00", True),
+            ):
+                with open(model_f, "wb") as f:
+                    f.write(model_bytes)
+                with open(log_f, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("")
+                ih = "\n".join([
+                    "set -euo pipefail",
+                    f'systemctl() {{ printf "%s\\n" "$*" >> "{log_f.replace(os.sep, "/")}"; return 0; }}',
+                    fn_z_i,
+                    f'VPNPI_DT_MODEL_FILE="{model_f.replace(os.sep, "/")}"',
+                    "export VPNPI_DT_MODEL_FILE",
+                    inst_block,
+                ])
+                ri = subprocess.run([bash, "-c", ih], capture_output=True, text=True, timeout=10)
+                self.assertEqual(ri.returncode, 0, ri.stderr)
+                with open(log_f, encoding="utf-8") as f:
+                    icalls = f.read().splitlines()
+                if expect_enable:
+                    self.assertIn("enable usb-eth-recover.service", icalls)
+                else:
+                    self.assertNotIn("enable usb-eth-recover.service", icalls)
 
     def test_ensure_rpi_zero_dwc2_runtime_and_guards(self):
         bash = _find_bash()

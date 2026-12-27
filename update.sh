@@ -106,6 +106,9 @@ NEW_FILES_LIST=""
 APPLY_STARTED=0
 UPDATE_OK=0
 ROLLBACK_DONE=0
+AGH_DIR_PREV_META=""
+USB_ETH_RECOVER_TOUCHED=0
+USB_ETH_RECOVER_WAS_ENABLED=0
 RESTART_SVCS=()
 
 atomic_copy_meta() {
@@ -133,20 +136,106 @@ wg0_is_configured() {
 }
 
 ensure_wg0_postup_skip_ru_download() {
-    local conf="/etc/wireguard/wg0.conf"
+    local conf="${VPNPI_WG0_CONF:-/etc/wireguard/wg0.conf}"
     [ -f "$conf" ] && [ ! -L "$conf" ] && [ -s "$conf" ] || return 0
     command -v python3 >/dev/null 2>&1 || return 0
     local rc=0
     python3 - "$conf" <<'PY' || rc=$?
-import os, re, sys
+import os, re, shutil, sys
 
 path = sys.argv[1]
 if os.path.islink(path) or not os.path.isfile(path):
     raise SystemExit(0)
 
 postup_re = re.compile(r"^([ \t]*PostUp[ \t]*=[ \t]*)(.*)$", re.IGNORECASE)
-script_re = re.compile(r"(?<!\S)/etc/wireguard/vpn-route\.sh(?!\S)")
-skip_re = re.compile(r"(?<!\S)SKIP_RU_DOWNLOAD=1(?!\S)")
+script_re = re.compile(r"(?<![A-Za-z0-9_./-])/etc/wireguard/vpn-route\.sh(?![A-Za-z0-9_./-])")
+skip_re = re.compile(r"(?<![A-Za-z0-9_])SKIP_RU_DOWNLOAD=1(?![A-Za-z0-9_])")
+
+def _split_shell_segments(text):
+    parts = []
+    buf = []
+    quote = ""
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                i += 1
+                buf.append(text[i])
+            elif ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if text.startswith("&&", i) or text.startswith("||", i):
+            parts.append(("".join(buf), text[i:i + 2]))
+            buf = []
+            i += 2
+            continue
+        if ch == ";":
+            parts.append(("".join(buf), ";"))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append(("".join(buf), ""))
+    return parts
+
+def _patch_postup_rhs(rhs):
+    out = []
+    changed = False
+    for seg, sep in _split_shell_segments(rhs):
+        stripped = seg.lstrip(" \t")
+        if (
+            not stripped.startswith("#")
+            and script_re.search(seg)
+            and not skip_re.search(seg)
+        ):
+            ws = seg[:len(seg) - len(stripped)]
+            seg = ws + "SKIP_RU_DOWNLOAD=1 " + stripped
+            changed = True
+        out.append(seg + sep)
+    return "".join(out), changed
+
+def _register_backup(src_path, bak_root, list_path):
+    if not bak_root or not list_path:
+        return
+    rel = os.path.normpath(src_path).replace("\\", "/").lstrip("/")
+    if not rel or rel.startswith(".."):
+        return
+    dst = os.path.join(bak_root, rel)
+    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    if not os.path.exists(dst):
+        st = os.stat(src_path)
+        dfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(src_path, "rb") as rf, os.fdopen(dfd, "wb") as df:
+            shutil.copyfileobj(rf, df)
+        os.chmod(dst, st.st_mode & 0o777)
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "chown"):
+            os.chown(dst, st.st_uid, st.st_gid)
+        try:
+            os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+        except OSError:
+            pass
+    existing = set()
+    if os.path.isfile(list_path):
+        with open(list_path, "r", encoding="utf-8", errors="replace") as lf:
+            existing = {ln.strip() for ln in lf}
+    if rel not in existing:
+        with open(list_path, "a", encoding="utf-8", newline="\n") as lf:
+            lf.write(rel + "\n")
 
 with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
     raw = f.read()
@@ -165,15 +254,20 @@ for line in raw.splitlines(keepends=True):
     m = postup_re.match(body)
     if m:
         prefix, rhs = m.group(1), m.group(2)
-        if script_re.search(rhs) and not skip_re.search(rhs):
-            new_rhs = script_re.sub("SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", rhs, count=1)
-            if new_rhs != rhs:
-                body = prefix + new_rhs
-                changed = True
+        new_rhs, line_changed = _patch_postup_rhs(rhs)
+        if line_changed:
+            body = prefix + new_rhs
+            changed = True
     out_lines.append(body + nl)
 
 if not changed:
     raise SystemExit(0)
+
+_register_backup(
+    path,
+    os.environ.get("VPNPI_UPDATE_BACKUP_DIR", ""),
+    os.environ.get("VPNPI_UPDATE_BACKED_UP_LIST", ""),
+)
 
 parent = os.path.dirname(path) or "."
 tmp_path = os.path.join(parent, f".wg0-postup.{os.getpid()}.tmp")
@@ -196,11 +290,50 @@ except Exception:
 raise SystemExit(10)
 PY
     if [ "$rc" -eq 10 ]; then
-        echo "  [OK] /etc/wireguard/wg0.conf: added SKIP_RU_DOWNLOAD=1 to PostUp (0600 root:root)"
+        echo "  [OK] ${conf}: added SKIP_RU_DOWNLOAD=1 to PostUp (0600 root:root)"
     elif [ "$rc" -ne 0 ]; then
-        echo "[WARN] Failed to update PostUp in /etc/wireguard/wg0.conf (rc=$rc)" >&2
+        echo "[WARN] Failed to update PostUp in ${conf} (rc=$rc)" >&2
     fi
     return 0
+}
+
+_is_rpi_zero() {
+    local model_file="${VPNPI_DT_MODEL_FILE:-/proc/device-tree/model}"
+    local model=""
+    [ -r "$model_file" ] || return 1
+    model=$(tr -d '\0' < "$model_file" 2>/dev/null || true)
+    case "$model" in
+        *"Raspberry Pi Zero"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+manage_usb_eth_recover_service() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local unit_file="${VPNPI_USB_ETH_RECOVER_UNIT:-/etc/systemd/system/usb-eth-recover.service}"
+    local usb_rec_state=""
+    usb_rec_state=$(systemctl is-enabled usb-eth-recover.service 2>/dev/null || true)
+    usb_rec_state="${usb_rec_state%$'\r'}"
+    if _is_rpi_zero; then
+        if [ -f "$unit_file" ] && [ "$usb_rec_state" != "enabled" ]; then
+            if systemctl enable usb-eth-recover.service >/dev/null 2>&1; then
+                USB_ETH_RECOVER_TOUCHED=1
+                USB_ETH_RECOVER_WAS_ENABLED=0
+            else
+                echo "[WARN] Failed to enable usb-eth-recover.service" >&2
+            fi
+        fi
+    else
+        if [ "$usb_rec_state" = "enabled" ] || [ "$usb_rec_state" = "enabled-runtime" ]; then
+            if systemctl disable usb-eth-recover.service >/dev/null 2>&1; then
+                USB_ETH_RECOVER_TOUCHED=1
+                USB_ETH_RECOVER_WAS_ENABLED=1
+                echo "  [OK] usb-eth-recover.service disabled (non-Raspberry Pi Zero host)"
+            else
+                echo "[WARN] Failed to disable usb-eth-recover.service" >&2
+            fi
+        fi
+    fi
 }
 
 ensure_rpi_zero_dwc2() {
@@ -287,11 +420,49 @@ if cur_sec == "all" and all_end is None:
 if has_dwc2_in_all:
     raise SystemExit(0)
 
+bak_root = os.environ.get("VPNPI_UPDATE_BACKUP_DIR", "")
+bak_list = os.environ.get("VPNPI_UPDATE_BACKED_UP_LIST", "")
+new_list = os.environ.get("VPNPI_UPDATE_NEW_FILES_LIST", "")
+if bak_root and bak_list:
+    rel_cfg = os.path.normpath(cfg_path).replace("\\", "/").lstrip("/")
+    if rel_cfg and not rel_cfg.startswith(".."):
+        dst_cfg = os.path.join(bak_root, rel_cfg)
+        os.makedirs(os.path.dirname(dst_cfg), mode=0o700, exist_ok=True)
+        if not os.path.exists(dst_cfg):
+            st_cfg = os.stat(cfg_path)
+            dfd = os.open(dst_cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(cfg_path, "rb") as rf, os.fdopen(dfd, "wb") as df:
+                shutil.copyfileobj(rf, df)
+            os.chmod(dst_cfg, st_cfg.st_mode & 0o777)
+            if hasattr(os, "geteuid") and os.geteuid() == 0 and hasattr(os, "chown"):
+                os.chown(dst_cfg, st_cfg.st_uid, st_cfg.st_gid)
+            try:
+                os.utime(dst_cfg, ns=(st_cfg.st_atime_ns, st_cfg.st_mtime_ns))
+            except OSError:
+                pass
+        existing = set()
+        if os.path.isfile(bak_list):
+            with open(bak_list, "r", encoding="utf-8", errors="replace") as lf:
+                existing = {ln.strip() for ln in lf}
+        if rel_cfg not in existing:
+            with open(bak_list, "a", encoding="utf-8", newline="\n") as lf:
+                lf.write(rel_cfg + "\n")
+
 if not os.path.exists(bak_path):
     try:
         shutil.copy2(cfg_path, bak_path)
     except OSError:
         shutil.copyfile(cfg_path, bak_path)
+    if new_list:
+        rel_bak = os.path.normpath(bak_path).replace("\\", "/").lstrip("/")
+        if rel_bak and not rel_bak.startswith(".."):
+            existing_new = set()
+            if os.path.isfile(new_list):
+                with open(new_list, "r", encoding="utf-8", errors="replace") as nf:
+                    existing_new = {ln.strip() for ln in nf}
+            if rel_bak not in existing_new:
+                with open(new_list, "a", encoding="utf-8", newline="\n") as nf:
+                    nf.write(rel_bak + "\n")
 
 entry = f"dtoverlay=dwc2,dr_mode=host{newline}"
 if all_start is not None:
@@ -370,7 +541,22 @@ rollback_changes() {
             rm -f -- "/${rel}" 2>/dev/null || true
         done < "$NEW_FILES_LIST"
     fi
+    if [ -n "${AGH_DIR_PREV_META:-}" ] && [ -d /opt/AdGuardHome ] && [ ! -L /opt/AdGuardHome ]; then
+        local agh_prev_mode agh_prev_uid agh_prev_gid
+        IFS=: read -r agh_prev_mode agh_prev_uid agh_prev_gid <<< "$AGH_DIR_PREV_META"
+        if [[ "$agh_prev_mode" =~ ^[0-7]{3,4}$ ]] && [[ "$agh_prev_uid" =~ ^[0-9]+$ ]] && [[ "$agh_prev_gid" =~ ^[0-9]+$ ]]; then
+            chmod "$agh_prev_mode" /opt/AdGuardHome 2>/dev/null || true
+            chown "${agh_prev_uid}:${agh_prev_gid}" /opt/AdGuardHome 2>/dev/null || true
+        fi
+    fi
     systemctl daemon-reload 2>/dev/null || true
+    if [ "${USB_ETH_RECOVER_TOUCHED:-0}" -eq 1 ]; then
+        if [ "${USB_ETH_RECOVER_WAS_ENABLED:-0}" -eq 1 ]; then
+            systemctl enable usb-eth-recover.service >/dev/null 2>&1 || true
+        else
+            systemctl disable usb-eth-recover.service >/dev/null 2>&1 || true
+        fi
+    fi
     sysctl --system >/dev/null 2>&1 || true
     if [ -n "$BACKED_UP_LIST" ] && [ -f "$BACKED_UP_LIST" ] && grep -q '00-volatile\.conf' "$BACKED_UP_LIST" 2>/dev/null; then
         systemctl restart systemd-journald 2>/dev/null || true
@@ -1288,16 +1474,15 @@ if [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
 fi
 
 if [ -d /opt/AdGuardHome ] && [ ! -L /opt/AdGuardHome ]; then
-    chmod 700 /opt/AdGuardHome
+    AGH_DIR_PREV_META=$(stat -c '%a:%u:%g' /opt/AdGuardHome 2>/dev/null || true)
+    chmod 755 /opt/AdGuardHome
     chown root:root /opt/AdGuardHome
 fi
-ensure_wg0_postup_skip_ru_download
+VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LIST" VPNPI_UPDATE_NEW_FILES_LIST="$NEW_FILES_LIST" ensure_wg0_postup_skip_ru_download
 
 systemctl daemon-reload
-if [ -f /etc/systemd/system/usb-eth-recover.service ]; then
-    systemctl enable usb-eth-recover.service >/dev/null 2>&1 || echo "[WARN] Failed to enable usb-eth-recover.service" >&2
-fi
-ensure_rpi_zero_dwc2
+manage_usb_eth_recover_service
+VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LIST" VPNPI_UPDATE_NEW_FILES_LIST="$NEW_FILES_LIST" ensure_rpi_zero_dwc2
 if [ "$REMOVE_LEGACY_00_VOLATILE" -eq 1 ]; then
     systemctl restart systemd-journald 2>/dev/null || echo "[WARN] Failed to restart systemd-journald" >&2
 fi

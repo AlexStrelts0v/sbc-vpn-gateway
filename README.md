@@ -330,7 +330,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 │   ├── bot_ext.py                           # Маршрутизация, Xray-сканеры, профили WG, обновления, телеметрия, бэкапы
 │   ├── pi-dash.py                           # Веб-дашборд (:443 / :8888), PWA и 24ч история в RAM
 │   └── tg-bot.py                            # Telegram-бот управления и IPC-сервер (/run/vpnpi-ctl.sock)
-├── tests/                                   # 19 тестовых модулей (401 unit-тест, stdlib unittest)
+├── tests/                                   # 19 тестовых модулей (432 unit-теста, stdlib unittest)
 └── usr/local/bin/ai-node.sh                 # CLI-управление режимом ИИ (best | status [--raw])
 ```
 
@@ -338,7 +338,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 ## Тесты и CI
 
-Запуск полного набора unit-тестов (**401 тест** в 19 модулях, без сторонних библиотек):
+Запуск полного набора unit-тестов (**432 теста** в 19 модулях, без сторонних библиотек):
 
 ```bash
 python3 -B -m unittest discover -s tests
@@ -349,7 +349,7 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) авто
 - соответствие `VERSION` (SemVer) заголовку `## [<VERSION>]` в [`CHANGELOG.md`](CHANGELOG.md);
 - права `100755` на всех отслеживаемых `*.sh` через `git ls-files -s "*.sh"`;
 - **Privacy & Secret Scan** (запрет реальных `*.ts.net`, приватных ссылок, внутренних файлов, токенов GitHub, приватных ключей PEM, личных IP/путей);
-- синтаксис Python (`py_compile`) и `ast.parse` всех встроенных Python heredoc-блоков в `install.sh`, `update.sh`, `restore.sh`, `usr/local/bin/ai-node.sh`;
+- синтаксис Python (`py_compile`) и `ast.parse` всех 35 встроенных Python heredoc-блоков в `install.sh`, `update.sh`, `restore.sh`, `usr/local/bin/ai-node.sh`;
 - валидность `etc/xray/config.example.json`, `opt/AdGuardHome/AdGuardHome.example.yaml` (PyYAML, без табуляции) и [`versions.env`](versions.env);
 - `bash -n`, `shellcheck -S warning` и `--dry-run --yes` smoke-проверки `install.sh` / `update.sh`;
 - полный прогон `unittest`.
