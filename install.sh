@@ -769,6 +769,141 @@ PY
     return 0
 }
 
+ensure_rpi_zero_dwc2() {
+    local model_file="${VPNPI_DT_MODEL_FILE:-/proc/device-tree/model}"
+    local boot_cfg="${VPNPI_BOOT_CONFIG:-/boot/firmware/config.txt}"
+    local boot_bak="${boot_cfg}.pre-dwc2"
+    local sys_net="${VPNPI_SYS_CLASS_NET:-/sys/class/net}"
+    local usb_drv="${VPNPI_CDC_ETHER_DRV:-/sys/bus/usb/drivers/cdc_ether}"
+    local proc_mods="${VPNPI_PROC_MODULES:-/proc/modules}"
+    local env_file="${VPNPI_INSTALL_ENV_FILE:-/etc/vpnpi/install.env}"
+    local lan_if="${LAN_IF:-}"
+    local model="" dev_path="" is_usb=0 rc=0
+
+    [ -r "$model_file" ] || return 0
+    model=$(tr -d '\0' < "$model_file" 2>/dev/null || true)
+    case "$model" in
+        *"Raspberry Pi Zero"*) ;;
+        *) return 0 ;;
+    esac
+
+    [ -f "$boot_cfg" ] && [ ! -L "$boot_cfg" ] || return 0
+
+    if [ -z "$lan_if" ] && [ -f "$env_file" ] && [ -r "$env_file" ]; then
+        lan_if=$(_read_env_value "$env_file" "LAN_IF" || true)
+    fi
+    if [ -z "$lan_if" ] || [[ ! "$lan_if" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
+        lan_if="eth0"
+    fi
+
+    if [ -e "${sys_net}/${lan_if}/device" ]; then
+        dev_path=$(readlink -f "${sys_net}/${lan_if}/device" 2>/dev/null || true)
+        case "$dev_path" in
+            */usb*|*/USB*) is_usb=1 ;;
+        esac
+    fi
+    if [ "$is_usb" -eq 0 ]; then
+        if [ -d "$usb_drv" ]; then
+            is_usb=1
+        elif [ -r "$proc_mods" ] && grep -Eq '^cdc_ether[[:space:]]' "$proc_mods" 2>/dev/null; then
+            is_usb=1
+        fi
+    fi
+    [ "$is_usb" -eq 1 ] || return 0
+
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$boot_cfg" "$boot_bak" <<'PY' || rc=$?
+import os, re, shutil, sys
+
+cfg_path, bak_path = sys.argv[1], sys.argv[2]
+if os.path.islink(cfg_path) or not os.path.isfile(cfg_path):
+    raise SystemExit(0)
+
+with open(cfg_path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+    raw = f.read()
+
+newline = "\r\n" if "\r\n" in raw else "\n"
+lines = raw.splitlines(keepends=True)
+
+section_re = re.compile(r"^[ \t]*\[([^\]]+)\][ \t]*(?:#.*)?$")
+dwc2_re = re.compile(r"^[ \t]*dtoverlay[ \t]*=[ \t]*dwc2[ \t]*,[ \t]*dr_mode[ \t]*=[ \t]*host[ \t]*(?:#.*)?$", re.IGNORECASE)
+
+cur_sec = ""
+all_start = None
+all_end = None
+has_dwc2_in_all = False
+
+for idx, line in enumerate(lines):
+    body = line.rstrip("\r\n")
+    m = section_re.match(body)
+    if m:
+        sec_name = m.group(1).strip().lower()
+        if cur_sec == "all" and all_end is None:
+            all_end = idx
+        cur_sec = sec_name
+        if sec_name == "all" and all_start is None:
+            all_start = idx
+        continue
+    if cur_sec == "all" and dwc2_re.match(body):
+        has_dwc2_in_all = True
+
+if cur_sec == "all" and all_end is None:
+    all_end = len(lines)
+
+if has_dwc2_in_all:
+    raise SystemExit(0)
+
+if not os.path.exists(bak_path):
+    try:
+        shutil.copy2(cfg_path, bak_path)
+    except OSError:
+        shutil.copyfile(cfg_path, bak_path)
+
+entry = f"dtoverlay=dwc2,dr_mode=host{newline}"
+if all_start is not None:
+    insert_at = all_end if all_end is not None else len(lines)
+    if insert_at > 0 and not lines[insert_at - 1].endswith(("\n", "\r")):
+        lines[insert_at - 1] += newline
+    while insert_at > all_start + 1 and lines[insert_at - 1].strip() == "":
+        insert_at -= 1
+    lines.insert(insert_at, entry)
+else:
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += newline
+    if lines and lines[-1].strip() != "":
+        lines.append(newline)
+    lines.append(f"[all]{newline}")
+    lines.append(entry)
+
+parent = os.path.dirname(cfg_path) or "."
+tmp_path = os.path.join(parent, f".config-dwc2.{os.getpid()}.tmp")
+try:
+    with open(tmp_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as wf:
+        wf.write("".join(lines))
+        wf.flush()
+        os.fsync(wf.fileno())
+    try:
+        st = os.stat(cfg_path)
+        os.chmod(tmp_path, st.st_mode & 0o777)
+    except OSError:
+        pass
+    os.replace(tmp_path, cfg_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+raise SystemExit(10)
+PY
+    if [ "$rc" -eq 10 ]; then
+        echo "  [OK] ${boot_cfg}: added dtoverlay=dwc2,dr_mode=host under [all] (backup: ${boot_bak})"
+    elif [ "$rc" -ne 0 ]; then
+        echo "[WARN] Failed to update ${boot_cfg} with dtoverlay=dwc2,dr_mode=host (rc=${rc})" >&2
+    fi
+    return 0
+}
+
 tg_bot_is_configured() {
     local envf="/etc/default/tg-bot"
     local tok="" adm=""
@@ -909,12 +1044,14 @@ MANIFEST=(
     "opt/tg-bot.py:644"
     "etc/wireguard/vpn-route.sh:755"
     "usr/local/bin/ai-node.sh:755"
+    "usr/local/bin/usb-eth-recover.sh:755"
     "etc/modules-load.d/nf_conntrack.conf:644"
     "etc/sysctl.d/99-net-tune.conf:644"
     "etc/systemd/system.conf.d/10-watchdog.conf:644"
     "etc/systemd/system/AdGuardHome.service:644"
     "etc/systemd/system/pi-dash.service:644"
     "etc/systemd/system/tg-bot.service:644"
+    "etc/systemd/system/usb-eth-recover.service:644"
     "etc/systemd/system/xray-ai.service:644"
     "etc/systemd/system/AdGuardHome.service.d/respawn.conf:644"
     "etc/systemd/system/pi-dash.service.d/respawn.conf:644"
@@ -2189,6 +2326,10 @@ fi
 # ==============================================================================
 
 systemctl daemon-reload
+if [ -f /etc/systemd/system/usb-eth-recover.service ]; then
+    systemctl enable usb-eth-recover.service >/dev/null 2>&1 || echo "[WARN] Failed to enable usb-eth-recover.service" >&2
+fi
+ensure_rpi_zero_dwc2
 modprobe nf_conntrack 2>/dev/null || true
 modprobe tcp_bbr 2>/dev/null || true
 sysctl --system >/dev/null || echo "[WARN] sysctl --system finished with warnings" >&2

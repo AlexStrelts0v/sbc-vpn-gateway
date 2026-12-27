@@ -933,5 +933,239 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
                 self.assertIn(tok, utxt, f"{unit}: missing {tok}")
 
 
+class TestUsbEthRecoverAndDwc2(unittest.TestCase):
+
+    @staticmethod
+    def _to_bash_path(bash, path):
+        p = path.replace(os.sep, "/")
+        if os.name == "nt":
+            return subprocess.run([bash, "-c", f'cygpath -u "{p}"'], capture_output=True, text=True, check=True).stdout.strip()
+        return p
+
+    def test_unit_file_and_script_contracts(self):
+        unit_path = os.path.join(REPO_ROOT, "etc", "systemd", "system", "usb-eth-recover.service")
+        script_path = os.path.join(REPO_ROOT, "usr", "local", "bin", "usb-eth-recover.sh")
+        self.assertTrue(os.path.isfile(unit_path))
+        self.assertTrue(os.path.isfile(script_path))
+
+        with open(unit_path, "rb") as f:
+            unit_raw = f.read()
+        self.assertNotIn(b"\r\n", unit_raw)
+        unit_txt = unit_raw.decode("utf-8")
+        for expected in (
+            "Type=oneshot",
+            "TimeoutStartSec=45",
+            "After=systemd-udevd.service local-fs.target",
+            "Before=NetworkManager.service wg-quick@wg0.service AdGuardHome.service",
+            "ExecStart=/usr/local/bin/usb-eth-recover.sh",
+            "WantedBy=multi-user.target",
+        ):
+            self.assertIn(expected, unit_txt)
+
+        with open(script_path, "rb") as f:
+            script_raw = f.read()
+        self.assertNotIn(b"\r\n", script_raw)
+        script_txt = script_raw.decode("utf-8")
+        self.assertIn("logger -t usb-eth-recover", script_txt)
+        self.assertIn("usb*/authorized", script_txt)
+        self.assertIn("exit 0", script_txt)
+
+        for name in ("install.sh", "update.sh", "restore.sh"):
+            with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("ensure_rpi_zero_dwc2()", txt, name)
+            self.assertIn("usb-eth-recover.service", txt, name)
+        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
+            rsh = f.read()
+        self.assertIn("chmod 755 /usr/local/bin/usb-eth-recover.sh", rsh)
+
+    def test_usb_eth_recover_script_runtime(self):
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash not available")
+        script_path = self._to_bash_path(bash, os.path.join(REPO_ROOT, "usr", "local", "bin", "usb-eth-recover.sh"))
+
+        with tempfile.TemporaryDirectory() as td:
+            env_file = os.path.join(td, "install.env")
+            sys_net = os.path.join(td, "net")
+            sys_usb = os.path.join(td, "usb")
+            log_file = os.path.join(td, "logger.log")
+            bin_dir = os.path.join(td, "bin")
+            os.makedirs(sys_net, exist_ok=True)
+            os.makedirs(os.path.join(sys_usb, "usb1"), exist_ok=True)
+            os.makedirs(bin_dir, exist_ok=True)
+
+            with open(env_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write('LAN_IF="enx01"\n')
+
+            auth_file = os.path.join(sys_usb, "usb1", "authorized")
+            with open(auth_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write("1\n")
+
+            logger_sh = os.path.join(bin_dir, "logger")
+            with open(logger_sh, "w", encoding="utf-8", newline="\n") as f:
+                f.write('#!/bin/bash\nprintf "%s\\n" "$*" >> "$MOCK_LOG"\n')
+            os.chmod(logger_sh, 0o755)
+
+            base_env = dict(os.environ)
+            base_env["USB_ETH_RECOVER_LOGGER"] = self._to_bash_path(bash, logger_sh)
+            base_env["MOCK_LOG"] = self._to_bash_path(bash, log_file)
+            base_env["USB_ETH_RECOVER_ENV"] = self._to_bash_path(bash, env_file)
+            base_env["USB_ETH_RECOVER_SYS_NET"] = self._to_bash_path(bash, sys_net)
+            base_env["USB_ETH_RECOVER_SYS_USB"] = self._to_bash_path(bash, sys_usb)
+            base_env["USB_ETH_RECOVER_WAIT_INIT"] = "0"
+            base_env["USB_ETH_RECOVER_WAIT_AFTER"] = "0"
+            base_env["USB_ETH_RECOVER_RESET_SLEEP"] = "0"
+            base_env["USB_ETH_RECOVER_MAX_ATTEMPTS"] = "3"
+
+            # 1) Missing iface -> 3 reset attempts, still exits 0 and leaves authorized=1
+            res1 = subprocess.run([bash, script_path], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            with open(auth_file, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "1")
+            with open(log_file, encoding="utf-8") as f:
+                logs1 = f.read()
+            self.assertIn("attempt 1/3", logs1)
+            self.assertIn("attempt 3/3", logs1)
+            self.assertIn("still missing after 3 USB reset attempt(s)", logs1)
+
+            # 2) Interface present -> no reset attempts
+            os.makedirs(os.path.join(sys_net, "enx01"), exist_ok=True)
+            with open(log_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write("")
+            res2 = subprocess.run([bash, script_path], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            with open(log_file, encoding="utf-8") as f:
+                logs2 = f.read()
+            self.assertIn("interface enx01 present", logs2)
+            self.assertNotIn("resetting USB", logs2)
+
+            # 3) Missing env -> fallback eth0, no writable USB buses -> exits 0
+            os.remove(env_file)
+            os.remove(auth_file)
+            with open(log_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write("")
+            res3 = subprocess.run([bash, script_path], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            with open(log_file, encoding="utf-8") as f:
+                logs3 = f.read()
+            self.assertIn("interface eth0 missing, no writable USB buses found", logs3)
+
+    def test_ensure_rpi_zero_dwc2_runtime_and_guards(self):
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash not available")
+
+        with open(INSTALL_SH_PATH, encoding="utf-8") as f:
+            ish = f.read()
+        with open(UPDATE_SH_PATH, encoding="utf-8") as f:
+            ush = f.read()
+        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
+            rsh = f.read()
+
+        def _extract_fn(text, name):
+            m = re.search(rf"({name}\(\)\s*\{{.*?\n\}})", text, re.S)
+            self.assertIsNotNone(m, f"function {name} not found")
+            return m.group(1)
+
+        fn_i = _extract_fn(ish, "ensure_rpi_zero_dwc2")
+        fn_u = _extract_fn(ush, "ensure_rpi_zero_dwc2")
+        fn_r = _extract_fn(rsh, "ensure_rpi_zero_dwc2")
+        self.assertEqual(fn_i, fn_u)
+        self.assertEqual(fn_i, fn_r)
+        read_env_fn = _extract_fn(ish, "_read_env_value")
+
+        sample_cfg = (
+            "[cm5]\n"
+            "dtoverlay=dwc2,dr_mode=host\n\n"
+            "[all]\n"
+            "gpu_mem=16\n"
+            "dtoverlay=disable-wifi\n"
+        )
+
+        def _run_helper(model_text, cfg_text, has_cdc=False, has_cfg=True, existing_bak=None):
+            with tempfile.TemporaryDirectory() as td:
+                model_f = os.path.join(td, "model")
+                cfg_f = os.path.join(td, "config.txt")
+                bak_f = cfg_f + ".pre-dwc2"
+                net_d = os.path.join(td, "net")
+                drv_d = os.path.join(td, "cdc_ether")
+                mods_f = os.path.join(td, "modules")
+                env_f = os.path.join(td, "install.env")
+                os.makedirs(net_d, exist_ok=True)
+                with open(model_f, "wb") as f:
+                    f.write(model_text.encode("utf-8") + b"\x00")
+                if has_cfg:
+                    with open(cfg_f, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(cfg_text)
+                if existing_bak is not None:
+                    with open(bak_f, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(existing_bak)
+                if has_cdc:
+                    os.makedirs(drv_d, exist_ok=True)
+                with open(mods_f, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("")
+                with open(env_f, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("LAN_IF=eth0\n")
+
+                py_exe = sys.executable.replace(os.sep, "/")
+                harness = f'python3() {{ "{py_exe}" "$@"; }}\n{read_env_fn}\n{fn_i}\nensure_rpi_zero_dwc2\n'
+                env = dict(os.environ)
+                env["VPNPI_DT_MODEL_FILE"] = model_f.replace(os.sep, "/")
+                env["VPNPI_BOOT_CONFIG"] = cfg_f.replace(os.sep, "/")
+                env["VPNPI_SYS_CLASS_NET"] = net_d.replace(os.sep, "/")
+                env["VPNPI_CDC_ETHER_DRV"] = drv_d.replace(os.sep, "/")
+                env["VPNPI_PROC_MODULES"] = mods_f.replace(os.sep, "/")
+                env["VPNPI_INSTALL_ENV_FILE"] = env_f.replace(os.sep, "/")
+                res = subprocess.run([bash, "-c", harness], env=env, capture_output=True, text=True, timeout=15)
+                cfg_after = None
+                if os.path.exists(cfg_f):
+                    with open(cfg_f, encoding="utf-8") as cf:
+                        cfg_after = cf.read()
+                bak_after = None
+                if os.path.exists(bak_f):
+                    with open(bak_f, encoding="utf-8") as bf:
+                        bak_after = bf.read()
+                return res, cfg_after, bak_after
+
+        # Non-Zero / x86 / Pi 4 must never be touched
+        for other_model in ("HP t520 Flexible Series TC", "Raspberry Pi 4 Model B Rev 1.4"):
+            res, cfg_after, bak_after = _run_helper(other_model, sample_cfg, has_cdc=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(cfg_after, sample_cfg)
+            self.assertIsNone(bak_after)
+
+        # Pi Zero without USB LAN / cdc_ether must not be touched
+        res_nousb, cfg_nousb, bak_nousb = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", sample_cfg, has_cdc=False)
+        self.assertEqual(res_nousb.returncode, 0, res_nousb.stderr)
+        self.assertEqual(cfg_nousb, sample_cfg)
+        self.assertIsNone(bak_nousb)
+
+        # Pi Zero with cdc_ether adds dtoverlay=dwc2,dr_mode=host under [all] and saves backup
+        res_ok, cfg_ok, bak_ok = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", sample_cfg, has_cdc=True)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(bak_ok, sample_cfg)
+        self.assertIn("[all]\ngpu_mem=16\ndtoverlay=disable-wifi\ndtoverlay=dwc2,dr_mode=host\n", cfg_ok)
+        self.assertEqual(cfg_ok.count("dtoverlay=dwc2,dr_mode=host"), 2)  # [cm5] + [all]
+
+        # Idempotent on second run (preserves original backup)
+        res_idem, cfg_idem, bak_idem = _run_helper(
+            "Raspberry Pi Zero 2 W Rev 1.0",
+            cfg_ok,
+            has_cdc=True,
+            existing_bak=sample_cfg,
+        )
+        self.assertEqual(res_idem.returncode, 0, res_idem.stderr)
+        self.assertEqual(cfg_idem, cfg_ok)
+        self.assertEqual(bak_idem, sample_cfg)
+
+        # Missing [all] section creates [all] and appends directive
+        no_all_cfg = "[cm5]\ndtoverlay=dwc2,dr_mode=host\n"
+        res_noall, cfg_noall, bak_noall = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", no_all_cfg, has_cdc=True)
+        self.assertEqual(res_noall.returncode, 0, res_noall.stderr)
+        self.assertEqual(bak_noall, no_all_cfg)
+        self.assertIn("\n[all]\ndtoverlay=dwc2,dr_mode=host\n", cfg_noall)
+
+
 if __name__ == "__main__":
     unittest.main()

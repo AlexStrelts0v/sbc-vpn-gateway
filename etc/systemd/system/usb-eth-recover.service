@@ -1,0 +1,12 @@
+[Unit]
+Description=Recover missing USB-Ethernet interface by resetting USB buses
+After=systemd-udevd.service local-fs.target
+Before=NetworkManager.service wg-quick@wg0.service AdGuardHome.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/usb-eth-recover.sh
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target

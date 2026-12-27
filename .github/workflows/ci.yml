@@ -239,6 +239,7 @@ jobs:
             etc/wireguard/vpn-route.sh \
             etc/wireguard/custom.example.sh \
             usr/local/bin/ai-node.sh \
+            usr/local/bin/usb-eth-recover.sh \
             restore.sh \
             update.sh \
             install.sh; do
@@ -254,6 +255,7 @@ jobs:
             etc/wireguard/vpn-route.sh \
             etc/wireguard/custom.example.sh \
             usr/local/bin/ai-node.sh \
+            usr/local/bin/usb-eth-recover.sh \
             restore.sh \
             update.sh \
             install.sh
