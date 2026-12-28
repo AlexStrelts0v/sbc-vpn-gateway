@@ -247,20 +247,151 @@ def _split_shell_segments(text):
     parts.append(("".join(buf), ""))
     return parts
 
+_SUDO_VALUE_OPTS = frozenset(
+    ("-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U",
+     "--user", "--group", "--close-from", "--chdir", "--chroot",
+     "--command-timeout", "--host", "--prompt", "--role", "--type", "--other-user")
+)
+_UNSUPPORTED_PREFIX_RE = re.compile(r"^(?:case|for|select|function|coproc)\b")
+_KEYWORD_PREFIX_RE = re.compile(r"^(?:if|then|elif|else|do|while|until)\s+")
+_TEST_PREFIX_RE = re.compile(r"^(?:test|\[\[|\[|echo|printf|logger)\s+")
+
+def _advance_sudo_prefix(text):
+    n = len(text)
+    m = re.match(r"^sudo(?=\s)", text)
+    if not m:
+        return None
+    i = m.end()
+    while i < n:
+        while i < n and text[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            return None
+        if not text.startswith("-", i):
+            return i
+        j = i
+        while j < n and text[j] not in (" ", "\t"):
+            j += 1
+        tok = text[i:j]
+        i = j
+        if tok == "--":
+            while i < n and text[i] in (" ", "\t"):
+                i += 1
+            return i if i < n else None
+        needs_arg = False
+        if tok.startswith("--"):
+            if "=" not in tok and tok in _SUDO_VALUE_OPTS:
+                needs_arg = True
+        elif tok in _SUDO_VALUE_OPTS:
+            needs_arg = True
+        elif len(tok) > 2:
+            last_opt = "-" + tok[-1]
+            has_attached = any(("-" + tok[k]) in _SUDO_VALUE_OPTS for k in range(1, len(tok) - 1))
+            if not has_attached and last_opt in _SUDO_VALUE_OPTS:
+                needs_arg = True
+        if needs_arg:
+            while i < n and text[i] in (" ", "\t"):
+                i += 1
+            if i >= n:
+                return None
+            q = ""
+            while i < n:
+                c = text[i]
+                if q:
+                    if c == "\\" and q == '"' and i + 1 < n:
+                        i += 2
+                        continue
+                    if c == q:
+                        q = ""
+                elif c in ("'", '"'):
+                    q = c
+                elif c in (" ", "\t"):
+                    break
+                i += 1
+    return None
+
+def _has_unbalanced_quotes(text):
+    q = ""
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if q:
+            if c == "\\" and q == '"' and i + 1 < n:
+                i += 2
+                continue
+            if c == q:
+                q = ""
+        elif c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        elif c in ("'", '"'):
+            q = c
+        i += 1
+    return bool(q)
+
+def _patch_segment(seg):
+    if not script_re.search(seg) or skip_re.search(seg):
+        return seg, False
+    ws_len = len(seg) - len(seg.lstrip(" \t"))
+    prefix = seg[:ws_len]
+    rest = seg[ws_len:]
+    if not rest or rest.startswith("#") or _has_unbalanced_quotes(rest):
+        return seg, False
+    while True:
+        if rest.startswith("("):
+            prefix += rest[0]
+            rest = rest[1:]
+            wl = len(rest) - len(rest.lstrip(" \t"))
+            prefix += rest[:wl]
+            rest = rest[wl:]
+            continue
+        if re.match(r"^[!{](?:\s|$)", rest):
+            prefix += rest[0]
+            rest = rest[1:]
+            wl = len(rest) - len(rest.lstrip(" \t"))
+            prefix += rest[:wl]
+            rest = rest[wl:]
+            continue
+        mkw = _KEYWORD_PREFIX_RE.match(rest)
+        if mkw:
+            prefix += mkw.group(0)
+            rest = rest[mkw.end():]
+            continue
+        break
+    if not rest or rest.startswith("#") or not script_re.search(rest):
+        return seg, False
+    if _UNSUPPORTED_PREFIX_RE.match(rest) or _TEST_PREFIX_RE.match(rest):
+        return seg, False
+    if rest.startswith("$(") or rest.startswith("`"):
+        return seg, False
+    if re.match(r"^sudo(?=\s)", rest):
+        sudo_end = _advance_sudo_prefix(rest)
+        if sudo_end is None:
+            return seg, False
+        after_sudo = rest[sudo_end:]
+        if not script_re.search(after_sudo):
+            return seg, False
+        m_env = re.match(r"^env(?=\s)", after_sudo)
+        if m_env:
+            return prefix + rest[:sudo_end] + after_sudo[:m_env.end()] + " SKIP_RU_DOWNLOAD=1" + after_sudo[m_env.end():], True
+        return prefix + rest[:sudo_end] + "env SKIP_RU_DOWNLOAD=1 " + after_sudo, True
+    m_env = re.match(r"^env(?=\s)", rest)
+    if m_env:
+        after_env = rest[m_env.end():]
+        if not script_re.search(after_env):
+            return seg, False
+        return prefix + rest[:m_env.end()] + " SKIP_RU_DOWNLOAD=1" + after_env, True
+    return prefix + "SKIP_RU_DOWNLOAD=1 " + rest, True
+
 def _patch_postup_rhs(rhs):
     out = []
     changed = False
     for seg, sep in _split_shell_segments(rhs):
-        stripped = seg.lstrip(" \t")
-        if (
-            not stripped.startswith("#")
-            and script_re.search(seg)
-            and not skip_re.search(seg)
-        ):
-            ws = seg[:len(seg) - len(stripped)]
-            seg = ws + "SKIP_RU_DOWNLOAD=1 " + stripped
+        new_seg, seg_changed = _patch_segment(seg)
+        if seg_changed:
             changed = True
-        out.append(seg + sep)
+        out.append(new_seg + sep)
     return "".join(out), changed
 
 def _register_backup(src_path, bak_root, list_path):
@@ -362,28 +493,102 @@ _is_rpi_zero() {
     esac
 }
 
-ensure_standard_mem_dropin() {
-    local dst="${VPNPI_STD_MEM_DROPIN_DST:-/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf}"
+_is_rpi_host() {
+    local model_file="${VPNPI_DT_MODEL_FILE:-/proc/device-tree/model}"
+    local model=""
+    [ -r "$model_file" ] || return 1
+    model=$(tr -d '\0' < "$model_file" 2>/dev/null || true)
+    case "$model" in
+        *"Raspberry Pi"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_write_dropin_file() {
+    local dst="$1"
+    local content="$2"
     local dir tmp
-    [ "${HOST_IS_STANDARD:-0}" -eq 1 ] || return 0
     dir=$(dirname "$dst")
     mkdir -p "$dir"
     chmod 755 "$dir"
     chown root:root "$dir"
-    tmp=$(mktemp "${dir}/.vpnpi-stdmem.XXXXXX")
+    tmp=$(mktemp "${dir}/.vpnpi-dropin.XXXXXX")
     if ! {
-        cat > "$tmp" <<'EOF'
-[Service]
-MemoryHigh=256M
-MemoryMax=384M
-EOF
-        chmod 644 "$tmp" && chown root:root "$tmp" && mv -f -- "$tmp" "$dst"
+        printf '%s' "$content" > "$tmp" && chmod 644 "$tmp" && chown root:root "$tmp" && mv -f -- "$tmp" "$dst"
     }; then
         rm -f -- "$tmp"
         echo "[FAIL] Failed to write ${dst}" >&2
         return 1
     fi
-    echo "  [OK] ${dst} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+}
+
+ensure_standard_mem_dropin() {
+    local root_prefix="${VPNPI_TARGET_ROOT:-}"
+    local dst="${VPNPI_STD_MEM_DROPIN_DST:-${root_prefix}/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf}"
+    if [ "${HOST_IS_STANDARD:-0}" -eq 1 ]; then
+        _write_dropin_file "$dst" $'[Service]\nMemoryHigh=256M\nMemoryMax=384M\n' || return 1
+        echo "  [OK] ${dst} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+        if [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
+            _write_dropin_file "${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=256MiB"\nMemoryHigh=320M\nMemoryMax=512M\n' || return 1
+            echo "  [OK] ${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf (root:root 644)"
+            _write_dropin_file "${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=192MiB"\nMemoryHigh=256M\nMemoryMax=384M\n' || return 1
+            echo "  [OK] ${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf (root:root 644)"
+            _write_dropin_file "${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" $'[Service]\nMemoryHigh=160M\nMemoryMax=256M\n' || return 1
+            echo "  [OK] ${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf (root:root 644)"
+            _write_dropin_file "${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf" $'[Journal]\nStorage=persistent\nSystemMaxUse=100M\nSystemKeepFree=500M\nMaxRetentionSec=14day\n' || return 1
+            echo "  [OK] ${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf (root:root 644)"
+        fi
+    elif [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
+        rm -f -- \
+            "${root_prefix}/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf" \
+            "${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" \
+            "${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" \
+            "${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" \
+            "${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf"
+    fi
+    if [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
+        local wd_dst="${root_prefix}/etc/systemd/system.conf.d/20-standard-watchdog.conf"
+        if [ "${HOST_IS_STANDARD:-0}" -eq 1 ] || ! _is_rpi_host; then
+            _write_dropin_file "$wd_dst" $'[Manager]\nRuntimeWatchdogSec=60s\n' || return 1
+            echo "  [OK] ${wd_dst} (root:root 644, RuntimeWatchdogSec=60s)"
+        else
+            rm -f -- "$wd_dst"
+        fi
+    fi
+}
+
+ensure_lan_ipv6_sysctl() {
+    local root_prefix="${VPNPI_TARGET_ROOT:-}"
+    local env_file="${VPNPI_INSTALL_ENV_FILE:-${root_prefix}/etc/vpnpi/install.env}"
+    local dst="${VPNPI_LAN_IPV6_SYSCTL:-${root_prefix}/etc/sysctl.d/99-vpnpi-lan-ipv6.conf}"
+    local lan_if="${LAN_IF:-${HOST_LAN_IF:-}}"
+    if [ -z "$lan_if" ] && [ -f "$env_file" ] && [ -r "$env_file" ]; then
+        lan_if=$(_read_env_value "$env_file" "LAN_IF" || true)
+    fi
+    if [ -z "$lan_if" ] && command -v ip >/dev/null 2>&1; then
+        lan_if=$(ip -4 route show default 2>/dev/null | awk '
+            {
+                dev = ""; has_via = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                    if ($i == "via") has_via = 1
+                }
+                if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+                if (has_via) { print dev; found = 1; exit }
+                if (!fallback) fallback = dev
+            }
+            END { if (!found && fallback) print fallback }
+        ' || true)
+    fi
+    if [ -z "$lan_if" ] || [[ ! "$lan_if" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
+        lan_if="eth0"
+    fi
+    local sysctl_lan_if="${lan_if//./\/}"
+    _write_dropin_file "$dst" "# Disable IPv6 Router Advertisements on LAN interface (managed by restore.sh)"$'\n'"net.ipv6.conf.${sysctl_lan_if}.accept_ra = 0"$'\n' || return 1
+    echo "  [OK] ${dst} (root:root 644, net.ipv6.conf.${sysctl_lan_if}.accept_ra=0)"
+    if [ -z "$root_prefix" ] && [ -e "/proc/sys/net/ipv6/conf/${lan_if}/accept_ra" ]; then
+        sysctl -q -w "net.ipv6.conf.${sysctl_lan_if}.accept_ra=0" 2>/dev/null || true
+    fi
 }
 
 ensure_rpi_zero_dwc2() {
@@ -391,11 +596,9 @@ ensure_rpi_zero_dwc2() {
     local boot_cfg="${VPNPI_BOOT_CONFIG:-/boot/firmware/config.txt}"
     local boot_bak="${boot_cfg}.pre-dwc2"
     local sys_net="${VPNPI_SYS_CLASS_NET:-/sys/class/net}"
-    local usb_drv="${VPNPI_CDC_ETHER_DRV:-/sys/bus/usb/drivers/cdc_ether}"
-    local proc_mods="${VPNPI_PROC_MODULES:-/proc/modules}"
     local env_file="${VPNPI_INSTALL_ENV_FILE:-/etc/vpnpi/install.env}"
     local lan_if="${LAN_IF:-}"
-    local model="" dev_path="" is_usb=0 rc=0
+    local model="" dev_path="" dev_drv="" is_usb=0 rc=0
 
     [ -r "$model_file" ] || return 0
     model=$(tr -d '\0' < "$model_file" 2>/dev/null || true)
@@ -418,12 +621,11 @@ ensure_rpi_zero_dwc2() {
         case "$dev_path" in
             */usb*|*/USB*) is_usb=1 ;;
         esac
-    fi
-    if [ "$is_usb" -eq 0 ]; then
-        if [ -d "$usb_drv" ]; then
-            is_usb=1
-        elif [ -r "$proc_mods" ] && grep -Eq '^cdc_ether[[:space:]]' "$proc_mods" 2>/dev/null; then
-            is_usb=1
+        if [ "$is_usb" -eq 0 ] && [ -e "${sys_net}/${lan_if}/device/driver" ]; then
+            dev_drv=$(basename "$(readlink -f "${sys_net}/${lan_if}/device/driver" 2>/dev/null || true)" 2>/dev/null || true)
+            case "$dev_drv" in
+                cdc_ether|usb*|r8152|asix|ax88179*) is_usb=1 ;;
+            esac
         fi
     fi
     [ "$is_usb" -eq 1 ] || return 0
@@ -443,7 +645,7 @@ newline = "\r\n" if "\r\n" in raw else "\n"
 lines = raw.splitlines(keepends=True)
 
 section_re = re.compile(r"^[ \t]*\[([^\]]+)\][ \t]*(?:#.*)?$")
-dwc2_re = re.compile(r"^[ \t]*dtoverlay[ \t]*=[ \t]*dwc2[ \t]*,[ \t]*dr_mode[ \t]*=[ \t]*host[ \t]*(?:#.*)?$", re.IGNORECASE)
+dwc2_re = re.compile(r"^[ \t]*dtoverlay[ \t]*=[ \t]*dwc2(?:[ \t]*,[^#]*)?[ \t]*(?:#.*)?$", re.IGNORECASE)
 
 cur_sec = ""
 all_start = None
@@ -461,7 +663,7 @@ for idx, line in enumerate(lines):
         if sec_name == "all" and all_start is None:
             all_start = idx
         continue
-    if cur_sec == "all" and dwc2_re.match(body):
+    if cur_sec in ("", "all") and dwc2_re.match(body):
         has_dwc2_in_all = True
 
 if cur_sec == "all" and all_end is None:
@@ -716,6 +918,7 @@ EXACT_FILES = {
     "etc/cron.d/vpnpi",
     "etc/ssh/sshd_config.d/00-no-password.conf",
     "etc/devices.json",
+    "etc/tg-bot.env",
     "etc/vpnpi-root.crontab",
     "etc/vpnpi-installed.env",
     "etc/vpnpi/install.env",
@@ -724,7 +927,9 @@ EXACT_FILES = {
     "etc/sysctl.d/98-rpi.conf",
     "etc/systemd/system.conf",
     "etc/systemd/system.conf.d/10-watchdog.conf",
+    "etc/systemd/system.conf.d/20-standard-watchdog.conf",
     "etc/systemd/journald.conf.d/00-volatile.conf",
+    "etc/systemd/journald.conf.d/10-standard-journal.conf",
     "etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf",
     "opt/bot_ext.py",
     "opt/pi-dash.py",
@@ -1086,12 +1291,17 @@ if [ "$KEEP_NETWORK" -eq 1 ] && [ -f "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yam
             fi
         fi
     fi
+    BACKUP_LAN_IP=""
+    if extract_staged "etc/vpnpi/install.env"; then
+        BACKUP_LAN_IP=$(_read_env_value "$STAGE_DIR/etc/vpnpi/install.env" "LAN_IP" || true)
+    fi
     AGH_ADAPTED_FILE="$STAGE_DIR/opt/AdGuardHome/AdGuardHome.adapted.yaml"
     agh_adapt_rc=0
-    python3 - "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml" "$AGH_ADAPTED_FILE" "$HOST_LAN_IF" "$HOST_LAN_IP" "$HOST_LAN_CIDR" <<'PY' || agh_adapt_rc=$?
+    python3 - "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml" "$AGH_ADAPTED_FILE" "$HOST_LAN_IF" "$HOST_LAN_IP" "$HOST_LAN_CIDR" "$BACKUP_LAN_IP" <<'PY' || agh_adapt_rc=$?
 import ipaddress, os, sys
 
 src_path, dst_path, host_if, host_ip, host_cidr = sys.argv[1:6]
+backup_lan_ip = sys.argv[6].strip() if len(sys.argv) > 6 else ""
 
 host_net = None
 if host_cidr:
@@ -1170,6 +1380,15 @@ if host_if and cfg_if and cfg_if != host_if and dhcp_if_idx is not None:
     print(f"[WARN] AdGuardHome.yaml dhcp.interface_name updated: {cfg_if} -> {host_if}", file=sys.stderr)
     changed = True
 
+ip_mismatch = False
+ip_unknown = False
+expected_gw = backup_lan_ip or cfg_gw
+if cfg_enabled:
+    if not host_ip or not expected_gw:
+        ip_unknown = True
+    elif (backup_lan_ip and host_ip != backup_lan_ip) or (not backup_lan_ip and cfg_gw and host_ip != cfg_gw):
+        ip_mismatch = True
+
 if subnet_mismatch:
     if cfg_enabled and dhcp_en_idx is not None:
         lines[dhcp_en_idx] = "  enabled: false"
@@ -1177,6 +1396,16 @@ if subnet_mismatch:
         changed = True
     else:
         print("[WARN] AdGuardHome.yaml DHCPv4 subnet mismatches current host (dhcp remains disabled)", file=sys.stderr)
+elif cfg_enabled and ip_unknown:
+    if dhcp_en_idx is not None:
+        lines[dhcp_en_idx] = "  enabled: false"
+        print("[WARN] AdGuardHome.yaml DHCP enabled in archive but host or backup gateway IP could not be determined; disabled dhcp.enabled=false", file=sys.stderr)
+        changed = True
+elif cfg_enabled and ip_mismatch:
+    if dhcp_en_idx is not None:
+        lines[dhcp_en_idx] = "  enabled: false"
+        print(f"[WARN] AdGuardHome.yaml DHCP host IP ({host_ip}) != backup gateway/LAN_IP ({expected_gw}); disabled dhcp.enabled=false to avoid duplicate DHCP server", file=sys.stderr)
+        changed = True
 elif cfg_enabled and not host_if and cfg_if:
     if dhcp_en_idx is not None:
         lines[dhcp_en_idx] = "  enabled: false"
@@ -1258,17 +1487,28 @@ if [ -e /etc/ssh/sshd_config.d/99-no-password.conf ] || [ -L /etc/ssh/sshd_confi
     mkdir -p "$ROLLBACK_DIR/etc/ssh/sshd_config.d"
     cp -a -- /etc/ssh/sshd_config.d/99-no-password.conf "$ROLLBACK_DIR/etc/ssh/sshd_config.d/99-no-password.conf"
 fi
-if [ "$HOST_IS_STANDARD" -eq 1 ]; then
-    std_mem_rel="etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"
-    if [ -e "/$std_mem_rel" ] || [ -L "/$std_mem_rel" ]; then
-        if [ ! -e "$ROLLBACK_DIR/$std_mem_rel" ] && [ ! -L "$ROLLBACK_DIR/$std_mem_rel" ]; then
-            mkdir -p "$(dirname "$ROLLBACK_DIR/$std_mem_rel")"
-            cp -a -- "/$std_mem_rel" "$ROLLBACK_DIR/$std_mem_rel"
+_register_rollback_path() {
+    local rel="$1"
+    if [ -e "/$rel" ] || [ -L "/$rel" ]; then
+        if [ ! -e "$ROLLBACK_DIR/$rel" ] && [ ! -L "$ROLLBACK_DIR/$rel" ]; then
+            mkdir -p "$(dirname "$ROLLBACK_DIR/$rel")"
+            cp -a -- "/$rel" "$ROLLBACK_DIR/$rel"
         fi
-    elif ! grep -Fxq "$std_mem_rel" "$ROLLBACK_NEW_LIST" 2>/dev/null; then
-        printf '%s\n' "$std_mem_rel" >> "$ROLLBACK_NEW_LIST"
+    elif ! grep -Fxq "$rel" "$ROLLBACK_NEW_LIST" 2>/dev/null; then
+        printf '%s\n' "$rel" >> "$ROLLBACK_NEW_LIST"
     fi
-fi
+}
+std_mem_rel="etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"
+for _rb_rel in \
+    "$std_mem_rel" \
+    "etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" \
+    "etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" \
+    "etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" \
+    "etc/systemd/journald.conf.d/10-standard-journal.conf" \
+    "etc/systemd/system.conf.d/20-standard-watchdog.conf" \
+    "etc/sysctl.d/99-vpnpi-lan-ipv6.conf"; do
+    _register_rollback_path "$_rb_rel"
+done
 ROLLBACK_READY=1
 
 echo "[INFO] Stopping services before extraction..."
@@ -1569,6 +1809,7 @@ fi
 [ -f /etc/wireguard/mute-new-devices ] && chmod 644 /etc/wireguard/mute-new-devices && chown root:root /etc/wireguard/mute-new-devices
 [ -f /etc/wireguard/ru.zone ] && chmod 644 /etc/wireguard/ru.zone && chown root:root /etc/wireguard/ru.zone
 [ -f /etc/default/tg-bot ] && chmod 600 /etc/default/tg-bot && chown root:root /etc/default/tg-bot
+[ -f /etc/tg-bot.env ] && chmod 600 /etc/tg-bot.env && chown root:root /etc/tg-bot.env
 [ -f /etc/default/pi-dash ] && chmod 600 /etc/default/pi-dash && chown root:root /etc/default/pi-dash
 [ -f /etc/default/ai-sub ] && chmod 600 /etc/default/ai-sub && chown root:root /etc/default/ai-sub
 [ -d /etc/vpnpi ] && chmod 755 /etc/vpnpi && chown root:root /etc/vpnpi
@@ -1664,10 +1905,12 @@ chown root:root /etc/bot-*.txt 2>/dev/null || true
 [ -f /etc/sysctl.d/98-rpi.conf ] && chmod 644 /etc/sysctl.d/98-rpi.conf && chown root:root /etc/sysctl.d/98-rpi.conf
 [ -f /etc/sysctl.d/99-net-tune.conf ] && chmod 644 /etc/sysctl.d/99-net-tune.conf && chown root:root /etc/sysctl.d/99-net-tune.conf
 [ -f /etc/systemd/journald.conf.d/00-volatile.conf ] && chmod 644 /etc/systemd/journald.conf.d/00-volatile.conf && chown root:root /etc/systemd/journald.conf.d/00-volatile.conf
+[ -f /etc/systemd/journald.conf.d/10-standard-journal.conf ] && chmod 644 /etc/systemd/journald.conf.d/10-standard-journal.conf && chown root:root /etc/systemd/journald.conf.d/10-standard-journal.conf
 [ -f /etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf ] && chmod 644 /etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf && chown root:root /etc/systemd/resolved.conf.d/10-vpnpi-no-stub.conf
 [ -f /etc/cron.d/vpnpi ] && chmod 644 /etc/cron.d/vpnpi && chown root:root /etc/cron.d/vpnpi
 [ -d /etc/systemd/system.conf.d ] && chmod 755 /etc/systemd/system.conf.d && chown root:root /etc/systemd/system.conf.d
 [ -f /etc/systemd/system.conf.d/10-watchdog.conf ] && chmod 644 /etc/systemd/system.conf.d/10-watchdog.conf && chown root:root /etc/systemd/system.conf.d/10-watchdog.conf
+[ -f /etc/systemd/system.conf.d/20-standard-watchdog.conf ] && chmod 644 /etc/systemd/system.conf.d/20-standard-watchdog.conf && chown root:root /etc/systemd/system.conf.d/20-standard-watchdog.conf
 [ -f /etc/systemd/system.conf ] && chmod 644 /etc/systemd/system.conf && chown root:root /etc/systemd/system.conf
 chmod 644 /etc/systemd/system/*.service 2>/dev/null || true
 chown root:root /etc/systemd/system/*.service 2>/dev/null || true
@@ -1807,6 +2050,7 @@ fi
 rm -f /etc/vpnpi-root.crontab
 
 echo "[INFO] Applying kernel parameters (sysctl)..."
+ensure_lan_ipv6_sysctl
 modprobe nf_conntrack 2>/dev/null || true
 sysctl --system >/dev/null 2>&1 || true
 ensure_rpi_zero_dwc2

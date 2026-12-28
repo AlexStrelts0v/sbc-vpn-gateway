@@ -442,6 +442,110 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
             self.assertIn("-F PREROUTING", calls)
             self.assertNotIn("-F INPUT", calls)
             self.assertNotIn("-F FORWARD", calls)
+            # IPv6 rules run strictly AFTER IPv4 ip rule/table 100 setup
+            self.assertLess(
+                calls.index("blackhole default metric 1000 table 100"),
+                calls.index("ip6tables-restore -w 5 --test --noflush"),
+            )
+
+    def test_vpn_route_sh_ag_pause_marks_dns_before_ru_zone_and_ipv6_failure_is_nonfatal(self):
+        import re
+        import shutil
+        import subprocess
+        import time
+
+        bash_bin = shutil.which("bash")
+        if not bash_bin and os.name == "nt":
+            cand = r"C:\Program Files\Git\bin\bash.exe"
+            if os.path.isfile(cand):
+                bash_bin = cand
+        if not bash_bin:
+            self.skipTest("bash not available")
+        script_path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
+        with open(script_path, encoding="utf-8") as fh:
+            script = fh.read()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpdir = tmpdir.replace("\\", "/")
+            bin_dir = os.path.join(tmpdir, "bin").replace("\\", "/")
+            wg_dir = os.path.join(tmpdir, "wg").replace("\\", "/")
+            run_dir = os.path.join(tmpdir, "run").replace("\\", "/")
+            etc_vpnpi = os.path.join(tmpdir, "vpnpi").replace("\\", "/")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(wg_dir, exist_ok=True)
+            os.makedirs(run_dir, exist_ok=True)
+            os.makedirs(etc_vpnpi, exist_ok=True)
+            log_file = os.path.join(tmpdir, "calls.log").replace("\\", "/")
+
+            with open(os.path.join(wg_dir, "wg0.conf"), "w", encoding="utf-8") as fh:
+                fh.write("[Interface]\nPrivateKey = TEST\n")
+            with open(os.path.join(wg_dir, "ru.zone"), "w", encoding="utf-8") as fh:
+                fh.write("1.2.3.0/24\n")
+            with open(os.path.join(run_dir, "ag-pause.ts"), "w", encoding="utf-8") as fh:
+                fh.write(str(int(time.time()) + 600) + "\n")
+            with open(os.path.join(etc_vpnpi, "install.env"), "w", encoding="utf-8") as fh:
+                fh.write("LAN_IF=eth0\nLAN_IP=192.168.0.2\nGW_IP=192.168.0.1\n")
+
+            def _mk_stub(name, body):
+                p = os.path.join(bin_dir, name)
+                with open(p, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write("#!/bin/bash\n" + body + "\n")
+                os.chmod(p, 0o755)
+
+            _mk_stub("ip", (
+                f'echo "ip $*" >> "{log_file}"\n'
+                'if [ "${1:-}" = "-4" ] && [ "${2:-}" = "route" ]; then echo "default via 192.168.0.1 dev eth0"; exit 0; fi\n'
+                'if [ "${1:-}" = "-4" ] && [ "${2:-}" = "rule" ]; then exit 0; fi\n'
+                'if [ "${1:-}" = "-4" ] && [ "${2:-}" = "addr" ]; then exit 0; fi\n'
+                'if [ "${1:-}" = "link" ] && [ "${2:-}" = "show" ]; then exit 0; fi\n'
+                'exit 0'
+            ))
+            _mk_stub("ipset", 'if [ "${1:-}" = "restore" ]; then cat >/dev/null; fi\nexit 0')
+            _mk_stub("iptables-restore", f'echo "iptables-restore $*" >> "{log_file}"\ncat >> "{log_file}"\nexit 0')
+            _mk_stub("iptables", 'for a in "$@"; do if [ "$a" = "-D" ]; then exit 1; fi; done\nexit 0')
+            _mk_stub("ip6tables-restore", f'echo "ip6tables-restore $*" >> "{log_file}"\necho "ip6t_REJECT missing" >&2\nexit 1')
+            _mk_stub("ip6tables", 'for a in "$@"; do if [ "$a" = "-D" ]; then exit 1; fi; done\nexit 0')
+            _mk_stub("sysctl", "exit 0")
+            _mk_stub("flock", "exit 0")
+            _mk_stub("logger", "exit 0")
+
+            fake_if_inet6 = os.path.join(run_dir, "if_inet6")
+            with open(fake_if_inet6, "w", encoding="utf-8") as fh:
+                fh.write("00000000000000000000000000000001 01 80 10 80 lo\n")
+            fake_sys_net = os.path.join(tmpdir, "sys_net")
+            os.makedirs(os.path.join(fake_sys_net, "eth0"), exist_ok=True)
+            bin_dir_path = re.sub(r"^([A-Za-z]):/", lambda m: "/" + m.group(1).lower() + "/", bin_dir) if os.name == "nt" else bin_dir
+            patched = (
+                script
+                .replace("/etc/wireguard", wg_dir)
+                .replace("/etc/vpnpi/install.env", os.path.join(etc_vpnpi, "install.env").replace("\\", "/"))
+                .replace("/run/ag-pause.ts", os.path.join(run_dir, "ag-pause.ts").replace("\\", "/"))
+                .replace("/run/vpn-route.lock", os.path.join(run_dir, "vpn-route.lock").replace("\\", "/"))
+                .replace("/proc/net/if_inet6", fake_if_inet6.replace("\\", "/"))
+                .replace("/sys/class/net/", fake_sys_net.replace("\\", "/") + "/")
+                .replace('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"', f'export PATH="{bin_dir_path}:$PATH"')
+            )
+            test_sh = os.path.join(tmpdir, "vpn-route-agpause.sh").replace("\\", "/")
+            with open(test_sh, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(patched)
+            os.chmod(test_sh, 0o755)
+
+            env = dict(os.environ)
+            env["SKIP_RU_DOWNLOAD"] = "1"
+            res = subprocess.run([bash_bin, test_sh], capture_output=True, text=True, timeout=15, env=env)
+            self.assertEqual(res.returncode, 0, msg=f"stderr={res.stderr}")
+            self.assertIn("WARN: ip6tables-restore --test failed", res.stderr)
+            with open(log_file, encoding="utf-8") as lf:
+                calls = lf.read()
+            # IPv4 table 100 still configured despite ip6tables-restore failure
+            self.assertIn("blackhole default metric 1000 table 100", calls)
+            # In mangle PREROUTING, UDP/TCP :53 to LAN_IP from LAN_IF and tailscale+ are marked 0x64/0xff BEFORE ru_zone
+            ru_excl = "-A PREROUTING -i eth0 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
+            ru_pos = calls.index(ru_excl)
+            for iface in ("eth0", "tailscale+"):
+                for proto in ("udp", "tcp"):
+                    rule = f"-A PREROUTING -i {iface} -d 192.168.0.2 -p {proto} --dport 53 -j MARK --set-xmark 0x64/0xff"
+                    self.assertIn(rule, calls)
+                    self.assertLess(calls.index(rule), ru_pos, f"{rule} must appear BEFORE ru_zone exclusion")
 
 
 class TestRoutingChecksAndTemplates(unittest.TestCase):

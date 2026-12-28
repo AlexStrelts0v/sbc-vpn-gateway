@@ -13,13 +13,29 @@ if [ -z "${LAN_IF:-}" ] && [ -f /etc/vpnpi/install.env ]; then
         if [ "${#_v}" -ge 2 ] && { { [ "${_v:0:1}" = '"' ] && [ "${_v: -1}" = '"' ]; } || { [ "${_v:0:1}" = "'" ] && [ "${_v: -1}" = "'" ]; }; }; then
             _v="${_v:1:${#_v}-2}"
         fi
-        if [ "$_k" = "LAN_IF" ] && [ -n "$_v" ] && [[ "$_v" =~ ^[A-Za-z0-9._-]{1,15}$ ]]; then
+        if [ "$_k" = "LAN_IF" ] && [ -n "$_v" ] && [[ "$_v" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
             LAN_IF="$_v"
         fi
     done < /etc/vpnpi/install.env
 fi
-LAN_IF="${LAN_IF:-$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)}"
-LAN_IF="${LAN_IF:-eth0}"
+if [ -z "${LAN_IF:-}" ]; then
+    LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; has_via = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via") has_via = 1
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (has_via) { print dev; found = 1; exit }
+            if (!fallback) fallback = dev
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true)
+fi
+if [ -z "${LAN_IF:-}" ] || [[ ! "${LAN_IF}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
+    LAN_IF="eth0"
+fi
 # CLIENT_MAC="aa:bb:cc:dd:ee:ff"
 
 # Пример: прямой обход wg0 для игровых UDP-портов выбранного ПК по MAC

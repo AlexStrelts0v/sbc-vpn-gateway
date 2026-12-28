@@ -129,6 +129,12 @@ if [ "$FLUSH_ONLY" -eq 0 ]; then
         fi
         exit 1
     fi
+    if [ -z "$LAN_IP" ]; then
+        LAN_IP=$(ip -4 -o addr show dev "$LAN_IF" scope global 2>/dev/null | awk 'NR==1 {sub(/\/.*/, "", $4); print $4; exit}' || true)
+        if [ -n "$LAN_IP" ] && ! _is_valid_ipv4 "$LAN_IP"; then
+            LAN_IP=""
+        fi
+    fi
     export LAN_IF GW_IP LAN_IP LAN_CIDR VPNPI_PROFILE
     sysctl -w net.ipv4.ip_forward=1 >/dev/null
     sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0
@@ -474,6 +480,14 @@ IPT_RULES=$(
                     echo "-A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT"
                 fi
                 echo "-A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT"
+                if [ "$AG_PAUSE_ACTIVE" -eq 1 ] && [ -n "$LAN_IP" ]; then
+                    # При паузе AdGuard DNS-запросы к $LAN_IP:53 после mangle DNAT-ятся на 8.8.8.8:53;
+                    # маркируем их 0x64/0xff ДО исключения ru_zone, чтобы они уходили строго в wg0.
+                    for i in "$LAN_IF" tailscale+; do
+                        echo "-A PREROUTING -i ${i} -d ${LAN_IP} -p udp --dport 53 -j MARK --set-xmark 0x64/0xff"
+                        echo "-A PREROUTING -i ${i} -d ${LAN_IP} -p tcp --dport 53 -j MARK --set-xmark 0x64/0xff"
+                    done
+                fi
                 echo "-A PREROUTING -i ${LAN_IF} -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
                 echo "-A PREROUTING -i tailscale+ -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
                 echo "-A PREROUTING -i ${LAN_IF} -m set --match-set vpn_ips dst -j MARK --set-xmark 0x64/0xff"
@@ -695,48 +709,6 @@ if [ "${fwd_ok:-0}" -ne 1 ]; then
     iptables -w 5 -I FORWARD 1 -j TS_ISOLATE
 fi
 
-if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1; then
-    if [ ! -e /proc/net/if_inet6 ] || ! ip6tables -w 5 -S >/dev/null 2>&1; then
-        log_vpn_route "WARN: IPv6 отключён в ядре или недоступен; пропуск IPv6-правил"
-    else
-        # VPN_FORWARD6 полностью блокирует транзитный IPv6 с LAN_IF и tailscale+ (включая tailscale+ -> LAN_IF),
-        # поэтому отдельный дубль TS_ISOLATE6 удалён.
-        IP6T_RULES=$(
-            cat <<EOF
-*filter
-:VPN_INPUT6 - [0:0]
-:VPN_FORWARD6 - [0:0]
--F VPN_INPUT6
--F VPN_FORWARD6
--A VPN_INPUT6 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset
--A VPN_INPUT6 -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
--A VPN_INPUT6 -i wg0 -j DROP
--A VPN_FORWARD6 -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
--A VPN_FORWARD6 -i wg0 -j DROP
--A VPN_FORWARD6 -i ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
--A VPN_FORWARD6 -i tailscale+ -j REJECT --reject-with icmp6-adm-prohibited
-COMMIT
-EOF
-        )
-        ip6tables-restore -w 5 --test --noflush <<< "$IP6T_RULES"
-        ip6tables-restore -w 5 --noflush <<< "$IP6T_RULES"
-        in6_ok=$(ip6tables -w 5 -S INPUT | awk '/^-A INPUT /{idx++; if ($0=="-A INPUT -j VPN_INPUT6"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
-        if [ "${in6_ok:-0}" -ne 1 ]; then
-            _del_bounded ip6tables -w 5 -D INPUT -j VPN_INPUT6
-            ip6tables -w 5 -I INPUT 1 -j VPN_INPUT6
-        fi
-        _del_bounded ip6tables -w 5 -D FORWARD -j TS_ISOLATE6
-        ip6tables -w 5 -X TS_ISOLATE6 2>/dev/null || true
-        fwd6_ok=$(ip6tables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j VPN_FORWARD6"){c1++; p1=idx}} END{print (c1==1 && p1==1) ? 1 : 0}' || true)
-        if [ "${fwd6_ok:-0}" -ne 1 ]; then
-            _del_bounded ip6tables -w 5 -D FORWARD -j VPN_FORWARD6
-            ip6tables -w 5 -I FORWARD 1 -j VPN_FORWARD6
-        fi
-    fi
-else
-    log_vpn_route "ERROR: ip6tables or ip6tables-restore not found; IPv6 firewall rules NOT applied!"
-fi
-
 rules=$(ip -4 rule show 2>/dev/null || true)
 if [ "$VPN_KILLSWITCH_ACTIVE" -eq 1 ]; then
     if grep -E 'lookup 200([[:space:]]|$)' <<< "$rules" >/dev/null; then
@@ -798,6 +770,55 @@ else
 fi
 ip route del 149.154.160.0/20 dev wg0 2>/dev/null || true
 ip route del 91.108.4.0/22 dev wg0 2>/dev/null || true
+
+# Применяем IPv6-правила строго ПОСЛЕ настройки IPv4 ip rule/table 100,
+# чтобы отсутствие ip6table_filter/ip6t_REJECT в ядре не ломало IPv4 killswitch.
+if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1; then
+    if [ ! -e /proc/net/if_inet6 ] || ! ip6tables -w 5 -S >/dev/null 2>&1; then
+        log_vpn_route "WARN: IPv6 отключён в ядре или недоступен; пропуск IPv6-правил"
+    else
+        # VPN_FORWARD6 полностью блокирует транзитный IPv6 с LAN_IF и tailscale+ (включая tailscale+ -> LAN_IF),
+        # поэтому отдельный дубль TS_ISOLATE6 удалён.
+        IP6T_RULES=$(
+            cat <<EOF
+*filter
+:VPN_INPUT6 - [0:0]
+:VPN_FORWARD6 - [0:0]
+-F VPN_INPUT6
+-F VPN_FORWARD6
+-A VPN_INPUT6 -p tcp --dport 12345 -m conntrack ! --ctstate DNAT -j REJECT --reject-with tcp-reset
+-A VPN_INPUT6 -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A VPN_INPUT6 -i wg0 -j DROP
+-A VPN_FORWARD6 -i wg0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A VPN_FORWARD6 -i wg0 -j DROP
+-A VPN_FORWARD6 -i ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited
+-A VPN_FORWARD6 -i tailscale+ -j REJECT --reject-with icmp6-adm-prohibited
+COMMIT
+EOF
+        )
+        ip6_err=""
+        if ! ip6_err=$(ip6tables-restore -w 5 --test --noflush <<< "$IP6T_RULES" 2>&1); then
+            log_vpn_route "WARN: ip6tables-restore --test failed (missing ip6table_filter/ip6t_REJECT?): ${ip6_err:-unknown}"
+        elif ! ip6_err=$(ip6tables-restore -w 5 --noflush <<< "$IP6T_RULES" 2>&1); then
+            log_vpn_route "WARN: ip6tables-restore failed (IPv6 rules NOT applied): ${ip6_err:-unknown}"
+        else
+            in6_ok=$(ip6tables -w 5 -S INPUT 2>/dev/null | awk '/^-A INPUT /{idx++; if ($0=="-A INPUT -j VPN_INPUT6"){cnt++; pos=idx}} END{print (cnt==1 && pos==1) ? 1 : 0}' || true)
+            if [ "${in6_ok:-0}" -ne 1 ]; then
+                _del_bounded ip6tables -w 5 -D INPUT -j VPN_INPUT6
+                ip6tables -w 5 -I INPUT 1 -j VPN_INPUT6 || log_vpn_route "WARN: failed to hook VPN_INPUT6 into ip6tables INPUT"
+            fi
+            _del_bounded ip6tables -w 5 -D FORWARD -j TS_ISOLATE6
+            ip6tables -w 5 -X TS_ISOLATE6 2>/dev/null || true
+            fwd6_ok=$(ip6tables -w 5 -S FORWARD 2>/dev/null | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j VPN_FORWARD6"){c1++; p1=idx}} END{print (c1==1 && p1==1) ? 1 : 0}' || true)
+            if [ "${fwd6_ok:-0}" -ne 1 ]; then
+                _del_bounded ip6tables -w 5 -D FORWARD -j VPN_FORWARD6
+                ip6tables -w 5 -I FORWARD 1 -j VPN_FORWARD6 || log_vpn_route "WARN: failed to hook VPN_FORWARD6 into ip6tables FORWARD"
+            fi
+        fi
+    fi
+else
+    log_vpn_route "ERROR: ip6tables or ip6tables-restore not found; IPv6 firewall rules NOT applied!"
+fi
 if [ -f /etc/sysctl.d/99-net-tune.conf ]; then
     sysctl -p /etc/sysctl.d/99-net-tune.conf >/dev/null 2>&1 || true
 fi

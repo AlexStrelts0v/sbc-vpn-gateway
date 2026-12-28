@@ -343,7 +343,7 @@ class TestBatch1RestoreSh(unittest.TestCase):
 
         # 6) Runtime test of AdGuardHome.yaml --keep-network adapter
         m_ad = re.search(
-            r'python3 - "\$STAGE_DIR/opt/AdGuardHome/AdGuardHome\.yaml" "\$AGH_ADAPTED_FILE" "\$HOST_LAN_IF" "\$HOST_LAN_IP" "\$HOST_LAN_CIDR" <<\'PY\'[^\n]*\n(.*?)\nPY',
+            r'python3 - "\$STAGE_DIR/opt/AdGuardHome/AdGuardHome\.yaml" "\$AGH_ADAPTED_FILE" "\$HOST_LAN_IF" "\$HOST_LAN_IP" "\$HOST_LAN_CIDR" "\$BACKUP_LAN_IP" <<\'PY\'[^\n]*\n(.*?)\nPY',
             rsh,
             re.S,
         )
@@ -372,8 +372,29 @@ class TestBatch1RestoreSh(unittest.TestCase):
             self.assertIn("  enabled: false\n", out_txt)
             self.assertIn("disabled dhcp.enabled=false", ra.stderr)
 
+            # Same subnet (192.168.0.0/24) but different host IP (192.168.0.2 backup -> 192.168.0.10 host) MUST disable DHCP
+            r_dup = subprocess.run([sys.executable, "-c", m_ad.group(1), src_y, dst_y, "eth0", "192.168.0.10", "192.168.0.0/24", "192.168.0.2"], capture_output=True, text=True)
+            self.assertEqual(r_dup.returncode, 10, r_dup.stderr)
+            with open(dst_y, encoding="utf-8") as rf:
+                dup_txt = rf.read()
+            self.assertIn("  enabled: false\n", dup_txt)
+            self.assertIn("duplicate DHCP", r_dup.stderr)
+
+            # Same subnet, no install.env LAN_IP (falls back to cfg_gw 192.168.0.2) -> 192.168.0.10 host MUST disable DHCP
+            r_dup2 = subprocess.run([sys.executable, "-c", m_ad.group(1), src_y, dst_y, "eth0", "192.168.0.10", "192.168.0.0/24", ""], capture_output=True, text=True)
+            self.assertEqual(r_dup2.returncode, 10, r_dup2.stderr)
+            with open(dst_y, encoding="utf-8") as rf:
+                self.assertIn("  enabled: false\n", rf.read())
+
+            # Undetermined host IP -> MUST disable DHCP
+            r_unk = subprocess.run([sys.executable, "-c", m_ad.group(1), src_y, dst_y, "eth0", "", "192.168.0.0/24", "192.168.0.2"], capture_output=True, text=True)
+            self.assertEqual(r_unk.returncode, 10, r_unk.stderr)
+            with open(dst_y, encoding="utf-8") as rf:
+                self.assertIn("  enabled: false\n", rf.read())
+            self.assertIn("disabled dhcp.enabled=false", r_unk.stderr)
+
             # Matching host -> unchanged (rc 0)
-            rb = subprocess.run([sys.executable, "-c", m_ad.group(1), src_y, dst_y, "eth0", "192.168.0.2", "192.168.0.0/24"], capture_output=True, text=True)
+            rb = subprocess.run([sys.executable, "-c", m_ad.group(1), src_y, dst_y, "eth0", "192.168.0.2", "192.168.0.0/24", "192.168.0.2"], capture_output=True, text=True)
             self.assertEqual(rb.returncode, 0, rb.stderr)
 
         # 7) Runtime rollback test when restart fails under cleanup_tmp trap

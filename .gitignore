@@ -32,4 +32,7 @@ etc/wireguard/wg-profile.name
 etc/wireguard/xray-all*.flag
 etc/wireguard/p2p-block.flag
 etc/vpnpi-installed.env
+etc/ssl/vpnpi/
+*.pem
+etc/vpnpi/install.env
 

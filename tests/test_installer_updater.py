@@ -1027,23 +1027,71 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
         self.assertIsNotNone(m_fn)
         fn_std = m_fn.group(1)
         with tempfile.TemporaryDirectory() as td:
-            dst_std = os.path.join(td, "std", "90-standard-mem.conf")
-            dst_low = os.path.join(td, "low", "90-standard-mem.conf")
-            # standard host -> creates 256M/384M drop-in
-            harness_std = f'chown() {{ :; }}\nHOST_IS_STANDARD=1\nVPNPI_STD_MEM_DROPIN_DST="{dst_std.replace(os.sep, "/")}"\n{fn_std}\nensure_standard_mem_dropin\n'
+            root_std = os.path.join(td, "std_root")
+            root_low_rpi = os.path.join(td, "low_rpi_root")
+            root_low_x86 = os.path.join(td, "low_x86_root")
+            rpi_model = os.path.join(td, "rpi_model")
+            x86_model = os.path.join(td, "x86_model")
+            with open(rpi_model, "wb") as f:
+                f.write(b"Raspberry Pi Zero 2 W Rev 1.0\x00")
+            with open(x86_model, "wb") as f:
+                f.write(b"HP t520 Flexible Series TC\x00")
+            fn_rpi = re.search(r"(_is_rpi_host\(\)\s*\{.*?\n\})", rsh, re.S).group(1)
+            fn_wr = re.search(r"(_write_dropin_file\(\)\s*\{.*?\n\})", rsh, re.S).group(1)
+
+            # standard host -> creates all 4 service 90-standard-mem.conf + 10-standard-journal.conf + 20-standard-watchdog.conf
+            harness_std = (
+                f'chown() {{ :; }}\nHOST_IS_STANDARD=1\n'
+                f'VPNPI_TARGET_ROOT="{root_std.replace(os.sep, "/")}"\n'
+                f'VPNPI_DT_MODEL_FILE="{x86_model.replace(os.sep, "/")}"\n'
+                f'{fn_rpi}\n{fn_wr}\n{fn_std}\nensure_standard_mem_dropin\n'
+            )
             rs = subprocess.run([bash, "-c", harness_std], capture_output=True, text=True, timeout=10)
             self.assertEqual(rs.returncode, 0, rs.stderr)
-            self.assertTrue(os.path.isfile(dst_std))
-            with open(dst_std, encoding="utf-8") as f:
-                self.assertEqual(f.read(), "[Service]\nMemoryHigh=256M\nMemoryMax=384M\n")
-            if os.name != "nt":
-                self.assertEqual(os.stat(dst_std).st_mode & 0o777, 0o644)
+            expected_files = {
+                "etc/systemd/system/tg-bot.service.d/90-standard-mem.conf": "[Service]\nMemoryHigh=256M\nMemoryMax=384M\n",
+                "etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf": '[Service]\nEnvironment="GOMEMLIMIT=256MiB"\nMemoryHigh=320M\nMemoryMax=512M\n',
+                "etc/systemd/system/xray-ai.service.d/90-standard-mem.conf": '[Service]\nEnvironment="GOMEMLIMIT=192MiB"\nMemoryHigh=256M\nMemoryMax=384M\n',
+                "etc/systemd/system/pi-dash.service.d/90-standard-mem.conf": "[Service]\nMemoryHigh=160M\nMemoryMax=256M\n",
+                "etc/systemd/journald.conf.d/10-standard-journal.conf": "[Journal]\nStorage=persistent\nSystemMaxUse=100M\nSystemKeepFree=500M\nMaxRetentionSec=14day\n",
+                "etc/systemd/system.conf.d/20-standard-watchdog.conf": "[Manager]\nRuntimeWatchdogSec=60s\n",
+            }
+            for rel, content in expected_files.items():
+                fp = os.path.join(root_std, rel)
+                self.assertTrue(os.path.isfile(fp), rel)
+                with open(fp, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), content, rel)
+                if os.name != "nt":
+                    self.assertEqual(os.stat(fp).st_mode & 0o777, 0o644)
 
-            # low-mem host -> does not create drop-in
-            harness_low = f'chown() {{ :; }}\nHOST_IS_STANDARD=0\nVPNPI_STD_MEM_DROPIN_DST="{dst_low.replace(os.sep, "/")}"\n{fn_std}\nensure_standard_mem_dropin\n'
-            rl = subprocess.run([bash, "-c", harness_low], capture_output=True, text=True, timeout=10)
+            # low-mem RPi host -> removes all standard drop-ins including 20-standard-watchdog.conf
+            for rel in expected_files:
+                fp = os.path.join(root_low_rpi, rel)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.write("old\n")
+            harness_low_rpi = (
+                f'chown() {{ :; }}\nHOST_IS_STANDARD=0\n'
+                f'VPNPI_TARGET_ROOT="{root_low_rpi.replace(os.sep, "/")}"\n'
+                f'VPNPI_DT_MODEL_FILE="{rpi_model.replace(os.sep, "/")}"\n'
+                f'{fn_rpi}\n{fn_wr}\n{fn_std}\nensure_standard_mem_dropin\n'
+            )
+            rl = subprocess.run([bash, "-c", harness_low_rpi], capture_output=True, text=True, timeout=10)
             self.assertEqual(rl.returncode, 0, rl.stderr)
-            self.assertFalse(os.path.exists(dst_low))
+            for rel in expected_files:
+                self.assertFalse(os.path.exists(os.path.join(root_low_rpi, rel)), rel)
+
+            # low-mem non-RPi host -> still installs 20-standard-watchdog.conf (60s)
+            harness_low_x86 = (
+                f'chown() {{ :; }}\nHOST_IS_STANDARD=0\n'
+                f'VPNPI_TARGET_ROOT="{root_low_x86.replace(os.sep, "/")}"\n'
+                f'VPNPI_DT_MODEL_FILE="{x86_model.replace(os.sep, "/")}"\n'
+                f'{fn_rpi}\n{fn_wr}\n{fn_std}\nensure_standard_mem_dropin\n'
+            )
+            rx = subprocess.run([bash, "-c", harness_low_x86], capture_output=True, text=True, timeout=10)
+            self.assertEqual(rx.returncode, 0, rx.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(root_low_x86, "etc/systemd/system.conf.d/20-standard-watchdog.conf")))
+            self.assertFalse(os.path.exists(os.path.join(root_low_x86, "etc/systemd/system/tg-bot.service.d/90-standard-mem.conf")))
 
     def test_update_sh_rollback_reverts_wg0_dwc2_agh_meta_and_usb_unit(self):
         with open(UPDATE_SH_PATH, encoding="utf-8") as f:
@@ -1079,7 +1127,7 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
             bak_dir = os.path.join(td, "backup")
             os.makedirs(os.path.dirname(wg_path), exist_ok=True)
             os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
-            os.makedirs(os.path.join(td, "cdc_ether"), exist_ok=True)
+            os.makedirs(os.path.join(td, "usb_net", "eth0", "device"), exist_ok=True)
             os.makedirs(os.path.join(td, "net"), exist_ok=True)
             os.makedirs(bak_dir, exist_ok=True)
             model_f = os.path.join(td, "model")
@@ -1135,7 +1183,7 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
                 'APPLY_STARTED=1',
                 'VPNPI_WG0_CONF="etc/wireguard/wg0.conf" VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LIST" VPNPI_UPDATE_NEW_FILES_LIST="$NEW_FILES_LIST" ensure_wg0_postup_skip_ru_download',
                 'grep -q "SKIP_RU_DOWNLOAD=1 /bin/bash /etc/wireguard/vpn-route.sh" "etc/wireguard/wg0.conf"',
-                'VPNPI_DT_MODEL_FILE="model" VPNPI_BOOT_CONFIG="boot/firmware/config.txt" VPNPI_SYS_CLASS_NET="net" VPNPI_CDC_ETHER_DRV="cdc_ether" VPNPI_PROC_MODULES="modules" VPNPI_INSTALL_ENV_FILE="install.env" VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LIST" VPNPI_UPDATE_NEW_FILES_LIST="$NEW_FILES_LIST" ensure_rpi_zero_dwc2',
+                'VPNPI_DT_MODEL_FILE="model" VPNPI_BOOT_CONFIG="boot/firmware/config.txt" VPNPI_SYS_CLASS_NET="usb_net" VPNPI_INSTALL_ENV_FILE="install.env" VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LIST" VPNPI_UPDATE_NEW_FILES_LIST="$NEW_FILES_LIST" ensure_rpi_zero_dwc2',
                 'grep -q "dtoverlay=dwc2,dr_mode=host" "boot/firmware/config.txt"',
                 'test -f "boot/firmware/config.txt.pre-dwc2"',
                 'VPNPI_DT_MODEL_FILE="model" VPNPI_USB_ETH_RECOVER_UNIT="usb-eth-recover.service" manage_usb_eth_recover_service',
@@ -1525,16 +1573,16 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             "dtoverlay=disable-wifi\n"
         )
 
-        def _run_helper(model_text, cfg_text, has_cdc=False, has_cfg=True, existing_bak=None):
+        def _run_helper(model_text, cfg_text, has_usb_nic=False, has_global_cdc_only=False, has_cfg=True, existing_bak=None):
             with tempfile.TemporaryDirectory() as td:
                 model_f = os.path.join(td, "model")
                 cfg_f = os.path.join(td, "config.txt")
                 bak_f = cfg_f + ".pre-dwc2"
-                net_d = os.path.join(td, "net")
+                net_d = os.path.join(td, "usb_net" if has_usb_nic else "pci_net")
                 drv_d = os.path.join(td, "cdc_ether")
                 mods_f = os.path.join(td, "modules")
                 env_f = os.path.join(td, "install.env")
-                os.makedirs(net_d, exist_ok=True)
+                os.makedirs(os.path.join(net_d, "eth0"), exist_ok=True)
                 with open(model_f, "wb") as f:
                     f.write(model_text.encode("utf-8") + b"\x00")
                 if has_cfg:
@@ -1543,10 +1591,12 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                 if existing_bak is not None:
                     with open(bak_f, "w", encoding="utf-8", newline="\n") as f:
                         f.write(existing_bak)
-                if has_cdc:
+                if has_usb_nic:
+                    os.makedirs(os.path.join(net_d, "eth0", "device"), exist_ok=True)
+                if has_global_cdc_only:
                     os.makedirs(drv_d, exist_ok=True)
                 with open(mods_f, "w", encoding="utf-8", newline="\n") as f:
-                    f.write("")
+                    f.write("cdc_ether 16384 0\n" if has_global_cdc_only else "")
                 with open(env_f, "w", encoding="utf-8", newline="\n") as f:
                     f.write("LAN_IF=eth0\n")
 
@@ -1556,8 +1606,6 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                 env["VPNPI_DT_MODEL_FILE"] = model_f.replace(os.sep, "/")
                 env["VPNPI_BOOT_CONFIG"] = cfg_f.replace(os.sep, "/")
                 env["VPNPI_SYS_CLASS_NET"] = net_d.replace(os.sep, "/")
-                env["VPNPI_CDC_ETHER_DRV"] = drv_d.replace(os.sep, "/")
-                env["VPNPI_PROC_MODULES"] = mods_f.replace(os.sep, "/")
                 env["VPNPI_INSTALL_ENV_FILE"] = env_f.replace(os.sep, "/")
                 res = subprocess.run([bash, "-c", harness], env=env, capture_output=True, text=True, timeout=15)
                 cfg_after = None
@@ -1572,19 +1620,19 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
 
         # Non-Zero / x86 / Pi 4 must never be touched
         for other_model in ("HP t520 Flexible Series TC", "Raspberry Pi 4 Model B Rev 1.4"):
-            res, cfg_after, bak_after = _run_helper(other_model, sample_cfg, has_cdc=True)
+            res, cfg_after, bak_after = _run_helper(other_model, sample_cfg, has_usb_nic=True)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(cfg_after, sample_cfg)
             self.assertIsNone(bak_after)
 
-        # Pi Zero without USB LAN / cdc_ether must not be touched
-        res_nousb, cfg_nousb, bak_nousb = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", sample_cfg, has_cdc=False)
+        # Pi Zero without USB LAN on selected LAN_IF (even with unrelated global cdc_ether) must not be touched
+        res_nousb, cfg_nousb, bak_nousb = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", sample_cfg, has_usb_nic=False, has_global_cdc_only=True)
         self.assertEqual(res_nousb.returncode, 0, res_nousb.stderr)
         self.assertEqual(cfg_nousb, sample_cfg)
         self.assertIsNone(bak_nousb)
 
-        # Pi Zero with cdc_ether adds dtoverlay=dwc2,dr_mode=host under [all] and saves backup
-        res_ok, cfg_ok, bak_ok = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", sample_cfg, has_cdc=True)
+        # Pi Zero with USB LAN adds dtoverlay=dwc2,dr_mode=host under [all] and saves backup
+        res_ok, cfg_ok, bak_ok = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", sample_cfg, has_usb_nic=True)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
         self.assertEqual(bak_ok, sample_cfg)
         self.assertIn("[all]\ngpu_mem=16\ndtoverlay=disable-wifi\ndtoverlay=dwc2,dr_mode=host\n", cfg_ok)
@@ -1594,19 +1642,142 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         res_idem, cfg_idem, bak_idem = _run_helper(
             "Raspberry Pi Zero 2 W Rev 1.0",
             cfg_ok,
-            has_cdc=True,
+            has_usb_nic=True,
             existing_bak=sample_cfg,
         )
         self.assertEqual(res_idem.returncode, 0, res_idem.stderr)
         self.assertEqual(cfg_idem, cfg_ok)
         self.assertEqual(bak_idem, sample_cfg)
 
+        # Existing bare dtoverlay=dwc2 (with or without options / before section) is recognized without duplication
+        for already_cfg in (
+            "[all]\ndtoverlay=dwc2\n",
+            "[all]\ndtoverlay=dwc2,dr_mode=otg\n",
+            "dtoverlay=dwc2 # global before [all]\n[all]\ngpu_mem=16\n",
+        ):
+            res_ex, cfg_ex, bak_ex = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", already_cfg, has_usb_nic=True)
+            self.assertEqual(res_ex.returncode, 0, res_ex.stderr)
+            self.assertEqual(cfg_ex, already_cfg)
+            self.assertIsNone(bak_ex)
+
         # Missing [all] section creates [all] and appends directive
         no_all_cfg = "[cm5]\ndtoverlay=dwc2,dr_mode=host\n"
-        res_noall, cfg_noall, bak_noall = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", no_all_cfg, has_cdc=True)
+        res_noall, cfg_noall, bak_noall = _run_helper("Raspberry Pi Zero 2 W Rev 1.0", no_all_cfg, has_usb_nic=True)
         self.assertEqual(res_noall.returncode, 0, res_noall.stderr)
         self.assertEqual(bak_noall, no_all_cfg)
         self.assertIn("\n[all]\ndtoverlay=dwc2,dr_mode=host\n", cfg_noall)
+
+    def test_wg0_postup_sudo_subshell_and_if_then(self):
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash not available")
+        for name in ("install.sh", "update.sh", "restore.sh"):
+            with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
+                txt = f.read()
+            m_fn = re.search(r"(ensure_wg0_postup_skip_ru_download\(\)\s*\{.*?\n\})", txt, re.S)
+            self.assertIsNotNone(m_fn, name)
+            fn_body = m_fn.group(1)
+            cases = [
+                ("PostUp = sudo /etc/wireguard/vpn-route.sh", "PostUp = sudo env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh"),
+                ("PostUp = sudo -n -u root /etc/wireguard/vpn-route.sh", "PostUp = sudo -n -u root env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh"),
+                ("PostUp = sudo --preserve-env=FOO /etc/wireguard/vpn-route.sh", "PostUp = sudo --preserve-env=FOO env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh"),
+                ("PostUp = sudo env FOO=1 /etc/wireguard/vpn-route.sh", "PostUp = sudo env SKIP_RU_DOWNLOAD=1 FOO=1 /etc/wireguard/vpn-route.sh"),
+                ("PostUp = ( /etc/wireguard/vpn-route.sh )", "PostUp = ( SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh )"),
+                ("PostUp = (/etc/wireguard/vpn-route.sh)", "PostUp = (SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh)"),
+                ("PostUp = if [ -x /etc/wireguard/vpn-route.sh ]; then /etc/wireguard/vpn-route.sh; fi", "PostUp = if [ -x /etc/wireguard/vpn-route.sh ]; then SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh; fi"),
+                ("PostUp = case x in *) /etc/wireguard/vpn-route.sh;; esac", "PostUp = case x in *) /etc/wireguard/vpn-route.sh;; esac"),
+            ]
+            py_exe = sys.executable.replace(os.sep, "/")
+            with tempfile.TemporaryDirectory() as td:
+                wg_conf = os.path.join(td, "wg0.conf")
+                with open(wg_conf, "w", encoding="utf-8", newline="\n") as wf:
+                    wf.write("[Interface]\n" + "\n".join(src for src, _ in cases) + "\n")
+                harness = f'python3() {{ "{py_exe}" "$@"; }}\n{fn_body}\nVPNPI_WG0_CONF="{wg_conf.replace(os.sep, "/")}" ensure_wg0_postup_skip_ru_download\n'
+                harness_sh = os.path.join(td, "harness.sh")
+                with open(harness_sh, "w", encoding="utf-8", newline="\n") as hf:
+                    hf.write(harness)
+                res = subprocess.run([bash, harness_sh.replace(os.sep, "/")], capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+                with open(wg_conf, encoding="utf-8") as rf:
+                    got_lines = rf.read().splitlines()[1:]
+                self.assertEqual(got_lines, [exp for _, exp in cases], name)
+                for line in got_lines:
+                    cmd = line.split("=", 1)[1].strip()
+                    chk = subprocess.run([bash, "-n", "-c", cmd], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(chk.returncode, 0, f"{name} invalid bash syntax for {cmd!r}: {chk.stderr}")
+
+    def test_prune_old_backups_keeps_latest_three(self):
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash not available")
+        for name in ("install.sh", "update.sh"):
+            with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
+                txt = f.read()
+            m_fn = re.search(r"(prune_old_backups\(\)\s*\{.*?\n\})", txt, re.S)
+            self.assertIsNotNone(m_fn, name)
+            py_exe = sys.executable.replace(os.sep, "/")
+            with tempfile.TemporaryDirectory() as td:
+                for pref in ("vpnpi-update-", "vpnpi-install-"):
+                    for i in range(1, 6):
+                        os.makedirs(os.path.join(td, f"{pref}2026010{i}-000000"), exist_ok=True)
+                os.makedirs(os.path.join(td, "unrelated-dir"), exist_ok=True)
+                harness = (
+                    f'python3() {{ "{py_exe}" "$@"; }}\n'
+                    f'{m_fn.group(1)}\n'
+                    f'VPNPI_BACKUPS_ROOT="{td.replace(os.sep, "/")}" VPNPI_BACKUP_KEEP=3 prune_old_backups\n'
+                )
+                res = subprocess.run([bash, "-c", harness], capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+                remaining = sorted(os.listdir(td))
+                self.assertEqual(
+                    remaining,
+                    [
+                        "unrelated-dir",
+                        "vpnpi-install-20260103-000000",
+                        "vpnpi-install-20260104-000000",
+                        "vpnpi-install-20260105-000000",
+                        "vpnpi-update-20260103-000000",
+                        "vpnpi-update-20260104-000000",
+                        "vpnpi-update-20260105-000000",
+                    ],
+                )
+
+    def test_restore_allows_tg_bot_env_and_update_zip_validation_parity(self):
+        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
+            rsh = f.read()
+        self.assertIn('"etc/tg-bot.env",', rsh)
+        self.assertIn("chmod 600 /etc/tg-bot.env && chown root:root /etc/tg-bot.env", rsh)
+        with open(INSTALL_SH_PATH, encoding="utf-8") as f:
+            ish = f.read()
+        with open(UPDATE_SH_PATH, encoding="utf-8") as f:
+            ush = f.read()
+        # Xray zip validation logic matches install.sh
+        for needle in (
+            'info.filename.replace("\\\\", "/")',
+            'if ".." in parts or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):',
+            "if stat.S_ISLNK(file_mode) or (file_mode != 0 and not stat.S_ISREG(file_mode)):",
+        ):
+            self.assertIn(needle, ish)
+            self.assertIn(needle, ush)
+        # update.sh runs idempotent host migrations even when TOTAL_CHANGES == 0 (when DRY_RUN == 0)
+        m_zero = re.search(r'if \[ "\$TOTAL_CHANGES" -eq 0 \]; then\n(.*?)exit 0\nfi', ush, re.S)
+        self.assertIsNotNone(m_zero)
+        zero_blk = m_zero.group(1)
+        self.assertIn("ensure_wg0_postup_skip_ru_download", zero_blk)
+        self.assertIn("manage_usb_eth_recover_service", zero_blk)
+        self.assertIn("ensure_rpi_zero_dwc2", zero_blk)
+        self.assertIn('if [ "$DRY_RUN" -eq 0 ]; then', zero_blk)
+        # 99-vpnpi-lan-ipv6.conf managed in install.sh, update.sh, restore.sh
+        self.assertIn("99-vpnpi-lan-ipv6.conf", ush)
+        self.assertIn("ensure_lan_ipv6_sysctl", rsh)
+        # custom fallback rejects wg/tailscale/tun/lo and leading dash/dot
+        for rel in ("etc/wireguard/custom.sh", "etc/wireguard/custom.example.sh"):
+            p = os.path.join(REPO_ROOT, rel)
+            if os.path.isfile(p):
+                with open(p, encoding="utf-8") as f:
+                    ctxt = f.read()
+                self.assertIn("^(wg|tailscale|tun|lo)", ctxt, rel)
+                self.assertIn("^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$", ctxt, rel)
 
 
 if __name__ == "__main__":

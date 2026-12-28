@@ -193,20 +193,151 @@ def _split_shell_segments(text):
     parts.append(("".join(buf), ""))
     return parts
 
+_SUDO_VALUE_OPTS = frozenset(
+    ("-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U",
+     "--user", "--group", "--close-from", "--chdir", "--chroot",
+     "--command-timeout", "--host", "--prompt", "--role", "--type", "--other-user")
+)
+_UNSUPPORTED_PREFIX_RE = re.compile(r"^(?:case|for|select|function|coproc)\b")
+_KEYWORD_PREFIX_RE = re.compile(r"^(?:if|then|elif|else|do|while|until)\s+")
+_TEST_PREFIX_RE = re.compile(r"^(?:test|\[\[|\[|echo|printf|logger)\s+")
+
+def _advance_sudo_prefix(text):
+    n = len(text)
+    m = re.match(r"^sudo(?=\s)", text)
+    if not m:
+        return None
+    i = m.end()
+    while i < n:
+        while i < n and text[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            return None
+        if not text.startswith("-", i):
+            return i
+        j = i
+        while j < n and text[j] not in (" ", "\t"):
+            j += 1
+        tok = text[i:j]
+        i = j
+        if tok == "--":
+            while i < n and text[i] in (" ", "\t"):
+                i += 1
+            return i if i < n else None
+        needs_arg = False
+        if tok.startswith("--"):
+            if "=" not in tok and tok in _SUDO_VALUE_OPTS:
+                needs_arg = True
+        elif tok in _SUDO_VALUE_OPTS:
+            needs_arg = True
+        elif len(tok) > 2:
+            last_opt = "-" + tok[-1]
+            has_attached = any(("-" + tok[k]) in _SUDO_VALUE_OPTS for k in range(1, len(tok) - 1))
+            if not has_attached and last_opt in _SUDO_VALUE_OPTS:
+                needs_arg = True
+        if needs_arg:
+            while i < n and text[i] in (" ", "\t"):
+                i += 1
+            if i >= n:
+                return None
+            q = ""
+            while i < n:
+                c = text[i]
+                if q:
+                    if c == "\\" and q == '"' and i + 1 < n:
+                        i += 2
+                        continue
+                    if c == q:
+                        q = ""
+                elif c in ("'", '"'):
+                    q = c
+                elif c in (" ", "\t"):
+                    break
+                i += 1
+    return None
+
+def _has_unbalanced_quotes(text):
+    q = ""
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if q:
+            if c == "\\" and q == '"' and i + 1 < n:
+                i += 2
+                continue
+            if c == q:
+                q = ""
+        elif c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        elif c in ("'", '"'):
+            q = c
+        i += 1
+    return bool(q)
+
+def _patch_segment(seg):
+    if not script_re.search(seg) or skip_re.search(seg):
+        return seg, False
+    ws_len = len(seg) - len(seg.lstrip(" \t"))
+    prefix = seg[:ws_len]
+    rest = seg[ws_len:]
+    if not rest or rest.startswith("#") or _has_unbalanced_quotes(rest):
+        return seg, False
+    while True:
+        if rest.startswith("("):
+            prefix += rest[0]
+            rest = rest[1:]
+            wl = len(rest) - len(rest.lstrip(" \t"))
+            prefix += rest[:wl]
+            rest = rest[wl:]
+            continue
+        if re.match(r"^[!{](?:\s|$)", rest):
+            prefix += rest[0]
+            rest = rest[1:]
+            wl = len(rest) - len(rest.lstrip(" \t"))
+            prefix += rest[:wl]
+            rest = rest[wl:]
+            continue
+        mkw = _KEYWORD_PREFIX_RE.match(rest)
+        if mkw:
+            prefix += mkw.group(0)
+            rest = rest[mkw.end():]
+            continue
+        break
+    if not rest or rest.startswith("#") or not script_re.search(rest):
+        return seg, False
+    if _UNSUPPORTED_PREFIX_RE.match(rest) or _TEST_PREFIX_RE.match(rest):
+        return seg, False
+    if rest.startswith("$(") or rest.startswith("`"):
+        return seg, False
+    if re.match(r"^sudo(?=\s)", rest):
+        sudo_end = _advance_sudo_prefix(rest)
+        if sudo_end is None:
+            return seg, False
+        after_sudo = rest[sudo_end:]
+        if not script_re.search(after_sudo):
+            return seg, False
+        m_env = re.match(r"^env(?=\s)", after_sudo)
+        if m_env:
+            return prefix + rest[:sudo_end] + after_sudo[:m_env.end()] + " SKIP_RU_DOWNLOAD=1" + after_sudo[m_env.end():], True
+        return prefix + rest[:sudo_end] + "env SKIP_RU_DOWNLOAD=1 " + after_sudo, True
+    m_env = re.match(r"^env(?=\s)", rest)
+    if m_env:
+        after_env = rest[m_env.end():]
+        if not script_re.search(after_env):
+            return seg, False
+        return prefix + rest[:m_env.end()] + " SKIP_RU_DOWNLOAD=1" + after_env, True
+    return prefix + "SKIP_RU_DOWNLOAD=1 " + rest, True
+
 def _patch_postup_rhs(rhs):
     out = []
     changed = False
     for seg, sep in _split_shell_segments(rhs):
-        stripped = seg.lstrip(" \t")
-        if (
-            not stripped.startswith("#")
-            and script_re.search(seg)
-            and not skip_re.search(seg)
-        ):
-            ws = seg[:len(seg) - len(stripped)]
-            seg = ws + "SKIP_RU_DOWNLOAD=1 " + stripped
+        new_seg, seg_changed = _patch_segment(seg)
+        if seg_changed:
             changed = True
-        out.append(seg + sep)
+        out.append(new_seg + sep)
     return "".join(out), changed
 
 def _register_backup(src_path, bak_root, list_path):
@@ -308,6 +439,68 @@ _is_rpi_zero() {
     esac
 }
 
+_is_rpi_host() {
+    local model_file="${VPNPI_DT_MODEL_FILE:-/proc/device-tree/model}"
+    local model=""
+    [ -r "$model_file" ] || return 1
+    model=$(tr -d '\0' < "$model_file" 2>/dev/null || true)
+    case "$model" in
+        *"Raspberry Pi"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+prune_old_backups() {
+    local backups_root="${VPNPI_BACKUPS_ROOT:-/var/backups}"
+    local keep_count="${VPNPI_BACKUP_KEEP:-3}"
+    [ -d "$backups_root" ] && [ ! -L "$backups_root" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$backups_root" "$keep_count" "${BACKUP_DIR:-}" <<'PY' || true
+import os, re, shutil, sys
+
+root = os.path.realpath(sys.argv[1])
+try:
+    keep = max(1, int(sys.argv[2]))
+except ValueError:
+    keep = 3
+current = os.path.realpath(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else ""
+
+if not os.path.isdir(root):
+    raise SystemExit(0)
+
+for prefix in ("vpnpi-update-", "vpnpi-install-"):
+    pat = re.compile(rf"^{re.escape(prefix)}\d{{8}}-\d{{6}}(?:-\d+)?$")
+    items = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        continue
+    for name in names:
+        if not pat.match(name):
+            continue
+        full = os.path.join(root, name)
+        if os.path.islink(full) or not os.path.isdir(full):
+            continue
+        if os.path.dirname(os.path.realpath(full)) != root:
+            continue
+        items.append((name, full))
+    items.sort(key=lambda x: x[0])
+    if len(items) <= keep:
+        continue
+    to_remove = items[:-keep]
+    kept = set(p for _, p in items[-keep:])
+    if current and os.path.realpath(current) not in kept:
+        kept.add(os.path.realpath(current))
+    for _, full in to_remove:
+        if os.path.realpath(full) in kept:
+            continue
+        try:
+            shutil.rmtree(full)
+        except OSError as exc:
+            print(f"[WARN] Failed to prune old backup {full}: {exc}", file=sys.stderr)
+PY
+}
+
 manage_usb_eth_recover_service() {
     command -v systemctl >/dev/null 2>&1 || return 0
     local unit_file="${VPNPI_USB_ETH_RECOVER_UNIT:-/etc/systemd/system/usb-eth-recover.service}"
@@ -341,11 +534,9 @@ ensure_rpi_zero_dwc2() {
     local boot_cfg="${VPNPI_BOOT_CONFIG:-/boot/firmware/config.txt}"
     local boot_bak="${boot_cfg}.pre-dwc2"
     local sys_net="${VPNPI_SYS_CLASS_NET:-/sys/class/net}"
-    local usb_drv="${VPNPI_CDC_ETHER_DRV:-/sys/bus/usb/drivers/cdc_ether}"
-    local proc_mods="${VPNPI_PROC_MODULES:-/proc/modules}"
     local env_file="${VPNPI_INSTALL_ENV_FILE:-/etc/vpnpi/install.env}"
     local lan_if="${LAN_IF:-}"
-    local model="" dev_path="" is_usb=0 rc=0
+    local model="" dev_path="" dev_drv="" is_usb=0 rc=0
 
     [ -r "$model_file" ] || return 0
     model=$(tr -d '\0' < "$model_file" 2>/dev/null || true)
@@ -368,12 +559,11 @@ ensure_rpi_zero_dwc2() {
         case "$dev_path" in
             */usb*|*/USB*) is_usb=1 ;;
         esac
-    fi
-    if [ "$is_usb" -eq 0 ]; then
-        if [ -d "$usb_drv" ]; then
-            is_usb=1
-        elif [ -r "$proc_mods" ] && grep -Eq '^cdc_ether[[:space:]]' "$proc_mods" 2>/dev/null; then
-            is_usb=1
+        if [ "$is_usb" -eq 0 ] && [ -e "${sys_net}/${lan_if}/device/driver" ]; then
+            dev_drv=$(basename "$(readlink -f "${sys_net}/${lan_if}/device/driver" 2>/dev/null || true)" 2>/dev/null || true)
+            case "$dev_drv" in
+                cdc_ether|usb*|r8152|asix|ax88179*) is_usb=1 ;;
+            esac
         fi
     fi
     [ "$is_usb" -eq 1 ] || return 0
@@ -393,7 +583,7 @@ newline = "\r\n" if "\r\n" in raw else "\n"
 lines = raw.splitlines(keepends=True)
 
 section_re = re.compile(r"^[ \t]*\[([^\]]+)\][ \t]*(?:#.*)?$")
-dwc2_re = re.compile(r"^[ \t]*dtoverlay[ \t]*=[ \t]*dwc2[ \t]*,[ \t]*dr_mode[ \t]*=[ \t]*host[ \t]*(?:#.*)?$", re.IGNORECASE)
+dwc2_re = re.compile(r"^[ \t]*dtoverlay[ \t]*=[ \t]*dwc2(?:[ \t]*,[^#]*)?[ \t]*(?:#.*)?$", re.IGNORECASE)
 
 cur_sec = ""
 all_start = None
@@ -411,7 +601,7 @@ for idx, line in enumerate(lines):
         if sec_name == "all" and all_start is None:
             all_start = idx
         continue
-    if cur_sec == "all" and dwc2_re.match(body):
+    if cur_sec in ("", "all") and dwc2_re.match(body):
         has_dwc2_in_all = True
 
 if cur_sec == "all" and all_end is None:
@@ -558,7 +748,7 @@ rollback_changes() {
         fi
     fi
     sysctl --system >/dev/null 2>&1 || true
-    if [ -n "$BACKED_UP_LIST" ] && [ -f "$BACKED_UP_LIST" ] && grep -q '00-volatile\.conf' "$BACKED_UP_LIST" 2>/dev/null; then
+    if { [ -n "$BACKED_UP_LIST" ] && [ -f "$BACKED_UP_LIST" ] && grep -qE '00-volatile\.conf|10-standard-journal\.conf' "$BACKED_UP_LIST" 2>/dev/null; } || { [ -n "$NEW_FILES_LIST" ] && [ -f "$NEW_FILES_LIST" ] && grep -qE '00-volatile\.conf|10-standard-journal\.conf' "$NEW_FILES_LIST" 2>/dev/null; }; then
         systemctl restart systemd-journald 2>/dev/null || true
     fi
     if should_run_vpn_route; then
@@ -936,11 +1126,44 @@ XRAY_UNIT_CHANGED=0
 REMOVE_LEGACY_98_RPI=0
 REMOVE_LEGACY_98_LOW_MEM=0
 REMOVE_LEGACY_00_VOLATILE=0
-STD_MEM_DROPIN_REL="etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"
-STD_MEM_DROPIN_DST="/${STD_MEM_DROPIN_REL}"
-STD_MEM_DROPIN_SRC="${TMP_DIR}/90-standard-mem.conf"
-INSTALL_STD_MEM=0
-REMOVE_STD_MEM=0
+STD_DROPIN_INSTALL_RELS=()
+STD_DROPIN_INSTALL_SRCS=()
+STD_DROPIN_REMOVE_RELS=()
+JOURNALD_RESTART_NEEDED=0
+
+_check_std_dropin_install() {
+    local rel="$1"
+    local content="$2"
+    local dst="/${rel}"
+    local src="${TMP_DIR}/std-$(printf '%s' "$rel" | tr '/' '_')"
+    printf '%s' "$content" > "$src"
+    local src_sha dst_sha="" dst_meta=""
+    src_sha=$(sha256_file "$src")
+    if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+        dst_sha=$(sha256_file "$dst")
+        dst_meta=$(stat -c '%a:%u:%g' "$dst" 2>/dev/null || true)
+    fi
+    if [ "$src_sha" != "$dst_sha" ] || [ "$dst_meta" != "644:0:0" ]; then
+        STD_DROPIN_INSTALL_RELS+=("$rel")
+        STD_DROPIN_INSTALL_SRCS+=("$src")
+        case "$rel" in
+            etc/systemd/system/AdGuardHome.service.d/*) AGH_UNIT_CHANGED=1 ;;
+            etc/systemd/system/xray-ai.service.d/*) XRAY_UNIT_CHANGED=1 ;;
+            etc/systemd/journald.conf.d/*) JOURNALD_RESTART_NEEDED=1 ;;
+        esac
+    fi
+}
+
+_check_std_dropin_remove() {
+    local rel="$1"
+    local dst="/${rel}"
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        STD_DROPIN_REMOVE_RELS+=("$rel")
+        case "$rel" in
+            etc/systemd/journald.conf.d/*) JOURNALD_RESTART_NEEDED=1 ;;
+        esac
+    fi
+}
 
 for entry in "${MANIFEST[@]}"; do
     rel="${entry%%:*}"
@@ -968,21 +1191,11 @@ for entry in "${MANIFEST[@]}"; do
 done
 
 if [ "$VPNPI_PROFILE" = "standard" ]; then
-    cat > "$STD_MEM_DROPIN_SRC" <<'EOF'
-[Service]
-MemoryHigh=256M
-MemoryMax=384M
-EOF
-    std_src_sha=$(sha256_file "$STD_MEM_DROPIN_SRC")
-    std_dst_sha=""
-    std_dst_meta=""
-    if [ -f "$STD_MEM_DROPIN_DST" ] && [ ! -L "$STD_MEM_DROPIN_DST" ]; then
-        std_dst_sha=$(sha256_file "$STD_MEM_DROPIN_DST")
-        std_dst_meta=$(stat -c '%a:%u:%g' "$STD_MEM_DROPIN_DST" 2>/dev/null || true)
-    fi
-    if [ "$std_src_sha" != "$std_dst_sha" ] || [ "$std_dst_meta" != "644:0:0" ]; then
-        INSTALL_STD_MEM=1
-    fi
+    _check_std_dropin_install "etc/systemd/system/tg-bot.service.d/90-standard-mem.conf" $'[Service]\nMemoryHigh=256M\nMemoryMax=384M\n'
+    _check_std_dropin_install "etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=256MiB"\nMemoryHigh=320M\nMemoryMax=512M\n'
+    _check_std_dropin_install "etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=192MiB"\nMemoryHigh=256M\nMemoryMax=384M\n'
+    _check_std_dropin_install "etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" $'[Service]\nMemoryHigh=160M\nMemoryMax=256M\n'
+    _check_std_dropin_install "etc/systemd/journald.conf.d/10-standard-journal.conf" $'[Journal]\nStorage=persistent\nSystemMaxUse=100M\nSystemKeepFree=500M\nMaxRetentionSec=14day\n'
     if [ -e /etc/sysctl.d/98-low-mem.conf ] || [ -L /etc/sysctl.d/98-low-mem.conf ]; then
         REMOVE_LEGACY_98_LOW_MEM=1
     fi
@@ -991,17 +1204,72 @@ EOF
     fi
     if [ -e /etc/systemd/journald.conf.d/00-volatile.conf ] || [ -L /etc/systemd/journald.conf.d/00-volatile.conf ]; then
         REMOVE_LEGACY_00_VOLATILE=1
+        JOURNALD_RESTART_NEEDED=1
     fi
 elif [ "$VPNPI_PROFILE" = "low-mem" ]; then
     if [ -e /etc/sysctl.d/98-rpi.conf ] || [ -L /etc/sysctl.d/98-rpi.conf ]; then
         REMOVE_LEGACY_98_RPI=1
     fi
-    if [ -e "$STD_MEM_DROPIN_DST" ] || [ -L "$STD_MEM_DROPIN_DST" ]; then
-        REMOVE_STD_MEM=1
-    fi
+    _check_std_dropin_remove "etc/systemd/system/tg-bot.service.d/90-standard-mem.conf"
+    _check_std_dropin_remove "etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf"
+    _check_std_dropin_remove "etc/systemd/system/xray-ai.service.d/90-standard-mem.conf"
+    _check_std_dropin_remove "etc/systemd/system/pi-dash.service.d/90-standard-mem.conf"
+    _check_std_dropin_remove "etc/systemd/journald.conf.d/10-standard-journal.conf"
 fi
 
-TOTAL_CHANGES=$(( ${#CHANGED_ENTRIES[@]} + REMOVE_LEGACY_98_RPI + REMOVE_LEGACY_98_LOW_MEM + REMOVE_LEGACY_00_VOLATILE + INSTALL_STD_MEM + REMOVE_STD_MEM + NEED_AGH_UPGRADE + NEED_XRAY_UPGRADE ))
+if [ "$VPNPI_PROFILE" = "standard" ] || ! _is_rpi_host; then
+    _check_std_dropin_install "etc/systemd/system.conf.d/20-standard-watchdog.conf" $'[Manager]\nRuntimeWatchdogSec=60s\n'
+else
+    _check_std_dropin_remove "etc/systemd/system.conf.d/20-standard-watchdog.conf"
+fi
+
+# Ensure /etc/sysctl.d/99-vpnpi-lan-ipv6.conf matches current LAN_IF
+UPDATE_LAN_IF=""
+if [ -f /etc/vpnpi/install.env ] && [ -r /etc/vpnpi/install.env ]; then
+    env_lan_if=$(_read_env_value /etc/vpnpi/install.env "LAN_IF" || true)
+    if [ -n "$env_lan_if" ] && [[ "$env_lan_if" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
+        UPDATE_LAN_IF="$env_lan_if"
+    fi
+fi
+if [ -z "$UPDATE_LAN_IF" ] && command -v ip >/dev/null 2>&1; then
+    UPDATE_LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; has_via = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via") has_via = 1
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (has_via) { print dev; found = 1; exit }
+            if (!fallback) fallback = dev
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true)
+fi
+if [ -z "$UPDATE_LAN_IF" ] || [[ ! "$UPDATE_LAN_IF" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
+    UPDATE_LAN_IF="eth0"
+fi
+UPDATE_SYSCTL_LAN_IF="${UPDATE_LAN_IF//./\/}"
+LAN_IPV6_REL="etc/sysctl.d/99-vpnpi-lan-ipv6.conf"
+LAN_IPV6_DST="/${LAN_IPV6_REL}"
+LAN_IPV6_SRC="${TMP_DIR}/99-vpnpi-lan-ipv6.conf"
+UPDATE_LAN_IPV6_SYSCTL=0
+{
+    echo "# Disable IPv6 Router Advertisements on LAN interface (managed by update.sh)"
+    echo "net.ipv6.conf.${UPDATE_SYSCTL_LAN_IF}.accept_ra = 0"
+} > "$LAN_IPV6_SRC"
+lan6_src_sha=$(sha256_file "$LAN_IPV6_SRC")
+lan6_dst_sha=""
+lan6_dst_meta=""
+if [ -f "$LAN_IPV6_DST" ] && [ ! -L "$LAN_IPV6_DST" ]; then
+    lan6_dst_sha=$(sha256_file "$LAN_IPV6_DST")
+    lan6_dst_meta=$(stat -c '%a:%u:%g' "$LAN_IPV6_DST" 2>/dev/null || true)
+fi
+if [ "$lan6_src_sha" != "$lan6_dst_sha" ] || [ "$lan6_dst_meta" != "644:0:0" ]; then
+    UPDATE_LAN_IPV6_SYSCTL=1
+fi
+
+TOTAL_CHANGES=$(( ${#CHANGED_ENTRIES[@]} + REMOVE_LEGACY_98_RPI + REMOVE_LEGACY_98_LOW_MEM + REMOVE_LEGACY_00_VOLATILE + ${#STD_DROPIN_INSTALL_RELS[@]} + ${#STD_DROPIN_REMOVE_RELS[@]} + UPDATE_LAN_IPV6_SYSCTL + NEED_AGH_UPGRADE + NEED_XRAY_UPGRADE ))
 
 SKIPPED_SVCS=()
 _maybe_add_restart_svc() {
@@ -1070,8 +1338,16 @@ write_installed_env() {
 echo "Source:   $SRC_DIR"
 echo "Profile:  $VPNPI_PROFILE"
 if [ "$TOTAL_CHANGES" -eq 0 ]; then
-    if [ "$DRY_RUN" -eq 0 ] && { [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ]; }; then
-        write_installed_env
+    if [ "$DRY_RUN" -eq 0 ]; then
+        ensure_wg0_postup_skip_ru_download
+        manage_usb_eth_recover_service
+        ensure_rpi_zero_dwc2
+        if [ "${USB_ETH_RECOVER_TOUCHED:-0}" -eq 1 ]; then
+            systemctl daemon-reload
+        fi
+        if [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ]; then
+            write_installed_env
+        fi
     fi
     echo "[OK] No changes needed - system is already up to date."
     check_conntrack_warn
@@ -1088,15 +1364,22 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
         echo "  [CREATE] /${rel} (root:root ${mode})"
     fi
 done
-if [ "$INSTALL_STD_MEM" -eq 1 ]; then
-    if [ -e "$STD_MEM_DROPIN_DST" ] || [ -L "$STD_MEM_DROPIN_DST" ]; then
-        echo "  [UPDATE] ${STD_MEM_DROPIN_DST} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+for rel in "${STD_DROPIN_INSTALL_RELS[@]}"; do
+    if [ -e "/${rel}" ] || [ -L "/${rel}" ]; then
+        echo "  [UPDATE] /${rel} (root:root 644)"
     else
-        echo "  [CREATE] ${STD_MEM_DROPIN_DST} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+        echo "  [CREATE] /${rel} (root:root 644)"
     fi
-fi
-if [ "$REMOVE_STD_MEM" -eq 1 ]; then
-    echo "  [REMOVE] ${STD_MEM_DROPIN_DST} (low-mem profile uses 96M/128M)"
+done
+for rel in "${STD_DROPIN_REMOVE_RELS[@]}"; do
+    echo "  [REMOVE] /${rel} (not used in current profile)"
+done
+if [ "$UPDATE_LAN_IPV6_SYSCTL" -eq 1 ]; then
+    if [ -e "$LAN_IPV6_DST" ] || [ -L "$LAN_IPV6_DST" ]; then
+        echo "  [UPDATE] ${LAN_IPV6_DST} (root:root 644, net.ipv6.conf.${UPDATE_SYSCTL_LAN_IF}.accept_ra=0)"
+    else
+        echo "  [CREATE] ${LAN_IPV6_DST} (root:root 644, net.ipv6.conf.${UPDATE_SYSCTL_LAN_IF}.accept_ra=0)"
+    fi
 fi
 if [ "$REMOVE_LEGACY_98_LOW_MEM" -eq 1 ]; then
     echo "  [REMOVE] /etc/sysctl.d/98-low-mem.conf (not used in standard profile)"
@@ -1233,17 +1516,20 @@ zip_path, out_path = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(zip_path, "r") as zf:
     member = None
     for info in zf.infolist():
-        norm = info.filename
+        norm = info.filename.replace("\\", "/")
         while norm.startswith("./"):
             norm = norm[2:]
+        parts = norm.split("/")
+        if ".." in parts or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+            raise SystemExit(f"Unsafe path in Xray-core archive: {info.filename}")
         if norm == "xray":
             member = info
             break
     if member is None:
-        raise SystemExit("File xray not found in Xray-core archive")
+        raise SystemExit("File xray missing from Xray-core archive")
     file_mode = member.external_attr >> 16
-    if stat.S_ISLNK(file_mode):
-        raise SystemExit("Forbidden symlink xray in archive")
+    if stat.S_ISLNK(file_mode) or (file_mode != 0 and not stat.S_ISREG(file_mode)):
+        raise SystemExit("Forbidden entry type for xray in archive (symlink/special file)")
     with zf.open(member, "r") as src, open(out_path, "wb") as dst:
         while True:
             chunk = src.read(65536)
@@ -1412,8 +1698,14 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
     rel="${entry%%:*}"
     backup_target_if_present "$rel"
 done
-if [ "$INSTALL_STD_MEM" -eq 1 ] || [ "$REMOVE_STD_MEM" -eq 1 ]; then
-    backup_target_if_present "$STD_MEM_DROPIN_REL"
+for rel in "${STD_DROPIN_INSTALL_RELS[@]}"; do
+    backup_target_if_present "$rel"
+done
+for rel in "${STD_DROPIN_REMOVE_RELS[@]}"; do
+    backup_target_if_present "$rel"
+done
+if [ "$UPDATE_LAN_IPV6_SYSCTL" -eq 1 ]; then
+    backup_target_if_present "$LAN_IPV6_REL"
 fi
 if [ "$REMOVE_LEGACY_98_LOW_MEM" -eq 1 ]; then
     backup_target_if_present "etc/sysctl.d/98-low-mem.conf"
@@ -1446,11 +1738,14 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
     atomic_install_file "${SRC_DIR}/${rel}" "/${rel}" "$mode"
 done
 
-if [ "$INSTALL_STD_MEM" -eq 1 ]; then
-    atomic_install_file "$STD_MEM_DROPIN_SRC" "$STD_MEM_DROPIN_DST" "644"
-fi
-if [ "$REMOVE_STD_MEM" -eq 1 ]; then
-    rm -f -- "$STD_MEM_DROPIN_DST"
+for _idx in "${!STD_DROPIN_INSTALL_RELS[@]}"; do
+    atomic_install_file "${STD_DROPIN_INSTALL_SRCS[$_idx]}" "/${STD_DROPIN_INSTALL_RELS[$_idx]}" "644"
+done
+for rel in "${STD_DROPIN_REMOVE_RELS[@]}"; do
+    rm -f -- "/${rel}"
+done
+if [ "$UPDATE_LAN_IPV6_SYSCTL" -eq 1 ]; then
+    atomic_install_file "$LAN_IPV6_SRC" "$LAN_IPV6_DST" "644"
 fi
 if [ "$REMOVE_LEGACY_98_LOW_MEM" -eq 1 ]; then
     rm -f -- /etc/sysctl.d/98-low-mem.conf
@@ -1483,11 +1778,14 @@ VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LI
 systemctl daemon-reload
 manage_usb_eth_recover_service
 VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LIST" VPNPI_UPDATE_NEW_FILES_LIST="$NEW_FILES_LIST" ensure_rpi_zero_dwc2
-if [ "$REMOVE_LEGACY_00_VOLATILE" -eq 1 ]; then
+if [ "$JOURNALD_RESTART_NEEDED" -eq 1 ]; then
     systemctl restart systemd-journald 2>/dev/null || echo "[WARN] Failed to restart systemd-journald" >&2
 fi
 modprobe tcp_bbr 2>/dev/null || true
 sysctl --system >/dev/null || echo "[WARN] sysctl --system finished with warnings" >&2
+if [ -e "/proc/sys/net/ipv6/conf/${UPDATE_LAN_IF}/accept_ra" ]; then
+    sysctl -q -w "net.ipv6.conf.${UPDATE_SYSCTL_LAN_IF}.accept_ra=0" 2>/dev/null || true
+fi
 if should_run_vpn_route; then
     SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh
 else
@@ -1523,5 +1821,6 @@ if has_installed_meta; then
 fi
 
 UPDATE_OK=1
+prune_old_backups
 echo "[OK] Update completed successfully. Backup: $BACKUP_DIR"
 check_conntrack_warn
