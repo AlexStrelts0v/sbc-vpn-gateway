@@ -309,6 +309,63 @@ class TestOptimizationsAndMemoryBounds(unittest.TestCase):
         bot_ext_src = pathlib.Path(os.path.join(OPT_DIR, "bot_ext.py")).read_text(encoding="utf-8")
         self.assertNotIn("json.loads(json.dumps(", bot_ext_src)
 
+    def test_get_journal_entries_counts_oversized_lines_and_guards_stderr_close(self):
+        class _FakeStdout:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+                self.reads = 0
+
+            def readline(self, _n=-1):
+                self.reads += 1
+                if not self._chunks:
+                    return b""
+                return self._chunks.pop(0)
+
+            def close(self):
+                pass
+
+        class _FakeStderr:
+            def __init__(self, block_evt):
+                self._block_evt = block_evt
+                self.closed = False
+
+            def read(self, _n=-1):
+                self._block_evt.wait(timeout=2.5)
+                return b""
+
+            def close(self):
+                self.closed = True
+
+        # 1) Oversized lines count toward _JOURNAL_MAX_TOTAL_BYTES (stops well before reading all 200 lines)
+        oversized = (b"X" * 70000) + b"\n"
+        fake_out = _FakeStdout([oversized] * 200)
+        done_err = threading.Event()
+        done_err.set()
+        fake_err = _FakeStderr(done_err)
+        fake_proc = mock.Mock(stdout=fake_out, stderr=fake_err)
+        fake_proc.wait.return_value = 0
+        with mock.patch.object(bot_ext.sp, "Popen", return_value=fake_proc):
+            ok, entries, _err = bot_ext.get_journal_entries("all", "info", limit=50)
+        self.assertTrue(ok)
+        self.assertEqual(entries, [])
+        self.assertLess(fake_out.reads, 20)
+        self.assertTrue(fake_err.closed)
+
+        # 2) stderr is NOT closed while drain thread is still alive
+        stuck_err = threading.Event()
+        fake_err2 = _FakeStderr(stuck_err)
+        fake_out2 = _FakeStdout([b""])
+        fake_proc2 = mock.Mock(stdout=fake_out2, stderr=fake_err2)
+        fake_proc2.wait.return_value = 0
+        try:
+            with mock.patch.object(bot_ext.sp, "Popen", return_value=fake_proc2):
+                ok2, entries2, _err2 = bot_ext.get_journal_entries("all", "info", limit=10)
+            self.assertTrue(ok2)
+            self.assertEqual(entries2, [])
+            self.assertFalse(fake_err2.closed)
+        finally:
+            stuck_err.set()
+
 
 if __name__ == "__main__":
     unittest.main()

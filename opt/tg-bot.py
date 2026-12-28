@@ -24,8 +24,10 @@ import bot_ext
 
 N = chr(10)
 
-# Загрузка учетных данных: EnvironmentFile (/etc/default/tg-bot) с чтением файла при запуске вне systemd
-TOK = os.environ.get("TG_BOT_TOKEN", "").strip()
+# Загрузка учетных данных: EnvironmentFile (/etc/default/tg-bot) с чтением файла при запуске вне systemd.
+# Извлекаем секреты через pop(), чтобы они не утекали в окружение дочерних процессов.
+TOK = os.environ.pop("TG_BOT_TOKEN", "").strip()
+os.environ.pop("VPNPI_GIT_TOKEN", None)
 ADM = os.environ.get("TG_ADMIN_ID", "").strip()
 if not TOK or not ADM:
     try:
@@ -4870,8 +4872,7 @@ def _handle_ctl_payload(req):
         if not _ctl_routes_lock.acquire(blocking=False):
             return 409, {"ok": False, "info": "Обновление маршрутов уже выполняется..."}
         try:
-            env = {k: v for k, v in os.environ.items() if k not in ("TG_BOT_TOKEN", "VPNPI_GIT_TOKEN", "DASH_PIN")}
-            env["SKIP_RU_DOWNLOAD"] = "1"
+            env = bot_ext._sanitized_subprocess_env({"SKIP_RU_DOWNLOAD": "1"})
             res = subprocess.run(
                 ["/etc/wireguard/vpn-route.sh"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=45, env=env,
@@ -4890,7 +4891,9 @@ def _handle_ctl_payload(req):
         if not _ctl_restart_lock.acquire(blocking=False):
             return 409, {"ok": False, "info": "Перезапуск VPN уже выполняется..."}
         try:
-            with bot_ext._wg_file_lock():
+            with bot_ext._try_wg_file_lock() as got_lock:
+                if not got_lock:
+                    return 409, {"ok": False, "info": "Операция с WireGuard уже выполняется..."}
                 res = subprocess.run(
                     ["systemctl", "restart", "wg-quick@wg0"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35,
@@ -4978,7 +4981,9 @@ def _handle_ctl_payload(req):
             if not _ctl_restart_lock.acquire(blocking=False):
                 return 409, {"ok": False, "info": "Перезапуск VPN уже выполняется..."}
             try:
-                with bot_ext._wg_file_lock():
+                with bot_ext._try_wg_file_lock() as got_lock:
+                    if not got_lock:
+                        return 409, {"ok": False, "service": svc, "info": "Операция с WireGuard уже выполняется..."}
                     res = subprocess.run(
                         ["systemctl", "restart", "wg-quick@wg0"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35,

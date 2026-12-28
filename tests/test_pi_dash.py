@@ -2216,7 +2216,14 @@ class TestBatch3DashSecurity(unittest.TestCase):
         fake_probe = {"ok": True, "all_ok": True, "ts": 123, "results": [{"id": "dns", "label": "DNS", "ok": True, "ms": 2.0, "detail": "OK"}]}
         with pi_dash._demo_probe_lock:
             pi_dash._demo_probe_last_ts = -999.0
-        with mock.patch.object(pi_dash, "run_smoke_probe", side_effect=lambda release_lock=None: (release_lock.release() if release_lock else None) or fake_probe) as m_probe:
+        def _fake_probe(release_lock=None, lock_state=None):
+            if isinstance(lock_state, dict):
+                lock_state["handed_off"] = True
+            if release_lock is not None:
+                release_lock.release()
+            return fake_probe
+
+        with mock.patch.object(pi_dash, "run_smoke_probe", side_effect=_fake_probe) as m_probe:
             hp1 = _b3_mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
             hp1.do_POST()
             hp2 = _b3_mk_handler("POST", "/probe", headers={"Host": "192.168.0.2:8888"}, is_tls=False)
@@ -3971,7 +3978,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
 
         # 3) _http_head_rtt_ms binds SO_BINDTODEVICE, checks HTTP reply, and fails closed if binding fails
         fake_sock = mock.MagicMock()
-        fake_sock.recv.return_value = b"HTTP/"
+        fake_sock.recv.return_value = b"HTTP/1.1 301 Moved\r\n\r\n"
         with mock.patch.object(pi_dash.socket, "socket", return_value=fake_sock), \
              mock.patch.object(pi_dash.socket, "SO_BINDTODEVICE", 25, create=True):
             rtt = pi_dash._http_head_rtt_ms("1.1.1.1", 80, timeout=1.5, iface="wg0")
@@ -4116,6 +4123,132 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         for unit, lbl in expected_svcs:
             self.assertIn(f'["{unit}","{lbl}"]', html)
         self.assertIn(".svcs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}", html)
+
+    def test_pass2_delayed_systemctl_resets_shutdown_on_failure(self):
+        orig = pi_dash._shutdown_scheduled
+        try:
+            # 1) Popen raises -> resets _shutdown_scheduled to False
+            pi_dash.H._set_shutdown_scheduled(True)
+            with mock.patch.object(pi_dash.sp, "Popen", side_effect=OSError("no systemctl")), \
+                 mock.patch.object(pi_dash, "_log_err_throttled"):
+                t = pi_dash._schedule_delayed_systemctl("reboot", delay=0.01)
+                t.join(timeout=2.0)
+            self.assertFalse(pi_dash._shutdown_scheduled)
+
+            # 2) Non-zero returncode -> resets _shutdown_scheduled to False
+            pi_dash.H._set_shutdown_scheduled(True)
+            fake_proc = mock.Mock(returncode=1)
+            fake_proc.wait.return_value = 1
+            with mock.patch.object(pi_dash.sp, "Popen", return_value=fake_proc), \
+                 mock.patch.object(pi_dash, "_log_err_throttled"):
+                t2 = pi_dash._schedule_delayed_systemctl("restart", target="pi-dash", delay=0.01)
+                t2.join(timeout=2.0)
+            self.assertFalse(pi_dash._shutdown_scheduled)
+
+            # 3) TimeoutExpired -> stays True (systemctl may still be shutting down)
+            pi_dash.H._set_shutdown_scheduled(True)
+            fake_proc_to = mock.Mock(returncode=None)
+            fake_proc_to.wait.side_effect = pi_dash.sp.TimeoutExpired("systemctl", 10)
+            with mock.patch.object(pi_dash.sp, "Popen", return_value=fake_proc_to):
+                t3 = pi_dash._schedule_delayed_systemctl("reboot", delay=0.01)
+                t3.join(timeout=2.0)
+            self.assertTrue(pi_dash._shutdown_scheduled)
+        finally:
+            pi_dash.H._set_shutdown_scheduled(orig)
+
+    def test_pass2_rtt_probes_reject_http_5xx_and_403(self):
+        import socket
+        import threading
+
+        def _run_http_once(reply_bytes):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+
+            def _srv():
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(256)
+                    conn.sendall(reply_bytes)
+
+            t = threading.Thread(target=_srv, daemon=True)
+            t.start()
+            try:
+                return pi_dash._http_head_rtt_ms("127.0.0.1", port, timeout=1.5)
+            finally:
+                srv.close()
+                t.join(timeout=2.0)
+
+        def _run_socks_once(reply_bytes):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+
+            def _srv():
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(3)
+                    conn.sendall(b"\x05\x00")
+                    conn.recv(10)
+                    conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+                    conn.recv(256)
+                    conn.sendall(reply_bytes)
+
+            t = threading.Thread(target=_srv, daemon=True)
+            t.start()
+            try:
+                return pi_dash._socks5_tcp_rtt_ms("1.1.1.1", 80, proxy_port=port, timeout=1.5)
+            finally:
+                srv.close()
+                t.join(timeout=2.0)
+
+        for bad in (b"HTTP/1.1 502 Bad Gateway\r\n\r\n", b"HTTP/1.1 503 Unavailable\r\n\r\n", b"HTTP/1.1 504 Timeout\r\n\r\n", b"HTTP/1.1 403 Forbidden\r\n\r\n"):
+            self.assertIsNone(_run_http_once(bad), msg=f"http accepted {bad!r}")
+            self.assertIsNone(_run_socks_once(bad), msg=f"socks5 accepted {bad!r}")
+        for good in (b"HTTP/1.1 200 OK\r\n\r\n", b"HTTP/1.1 301 Moved\r\n\r\n", b"HTTP/1.0 302 Found\r\n\r\n"):
+            self.assertIsNotNone(_run_http_once(good), msg=f"http rejected {good!r}")
+            self.assertIsNotNone(_run_socks_once(good), msg=f"socks5 rejected {good!r}")
+
+    def test_pass2_refresh_cache_keeps_services_on_empty_systemctl(self):
+        saved = pi_dash._clone_cache_snap(pi_dash._cache)
+        try:
+            prev_svcs = {u: True for u, _ in pi_dash._SERVICES}
+            pi_dash._cache["services"] = dict(prev_svcs)
+            pi_dash._cache["ts"] = -999.0
+            with mock.patch.object(pi_dash, "parse_wg_summary", return_value={}), \
+                 mock.patch.object(pi_dash, "_collect_ai_tg_status", return_value={"ai": {"mode": "best"}, "tg": {"mode": "xray", "nodes": []}, "fast": {}}), \
+                 mock.patch.object(pi_dash, "_collect_services_status", return_value=({u: False for u, _ in pi_dash._SERVICES}, False)), \
+                 mock.patch.object(pi_dash, "_collect_devices", return_value=([], [])), \
+                 mock.patch.object(pi_dash.bot_ext, "_run_out", return_value=""), \
+                 mock.patch.object(pi_dash.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                snap = pi_dash.refresh_cache()
+            self.assertEqual(snap["services"], prev_svcs)
+            self.assertEqual(snap["ag"], "Неизвестно")
+        finally:
+            pi_dash._cache.update(saved)
+
+    def test_pass2_handle_probe_no_double_release_when_result_build_raises(self):
+        hdr = {"Host": "192.168.0.2:443", "X-Auth-Token": "654321"}
+        h = _b1_mk_handler("POST", "/probe", headers=hdr, is_tls=True)
+        orig_pin = pi_dash.DASH_PIN
+        pi_dash.DASH_PIN = "654321"
+        try:
+            # Make run_smoke_probe finish & release lock, then raise during result assembly
+            with mock.patch.object(pi_dash, "_probe_dns_udp", return_value=(True, 1.0, "OK")), \
+                 mock.patch.object(pi_dash, "_probe_wg0_circuit", return_value=(True, 10.0, "OK")), \
+                 mock.patch.object(pi_dash, "_probe_socks_slot", return_value=(True, 20.0, "OK")), \
+                 mock.patch.object(pi_dash, "_probe_http_connect_rtt_ms", return_value=(True, 30.0, "OK")), \
+                 mock.patch.object(bot_ext, "probe_routes", return_value=[{"id": "route_ru", "label": "RF", "ok": True, "ms": 1.0, "detail": "eth0"}]), \
+                 mock.patch.object(pi_dash, "_humanize_probe_detail", side_effect=RuntimeError("boom after release")):
+                with self.assertRaises(RuntimeError):
+                    h._handle_probe()
+            # Lock must be unlocked (not double-released, not leaked)
+            self.assertTrue(pi_dash._probe_lock.acquire(blocking=False))
+            pi_dash._probe_lock.release()
+        finally:
+            pi_dash.DASH_PIN = orig_pin
 
 
 if __name__ == "__main__":

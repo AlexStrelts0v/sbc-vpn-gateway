@@ -408,6 +408,24 @@ def _get_probe_ssl_ctx():
         return _probe_ssl_ctx
 
 
+_HTTP_STATUS_OK_RE = re.compile(rb"^HTTP/1\.[01]\s+[23]\d\d(?:\s|$)")
+
+
+def _recv_status_line(sock, deadline, max_bytes=128):
+    """Читает первую строку HTTP-ответа (до '\\n', не более max_bytes байт) без rstrip-ограничений."""
+    buf = bytearray()
+    while len(buf) < max_bytes and b"\n" not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("HTTP status timeout")
+        sock.settimeout(max(0.05, rem))
+        chunk = sock.recv(min(64, max_bytes - len(buf)))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf).split(b"\n", 1)[0].rstrip(b"\r")
+
+
 def _http_head_rtt_ms(host="1.1.1.1", port=80, timeout=2.0, iface=None):
     """Замеряет честный сквозной RTT (HTTP HEAD / после TCP connect) через заданный интерфейс без утечки в eth0."""
     deadline = time.monotonic() + max(0.2, float(timeout))
@@ -427,8 +445,8 @@ def _http_head_rtt_ms(host="1.1.1.1", port=80, timeout=2.0, iface=None):
         t_probe = time.monotonic()
         sock.settimeout(max(0.05, rem))
         sock.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
-        reply = _recv_exact(sock, 5, deadline)
-        if not reply.startswith(b"HTTP/"):
+        status_line = _recv_status_line(sock, deadline, max_bytes=128)
+        if not _HTTP_STATUS_OK_RE.match(status_line):
             return None
         return round((time.monotonic() - t_probe) * 1000.0, 1)
     except Exception:
@@ -490,8 +508,8 @@ def _socks5_tcp_rtt_ms(target_ip, target_port=80, proxy_host="127.0.0.1", proxy_
         t_probe = time.monotonic()
         sock.settimeout(max(0.05, deadline - time.monotonic()))
         sock.sendall(f"HEAD / HTTP/1.1\r\nHost: {ip_str}\r\nConnection: close\r\n\r\n".encode("ascii"))
-        reply = _recv_exact(sock, 5, deadline)
-        if not reply.startswith(b"HTTP/"):
+        status_line = _recv_status_line(sock, deadline, max_bytes=128)
+        if not _HTTP_STATUS_OK_RE.match(status_line):
             return None
         return round((time.monotonic() - t_probe) * 1000.0, 1)
     except ConnectionRefusedError:
@@ -1150,11 +1168,12 @@ def _humanize_probe_detail(cid, detail):
     return s
 
 
-def run_smoke_probe(release_lock=None):
+def run_smoke_probe(release_lock=None, lock_state=None):
     """Параллельная быстрая проверка 5 контуров и 4 инвариантов маршрутизации (без секретов, <= 3 с).
 
     Если передан release_lock, он удерживается до фактического завершения всех запущенных потоков
-    (при превышении 3.0 с ожидание выносится в фоновый reaper-поток).
+    (при превышении 3.0 с ожидание выносится в фоновый reaper-поток). Необязательный dict lock_state
+    получает ключ "handed_off": True сразу при передаче владения/освобождении лока.
     """
     try:
         xall_active = bool(bot_ext.xray_all_get_mode())
@@ -1183,7 +1202,7 @@ def run_smoke_probe(release_lock=None):
 
     def _run_routes():
         try:
-            items = list(bot_ext.probe_routes(timeout=0.2))
+            items = list(bot_ext.probe_routes(timeout=0.4))
         except Exception:
             items = []
         with out_lock:
@@ -1212,12 +1231,16 @@ def run_smoke_probe(release_lock=None):
                         t_a.join()
                 finally:
                     release_lock.release()
+            if isinstance(lock_state, dict):
+                lock_state["handed_off"] = True
             try:
                 threading.Thread(target=_reap, name="probe-reaper", daemon=True).start()
             except Exception as e:
                 _log_err_throttled("run_smoke_probe.reaper", e)
                 release_lock.release()
         else:
+            if isinstance(lock_state, dict):
+                lock_state["handed_off"] = True
             release_lock.release()
 
     results = []
@@ -1570,7 +1593,8 @@ def refresh_cache():
             snap["pw"] = "Н/Д"
 
         services, has_svc_out = _collect_services_status()
-        snap["services"] = services
+        if has_svc_out:
+            snap["services"] = services
 
         nat_out = bot_ext._run_out(["iptables", "-w", "5", "-t", "nat", "-S", "PREROUTING"], timeout=7)
         ag_active = services.get("AdGuardHome", False) if has_svc_out else None
@@ -5299,11 +5323,19 @@ def _schedule_delayed_systemctl(action, target=None, delay=_DELAYED_ACTION_SEC):
                 start_new_session=True,
             )
             try:
-                proc.wait(timeout=10)
-            except Exception:
-                pass
+                rc = proc.wait(timeout=10)
+            except sp.TimeoutExpired:
+                return
+            except Exception as e:
+                _log_err_throttled(f"delayed_systemctl.{action}.wait", e)
+                return
+            eff_rc = proc.returncode if isinstance(proc.returncode, int) else rc
+            if isinstance(eff_rc, int) and eff_rc != 0:
+                _log_err_throttled(f"delayed_systemctl.{action}.rc", RuntimeError(f"systemctl rc={eff_rc}"))
+                H._set_shutdown_scheduled(False)
         except Exception as e:
             _log_err_throttled(f"delayed_systemctl.{action}", e)
+            H._set_shutdown_scheduled(False)
 
     timer = threading.Timer(float(delay), _fire)
     timer.daemon = True
@@ -6136,7 +6168,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     _demo_probe_last_ts = prev_demo_ts
             s._send_json({"ok": False, "info": "Проверка уже выполняется..."}, status=409)
             return
-        handed_off = False
+        lock_state = {"handed_off": False}
         try:
             if not s._acquire_read_slot():
                 return
@@ -6146,8 +6178,7 @@ class H(http.server.BaseHTTPRequestHandler):
                         s.request.settimeout(10.0)
                     except Exception:
                         pass
-                res = run_smoke_probe(release_lock=_probe_lock)
-                handed_off = True
+                res = run_smoke_probe(release_lock=_probe_lock, lock_state=lock_state)
                 s._send_json(res, status=200)
             finally:
                 if getattr(s, "request", None) is not None:
@@ -6157,7 +6188,7 @@ class H(http.server.BaseHTTPRequestHandler):
                         pass
                 _read_sem.release()
         finally:
-            if not handed_off:
+            if not lock_state["handed_off"]:
                 if prev_demo_ts is not None:
                     with _demo_probe_lock:
                         _demo_probe_last_ts = prev_demo_ts

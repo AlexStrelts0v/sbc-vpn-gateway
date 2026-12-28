@@ -86,11 +86,19 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         with mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
             self.assertEqual(tg_bot._handle_ctl_payload({"action": "routes"})[0], 200)
 
-        with mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
+        with mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: True, __exit__=lambda s, *a: False)), \
              mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")), \
              mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_rst2:
             self.assertEqual(tg_bot._handle_ctl_payload({"action": "restart"})[0], 200)
         m_rst2.assert_called_once()
+
+        # Busy WG lock returns 409 immediately without invoking systemctl
+        with mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: False, __exit__=lambda s, *a: False)), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_sp_busy:
+            st_wb, body_wb = tg_bot._handle_ctl_payload({"action": "restart"})
+        self.assertEqual(st_wb, 409)
+        self.assertFalse(body_wb["ok"])
+        m_sp_busy.assert_not_called()
 
         # ag_pause validation, lock 409, success 0 & 15, failure 500 (no Telegram spam)
         for bad_min in (None, True, "15", 5, -1, 120):
@@ -135,7 +143,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
 
         # Telegram failure (send_alert or _ui raising) must NOT break 200 OK IPC and must mask token
         err_buf = io.StringIO()
-        tok = os.environ["TG_BOT_TOKEN"]
+        tok = tg_bot.TOK
         with mock.patch.object(tg_bot, "_pause_ag_core", return_value=(True, "", 1800000900)), \
              mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \
              mock.patch.object(tg_bot, "send_alert", side_effect=RuntimeError(f"TG down {tok}")), \
@@ -283,7 +291,7 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             (
                 {"action": "restart"},
                 [
-                    mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()),
+                    mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: True, __exit__=lambda s, *a: False)),
                     mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=1, stderr=huge_err)),
                 ],
             ),
@@ -513,8 +521,8 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             self.assertEqual(st, 400)
             self.assertFalse(body["ok"])
 
-        # wg-quick@wg0 goes through _wg_file_lock and resets TG pool
-        with mock.patch.object(bot_ext, "_wg_file_lock", return_value=mock.MagicMock()) as m_lk, \
+        # wg-quick@wg0 goes through non-blocking _try_wg_file_lock and resets TG pool
+        with mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: True, __exit__=lambda s, *a: False)) as m_lk, \
              mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_rst, \
              mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
             st, body = tg_bot._handle_ctl_payload({"action": "service_restart", "service": "wg-quick@wg0"})
@@ -522,6 +530,15 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         self.assertTrue(body["ok"])
         m_lk.assert_called_once()
         m_rst.assert_called_once()
+
+        # Busy WG lock on service_restart(wg-quick@wg0) returns 409 immediately
+        with mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: False, __exit__=lambda s, *a: False)), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_sp_sr_busy:
+            st_sb, body_sb = tg_bot._handle_ctl_payload({"action": "service_restart", "service": "wg-quick@wg0"})
+        self.assertEqual(st_sb, 409)
+        self.assertFalse(body_sb["ok"])
+        self.assertEqual(body_sb["service"], "wg-quick@wg0")
+        m_sp_sr_busy.assert_not_called()
 
         # xray-ai calls bot_ext.restart_service and resets TG pool
         with mock.patch.object(bot_ext, "restart_service", return_value=(True, "OK")) as m_rs, \
@@ -640,6 +657,107 @@ class TestBackupManifest(unittest.TestCase):
 
         self.assertEqual(len(tar_calls), 1)
         self.assertIn(custom_nm, tar_calls[0])
+
+    def test_secret_env_pop_and_sanitized_vpn_route_env(self):
+        # 1) tg-bot.py pops TG_BOT_TOKEN and VPNPI_GIT_TOKEN from os.environ on import
+        env_in = {
+            "TG_BOT_TOKEN": "987654:POP_TEST_TOKEN",
+            "VPNPI_GIT_TOKEN": "ghp_POP_GIT_TOKEN",
+            "DASH_PIN": "4321",
+            "TG_ADMIN_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env_in, clear=False):
+            mod = _load_mod("tg_bot_pop_test", "tg-bot.py")
+            self.assertEqual(mod.TOK, "987654:POP_TEST_TOKEN")
+            self.assertNotIn("TG_BOT_TOKEN", os.environ)
+            self.assertNotIn("VPNPI_GIT_TOKEN", os.environ)
+
+        # 2) _sanitized_subprocess_env removes all secret keys while preserving extra
+        with mock.patch.dict(os.environ, {
+            "TG_BOT_TOKEN": "tok-secret",
+            "VPNPI_GIT_TOKEN": "git-secret",
+            "DASH_PIN": "1234",
+            "PATH": "/usr/bin:/bin",
+        }, clear=False):
+            san = bot_ext._sanitized_subprocess_env({"SKIP_RU_DOWNLOAD": "1"})
+            for k in ("TG_BOT_TOKEN", "VPNPI_GIT_TOKEN", "DASH_PIN"):
+                self.assertNotIn(k, san)
+            self.assertEqual(san.get("SKIP_RU_DOWNLOAD"), "1")
+            self.assertEqual(san.get("PATH"), "/usr/bin:/bin")
+
+            # 3) _sync_bypass_mac_iptables passes sanitized env to vpn-route.sh
+            captured = []
+
+            def fake_run(cmd, **kw):
+                if cmd[0] == "iptables":
+                    return mock.Mock(returncode=1, stderr="")
+                if cmd[0] == "/etc/wireguard/vpn-route.sh":
+                    captured.append(kw.get("env") or {})
+                    return mock.Mock(returncode=0, stderr="")
+                return mock.Mock(returncode=0, stderr="")
+
+            with mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
+                ok_b, _ = bot_ext._sync_bypass_mac_iptables("aa:bb:cc:dd:ee:ff", True)
+            self.assertTrue(ok_b)
+            self.assertEqual(len(captured), 1)
+            for k in ("TG_BOT_TOKEN", "VPNPI_GIT_TOKEN", "DASH_PIN"):
+                self.assertNotIn(k, captured[0])
+
+            # 4) p2p_block_set passes sanitized env to vpn-route.sh
+            captured.clear()
+            with tempfile.TemporaryDirectory() as td:
+                flag = os.path.join(td, "p2p-block.flag")
+                with mock.patch.object(bot_ext, "P2P_BLOCK_FLAG", flag), \
+                     mock.patch.object(bot_ext, "vpn_route_file_lock", return_value=mock.MagicMock()), \
+                     mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
+                    ok_p, _ = bot_ext.p2p_block_set(True)
+            self.assertTrue(ok_p)
+            self.assertEqual(len(captured), 1)
+            for k in ("TG_BOT_TOKEN", "VPNPI_GIT_TOKEN", "DASH_PIN"):
+                self.assertNotIn(k, captured[0])
+
+            # 5) xray_all_set_mode passes sanitized env to vpn-route.sh
+            captured.clear()
+            with tempfile.TemporaryDirectory() as td:
+                flag = os.path.join(td, "xray-all.flag")
+                auto_flag = os.path.join(td, "xray-all-auto.flag")
+                cfg_p = os.path.join(td, "config.json")
+                with open(cfg_p, "w", encoding="utf-8") as cf:
+                    json.dump({
+                        "outbounds": [{
+                            "tag": "best",
+                            "protocol": "vless",
+                            "settings": {
+                                "address": "198.51.100.10",
+                                "port": 443,
+                                "id": "11111111-2222-3333-4444-555555555555",
+                                "encryption": "none",
+                            },
+                        }],
+                    }, cf)
+                with mock.patch.object(bot_ext, "XRAY_ALL_FLAG", flag), \
+                     mock.patch.object(bot_ext, "XRAY_ALL_AUTO_FLAG", auto_flag), \
+                     mock.patch.object(bot_ext, "XRAY_CFG", cfg_p), \
+                     mock.patch.object(bot_ext, "ai_node_file_lock", return_value=mock.MagicMock()), \
+                     mock.patch.object(bot_ext, "agh_file_lock", return_value=mock.MagicMock()), \
+                     mock.patch.object(bot_ext, "vpn_route_file_lock", return_value=mock.MagicMock()), \
+                     mock.patch.object(bot_ext, "_sync_xray_observatory_unlocked", return_value=(True, "")), \
+                     mock.patch.object(bot_ext, "ai_service_active", return_value=True), \
+                     mock.patch.object(bot_ext.sp, "run", side_effect=fake_run):
+                    ok_x, _ = bot_ext.xray_all_set_mode(True)
+            self.assertTrue(ok_x)
+            self.assertEqual(len(captured), 1)
+            for k in ("TG_BOT_TOKEN", "VPNPI_GIT_TOKEN", "DASH_PIN"):
+                self.assertNotIn(k, captured[0])
+
+            # 6) _handle_ctl_payload(routes) passes sanitized env to vpn-route.sh
+            captured.clear()
+            with mock.patch.object(tg_bot.subprocess, "run", side_effect=fake_run):
+                st_rt, _ = tg_bot._handle_ctl_payload({"action": "routes"})
+            self.assertEqual(st_rt, 200)
+            self.assertEqual(len(captured), 1)
+            for k in ("TG_BOT_TOKEN", "VPNPI_GIT_TOKEN", "DASH_PIN"):
+                self.assertNotIn(k, captured[0])
 
 
 if __name__ == "__main__":

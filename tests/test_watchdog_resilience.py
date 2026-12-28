@@ -575,13 +575,16 @@ class TestAiWatchdogAutoReplace(unittest.TestCase):
         probe_calls = []
 
         def _fake_head(host, port=80, timeout=1.5, iface="wg0", use_tls=False):
-            probe_calls.append((host, port, iface, use_tls))
+            probe_calls.append((host, port, iface, use_tls, timeout))
             return host == "8.8.8.8" and port == 443 and use_tls is True
 
         with mock.patch.object(bot_ext, "_wg_http_head_ok", side_effect=_fake_head), \
              mock.patch.object(bot_ext.sp, "run") as m_sp:
-            self.assertTrue(bot_ext._wg_probe(timeout=3.0))
-        self.assertEqual(probe_calls, [("1.1.1.1", 80, "wg0", False), ("8.8.8.8", 443, "wg0", True)])
+            self.assertTrue(bot_ext._wg_probe())
+        self.assertEqual([c[:4] for c in probe_calls], [("1.1.1.1", 80, "wg0", False), ("8.8.8.8", 443, "wg0", True)])
+        self.assertLessEqual(probe_calls[0][4], 1.5)
+        self.assertGreater(probe_calls[1][4], 1.5)
+        self.assertLessEqual(probe_calls[1][4], 2.5)
         m_sp.assert_not_called()
 
     def test_wg_guard_stepped_backoff_and_stable_reset(self):

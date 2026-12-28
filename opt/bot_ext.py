@@ -122,6 +122,15 @@ AI_SUB_ENV = "/etc/default/ai-sub"
 PI_DASH_ENV = "/etc/default/pi-dash"
 TG_BOT_ENV = "/etc/default/tg-bot"
 INSTALL_ENV = "/etc/vpnpi/install.env"
+_SECRET_ENV_KEYS = ("TG_BOT_TOKEN", "VPNPI_GIT_TOKEN", "DASH_PIN")
+
+
+def _sanitized_subprocess_env(extra=None):
+    """Возвращает копию os.environ без секретных переменных окружения."""
+    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV_KEYS}
+    if extra:
+        env.update(extra)
+    return env
 _GOMEMLIMIT_RE = re.compile(r"^[1-9][0-9]{0,3}(MiB|GiB|M|G)$")
 _IFACE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,15}$")
 _HWMON_CPU_DRIVERS = (
@@ -700,14 +709,15 @@ def _wg_http_head_ok(host, port=80, timeout=1.5, iface="wg0", use_tls=False):
                     pass
 
 
-def _wg_probe(timeout=3.0):
+def _wg_probe(timeout=4.0):
     """Проверяет реальный HTTP HEAD (2xx/3xx) сквозь wg0 с SO_BINDTODEVICE без subprocess/curl."""
     deadline = time.monotonic() + max(0.4, float(timeout))
     for host, port, use_tls in _WG_PROBE_TARGETS:
         rem = deadline - time.monotonic()
         if rem <= 0.1:
             break
-        if _wg_http_head_ok(host, port=port, timeout=min(1.5, rem), iface="wg0", use_tls=use_tls):
+        per_lim = 2.5 if use_tls else 1.5
+        if _wg_http_head_ok(host, port=port, timeout=min(per_lim, rem), iface="wg0", use_tls=use_tls):
             return True
     return False
 
@@ -1031,7 +1041,7 @@ def _check_route_world(timeout=2.5, nat_out=None):
     t0 = time.monotonic()
     if xray_all_get_mode():
         if nat_out is None:
-            nat_out = _run_out(["iptables", "-w", "2", "-t", "nat", "-S", "PREROUTING"], timeout=max(2.5, timeout))
+            nat_out = _run_out(["iptables", "-w", "2", "-t", "nat", "-S", "PREROUTING"], timeout=max(0.12, float(timeout)))
         ms = max(0, round((time.monotonic() - t0) * 1000))
         ok = any(
             "REDIRECT" in ln and "--to-ports 12345" in ln
@@ -1059,7 +1069,7 @@ def _check_route_ai(timeout=2.5, nat_out=None):
     t0 = time.monotonic()
     ipset_out = _run_out(["ipset", "-t", "list", "ai_ips"], timeout=max(0.15, timeout))
     if nat_out is None:
-        nat_out = _run_out(["iptables", "-w", "2", "-t", "nat", "-S", "PREROUTING"], timeout=max(2.5, timeout))
+        nat_out = _run_out(["iptables", "-w", "2", "-t", "nat", "-S", "PREROUTING"], timeout=max(0.12, float(timeout)))
     ms = max(0, round((time.monotonic() - t0) * 1000))
     set_exists = False
     entries = 0
@@ -1120,7 +1130,7 @@ def _check_route_ipv6(lan_if, timeout=2.5):
             fwd_val = f.read().strip()
     except OSError:
         fwd_val = ""
-    ip6_out = _run_out(["ip6tables", "-w", "2", "-S", "VPN_FORWARD6"], timeout=max(2.5, timeout))
+    ip6_out = _run_out(["ip6tables", "-w", "2", "-S", "VPN_FORWARD6"], timeout=max(0.12, float(timeout)))
     ms = max(0, round((time.monotonic() - t0) * 1000))
     fwd_off = (fwd_val == "0")
     ip6_lines = ip6_out.splitlines()
@@ -1154,7 +1164,7 @@ def probe_routes(timeout=2.5):
     """Быстрая read-only проверка 4 инвариантов маршрутизации с единым чтением nat PREROUTING."""
     lan_if = _lan_if_name()
     per = max(0.12, float(timeout))
-    ipt_timeout = max(2.5, per)
+    ipt_timeout = per
     nat_out = _run_out(["iptables", "-w", "2", "-t", "nat", "-S", "PREROUTING"], timeout=ipt_timeout)
     tasks = (
         lambda: _check_route_ru(lan_if, timeout=per),
@@ -1408,11 +1418,13 @@ def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
                 if not ln_bytes:
                     break
                 if len(ln_bytes) > _JOURNAL_MAX_LINE_BYTES:
-                    # Пропускаем остаток сверхдлинной строки до '\n'
-                    while not ln_bytes.endswith(b"\n"):
+                    # Пропускаем остаток сверхдлинной строки до '\n', учитывая её размер в общем бюджете
+                    total_bytes += len(ln_bytes)
+                    while not ln_bytes.endswith(b"\n") and total_bytes < _JOURNAL_MAX_TOTAL_BYTES:
                         skip = proc.stdout.readline(4096)
                         if not skip:
                             break
+                        total_bytes += len(skip)
                         ln_bytes = skip
                     continue
                 total_bytes += len(ln_bytes)
@@ -1442,7 +1454,13 @@ def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
                     pass
         if t_err is not None:
             t_err.join(timeout=1.0)
-        if proc is not None and proc.stderr is not None:
+            if t_err.is_alive() and proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                t_err.join(timeout=0.5)
+        if proc is not None and proc.stderr is not None and (t_err is None or not t_err.is_alive()):
             try:
                 proc.stderr.close()
             except Exception:
@@ -4290,10 +4308,11 @@ def xray_all_set_mode(enable, auto=False):
                         _safe_sync_obs()
                         return False, "Не удалось запустить xray-ai — аварийный режим не включён."
 
-                env = dict(os.environ)
-                env["VPN_ROUTE_LOCK_HELD"] = "1"
-                env["SKIP_RU_DOWNLOAD"] = "1"
-                env["FLUSH_CONNTRACK"] = "1"
+                env = _sanitized_subprocess_env({
+                    "VPN_ROUTE_LOCK_HELD": "1",
+                    "SKIP_RU_DOWNLOAD": "1",
+                    "FLUSH_CONNTRACK": "1",
+                })
                 try:
                     res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30, env=env)
                 except (sp.TimeoutExpired, OSError) as e:
@@ -9565,6 +9584,8 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             'for sec in secrets:\n'
             '    if len(sec) >= 6:\n'
             '        tail = tail.replace(sec, "***")\n'
+            '    elif len(sec) >= 4:\n'
+            '        tail = re.sub(r"(?<![0-9A-Za-z])" + re.escape(sec) + r"(?![0-9A-Za-z])", "***", tail)\n'
             'tail = re.sub(r"/bot\\d+(?::|%3[aA])[A-Za-z0-9_-]{10,}", "/bot***", tail)\n'
             'tail = re.sub(r"(?i)((?:PrivateKey|PresharedKey)\\s*=\\s*)(\\S+)", r"\\1<secret>", tail)\n'
             'tail = re.sub(r"(?:https?|vless|trojan|ss|ssr|vmess|hysteria2|hy2)://[^\\s\'\\"<>]+", "<url>", tail, flags=re.I)\n'
@@ -9847,8 +9868,7 @@ def swap_wg(raw, m, g, edit=None, mid=None):
             return ok_r
 
         def _rerun_routes():
-            env_rb = dict(os.environ)
-            env_rb["SKIP_RU_DOWNLOAD"] = "1"
+            env_rb = _sanitized_subprocess_env({"SKIP_RU_DOWNLOAD": "1"})
             try:
                 sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=45, env=env_rb)
             except Exception:
@@ -9950,9 +9970,10 @@ def _sync_bypass_mac_iptables(mac, add):
         for tbl, chain in (("mangle", "BYPASS_MAC"), ("nat", "BYPASS_MAC"), ("nat", "BYPASS_MAC_DNS"), ("filter", "BYPASS_MAC")):
             chk_chain = sp.run(["iptables", "-w", "5", "-t", tbl, "-L", chain, "-n"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
             if chk_chain.returncode != 0:
-                env = dict(os.environ)
-                env["VPN_ROUTE_LOCK_HELD"] = "1"
-                env["SKIP_RU_DOWNLOAD"] = "1"
+                env = _sanitized_subprocess_env({
+                    "VPN_ROUTE_LOCK_HELD": "1",
+                    "SKIP_RU_DOWNLOAD": "1",
+                })
                 res = sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=30, env=env)
                 if res.returncode != 0:
                     return False, _redact_sub_secrets(res.stderr.strip()) or f"Ошибка vpn-route.sh (код {res.returncode})"
@@ -11154,8 +11175,7 @@ def wg_switch_profile(name):
                 sp.run(["systemctl", "restart", "wg-quick@wg0"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=30)
             except Exception:
                 pass
-            env_rb = dict(os.environ)
-            env_rb["SKIP_RU_DOWNLOAD"] = "1"
+            env_rb = _sanitized_subprocess_env({"SKIP_RU_DOWNLOAD": "1"})
             try:
                 sp.run(["/etc/wireguard/vpn-route.sh"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=45, env=env_rb)
             except Exception:
@@ -11201,6 +11221,7 @@ def wg_switch_profile(name):
                 fl_res = sp.run(
                     ["/etc/wireguard/vpn-route.sh", "--flush-only"],
                     stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=20,
+                    env=_sanitized_subprocess_env(),
                 )
                 if fl_res.returncode != 0:
                     err = _redact_sub_secrets((fl_res.stderr or "").strip()[:200]) or f"код {fl_res.returncode}"
@@ -11246,9 +11267,10 @@ def p2p_block_set(enabled):
                 _fsync_dir(os.path.dirname(P2P_BLOCK_FLAG) or ".")
         except OSError as e:
             return False, f"Ошибка обновления p2p-block.flag: {e}"
-        env = dict(os.environ)
-        env["SKIP_RU_DOWNLOAD"] = "1"
-        env["VPN_ROUTE_LOCK_HELD"] = "1"
+        env = _sanitized_subprocess_env({
+            "SKIP_RU_DOWNLOAD": "1",
+            "VPN_ROUTE_LOCK_HELD": "1",
+        })
         try:
             res = sp.run(
                 ["/etc/wireguard/vpn-route.sh"],

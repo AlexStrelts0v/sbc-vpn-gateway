@@ -836,6 +836,95 @@ class TestProjectSelfUpdate(unittest.TestCase):
         m_msg2.assert_not_called()
         m_ed2.assert_called_once()
 
+    def test_runner_script_masks_short_4_and_5_char_dash_pin(self):
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            for cand in (r"C:\Program Files\Git\bin\bash.exe", "/bin/bash", "/usr/bin/bash"):
+                if os.path.exists(cand):
+                    bash_bin = cand
+                    break
+        if not bash_bin:
+            self.skipTest("bash binary not installed")
+
+        for pin_val, sample_line, bad_sub, good_sub in (
+            ("4821", "err pin=4821 id=948210 end 4821", "pin=4821", "948210"),
+            ("59317", "err pin=59317 id=1593179 end", "pin=59317", "1593179"),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                root_real = os.path.realpath(td)
+                stage_dir = os.path.join(root_real, f"vpnpi-upd-pin{len(pin_val)}")
+                upd_dir = os.path.join(stage_dir, "src")
+                os.makedirs(upd_dir, exist_ok=True)
+                prep_f = os.path.join(root_real, "prep.json")
+                res_f = os.path.join(root_real, "res.json")
+                env_f = os.path.join(root_real, "pi-dash.env")
+                fake_bin = os.path.join(root_real, "fakebin")
+                os.makedirs(fake_bin, exist_ok=True)
+                if os.name == "nt":
+                    py_fwd = sys.executable.replace("\\", "/")
+                    py3_shim = os.path.join(fake_bin, "python3")
+                    with open(py3_shim, "w", encoding="utf-8", newline="\n") as sf:
+                        sf.write(f'#!/bin/bash\nexec "{py_fwd}" "$@"\n')
+                    os.chmod(py3_shim, 0o755)
+                else:
+                    os.symlink(sys.executable, os.path.join(fake_bin, "python3"))
+
+                with open(env_f, "w", encoding="utf-8", newline="\n") as ef:
+                    ef.write(f"DASH_PIN={pin_val}\n")
+
+                fake_update = os.path.join(upd_dir, "update.sh")
+                with open(fake_update, "w", encoding="utf-8", newline="\n") as uf:
+                    uf.write(f'#!/bin/bash\necho "{sample_line}"\n')
+                os.chmod(fake_update, 0o755)
+
+                meta = {
+                    "repo": "acme/gw",
+                    "mode": "releases",
+                    "ref": "v2.1.0",
+                    "version": "v2.1.0",
+                    "sha": "b" * 40,
+                    "stage_dir": stage_dir,
+                    "dir": upd_dir,
+                    "prepared_at": int(time.time()),
+                }
+                with open(prep_f, "w", encoding="utf-8") as pf:
+                    json.dump(meta, pf)
+
+                captured = []
+
+                def _fake_write(path, content, _env_f=env_f):
+                    patched = content.replace('"/etc/default/pi-dash"', json.dumps(_env_f))
+                    with open(path, "w", encoding="utf-8", newline="\n") as rf:
+                        rf.write(patched)
+                    os.chmod(path, 0o755)
+
+                def _fake_sr(cmd, **_kw):
+                    captured.append(cmd)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                with mock.patch.object(bot_ext, "_project_upd_root", return_value=root_real), \
+                     mock.patch.object(bot_ext, "PROJECT_PREP_FILE", prep_f), \
+                     mock.patch.object(bot_ext, "PROJECT_RESULT_FILE", res_f), \
+                     mock.patch.object(bot_ext, "_self_update_active", return_value=False), \
+                     mock.patch.object(bot_ext.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                     mock.patch.object(bot_ext, "_write_self_update_runner", side_effect=_fake_write), \
+                     mock.patch.object(bot_ext.sp, "run", side_effect=_fake_sr):
+                    ap = bot_ext.apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=meta["prepared_at"])
+
+                self.assertTrue(ap["ok"], ap)
+                cmd = captured[0]
+                env_sh = dict(os.environ)
+                env_sh["PATH"] = fake_bin + os.pathsep + env_sh.get("PATH", "")
+                bash_idx = cmd.index("/bin/bash")
+                run_args = [a.replace("\\", "/") for a in cmd[bash_idx + 1:]]
+                proc = sp.run([bash_bin, *run_args], env=env_sh, capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                with open(res_f, "r", encoding="utf-8") as rf:
+                    tail = json.load(rf)["output_tail"]
+                self.assertNotIn(bad_sub, tail)
+                self.assertIn("pin=***", tail)
+                self.assertIn(good_sub, tail)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -403,6 +403,35 @@ class TestSmokeProbeRoutes(unittest.TestCase):
         for x in items:
             self.assertTrue(x["ok"], x)
 
+    def test_probe_routes_respects_short_timeout_budget(self):
+        seen_timeouts = []
+
+        def fake_run_out(cmd, timeout=0.2):
+            seen_timeouts.append((cmd[0], timeout))
+            return ""
+
+        with mock.patch.object(bot_ext, "_lan_if_name", return_value="eth0"), \
+             mock.patch.object(bot_ext, "_run_out", side_effect=fake_run_out), \
+             mock.patch("builtins.open", mock.mock_open(read_data="0\n")):
+            items = bot_ext.probe_routes(timeout=0.2)
+        self.assertEqual(len(items), 4)
+        self.assertTrue(any(c == "iptables" for c, _ in seen_timeouts))
+        for cmd0, tval in seen_timeouts:
+            self.assertLessEqual(tval, 0.2, msg=f"{cmd0} inflated timeout to {tval}")
+
+        # Direct helper calls also honor caller timeout (never forced to >= 2.5)
+        direct_t = []
+        with mock.patch.object(bot_ext, "_run_out", side_effect=lambda c, timeout=0.2: (direct_t.append((c[0], timeout)), "")[1]), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \
+             mock.patch.object(bot_ext.os.path, "exists", return_value=True), \
+             mock.patch("builtins.open", mock.mock_open(read_data="0\n")):
+            bot_ext._check_route_world(timeout=0.2, nat_out=None)
+            bot_ext._check_route_ai(timeout=0.2, nat_out=None)
+            bot_ext._check_route_ipv6("eth0", timeout=0.2)
+        self.assertTrue(any(c == "iptables" for c, _ in direct_t))
+        self.assertTrue(any(c == "ip6tables" for c, _ in direct_t))
+        for cmd0, tval in direct_t:
+            self.assertLessEqual(tval, 0.2, msg=f"{cmd0} direct call inflated timeout to {tval}")
 
 
 if __name__ == "__main__":
