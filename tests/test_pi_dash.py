@@ -3921,7 +3921,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         # 6) Mobile CSS, System card order, expbtn location, and frontend reliability guards
         html = pi_dash.P
         self.assertIn(".live-strip .live-box.live-ping{grid-column:1 / -1}", html)
-        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}", html)
+        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}", html)
         self.assertLess(html.index("id=svcmgrcard"), html.index("id=sysbottom"))
         self.assertLess(html.index("id=sysbottom"), html.index("id=updcard"))
         log_ctrls = re.search(r"<div class=log-ctrls>(.*?)</div>", html, re.S).group(1)
@@ -4064,6 +4064,58 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertIn("ArrowUp", html)
         for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "confirm(", "alert("):
             self.assertNotIn(bad, html)
+
+    def test_logunitmenu_opaque_stacking_probe_dot_and_unified_svc_labels(self):
+        html = pi_dash.P
+        # 1) Opaque #logunitmenu without nested backdrop-filter + elevated stacking context on open
+        self.assertIn("--dd-bg:#11192b;", html)
+        self.assertIn("--dd-bg:#ffffff;", html)
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", html)
+        self.assertIn(".log-dd.open{z-index:46}", html)
+        m_menu_css = re.search(r"\.log-dd-menu\{([^}]*)\}", html)
+        self.assertIsNotNone(m_menu_css)
+        menu_css = m_menu_css.group(1)
+        self.assertIn("background:var(--dd-bg)", menu_css)
+        self.assertIn("max-height:min(340px,65vh)", menu_css)
+        self.assertIn("overflow-y:auto", menu_css)
+        self.assertNotIn("backdrop-filter", menu_css)
+        self.assertIn('[data-theme="light"] .log-dd-opt:hover', html)
+        self.assertIn('lc.classList.add("dd-open")', html)
+        self.assertIn('sb.classList.add("dd-open")', html)
+        self.assertIn('lc.classList.remove("dd-open")', html)
+        self.assertIn('sb.classList.remove("dd-open")', html)
+        self.assertIn('closeLogUnitMenu(false)', html)
+
+        # 2) Detailed probe dot color synced with latency threshold (>= 120 ms -> warn)
+        m_pmap = re.search(r"function renderProbeMap\(\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_pmap)
+        pmap_js = m_pmap.group(1)
+        self.assertIn(
+            'const isWarn=!!(r.ok&&(r.status==="warn"||r.code==="WARN"||(isNumVal(r.ms)&&Number(r.ms)>=120)));',
+            pmap_js,
+        )
+        self.assertIn('lbl.appendChild(mkEl("span","dot "+(!r.ok?"off":(isWarn?"warn":"on"))));', pmap_js)
+        self.assertIn('ms.style.color=!r.ok?"var(--err)":(isWarn?"var(--warn)":"var(--ok)");', pmap_js)
+        self.assertIn('bf.style.background=!r.ok?"var(--grad-err)":(isWarn?"var(--grad-warn)":"var(--grad-ok)");', pmap_js)
+
+        # Mini chips share slowOrWarn check
+        m_pmini = re.search(r"function renderProbeMini\(\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_pmini)
+        self.assertIn('const slowOrWarn=!!(r.status==="warn"||r.code==="WARN"||(isNumVal(r.ms)&&mv>=120));', m_pmini.group(1))
+
+        # 3) Unified 6 service pill labels in Python & JS + 2-column mobile grid
+        expected_svcs = (
+            ("wg-quick@wg0", "WireGuard (wg0)"),
+            ("AdGuardHome", "AdGuard"),
+            ("xray-ai", "Xray"),
+            ("tg-bot", "Telegram-бот"),
+            ("pi-dash", "Веб-панель"),
+            ("tailscaled", "Tailscale"),
+        )
+        self.assertEqual(pi_dash._SERVICES, expected_svcs)
+        for unit, lbl in expected_svcs:
+            self.assertIn(f'["{unit}","{lbl}"]', html)
+        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}", html)
 
 
 if __name__ == "__main__":

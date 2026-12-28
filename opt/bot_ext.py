@@ -633,17 +633,82 @@ def q_dns(d):
         return ""
 
 
-def _wg_probe():
-    for target in ("https://8.8.8.8", "https://1.1.1.1"):
+_WG_PROBE_HTTP_OK_RE = re.compile(rb"^HTTP/1\.[01]\s+([23]\d\d)(?:\s|$)")
+_WG_PROBE_TARGETS = (
+    ("1.1.1.1", 80, False),
+    ("8.8.8.8", 443, True),
+)
+_wg_probe_ssl_ctx = None
+_wg_probe_ssl_lock = threading.Lock()
+
+
+def _get_wg_probe_ssl_ctx():
+    global _wg_probe_ssl_ctx
+    with _wg_probe_ssl_lock:
+        if _wg_probe_ssl_ctx is None:
+            _wg_probe_ssl_ctx = ssl.create_default_context()
+        return _wg_probe_ssl_ctx
+
+
+def _wg_http_head_ok(host, port=80, timeout=1.5, iface="wg0", use_tls=False):
+    """Честная проверка связности через iface: SO_BINDTODEVICE (fail-closed) + HTTP HEAD (2xx/3xx)."""
+    if not sys.platform.startswith("linux") or not hasattr(socket, "SO_BINDTODEVICE"):
+        return False
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    sock = None
+    conn = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(max(0.05, deadline - time.monotonic()))
         try:
-            rc = sp.run(
-                ["curl", "-4", "--interface", "wg0", "-skIm3", "-o", "/dev/null", target],
-                stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5
-            ).returncode
-            if rc == 0:
-                return True
-        except Exception:
-            pass
+            sock.setsockopt(socket.SOL_SOCKET, _SO_BINDTODEVICE, str(iface).encode("ascii") + b"\x00")
+        except OSError:
+            return False
+        sock.connect((str(host), int(port)))
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return False
+        sock.settimeout(rem)
+        if use_tls:
+            conn = _get_wg_probe_ssl_ctx().wrap_socket(sock, server_hostname=str(host))
+            sock = None
+        else:
+            conn = sock
+            sock = None
+        req = f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii")
+        conn.sendall(req)
+        buf = bytearray()
+        while len(buf) < 128 and b"\n" not in buf:
+            rem = deadline - time.monotonic()
+            if rem <= 0.02:
+                return False
+            conn.settimeout(rem)
+            chunk = conn.recv(64)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        line = bytes(buf).split(b"\n", 1)[0].rstrip(b"\r")
+        return bool(_WG_PROBE_HTTP_OK_RE.match(line))
+    except OSError:
+        return False
+    finally:
+        for s_obj in (conn, sock):
+            if s_obj is not None:
+                try:
+                    s_obj.close()
+                except OSError:
+                    pass
+
+
+def _wg_probe(timeout=3.0):
+    """Проверяет реальный HTTP HEAD (2xx/3xx) сквозь wg0 с SO_BINDTODEVICE без subprocess/curl."""
+    deadline = time.monotonic() + max(0.4, float(timeout))
+    for host, port, use_tls in _WG_PROBE_TARGETS:
+        rem = deadline - time.monotonic()
+        if rem <= 0.1:
+            break
+        if _wg_http_head_ok(host, port=port, timeout=min(1.5, rem), iface="wg0", use_tls=use_tls):
+            return True
     return False
 
 

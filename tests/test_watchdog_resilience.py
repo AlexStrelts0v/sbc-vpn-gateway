@@ -503,6 +503,178 @@ class TestAiWatchdogAutoReplace(unittest.TestCase):
              mock.patch.object(tg_bot.time, "sleep", return_value=None):
             self.assertFalse(tg_bot._wait_for_local_dns(timeout=1.0))
 
+    def test_wg_http_head_probe_strict_bind_and_status_code(self):
+        # 1) Fail-closed when SO_BINDTODEVICE raises OSError (connect must not be called)
+        calls = []
+
+        class _BindFailSock:
+            def __init__(self, *a, **kw):
+                pass
+
+            def settimeout(self, _t):
+                pass
+
+            def setsockopt(self, *a, **kw):
+                calls.append(("setsockopt", a))
+                raise OSError("EPERM")
+
+            def connect(self, addr):
+                calls.append(("connect", addr))
+
+            def close(self):
+                pass
+
+        with mock.patch.object(bot_ext.sys, "platform", "linux"), \
+             mock.patch.object(bot_ext.socket, "SO_BINDTODEVICE", 25, create=True), \
+             mock.patch.object(bot_ext.socket, "socket", _BindFailSock):
+            self.assertFalse(bot_ext._wg_http_head_ok("1.1.1.1", 80, timeout=1.0, iface="wg0"))
+        self.assertEqual(len([c for c in calls if c[0] == "connect"]), 0)
+
+        # 2) Rejects empty reply, garbage, 403, 502; accepts 200 and 301
+        def _run_reply(reply_bytes):
+            seen = {"sockopts": [], "sent": b""}
+
+            class _ReplySock:
+                def __init__(self, *a, **kw):
+                    self._chunks = [reply_bytes] if reply_bytes else []
+
+                def settimeout(self, _t):
+                    pass
+
+                def setsockopt(self, level, opt, val):
+                    seen["sockopts"].append((level, opt, val))
+
+                def connect(self, addr):
+                    seen["addr"] = addr
+
+                def sendall(self, data):
+                    seen["sent"] += data
+
+                def recv(self, _n):
+                    return self._chunks.pop(0) if self._chunks else b""
+
+                def close(self):
+                    pass
+
+            with mock.patch.object(bot_ext.sys, "platform", "linux"), \
+                 mock.patch.object(bot_ext.socket, "SO_BINDTODEVICE", 25, create=True), \
+                 mock.patch.object(bot_ext.socket, "socket", _ReplySock):
+                ok = bot_ext._wg_http_head_ok("1.1.1.1", 80, timeout=1.0, iface="wg0")
+            return ok, seen
+
+        for bad_reply in (b"", b"SYNACK", b"HTTP/1.1 502 Bad Gateway\r\n", b"HTTP/1.1 403 Forbidden\r\n"):
+            ok, _ = _run_reply(bad_reply)
+            self.assertFalse(ok, f"Should reject {bad_reply!r}")
+        for good_reply in (b"HTTP/1.1 301 Moved Permanently\r\n", b"HTTP/1.0 200 OK\r\n"):
+            ok, seen = _run_reply(good_reply)
+            self.assertTrue(ok, f"Should accept {good_reply!r}")
+            self.assertEqual(seen["sockopts"][0][2], b"wg0\x00")
+            self.assertTrue(seen["sent"].startswith(b"HEAD / HTTP/1.1\r\n"))
+
+        # 3) _wg_probe falls back from 1.1.1.1:80 to 8.8.8.8:443 (TLS) without calling curl/subprocess
+        probe_calls = []
+
+        def _fake_head(host, port=80, timeout=1.5, iface="wg0", use_tls=False):
+            probe_calls.append((host, port, iface, use_tls))
+            return host == "8.8.8.8" and port == 443 and use_tls is True
+
+        with mock.patch.object(bot_ext, "_wg_http_head_ok", side_effect=_fake_head), \
+             mock.patch.object(bot_ext.sp, "run") as m_sp:
+            self.assertTrue(bot_ext._wg_probe(timeout=3.0))
+        self.assertEqual(probe_calls, [("1.1.1.1", 80, "wg0", False), ("8.8.8.8", 443, "wg0", True)])
+        m_sp.assert_not_called()
+
+    def test_wg_guard_stepped_backoff_and_stable_reset(self):
+        env = {"xall": False, "auto": False, "wg_ok": False}
+        alerts = []
+        st = tg_bot._new_wg_guard_state()
+
+        def _fake_set(enable, auto=False):
+            env["xall"] = enable
+            env["auto"] = enable and auto
+            return True, "OK"
+
+        def _drive_failover(t0):
+            env["wg_ok"] = False
+            st["fail"] = tg_bot._WG_FAILOVER_FAIL - 1
+            return tg_bot._guard_wg_step(st, t0, alerts.append)
+
+        def _drive_streak(t0, count):
+            env["wg_ok"] = True
+            res = None
+            for i in range(count):
+                res = tg_bot._guard_wg_step(st, t0 + i * 20.0, alerts.append)
+            return res
+
+        with mock.patch.object(bot_ext, "xray_all_get_mode", side_effect=lambda: env["xall"]), \
+             mock.patch.object(bot_ext, "xray_all_is_auto", side_effect=lambda: env["auto"]), \
+             mock.patch.object(bot_ext, "xray_all_set_mode", side_effect=_fake_set), \
+             mock.patch.object(bot_ext, "wg_ok", side_effect=lambda: env["wg_ok"]), \
+             mock.patch.object(bot_ext, "wg_handshake_age_sec", return_value=120), \
+             mock.patch.object(bot_ext, "gateway_ok", return_value=True), \
+             mock.patch.object(bot_ext, "isp_direct_ok", return_value=True), \
+             mock.patch.object(bot_ext, "xray_all_candidate_ready", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_exists", return_value=True), \
+             mock.patch.object(bot_ext, "ai_fast_summary", return_value="fast-1"), \
+             mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()):
+            # Failover #1 -> backoff level 0 (600s = 10 min)
+            self.assertEqual(_drive_failover(1000.0), "auto_failover_on")
+            self.assertEqual(st["auto_backoff_level"], 0)
+            self.assertEqual(_drive_streak(1020.0, 17), "auto_recovering")
+            # A single failure resets consecutive streak back to 0 (and enters throttled auto_waiting)
+            env["wg_ok"] = False
+            self.assertEqual(tg_bot._guard_wg_step(st, 1360.0, alerts.append), "auto_waiting")
+            self.assertEqual(st["wg_ok_streak"], 0)
+            # First two ticks after down_tick=1 are throttled until down_ticks % 3 == 0
+            env["wg_ok"] = True
+            self.assertEqual(tg_bot._guard_wg_step(st, 1380.0, alerts.append), "auto_waiting")
+            self.assertEqual(tg_bot._guard_wg_step(st, 1400.0, alerts.append), "auto_waiting")
+            # Complete 18 consecutive checks past 600s -> auto_recovered
+            self.assertEqual(_drive_streak(1420.0, 17), "auto_recovering")
+            self.assertEqual(tg_bot._guard_wg_step(st, 1760.0, alerts.append), "auto_recovered")
+            self.assertFalse(env["xall"])
+
+            # Quick relapse (120s later, < 3600s) -> failover #2 -> backoff level 1 (1800s = 30 min)
+            self.assertEqual(_drive_failover(1840.0), "auto_failover_on")
+            self.assertEqual(st["auto_backoff_level"], 1)
+            self.assertEqual(_drive_streak(2200.0, 18), "auto_recovering")  # elapsed 700s < 1800s
+            self.assertTrue(env["xall"])
+            self.assertEqual(tg_bot._guard_wg_step(st, 3640.0, alerts.append), "auto_recovered")  # 1800s elapsed
+            self.assertFalse(env["xall"])
+
+            # Quick relapse again -> failover #3 -> backoff level 2 (3600s = 60 min)
+            self.assertEqual(_drive_failover(3760.0), "auto_failover_on")
+            self.assertEqual(st["auto_backoff_level"], 2)
+            self.assertEqual(_drive_streak(5300.0, 18), "auto_recovering")  # elapsed 1880s < 3600s
+            self.assertTrue(env["xall"])
+            self.assertEqual(tg_bot._guard_wg_step(st, 7360.0, alerts.append), "auto_recovered")  # 3600s elapsed
+            self.assertFalse(env["xall"])
+
+            # Third quick relapse stays capped at level 2 (3600s)
+            self.assertEqual(_drive_failover(7500.0), "auto_failover_on")
+            self.assertEqual(st["auto_backoff_level"], 2)
+            self.assertEqual(_drive_streak(10700.0, 18), "auto_recovering")  # elapsed 3540s < 3600s
+            self.assertEqual(tg_bot._guard_wg_step(st, 11100.0, alerts.append), "auto_recovered")
+
+            # Stable wg0 for >= 3600s resets backoff level to 0
+            env["wg_ok"] = True
+            self.assertEqual(tg_bot._guard_wg_step(st, 11200.0, alerts.append), "wg_ok")
+            self.assertEqual(st["auto_backoff_level"], 2)
+            self.assertEqual(tg_bot._guard_wg_step(st, 14700.0, alerts.append), "wg_ok")  # 3600s after 11100
+            self.assertEqual(st["auto_backoff_level"], 0)
+
+            # Next failover starts back at level 0 (600s)
+            self.assertEqual(_drive_failover(14800.0), "auto_failover_on")
+            self.assertEqual(st["auto_backoff_level"], 0)
+
+            # Manual xray-all (auto=False) is never touched and resets backoff cleanly
+            env["xall"] = True
+            env["auto"] = False
+            st["auto_backoff_level"] = 2
+            self.assertEqual(tg_bot._guard_wg_step(st, 15000.0, alerts.append), "manual_xray_all")
+            self.assertEqual(st["auto_backoff_level"], 0)
+            self.assertTrue(env["xall"])
+
 
 if __name__ == "__main__":
     unittest.main()

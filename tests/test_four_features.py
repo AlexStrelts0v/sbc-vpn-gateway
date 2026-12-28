@@ -219,6 +219,7 @@ class TestWgProfiles(unittest.TestCase):
             with mock.patch.object(bot_ext, "WG_PROFILES_DIR", pdir), \
                  mock.patch.object(bot_ext, "WG_CONF", wg_conf), \
                  mock.patch.object(bot_ext, "WG_PROFILE_NAME_FILE", name_file), \
+                 mock.patch.object(bot_ext, "_wg_probe", return_value=True), \
                  mock.patch.object(bot_ext.sp, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
                 ok_bad, err_bad = bot_ext.wg_switch_profile("../wg0")
                 self.assertFalse(ok_bad)

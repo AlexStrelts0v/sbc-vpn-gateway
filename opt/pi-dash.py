@@ -139,12 +139,12 @@ _MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 _PING_TIME_RE = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.I)
 
 _SERVICES = (
-    ("wg-quick@wg0", "wg0"),
+    ("wg-quick@wg0", "WireGuard (wg0)"),
     ("AdGuardHome", "AdGuard"),
-    ("xray-ai", "xray-ai"),
-    ("tg-bot", "tg-bot"),
-    ("pi-dash", "pi-dash"),
-    ("tailscaled", "tailscaled"),
+    ("xray-ai", "Xray"),
+    ("tg-bot", "Telegram-бот"),
+    ("pi-dash", "Веб-панель"),
+    ("tailscaled", "Tailscale"),
 )
 
 
@@ -1786,6 +1786,8 @@ P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewpo
   --glass-spec-soft:inset 0 1px 0 rgba(255,255,255,.10);
   --glass-shadow:0 12px 36px rgba(0,0,0,.45);
   --glass-modal:linear-gradient(165deg,rgba(20,27,44,.86),rgba(10,14,24,.80));
+  --dd-bg:#11192b;
+  --dd-bd:rgba(148,163,184,.28);
   --card-sub:rgba(255,255,255,.032);
   --card-hover:rgba(255,255,255,.075);
   --text:#f1f5f9;
@@ -1840,6 +1842,8 @@ P = r"""<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewpo
   --glass-spec-soft:inset 0 1px 0 rgba(255,255,255,.85);
   --glass-shadow:0 10px 30px rgba(15,23,42,.07);
   --glass-modal:linear-gradient(165deg,rgba(255,255,255,.92),rgba(245,249,255,.84));
+  --dd-bg:#ffffff;
+  --dd-bd:rgba(15,23,42,.18);
   --card-sub:rgba(255,255,255,.46);
   --card-hover:rgba(255,255,255,.75);
   --text:#0f172a;
@@ -2127,7 +2131,9 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .log-lv.err{background:var(--err-bg);color:var(--err)}
 .log-txt{color:var(--text);overflow-wrap:anywhere;flex:1;min-width:160px}
 .log-ctrls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}
 .log-dd{position:relative;display:inline-flex;align-items:center}
+.log-dd.open{z-index:46}
 .log-dd-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:7px;height:30px;min-width:128px;max-width:200px;padding:0 9px 0 10px;border-radius:9px;border:1px solid var(--glass-border);background:var(--ctrl-bg);color:var(--ctrl-text);font-size:11.5px;font-weight:600;font-family:inherit;outline:none;cursor:pointer;box-shadow:var(--glass-spec-soft);transition:background .15s,border-color .15s,box-shadow .15s}
 .log-dd-btn:hover{background:var(--glass-hover);border-color:var(--glass-border-strong)}
 .log-dd-btn:focus-visible{box-shadow:var(--focus-ring)}
@@ -2135,12 +2141,14 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .log-dd-lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .log-dd-chev{width:13px;height:13px;color:var(--text-muted);flex-shrink:0;transition:transform .16s ease}
 .log-dd.open .log-dd-chev{transform:rotate(180deg);color:var(--accent)}
-.log-dd-menu{position:absolute;top:calc(100% + 5px);left:0;min-width:184px;max-width:calc(100vw - 40px);padding:5px;border-radius:12px;border:1px solid var(--glass-border-strong);background:var(--glass-modal);backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);box-shadow:var(--glass-spec),0 14px 36px rgba(0,0,0,.46);z-index:45;display:flex;flex-direction:column;gap:2px}
-[data-theme="light"] .log-dd-menu{box-shadow:inset 0 1px 0 #fff,0 14px 34px rgba(15,23,42,.16)}
+.log-dd-menu{position:absolute;top:calc(100% + 5px);left:0;min-width:196px;max-width:calc(100vw - 36px);max-height:min(340px,65vh);overflow-y:auto;padding:5px;border-radius:12px;border:1px solid var(--dd-bd);background:var(--dd-bg);box-shadow:var(--glass-spec),0 18px 42px rgba(0,0,0,.62);z-index:45;display:flex;flex-direction:column;gap:2px}
+[data-theme="light"] .log-dd-menu{box-shadow:inset 0 1px 0 #fff,0 16px 38px rgba(15,23,42,.20)}
 .log-dd-menu[hidden]{display:none}
 .log-dd-opt{display:flex;align-items:center;justify-content:space-between;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text);font-size:12.5px;font-weight:500;font-family:inherit;text-align:left;cursor:pointer;outline:none;transition:background .12s,color .12s,border-color .12s}
 .log-dd-opt:hover,.log-dd-opt:focus-visible{background:var(--glass-hover);border-color:var(--glass-border-soft)}
+[data-theme="light"] .log-dd-opt:hover,[data-theme="light"] .log-dd-opt:focus-visible{background:rgba(15,23,42,.06);border-color:rgba(15,23,42,.08)}
 .log-dd-opt.active{background:var(--accent-soft);color:var(--accent);border-color:rgba(56,189,248,.32);font-weight:600}
+[data-theme="light"] .log-dd-opt.active{border-color:rgba(3,105,161,.28)}
 .log-dd-opt.active::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--accent);flex-shrink:0;margin-left:8px}
 .log-empty{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;color:var(--text-muted);font-size:12px}
 
@@ -2215,8 +2223,8 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
   .mem-grid{grid-template-columns:1fr}
   .live-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
   .live-strip .live-box.live-ping{grid-column:1 / -1}
-  .svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
-  .svc{justify-content:center;padding:5px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .svcs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+  .svc{justify-content:center;padding:5px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .probe-mini{grid-template-columns:repeat(3,minmax(0,1fr))}
   .svc-mgr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .topbar-in{padding:9px 10px}
@@ -3101,6 +3109,7 @@ let activeTab="overview";
 function setTab(name){
   const valid=["overview","telemetry","devices","system"];
   if(!valid.includes(name))return;
+  if(name!=="system"&&typeof closeLogUnitMenu==="function")closeLogUnitMenu(false);
   activeTab=name;
   for(const b of document.querySelectorAll(".tab")){
     b.setAttribute("aria-selected",b.dataset.tab===name?"true":"false");
@@ -3779,8 +3788,9 @@ function renderProbeMini(){
     if(r){
       if(r.ok){
         const mv=isNumVal(r.ms)?Number(r.ms):0;
-        cls+=mv<120?" ok":" warn";
-        dotCls="dot "+(mv<120?"on":"warn");
+        const slowOrWarn=!!(r.status==="warn"||r.code==="WARN"||(isNumVal(r.ms)&&mv>=120));
+        cls+=slowOrWarn?" warn":" ok";
+        dotCls="dot "+(slowOrWarn?"warn":"on");
         msTxt=isNumVal(r.ms)?Math.round(mv)+" мс":"OK";
       }else{
         cls+=" err";
@@ -3832,20 +3842,20 @@ function renderProbeMap(){
   let maxMs=50;
   for(const r of lastProbe.results){if(isNumVal(r.ms)&&Number(r.ms)>maxMs)maxMs=Number(r.ms)}
   for(const r of lastProbe.results){
-    const isWarn=!!(r.ok&&(r.status==="warn"||r.code==="WARN"));
+    const isWarn=!!(r.ok&&(r.status==="warn"||r.code==="WARN"||(isNumVal(r.ms)&&Number(r.ms)>=120)));
     const row=mkEl("div","probe-row");
     const lbl=mkEl("div","probe-lbl");
     lbl.appendChild(mkEl("span","dot "+(!r.ok?"off":(isWarn?"warn":"on"))));
     lbl.appendChild(mkEl("span","",r.label||r.id));
     const ms=mkEl("div","probe-ms",isNumVal(r.ms)?Number(r.ms).toFixed(1)+" мс":"—");
-    ms.style.color=!r.ok?"var(--err)":((isWarn||Number(r.ms||0)>=120)?"var(--warn)":"var(--ok)");
+    ms.style.color=!r.ok?"var(--err)":(isWarn?"var(--warn)":"var(--ok)");
     const det=mkEl("div","probe-detail",r.detail||(r.ok?"OK":"Сбой"));
     const bar=mkEl("div","probe-bar");
     const bf=mkEl("div","");
     const hasMs=isNumVal(r.ms);
     const pct=hasMs?Math.max(8,Math.min(100,(Number(r.ms)/maxMs)*100)):0;
     bf.style.width=pct.toFixed(1)+"%";
-    bf.style.background=!r.ok?"var(--grad-err)":((isWarn||Number(r.ms||0)>=120)?"var(--grad-warn)":"var(--grad-ok)");
+    bf.style.background=!r.ok?"var(--grad-err)":(isWarn?"var(--grad-warn)":"var(--grad-ok)");
     bar.appendChild(bf);
     row.appendChild(lbl);
     row.appendChild(ms);
@@ -4008,12 +4018,12 @@ async function toggleBypass(mac,btn,nextVal,isGw){
 }
 
 const SVC_LIST=[
-  ["wg-quick@wg0","wg0"],
+  ["wg-quick@wg0","WireGuard (wg0)"],
   ["AdGuardHome","AdGuard"],
-  ["xray-ai","xray-ai"],
-  ["tg-bot","tg-bot"],
-  ["pi-dash","pi-dash"],
-  ["tailscaled","tailscaled"]
+  ["xray-ai","Xray"],
+  ["tg-bot","Telegram-бот"],
+  ["pi-dash","Веб-панель"],
+  ["tailscaled","Tailscale"]
 ];
 
 function setLimBadge(el,txt,limited,okTxt){
@@ -5034,6 +5044,10 @@ function closeLogUnitMenu(restoreFocus){
   if(menu.hidden)return;
   menu.hidden=true;
   dd.classList.remove("open");
+  const lc=dd.closest(".card");
+  if(lc)lc.classList.remove("dd-open");
+  const sb=dd.closest(".sys-bottom");
+  if(sb)sb.classList.remove("dd-open");
   btn.setAttribute("aria-expanded","false");
   if(restoreFocus)btn.focus();
 }
@@ -5044,6 +5058,10 @@ function openLogUnitMenu(focusLast){
   if(!dd||!btn||!menu||btn.disabled)return;
   menu.hidden=false;
   dd.classList.add("open");
+  const lc=dd.closest(".card");
+  if(lc)lc.classList.add("dd-open");
+  const sb=dd.closest(".sys-bottom");
+  if(sb)sb.classList.add("dd-open");
   btn.setAttribute("aria-expanded","true");
   const opts=getLogUnitOpts();
   const target=focusLast?opts[opts.length-1]:(opts.find(o=>o.dataset.val===logUnit)||opts[0]);
