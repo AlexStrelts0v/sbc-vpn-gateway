@@ -330,7 +330,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 │   ├── bot_ext.py                           # Маршрутизация, Xray-сканеры, профили WG, обновления, телеметрия, бэкапы
 │   ├── pi-dash.py                           # Веб-дашборд (:443 / :8888), PWA и 24ч история в RAM
 │   └── tg-bot.py                            # Telegram-бот управления и IPC-сервер (/run/vpnpi-ctl.sock)
-├── tests/                                   # 19 тестовых модулей (432 unit-теста, stdlib unittest)
+├── tests/                                   # 19 тестовых модулей (433 unit-теста, stdlib unittest)
 └── usr/local/bin/ai-node.sh                 # CLI-управление режимом ИИ (best | status [--raw])
 ```
 
@@ -338,7 +338,7 @@ sudo ./update.sh --upgrade-bins       # + обновление AdGuardHome и xr
 
 ## Тесты и CI
 
-Запуск полного набора unit-тестов (**432 теста** в 19 модулях, без сторонних библиотек):
+Запуск полного набора unit-тестов (**433 теста** в 19 модулях, без сторонних библиотек):
 
 ```bash
 python3 -B -m unittest discover -s tests

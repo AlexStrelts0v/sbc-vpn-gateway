@@ -130,14 +130,14 @@ class TestPiDashPingAndNetRates(unittest.TestCase):
              mock.patch.object(pi_dash, "_ping_once", side_effect=fake_ping):
             self.assertEqual(pi_dash.probe_pings(), (0.8, 32.5))
 
-        # Normal mode when wg0 ICMP blocked -> TCP RTT via wg0 fallback
+        # Normal mode when wg0 ICMP blocked -> HTTP HEAD RTT via wg0 fallback
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
              mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.7 if t == "192.168.0.1" else None), \
-             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=14.8) as m_tcp:
-            self.assertEqual(pi_dash.probe_pings(), (0.7, 14.8))
-            m_tcp.assert_called_once_with("1.1.1.1", 443, timeout=2.0, iface="wg0")
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", return_value=44.8) as m_http:
+            self.assertEqual(pi_dash.probe_pings(), (0.7, 44.8))
+            m_http.assert_called_once_with("1.1.1.1", 80, timeout=2.0, iface="wg0")
 
         # Normal mode with wg0 absent -> pext is None
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
@@ -184,20 +184,20 @@ class TestPiDashPingAndNetRates(unittest.TestCase):
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
-             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=15.0):
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", return_value=45.0):
             # 2 consecutive ICMP failures arm skip window until t=730
             with mock.patch.object(pi_dash, "_ping_once", side_effect=fake_ping_fail) as m_p, \
                  mock.patch.object(pi_dash.time, "monotonic", return_value=100.0):
-                self.assertEqual(pi_dash.probe_pings(), (0.8, 15.0))
+                self.assertEqual(pi_dash.probe_pings(), (0.8, 45.0))
                 self.assertEqual(m_p.call_count, 3)  # gw + 1.1.1.1 + 8.8.8.8
             with mock.patch.object(pi_dash, "_ping_once", side_effect=fake_ping_fail) as m_p, \
                  mock.patch.object(pi_dash.time, "monotonic", return_value=130.0):
-                self.assertEqual(pi_dash.probe_pings(), (0.8, 15.0))
+                self.assertEqual(pi_dash.probe_pings(), (0.8, 45.0))
                 self.assertEqual(m_p.call_count, 3)
             # Inside skip window: ONLY gateway is pinged, wg0 ICMP skipped
             with mock.patch.object(pi_dash, "_ping_once", side_effect=fake_ping_fail) as m_p, \
                  mock.patch.object(pi_dash.time, "monotonic", return_value=400.0):
-                self.assertEqual(pi_dash.probe_pings(), (0.8, 15.0))
+                self.assertEqual(pi_dash.probe_pings(), (0.8, 45.0))
                 self.assertEqual(m_p.call_count, 1)
             # After 600s: ICMP tried again and recovery resets skip state
             with mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_k: 0.8 if t == "192.168.0.1" else 22.2) as m_p, \
@@ -1225,28 +1225,82 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertIsNotNone(ms_d)
         self.assertEqual(det_d, "OK")
 
-        # HTTP CONNECT fake server
+        # HTTP CONNECT fake server: bare 200 Connection established without TLS handshake must FAIL
         ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         ts.bind(("127.0.0.1", 0))
         tport = ts.getsockname()[1]
-        ts.listen(1)
+        ts.listen(3)
 
-        def _serve_conn():
+        def _serve_conn_bare():
             conn, _ = ts.accept()
             with conn:
                 conn.recv(256)
                 conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
 
-        tc = threading.Thread(target=_serve_conn, daemon=True)
+        tc = threading.Thread(target=_serve_conn_bare, daemon=True)
         tc.start()
         try:
-            ok_c, ms_c, det_c = pi_dash._probe_http_connect_rtt_ms("api.telegram.org", 443, proxy_port=tport, timeout=2.0)
+            ok_bare, ms_bare, det_bare = pi_dash._probe_http_connect_rtt_ms(
+                "api.telegram.org", 443, proxy_port=tport, timeout=1.0
+            )
         finally:
-            ts.close()
             tc.join(timeout=2)
+        self.assertFalse(ok_bare)
+        self.assertIsNone(ms_bare)
+        self.assertIn(det_bare, ("ошибка TLS", "таймаут", "ошибка соединения"))
+
+        # Completed CONNECT + TLS handshake succeeds and reports post-200 TLS RTT
+        def _serve_conn_ok():
+            conn, _ = ts.accept()
+            with conn:
+                conn.recv(256)
+                conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                time.sleep(0.06)
+
+        class _FakeTlsCtx:
+            def __init__(self, exc=None):
+                self.exc = exc
+                self.server_hostname = None
+
+            def wrap_socket(self, sock, server_hostname=None):
+                self.server_hostname = server_hostname
+                if self.exc is not None:
+                    raise self.exc
+                time.sleep(0.06)
+                return sock
+
+        tc_ok = threading.Thread(target=_serve_conn_ok, daemon=True)
+        tc_ok.start()
+        fake_ctx = _FakeTlsCtx()
+        try:
+            ok_c, ms_c, det_c = pi_dash._probe_http_connect_rtt_ms(
+                "api.telegram.org", 443, proxy_port=tport, timeout=2.0, ssl_context=fake_ctx
+            )
+        finally:
+            tc_ok.join(timeout=2)
         self.assertTrue(ok_c)
         self.assertIsNotNone(ms_c)
-        self.assertEqual(det_c, "HTTP 200")
+        self.assertGreaterEqual(ms_c, 45.0)
+        self.assertEqual(det_c, "TLS OK")
+        self.assertEqual(fake_ctx.server_hostname, "api.telegram.org")
+
+        # SSLError returns honest failure without RTT
+        tc_err = threading.Thread(target=_serve_conn_ok, daemon=True)
+        tc_err.start()
+        try:
+            ok_e, ms_e, det_e = pi_dash._probe_http_connect_rtt_ms(
+                "api.telegram.org",
+                443,
+                proxy_port=tport,
+                timeout=2.0,
+                ssl_context=_FakeTlsCtx(exc=pi_dash.ssl.SSLError("bad cert")),
+            )
+        finally:
+            ts.close()
+            tc_err.join(timeout=2)
+        self.assertFalse(ok_e)
+        self.assertIsNone(ms_e)
+        self.assertEqual(det_e, "ошибка TLS")
 
     def test_history_collector_two_tier_aggregation_nan_guard_and_288_cap(self):
         hc = pi_dash.HistoryCollector(window_ticks=1, maxlen=120, long_bucket_size=10, long_maxlen=288)
@@ -1607,12 +1661,12 @@ class TestPiDashAuditRound2(unittest.TestCase):
             return "interface: wg0\n  latest handshake: 10 seconds ago\n"
 
         with mock.patch.object(pi_dash.bot_ext, "_run_out", side_effect=fake_wg_out), \
-             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=12.0) as m_tcp:
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", return_value=42.0) as m_http:
             ok_w, ms_w, _ = pi_dash._probe_wg0_circuit()
         self.assertTrue(ok_w)
-        self.assertEqual(ms_w, 12.0)
+        self.assertEqual(ms_w, 42.0)
         self.assertEqual(wg_calls, [1])
-        self.assertLessEqual(m_tcp.call_args.kwargs.get("timeout", 99), 2.5)
+        self.assertLessEqual(m_http.call_args.kwargs.get("timeout", 99), 2.5)
 
     def test_trigger_cache_refresh_resets_flag_on_thread_start_error(self):
         with pi_dash._cache_bg_lock:
@@ -2282,10 +2336,10 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertEqual(pi_dash._fmt_wg_handshake_ru("now"), "только что")
         self.assertEqual(pi_dash._fmt_wg_handshake_ru("(none)"), "нет данных")
         with mock.patch.object(pi_dash.bot_ext, "_run_out", return_value="interface: wg0\n  latest handshake: 42 seconds ago\n"), \
-             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=18.5):
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", return_value=48.5):
             ok_w, rtt_w, det_w = pi_dash._probe_wg0_circuit()
         self.assertTrue(ok_w)
-        self.assertEqual(rtt_w, 18.5)
+        self.assertEqual(rtt_w, 48.5)
         self.assertEqual(det_w, "обновление ключа 42с назад")
 
     def test_wait_for_shutdown_sigterm_stops_tls_server(self):
@@ -2764,7 +2818,7 @@ class TestBatch3DashConcurrencyAndBugs(unittest.TestCase):
                  mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
                  mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
                  mock.patch.object(pi_dash, "_ping_once", return_value=None), \
-                 mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=None), \
+                 mock.patch.object(pi_dash, "_http_head_rtt_ms", return_value=None), \
                  mock.patch.object(pi_dash.time, "monotonic", side_effect=lambda: next(mono_vals)):
                 pi_dash.probe_pings()
             self.assertAlmostEqual(pi_dash._icmp_skip_until, 106.5 + pi_dash._ICMP_SKIP_SEC)
@@ -3889,8 +3943,8 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         ):
             self.assertIn(needle, html, needle)
 
-    def test_wg0_tcp_rtt_fallback_binding_and_cold_boot_delay(self):
-        # 1) ICMP blocked + 1.1.1.1:443 fails -> falls back to 8.8.8.8:443 via wg0 with src='wg0'
+    def test_wg0_http_head_rtt_fallback_binding_and_cold_boot_delay(self):
+        # 1) ICMP blocked + 1.1.1.1:80 fails -> falls back to 1.0.0.1:80 via wg0 with src='wg0'
         with pi_dash._icmp_state_lock:
             pi_dash._icmp_fail_streak = 0
             pi_dash._icmp_skip_until = 0.0
@@ -3898,38 +3952,78 @@ class TestPiDashMiscRegressions(unittest.TestCase):
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
              mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.7 if t == "192.168.0.1" else None), \
-             mock.patch.object(pi_dash, "_tcp_rtt_ms", side_effect=[None, 19.3]) as m_tcp:
-            self.assertEqual(pi_dash.probe_pings(), (0.7, 19.3))
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", side_effect=[None, 49.3]) as m_http:
+            self.assertEqual(pi_dash.probe_pings(), (0.7, 49.3))
             self.assertEqual(pi_dash._last_pext_src, "wg0")
-            self.assertEqual(m_tcp.call_args_list[0].args, ("1.1.1.1", 443))
-            self.assertEqual(m_tcp.call_args_list[0].kwargs.get("iface"), "wg0")
-            self.assertEqual(m_tcp.call_args_list[1].args, ("8.8.8.8", 443))
-            self.assertEqual(m_tcp.call_args_list[1].kwargs.get("iface"), "wg0")
+            self.assertEqual(m_http.call_args_list[0].args, ("1.1.1.1", 80))
+            self.assertEqual(m_http.call_args_list[0].kwargs.get("iface"), "wg0")
+            self.assertEqual(m_http.call_args_list[1].args, ("1.0.0.1", 80))
+            self.assertEqual(m_http.call_args_list[1].kwargs.get("iface"), "wg0")
 
-        # 2) Both TCP probes fail while wg0 is active -> returns None and keeps src='wg0' (never 'direct')
+        # 2) Both HTTP HEAD probes fail while wg0 is active -> returns None and keeps src='wg0' (never 'direct')
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(pi_dash, "_wg_iface_present", return_value=True), \
              mock.patch.object(pi_dash, "_ping_once", side_effect=lambda t, **_kw: 0.7 if t == "192.168.0.1" else None), \
-             mock.patch.object(pi_dash, "_tcp_rtt_ms", return_value=None):
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", return_value=None):
             self.assertEqual(pi_dash.probe_pings(), (0.7, None))
             self.assertEqual(pi_dash._last_pext_src, "wg0")
 
-        # 3) _tcp_rtt_ms binds SO_BINDTODEVICE and never calls connect() if binding fails
+        # 3) _http_head_rtt_ms binds SO_BINDTODEVICE, checks HTTP reply, and fails closed if binding fails
         fake_sock = mock.MagicMock()
+        fake_sock.recv.return_value = b"HTTP/"
         with mock.patch.object(pi_dash.socket, "socket", return_value=fake_sock), \
              mock.patch.object(pi_dash.socket, "SO_BINDTODEVICE", 25, create=True):
-            rtt = pi_dash._tcp_rtt_ms("1.1.1.1", 443, timeout=1.5, iface="wg0")
+            rtt = pi_dash._http_head_rtt_ms("1.1.1.1", 80, timeout=1.5, iface="wg0")
             self.assertIsNotNone(rtt)
             fake_sock.setsockopt.assert_called_once_with(pi_dash.socket.SOL_SOCKET, 25, b"wg0")
-            fake_sock.connect.assert_called_once_with(("1.1.1.1", 443))
+            fake_sock.connect.assert_called_once_with(("1.1.1.1", 80))
+            fake_sock.sendall.assert_called_once()
+            self.assertTrue(fake_sock.sendall.call_args.args[0].startswith(b"HEAD / HTTP/1.1\r\n"))
 
         bad_sock = mock.MagicMock()
         bad_sock.setsockopt.side_effect = OSError("EPERM")
         with mock.patch.object(pi_dash.socket, "socket", return_value=bad_sock), \
              mock.patch.object(pi_dash.socket, "SO_BINDTODEVICE", 25, create=True):
-            self.assertIsNone(pi_dash._tcp_rtt_ms("1.1.1.1", 443, timeout=1.5, iface="wg0"))
+            self.assertIsNone(pi_dash._http_head_rtt_ms("1.1.1.1", 80, timeout=1.5, iface="wg0"))
             bad_sock.connect.assert_not_called()
+
+        # Real loopback: peer accepting TCP immediately but stalling/closing before HTTP/ must return None
+        import socket
+        import threading
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        sport = srv.getsockname()[1]
+
+        def _serve_drop():
+            c, _ = srv.accept()
+            with c:
+                c.recv(128)
+
+        def _serve_http():
+            c, _ = srv.accept()
+            with c:
+                c.recv(128)
+                time.sleep(0.06)
+                c.sendall(b"HTTP/1.1 301 Moved Permanently\r\n\r\n")
+
+        td = threading.Thread(target=_serve_drop, daemon=True)
+        td.start()
+        try:
+            self.assertIsNone(pi_dash._http_head_rtt_ms("127.0.0.1", sport, timeout=1.0))
+        finally:
+            td.join(timeout=2)
+
+        th = threading.Thread(target=_serve_http, daemon=True)
+        th.start()
+        try:
+            real_rtt = pi_dash._http_head_rtt_ms("127.0.0.1", sport, timeout=1.5)
+        finally:
+            srv.close()
+            th.join(timeout=2)
+        self.assertIsNotNone(real_rtt)
+        self.assertGreaterEqual(real_rtt, 45.0)
 
         # 4) Cold-boot delay helper and ping_loop initial_delay
         with mock.patch.object(pi_dash, "_read_uptime_sec", return_value=22.5):
@@ -3947,6 +4041,29 @@ class TestPiDashMiscRegressions(unittest.TestCase):
             with self.assertRaises(_StopPing):
                 pi_dash.ping_loop(initial_delay=15.0)
         self.assertEqual(calls, [("sleep", 15.0)])
+
+    def test_journal_custom_dropdown_labels_aria_and_no_native_select(self):
+        html = pi_dash.P
+        self.assertNotIn("<select", html.lower())
+        self.assertIn('id=logunitbtn class=log-dd-btn aria-haspopup=listbox aria-expanded=false', html)
+        self.assertIn('id=logunitmenu class=log-dd-menu role=listbox aria-label="Служба" hidden', html)
+        for val, lbl in (
+            ("all", "Все службы"),
+            ("wg-quick@wg0", "WireGuard (wg0)"),
+            ("AdGuardHome", "AdGuard"),
+            ("xray-ai", "Xray"),
+            ("tg-bot", "Telegram-бот"),
+            ("pi-dash", "Веб-панель"),
+            ("tailscaled", "Tailscale"),
+        ):
+            self.assertIn(f'data-val={val} ', html)
+            self.assertIn(f">{lbl}</button>", html)
+        self.assertIn("closeLogUnitMenu(true)", html)
+        self.assertIn("setLogUnit(unit,true)", html)
+        self.assertIn("ArrowDown", html)
+        self.assertIn("ArrowUp", html)
+        for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "confirm(", "alert("):
+            self.assertNotIn(bad, html)
 
 
 if __name__ == "__main__":

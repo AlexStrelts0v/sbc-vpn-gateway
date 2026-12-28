@@ -392,16 +392,45 @@ def _ping_once(target, timeout_w=1, iface=None, proc_timeout=2):
         return None
 
 
-def _tcp_rtt_ms(host="1.1.1.1", port=443, timeout=1.5, iface=None):
-    t0 = time.monotonic()
+_probe_ssl_ctx_lock = threading.Lock()
+_probe_ssl_ctx = None
+
+
+def _get_probe_ssl_ctx():
+    """Возвращает лениво созданный SSLContext для честного замера TLS RTT (без перезагрузки CA на каждый тик)."""
+    global _probe_ssl_ctx
+    ctx = _probe_ssl_ctx
+    if ctx is not None:
+        return ctx
+    with _probe_ssl_ctx_lock:
+        if _probe_ssl_ctx is None:
+            _probe_ssl_ctx = ssl.create_default_context()
+        return _probe_ssl_ctx
+
+
+def _http_head_rtt_ms(host="1.1.1.1", port=80, timeout=2.0, iface=None):
+    """Замеряет честный сквозной RTT (HTTP HEAD / после TCP connect) через заданный интерфейс без утечки в eth0."""
+    deadline = time.monotonic() + max(0.2, float(timeout))
     sock = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        if iface and hasattr(socket, "SO_BINDTODEVICE"):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode("ascii"))
-        sock.connect((host, port))
-        return round((time.monotonic() - t0) * 1000.0, 1)
+        sock.settimeout(max(0.05, deadline - time.monotonic()))
+        if iface:
+            if not hasattr(socket, "SO_BINDTODEVICE"):
+                return None
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, str(iface).encode("ascii"))
+        sock.connect((host, int(port)))
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        # TCP SYN-ACK может отдавать ближайший узел/прокси (2-7 мс) — мерим именно ответ HTTP HEAD.
+        t_probe = time.monotonic()
+        sock.settimeout(max(0.05, rem))
+        sock.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        reply = _recv_exact(sock, 5, deadline)
+        if not reply.startswith(b"HTTP/"):
+            return None
+        return round((time.monotonic() - t_probe) * 1000.0, 1)
     except Exception:
         return None
     finally:
@@ -635,9 +664,9 @@ def probe_pings():
                         _icmp_skip_until = time.monotonic() + _ICMP_SKIP_SEC
                         _icmp_fail_streak = 0
         if pext is None:
-            pext = _tcp_rtt_ms("1.1.1.1", 443, timeout=2.0, iface="wg0")
+            pext = _http_head_rtt_ms("1.1.1.1", 80, timeout=2.0, iface="wg0")
         if pext is None:
-            pext = _tcp_rtt_ms("8.8.8.8", 443, timeout=2.0, iface="wg0")
+            pext = _http_head_rtt_ms("1.0.0.1", 80, timeout=2.0, iface="wg0")
     else:
         _last_pext_src = "direct"
         pext = None
@@ -976,9 +1005,11 @@ def _probe_dns_udp(host="127.0.0.1", port=53, timeout=2.0):
                 pass
 
 
-def _probe_http_connect_rtt_ms(target_host="api.telegram.org", target_port=443, proxy_host="127.0.0.1", proxy_port=10809, timeout=2.5):
+def _probe_http_connect_rtt_ms(target_host="api.telegram.org", target_port=443, proxy_host="127.0.0.1", proxy_port=10809, timeout=2.5, ssl_context=None):
+    """Замеряет сквозной RTT через локальный HTTP CONNECT прокси Xray по завершённому TLS handshake."""
     t0 = time.monotonic()
     sock = None
+    tls_sock = None
     try:
         deadline = t0 + max(0.2, float(timeout))
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -990,31 +1021,46 @@ def _probe_http_connect_rtt_ms(target_host="api.telegram.org", target_port=443, 
         req = f"CONNECT {target_host}:{int(target_port)} HTTP/1.1\r\nHost: {target_host}:{int(target_port)}\r\n\r\n"
         sock.sendall(req.encode("ascii"))
         buf = bytearray()
-        while b"\r\n" not in buf and len(buf) < 256:
+        while b"\r\n\r\n" not in buf and len(buf) < 4096:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return False, None, "таймаут"
             sock.settimeout(max(0.05, rem))
-            chunk = sock.recv(128)
+            chunk = sock.recv(256)
             if not chunk:
                 return False, None, "соединение закрыто"
             buf.extend(chunk)
+        if b"\r\n\r\n" not in buf:
+            return False, None, "ошибка прокси"
         line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace").strip()
-        ms = round((time.monotonic() - t0) * 1000.0, 1)
         parts = line.split(" ", 2)
-        if len(parts) >= 2 and parts[1] == "200":
-            return True, ms, "HTTP 200"
-        return False, ms, line[:40] or "ошибка прокси"
+        if len(parts) < 2 or parts[1] != "200":
+            return False, None, line[:40] or "ошибка прокси"
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, None, "таймаут"
+        # Xray tg-http-in отвечает 200 Connection established локально (~1-2 мс) до удалённого dial —
+        # честный RTT считаем по TLS handshake до удалённого сервера.
+        ctx = _get_probe_ssl_ctx() if ssl_context is None else ssl_context
+        t_probe = time.monotonic()
+        sock.settimeout(max(0.05, rem))
+        tls_sock = ctx.wrap_socket(sock, server_hostname=str(target_host))
+        sock = None
+        ms = round((time.monotonic() - t_probe) * 1000.0, 1)
+        return True, ms, "TLS OK"
     except TimeoutError:
         return False, None, "таймаут"
+    except ssl.SSLError:
+        return False, None, "ошибка TLS"
     except Exception:
         return False, None, "ошибка соединения"
     finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
+        for s_close in (tls_sock, sock):
+            if s_close is not None:
+                try:
+                    s_close.close()
+                except Exception:
+                    pass
 
 
 def _probe_socks_slot(proxy_port, timeout=2.5):
@@ -1062,11 +1108,15 @@ def _probe_wg0_circuit():
     age = _parse_wg_handshake_age(hs)
     hs_ru = _fmt_wg_handshake_ru(hs)
     rem = deadline - time.monotonic()
-    rtt = _tcp_rtt_ms("1.1.1.1", 443, timeout=min(2.0, rem), iface="wg0") if rem > 0.05 else None
+    rtt = _http_head_rtt_ms("1.1.1.1", 80, timeout=min(2.0, rem), iface="wg0") if rem > 0.05 else None
+    if rtt is None:
+        rem = deadline - time.monotonic()
+        if rem > 0.05:
+            rtt = _http_head_rtt_ms("1.0.0.1", 80, timeout=min(2.0, rem), iface="wg0")
     if rtt is not None:
         return True, rtt, f"обновление ключа {hs_ru}"
     if age is not None and age <= 180:
-        return True, None, f"обновление ключа {hs_ru} (TCP н/д)"
+        return True, None, f"обновление ключа {hs_ru} (HTTP н/д)"
     return False, None, f"устаревший ключ ({hs_ru})"
 
 
@@ -2077,10 +2127,21 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .log-lv.err{background:var(--err-bg);color:var(--err)}
 .log-txt{color:var(--text);overflow-wrap:anywhere;flex:1;min-width:160px}
 .log-ctrls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.log-sel{height:30px;padding:0 8px;border-radius:9px;border:1px solid var(--glass-border);background:var(--ctrl-bg);color:var(--ctrl-text);font-size:11px;font-weight:600;font-family:inherit;outline:none;cursor:pointer}
-.log-sel:focus-visible{box-shadow:var(--focus-ring)}
-[data-theme="dark"] .log-sel option{background:#0f172a;color:#f1f5f9}
-[data-theme="light"] .log-sel option{background:#ffffff;color:#0f172a}
+.log-dd{position:relative;display:inline-flex;align-items:center}
+.log-dd-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:7px;height:30px;min-width:128px;max-width:200px;padding:0 9px 0 10px;border-radius:9px;border:1px solid var(--glass-border);background:var(--ctrl-bg);color:var(--ctrl-text);font-size:11.5px;font-weight:600;font-family:inherit;outline:none;cursor:pointer;box-shadow:var(--glass-spec-soft);transition:background .15s,border-color .15s,box-shadow .15s}
+.log-dd-btn:hover{background:var(--glass-hover);border-color:var(--glass-border-strong)}
+.log-dd-btn:focus-visible{box-shadow:var(--focus-ring)}
+.log-dd-btn:disabled{opacity:.48;cursor:not-allowed}
+.log-dd-lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.log-dd-chev{width:13px;height:13px;color:var(--text-muted);flex-shrink:0;transition:transform .16s ease}
+.log-dd.open .log-dd-chev{transform:rotate(180deg);color:var(--accent)}
+.log-dd-menu{position:absolute;top:calc(100% + 5px);left:0;min-width:184px;max-width:calc(100vw - 40px);padding:5px;border-radius:12px;border:1px solid var(--glass-border-strong);background:var(--glass-modal);backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);box-shadow:var(--glass-spec),0 14px 36px rgba(0,0,0,.46);z-index:45;display:flex;flex-direction:column;gap:2px}
+[data-theme="light"] .log-dd-menu{box-shadow:inset 0 1px 0 #fff,0 14px 34px rgba(15,23,42,.16)}
+.log-dd-menu[hidden]{display:none}
+.log-dd-opt{display:flex;align-items:center;justify-content:space-between;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text);font-size:12.5px;font-weight:500;font-family:inherit;text-align:left;cursor:pointer;outline:none;transition:background .12s,color .12s,border-color .12s}
+.log-dd-opt:hover,.log-dd-opt:focus-visible{background:var(--glass-hover);border-color:var(--glass-border-soft)}
+.log-dd-opt.active{background:var(--accent-soft);color:var(--accent);border-color:rgba(56,189,248,.32);font-weight:600}
+.log-dd-opt.active::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--accent);flex-shrink:0;margin-left:8px}
 .log-empty{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;color:var(--text-muted);font-size:12px}
 
 .pin-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
@@ -2556,15 +2617,21 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
             <span>Системный журнал</span>
           </h2>
           <div class=log-ctrls>
-            <select id=logunit class=log-sel aria-label="Фильтр службы">
-              <option value=all>Все</option>
-              <option value=wg-quick@wg0>wg0</option>
-              <option value=AdGuardHome>AdGuard</option>
-              <option value=xray-ai>xray-ai</option>
-              <option value=tg-bot>tg-bot</option>
-              <option value=pi-dash>pi-dash</option>
-              <option value=tailscaled>tailscaled</option>
-            </select>
+            <div id=logunit class=log-dd>
+              <button type=button id=logunitbtn class=log-dd-btn aria-haspopup=listbox aria-expanded=false aria-controls=logunitmenu aria-label="Фильтр службы">
+                <span id=logunitlbl class=log-dd-lbl>Все службы</span>
+                <svg class="ico ico-sm log-dd-chev" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div id=logunitmenu class=log-dd-menu role=listbox aria-label="Служба" hidden>
+                <button type=button class="log-dd-opt active" role=option data-val=all aria-selected=true>Все службы</button>
+                <button type=button class=log-dd-opt role=option data-val=wg-quick@wg0 aria-selected=false>WireGuard (wg0)</button>
+                <button type=button class=log-dd-opt role=option data-val=AdGuardHome aria-selected=false>AdGuard</button>
+                <button type=button class=log-dd-opt role=option data-val=xray-ai aria-selected=false>Xray</button>
+                <button type=button class=log-dd-opt role=option data-val=tg-bot aria-selected=false>Telegram-бот</button>
+                <button type=button class=log-dd-opt role=option data-val=pi-dash aria-selected=false>Веб-панель</button>
+                <button type=button class=log-dd-opt role=option data-val=tailscaled aria-selected=false>Tailscale</button>
+              </div>
+            </div>
             <div class=seg id=loglvl role=group aria-label="Уровень журнала">
               <button type=button data-lv=warn class=active>Важные</button>
               <button type=button data-lv=info>Все</button>
@@ -2728,11 +2795,11 @@ function applyHttpDemoUi(on){
     if(next){
       if("disabled"in el)el.disabled=true;
       el.style.display="none";
-      if(id==="loglvl")el.querySelectorAll("button").forEach(b=>{b.disabled=true});
+      if(id==="loglvl"||id==="logunit")el.querySelectorAll("button").forEach(b=>{b.disabled=true});
     }else if(changed){
       el.style.display="";
       if(id!=="agresbtn"&&"disabled"in el)el.disabled=false;
-      if(id==="loglvl")el.querySelectorAll("button").forEach(b=>{b.disabled=false});
+      if(id==="loglvl"||id==="logunit")el.querySelectorAll("button").forEach(b=>{b.disabled=false});
     }
   }
   const dban=document.getElementById("demobanner");
@@ -4209,10 +4276,7 @@ function renderGateway(d){
       item.title="Открыть журнал службы "+lbl;
       item.onclick=()=>{
         setTab("system");
-        logUnit=unit;
-        const sel=document.getElementById("logunit");
-        if(sel)sel.value=unit;
-        loadSystemLogs(false);
+        setLogUnit(unit,true);
       };
     }
     item.appendChild(mkEl("span","dot "+(svcs[unit]?"on":"off")));
@@ -4959,7 +5023,79 @@ document.getElementById("openpinbtn").addEventListener("click",openPinModal);
 document.getElementById("logoutbtn").addEventListener("click",confirmLogoutPin);
 document.getElementById("expbtn").addEventListener("click",exportSnapshot);
 document.getElementById("logrefbtn").addEventListener("click",()=>{loadSystemLogs(true)});
-document.getElementById("logunit").addEventListener("change",e=>{logUnit=e.target.value||"all";loadSystemLogs(false)});
+function getLogUnitOpts(){
+  return Array.from(document.querySelectorAll("#logunitmenu .log-dd-opt"));
+}
+function closeLogUnitMenu(restoreFocus){
+  const dd=document.getElementById("logunit");
+  const btn=document.getElementById("logunitbtn");
+  const menu=document.getElementById("logunitmenu");
+  if(!dd||!btn||!menu)return;
+  if(menu.hidden)return;
+  menu.hidden=true;
+  dd.classList.remove("open");
+  btn.setAttribute("aria-expanded","false");
+  if(restoreFocus)btn.focus();
+}
+function openLogUnitMenu(focusLast){
+  const dd=document.getElementById("logunit");
+  const btn=document.getElementById("logunitbtn");
+  const menu=document.getElementById("logunitmenu");
+  if(!dd||!btn||!menu||btn.disabled)return;
+  menu.hidden=false;
+  dd.classList.add("open");
+  btn.setAttribute("aria-expanded","true");
+  const opts=getLogUnitOpts();
+  const target=focusLast?opts[opts.length-1]:(opts.find(o=>o.dataset.val===logUnit)||opts[0]);
+  if(target)target.focus();
+}
+function setLogUnit(unit,doLoad){
+  const opts=getLogUnitOpts();
+  const next=opts.some(o=>o.dataset.val===unit)?unit:"all";
+  logUnit=next;
+  const lbl=document.getElementById("logunitlbl");
+  opts.forEach(o=>{
+    const sel=(o.dataset.val===next);
+    o.classList.toggle("active",sel);
+    o.setAttribute("aria-selected",sel?"true":"false");
+    if(sel&&lbl)lbl.textContent=o.textContent;
+  });
+  if(doLoad)loadSystemLogs(false);
+}
+const logUnitBtn=document.getElementById("logunitbtn");
+const logUnitMenu=document.getElementById("logunitmenu");
+if(logUnitBtn&&logUnitMenu){
+  logUnitBtn.addEventListener("click",()=>{
+    if(logUnitMenu.hidden)openLogUnitMenu(false);
+    else closeLogUnitMenu(false);
+  });
+  logUnitBtn.addEventListener("keydown",e=>{
+    if(e.key==="ArrowDown"||e.key==="Enter"||e.key===" "){e.preventDefault();openLogUnitMenu(false)}
+    else if(e.key==="ArrowUp"){e.preventDefault();openLogUnitMenu(true)}
+  });
+  logUnitMenu.addEventListener("keydown",e=>{
+    const opts=getLogUnitOpts();
+    const idx=opts.indexOf(document.activeElement);
+    if(e.key==="ArrowDown"){e.preventDefault();opts[(idx+1+opts.length)%opts.length].focus()}
+    else if(e.key==="ArrowUp"){e.preventDefault();opts[(idx-1+opts.length)%opts.length].focus()}
+    else if(e.key==="Home"){e.preventDefault();if(opts[0])opts[0].focus()}
+    else if(e.key==="End"){e.preventDefault();if(opts.length)opts[opts.length-1].focus()}
+    else if(e.key==="Enter"||e.key===" "){
+      e.preventDefault();
+      if(idx>=0){setLogUnit(opts[idx].dataset.val||"all",true);closeLogUnitMenu(true)}
+    }else if(e.key==="Tab"){closeLogUnitMenu(false)}
+  });
+  getLogUnitOpts().forEach(o=>{
+    o.addEventListener("click",()=>{
+      setLogUnit(o.dataset.val||"all",true);
+      closeLogUnitMenu(true);
+    });
+  });
+  document.addEventListener("click",e=>{
+    const dd=document.getElementById("logunit");
+    if(dd&&!dd.contains(e.target))closeLogUnitMenu(false);
+  });
+}
 document.querySelectorAll("#loglvl button").forEach(b=>{
   b.addEventListener("click",()=>{
     document.querySelectorAll("#loglvl button").forEach(x=>x.classList.toggle("active",x===b));
@@ -5041,6 +5177,8 @@ document.addEventListener("keydown",e=>{
     if(cmdOpen){closeCmd();return;}
     if(document.getElementById("authmodal").classList.contains("open")){closeAuthModal(null);return;}
     if(document.getElementById("pinmodal").classList.contains("open")){closePinModal();return;}
+    const lum=document.getElementById("logunitmenu");
+    if(lum&&!lum.hidden){closeLogUnitMenu(true);return;}
     return;
   }
   if(!typing&&e.shiftKey&&e.key.toLowerCase()==="t"){
