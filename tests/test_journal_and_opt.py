@@ -141,6 +141,18 @@ class TestJournalEntries(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-u") + 1], "pi-dash")
         self.assertNotIn("+", cmd)
 
+        # Syslog tags (ru-zone, vpnpi-cert) filter via SYSLOG_IDENTIFIER instead of -u
+        for tag in ("ru-zone", "vpnpi-cert"):
+            with mock.patch.object(bot_ext, "load_env_file", return_value={}), \
+                 mock.patch.object(bot_ext.sp, "Popen", side_effect=fake_empty_popen) as m_popen:
+                ok_t, entries_t, err_t = bot_ext.get_journal_entries(unit=tag, level="info", limit=20)
+            self.assertTrue(ok_t)
+            self.assertEqual(entries_t, [])
+            self.assertEqual(err_t, "")
+            t_cmd = m_popen.call_args[0][0]
+            self.assertIn(f"SYSLOG_IDENTIFIER={tag}", t_cmd)
+            self.assertNotIn("-u", t_cmd)
+
 
 class TestPiDashApiLogsAndCsp(unittest.TestCase):
     def setUp(self):

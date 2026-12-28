@@ -103,7 +103,7 @@ _tls_active = False
 _AG_PAUSE_DNAT_RE = re.compile(r"(?:--to-destination\s+|to:)8\.8\.8\.8:53(?:\s|$)")
 AG_PAUSE_FILE = bot_ext.AG_PAUSE_FILE
 _ALLOWED_AG_PAUSE_MINUTES = frozenset((0, 15, 30, 60))
-_ALLOWED_LOG_UNITS = frozenset(("all", *bot_ext.SERVICES_LIST))
+_ALLOWED_LOG_UNITS = frozenset(("all", *bot_ext.SERVICES_LIST, *bot_ext.JOURNAL_SYSLOG_TAGS))
 _ALLOWED_LOG_LEVELS = frozenset(("warn", "info"))
 _pin_fail_lock = threading.Lock()
 _pin_fails = {}
@@ -2117,7 +2117,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .dev-row:hover{border-color:var(--glass-border);box-shadow:var(--glass-spec-soft)}
 .dev-main{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
 .dev-txt{min-width:0;flex:1}
-.dev-name{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dev-name{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere}
 .dev-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
 .copy-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:7px;border:1px solid var(--glass-border-soft);background:var(--card-sub);color:var(--text-muted);font-size:11px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;cursor:pointer;transition:border-color .15s,color .15s,background .15s}
 .copy-chip:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
@@ -2155,7 +2155,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .log-lv.err{background:var(--err-bg);color:var(--err)}
 .log-txt{color:var(--text);overflow-wrap:anywhere;flex:1;min-width:160px}
 .log-ctrls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}
+.card.dd-open,#sysbottom.dd-open{position:relative;z-index:45}
 .log-dd{position:relative;display:inline-flex;align-items:center}
 .log-dd.open{z-index:46}
 .log-dd-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:7px;height:30px;min-width:128px;max-width:200px;padding:0 9px 0 10px;border-radius:9px;border:1px solid var(--glass-border);background:var(--ctrl-bg);color:var(--ctrl-text);font-size:11.5px;font-weight:600;font-family:inherit;outline:none;cursor:pointer;box-shadow:var(--glass-spec-soft);transition:background .15s,border-color .15s,box-shadow .15s}
@@ -2166,6 +2166,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .log-dd-chev{width:13px;height:13px;color:var(--text-muted);flex-shrink:0;transition:transform .16s ease}
 .log-dd.open .log-dd-chev{transform:rotate(180deg);color:var(--accent)}
 .log-dd-menu{position:absolute;top:calc(100% + 5px);left:0;min-width:196px;max-width:calc(100vw - 36px);max-height:min(340px,65vh);overflow-y:auto;padding:5px;border-radius:12px;border:1px solid var(--dd-bd);background:var(--dd-bg);box-shadow:var(--glass-spec),0 18px 42px rgba(0,0,0,.62);z-index:45;display:flex;flex-direction:column;gap:2px}
+.log-dd-menu.align-right{left:auto;right:0}
 [data-theme="light"] .log-dd-menu{box-shadow:inset 0 1px 0 #fff,0 16px 38px rgba(15,23,42,.20)}
 .log-dd-menu[hidden]{display:none}
 .log-dd-opt{display:flex;align-items:center;justify-content:space-between;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text);font-size:12.5px;font-weight:500;font-family:inherit;text-align:left;cursor:pointer;outline:none;transition:background .12s,color .12s,border-color .12s}
@@ -2206,7 +2207,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
 .upd-list{display:flex;flex-direction:column;gap:8px}
 .upd-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border-radius:11px;background:var(--glass-sub);border:1px solid var(--glass-border-soft)}
 .upd-main{display:flex;flex-direction:column;gap:3px;min-width:0}
-.upd-name{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.upd-name{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere}
 .upd-ver{font-size:12px;color:var(--text-muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .upd-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .upd-link{font-size:11.5px;font-weight:600;color:var(--accent);text-decoration:none;padding:3px 9px;border-radius:8px;border:1px solid rgba(56,189,248,.35);background:var(--accent-soft);transition:filter .15s}
@@ -2337,7 +2338,7 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
         <div class=bar><div id=cb class=fill style="width:0%"></div></div>
       </div>
       <div class=kpi-card>
-        <div class=kpi-lbl><span>RAM / ZRAM</span><span id=mp class=num>0%</span></div>
+        <div class=kpi-lbl><span id=ramlbl>RAM / ZRAM</span><span id=mp class=num>0%</span></div>
         <div class=kpi-val><span id=mu>0</span> / <span id=mt>0</span> МБ</div>
         <div class=bar><div id=mb class=fill style="width:0%"></div></div>
       </div>
@@ -2591,9 +2592,9 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
           <div class=bar><div id=memrb class=fill style="width:0%"></div></div>
           <div class=mem-sub id=memrs>Доступно: -- МБ</div>
         </div>
-        <div class=mem-item>
-          <div class=mem-top><b>ZRAM / Swap</b><span id=mems>-- / -- МБ</span></div>
-          <div class=bar><div id=memsb class="fill swap" style="width:0%"></div></div>
+        <div id=swapitem class=mem-item>
+          <div class=mem-top><b id=swaplbl>ZRAM / Swap</b><span id=mems>-- / -- МБ</span></div>
+          <div id=swapbar class=bar><div id=memsb class="fill swap" style="width:0%"></div></div>
           <div class=mem-sub id=memss>Использовано: --%</div>
         </div>
         <div class=mem-item style="grid-column:1 / -1">
@@ -2662,6 +2663,8 @@ button.actbtn.danger-tint:hover{filter:brightness(1.06);border-color:var(--err-b
                 <button type=button class=log-dd-opt role=option data-val=tg-bot aria-selected=false>Telegram-бот</button>
                 <button type=button class=log-dd-opt role=option data-val=pi-dash aria-selected=false>Веб-панель</button>
                 <button type=button class=log-dd-opt role=option data-val=tailscaled aria-selected=false>Tailscale</button>
+                <button type=button class=log-dd-opt role=option data-val=ru-zone aria-selected=false>База РФ (ru-zone)</button>
+                <button type=button class=log-dd-opt role=option data-val=vpnpi-cert aria-selected=false>TLS-серт. (vpnpi-cert)</button>
               </div>
             </div>
             <div class=seg id=loglvl role=group aria-label="Уровень журнала">
@@ -3153,6 +3156,37 @@ function setTab(name){
   }
 }
 
+const modalTriggers={};
+function saveModalTrigger(id){
+  const active=document.activeElement;
+  if(active&&active!==document.body&&active!==document.documentElement)modalTriggers[id]=active;
+}
+function restoreModalTrigger(id){
+  const el=modalTriggers[id];
+  modalTriggers[id]=null;
+  if(el&&el.isConnected&&!el.disabled&&typeof el.focus==="function"){
+    try{el.focus()}catch(_){}
+  }
+}
+function trapModalFocus(e){
+  const ids=["confirm-modal","cmdmodal","authmodal","pinmodal"];
+  let modal=null;
+  for(const id of ids){
+    const el=document.getElementById(id);
+    if(el&&el.classList.contains("open")){modal=el;break;}
+  }
+  if(!modal)return;
+  const raw=Array.from(modal.querySelectorAll('button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'));
+  const items=raw.filter(el=>el.offsetParent!==null);
+  if(!items.length){e.preventDefault();return;}
+  const first=items[0],last=items[items.length-1],actEl=document.activeElement;
+  if(e.shiftKey){
+    if(actEl===first||!modal.contains(actEl)){e.preventDefault();last.focus();}
+  }else if(actEl===last||!modal.contains(actEl)){
+    e.preventDefault();first.focus();
+  }
+}
+
 let confirmResolver=null,confirmFocusTimer=null;
 function openConfirmModal(opts){
   const cfg=opts||{};
@@ -3164,6 +3198,7 @@ function openConfirmModal(opts){
   if(!m||!tEl||!txtEl||!okBtn||!cBtn)return Promise.resolve(false);
   if(confirmFocusTimer){clearTimeout(confirmFocusTimer);confirmFocusTimer=null;}
   if(confirmResolver){const prev=confirmResolver;confirmResolver=null;prev(false);}
+  if(!m.classList.contains("open"))saveModalTrigger("confirm-modal");
   tEl.textContent=String(cfg.title||"Подтверждение");
   txtEl.textContent=String(cfg.text||"");
   okBtn.textContent=String(cfg.confirmLabel||"Подтвердить");
@@ -3178,7 +3213,9 @@ function openConfirmModal(opts){
 function closeConfirmModal(result){
   if(confirmFocusTimer){clearTimeout(confirmFocusTimer);confirmFocusTimer=null;}
   const m=document.getElementById("confirm-modal");
+  const wasOpen=!!(m&&m.classList.contains("open"));
   if(m)m.classList.remove("open");
+  if(wasOpen)restoreModalTrigger("confirm-modal");
   if(confirmResolver){const r=confirmResolver;confirmResolver=null;r(!!result);}
 }
 
@@ -3555,6 +3592,7 @@ function openAuthModal(){
     const m=document.getElementById("authmodal");
     const inp=document.getElementById("authinp");
     const err=document.getElementById("autherr");
+    if(m&&!m.classList.contains("open"))saveModalTrigger("authmodal");
     if(err)err.textContent="";
     if(inp)inp.value="";
     if(m)m.classList.add("open");
@@ -3565,8 +3603,10 @@ function closeAuthModal(val){
   if(authFocusTimer){clearTimeout(authFocusTimer);authFocusTimer=null;}
   const m=document.getElementById("authmodal");
   const inp=document.getElementById("authinp");
+  const wasOpen=!!(m&&m.classList.contains("open"));
   if(m)m.classList.remove("open");
   if(inp)inp.value="";
+  if(wasOpen)restoreModalTrigger("authmodal");
   if(authResolver){const r=authResolver;authResolver=null;r(val||null)}
 }
 async function getPin(){
@@ -3600,6 +3640,7 @@ function openPinModal(){
   const el=document.getElementById("pinmodal"),err=document.getElementById("pinerr");
   if(!el)return;
   if(pinFocusTimer){clearTimeout(pinFocusTimer);pinFocusTimer=null;}
+  if(!el.classList.contains("open"))saveModalTrigger("pinmodal");
   if(err)err.textContent="";
   for(const id of ["pincur","pinnew","pinrep"]){const x=document.getElementById(id);if(x)x.value=""}
   el.classList.add("open");
@@ -3608,9 +3649,11 @@ function openPinModal(){
 function closePinModal(){
   if(pinFocusTimer){clearTimeout(pinFocusTimer);pinFocusTimer=null;}
   const el=document.getElementById("pinmodal");
+  const wasOpen=!!(el&&el.classList.contains("open"));
   if(el)el.classList.remove("open");
   for(const id of ["pincur","pinnew","pinrep"]){const x=document.getElementById(id);if(x)x.value=""}
   const err=document.getElementById("pinerr");if(err)err.textContent="";
+  if(wasOpen)restoreModalTrigger("pinmodal");
 }
 function validatePinClient(v){
   if(typeof v!=="string"||v.length<4||v.length>32)return "Длина нового PIN должна быть от 4 до 32 символов.";
@@ -3641,6 +3684,9 @@ function submitPin(ev){
       closePinModal();
       toast("PIN обновлён","ok");
       if(activeTab==="system")loadSystemLogs(false);
+    }else if(r.status===429){
+      const waitSec=parseRetryAfterSec(r,60);
+      err.textContent="Слишком много попыток. Повторите через "+waitSec+" с.";
     }else{
       err.textContent=(d&&d.info)?d.info:(r.status===401?"Неверный текущий PIN.":"Ошибка смены PIN ("+r.status+")");
     }
@@ -3793,6 +3839,12 @@ async function runProbe(triggerBtn){
 }
 
 const PROBE_SHORT={dns:"DNS",wg0:"WG",best:"AI",fast:"Fast",tg:"TG"};
+const PROBE_REMOTE_IDS=new Set(["wg0","best","fast","tg"]);
+function isProbeSlowMs(id,ms){
+  if(!isNumVal(ms))return false;
+  const thr=PROBE_REMOTE_IDS.has(String(id||""))?350:120;
+  return Number(ms)>=thr;
+}
 let lastProbe=null;
 function renderProbeMini(){
   const mini=document.getElementById("probemin");
@@ -3812,7 +3864,7 @@ function renderProbeMini(){
     if(r){
       if(r.ok){
         const mv=isNumVal(r.ms)?Number(r.ms):0;
-        const slowOrWarn=!!(r.status==="warn"||r.code==="WARN"||(isNumVal(r.ms)&&mv>=120));
+        const slowOrWarn=!!(r.status==="warn"||r.code==="WARN"||isProbeSlowMs(cid,r.ms));
         cls+=slowOrWarn?" warn":" ok";
         dotCls="dot "+(slowOrWarn?"warn":"on");
         msTxt=isNumVal(r.ms)?Math.round(mv)+" мс":"OK";
@@ -3866,7 +3918,7 @@ function renderProbeMap(){
   let maxMs=50;
   for(const r of lastProbe.results){if(isNumVal(r.ms)&&Number(r.ms)>maxMs)maxMs=Number(r.ms)}
   for(const r of lastProbe.results){
-    const isWarn=!!(r.ok&&(r.status==="warn"||r.code==="WARN"||(isNumVal(r.ms)&&Number(r.ms)>=120)));
+    const isWarn=!!(r.ok&&(r.status==="warn"||r.code==="WARN"||isProbeSlowMs(r.id,r.ms)));
     const row=mkEl("div","probe-row");
     const lbl=mkEl("div","probe-lbl");
     lbl.appendChild(mkEl("span","dot "+(!r.ok?"off":(isWarn?"warn":"on"))));
@@ -3913,7 +3965,8 @@ function updateAgTimerUi(){
       agPauseUntil=0;
       u();
     }
-    if(resBtn)resBtn.disabled=true;
+    const agPaused=!!(lastApiData&&lastApiData.ag==="Пауза");
+    if(resBtn)resBtn.disabled=isHttpDemo()||!agPaused;
     if(badge){badge.className="";badge.textContent=""}
   }
 }
@@ -4724,7 +4777,7 @@ function applyApiSnapshot(d){
     if(isNumVal(d.t)){
       const tv=Number(d.t);
       tEl.textContent=tv.toFixed(1)+" °C";
-      tEl.style.color=tv<60?"var(--ok)":(tv<72?"var(--warn)":"var(--err)");
+      tEl.style.color=tv<60?"var(--ok)":(tv<=70?"var(--warn)":"var(--err)");
     }else{
       tEl.textContent="н/д";
       tEl.style.color="var(--text-muted)";
@@ -4775,20 +4828,36 @@ function applyApiSnapshot(d){
     cb.style.width=cv+"%";
     cb.className="fill"+(cv>85?" err":(cv>65?" warn":""));
   }
+  const mv=Math.min(100,Math.max(0,Number(d.mp)||0));
+  const memCls="fill"+(mv>85?" err":(mv>70?" warn":""));
   const mb=document.getElementById("mb");
   if(mb){
-    const mv=Math.min(100,Math.max(0,Number(d.mp)||0));
     mb.style.width=mv+"%";
-    mb.className="fill"+(mv>85?" err":(mv>70?" warn":""));
+    mb.className=memCls;
   }
+  const hasSwapNum=isNumVal(d.st);
+  const hasSwap=hasSwapNum&&Number(d.st)>0;
+  const ramlbl=document.getElementById("ramlbl");
+  if(ramlbl)ramlbl.textContent=(hasSwapNum&&!hasSwap)?"RAM":"RAM / ZRAM";
   const mr=document.getElementById("memr"),mrb=document.getElementById("memrb"),mrs=document.getElementById("memrs");
   if(mr)mr.textContent=d.mu+" / "+d.mt+" МБ ("+Number(d.mp||0).toFixed(1)+"%)";
-  if(mrb)mrb.style.width=Math.min(100,Math.max(0,Number(d.mp)||0))+"%";
+  if(mrb){mrb.style.width=mv+"%";mrb.className=memCls;}
   if(mrs)mrs.textContent="Доступно: "+(isNumVal(d.ma)?d.ma:"--")+" МБ";
+  const swaplbl=document.getElementById("swaplbl"),swapbar=document.getElementById("swapbar");
   const ms=document.getElementById("mems"),msb=document.getElementById("memsb"),mss=document.getElementById("memss");
-  if(ms)ms.textContent=(isNumVal(d.su)?d.su:"--")+" / "+(isNumVal(d.st)?d.st:"--")+" МБ";
-  if(msb)msb.style.width=Math.min(100,Math.max(0,Number(d.sp)||0))+"%";
-  if(mss)mss.textContent="Использовано: "+(isNumVal(d.sp)?Number(d.sp).toFixed(1):"--")+"%";
+  if(hasSwapNum&&!hasSwap){
+    if(swaplbl)swaplbl.textContent="Swap";
+    if(ms)ms.textContent="отключён";
+    if(swapbar)swapbar.style.display="none";
+    if(msb)msb.style.width="0%";
+    if(mss)mss.textContent="Файл подкачки / ZRAM не используется";
+  }else{
+    if(swaplbl)swaplbl.textContent="ZRAM / Swap";
+    if(ms)ms.textContent=(isNumVal(d.su)?d.su:"--")+" / "+(hasSwapNum?d.st:"--")+" МБ";
+    if(swapbar)swapbar.style.display="";
+    if(msb)msb.style.width=Math.min(100,Math.max(0,Number(d.sp)||0))+"%";
+    if(mss)mss.textContent="Использовано: "+(isNumVal(d.sp)?Number(d.sp).toFixed(1):"--")+"%";
+  }
 
   const pg=document.getElementById("pgwl"),pe=document.getElementById("pextl");
   if(pg)pg.textContent=isNumVal(d.pgw)?Number(d.pgw).toFixed(0):"--";
@@ -4959,17 +5028,20 @@ function openCmd(){
   const m=document.getElementById("cmdmodal"),inp=document.getElementById("cmdinp");
   if(!m||!inp)return;
   if(cmdFocusTimer){clearTimeout(cmdFocusTimer);cmdFocusTimer=null;}
+  if(!m.classList.contains("open"))saveModalTrigger("cmdmodal");
   cmdOpen=true;
   inp.value="";
   m.classList.add("open");
   renderCmd("");
   cmdFocusTimer=setTimeout(()=>{cmdFocusTimer=null;if(cmdOpen)inp.focus()},20);
 }
-function closeCmd(){
+function closeCmd(restoreFocus){
   if(cmdFocusTimer){clearTimeout(cmdFocusTimer);cmdFocusTimer=null;}
   const m=document.getElementById("cmdmodal");
+  const wasOpen=!!(m&&m.classList.contains("open"));
   if(m)m.classList.remove("open");
   cmdOpen=false;
+  if(wasOpen&&restoreFocus!==false)restoreModalTrigger("cmdmodal");
 }
 function renderCmd(q){
   const box=document.getElementById("cmdlist");if(!box)return;
@@ -4988,9 +5060,11 @@ function renderCmd(q){
     b.type="button";
     b.appendChild(mkEl("span","cmd-item-l",it.label));
     b.appendChild(mkEl("span","cmd-grp",it.grp));
-    b.onclick=()=>{closeCmd();it.run()};
+    b.onclick=()=>{closeCmd(false);it.run()};
     box.appendChild(b);
   });
+  const selEl=box.querySelector(".cmd-item.sel");
+  if(selEl&&typeof selEl.scrollIntoView==="function")selEl.scrollIntoView({block:"nearest"});
 }
 
 async function pauseAg(minutes,btn){
@@ -5067,6 +5141,7 @@ function closeLogUnitMenu(restoreFocus){
   if(!dd||!btn||!menu)return;
   if(menu.hidden)return;
   menu.hidden=true;
+  menu.classList.remove("align-right");
   dd.classList.remove("open");
   const lc=dd.closest(".card");
   if(lc)lc.classList.remove("dd-open");
@@ -5080,12 +5155,16 @@ function openLogUnitMenu(focusLast){
   const btn=document.getElementById("logunitbtn");
   const menu=document.getElementById("logunitmenu");
   if(!dd||!btn||!menu||btn.disabled)return;
+  menu.classList.remove("align-right");
   menu.hidden=false;
   dd.classList.add("open");
   const lc=dd.closest(".card");
   if(lc)lc.classList.add("dd-open");
   const sb=dd.closest(".sys-bottom");
   if(sb)sb.classList.add("dd-open");
+  if(typeof menu.getBoundingClientRect==="function"&&menu.getBoundingClientRect().right>(window.innerWidth||360)-12){
+    menu.classList.add("align-right");
+  }
   btn.setAttribute("aria-expanded","true");
   const opts=getLogUnitOpts();
   const target=focusLast?opts[opts.length-1]:(opts.find(o=>o.dataset.val===logUnit)||opts[0]);
@@ -5190,7 +5269,7 @@ document.getElementById("cmdinp").addEventListener("input",e=>{cmdSel=0;renderCm
 document.getElementById("cmdinp").addEventListener("keydown",e=>{
   if(e.key==="ArrowDown"){e.preventDefault();cmdSel=(cmdSel+1)%Math.max(1,cmdFiltered.length);renderCmd(e.target.value)}
   else if(e.key==="ArrowUp"){e.preventDefault();cmdSel=(cmdSel-1+Math.max(1,cmdFiltered.length))%Math.max(1,cmdFiltered.length);renderCmd(e.target.value)}
-  else if(e.key==="Enter"){e.preventDefault();if(cmdFiltered[cmdSel]){const fn=cmdFiltered[cmdSel].run;closeCmd();fn()}}
+  else if(e.key==="Enter"){e.preventDefault();if(cmdFiltered[cmdSel]){const fn=cmdFiltered[cmdSel].run;closeCmd(false);fn()}}
 });
 document.getElementById("devsearch").addEventListener("input",e=>{devQuery=e.target.value;renderDevices()});
 document.querySelectorAll("#devflt button").forEach(b=>{
@@ -5204,6 +5283,10 @@ document.querySelectorAll("#devflt button").forEach(b=>{
 document.addEventListener("keydown",e=>{
   const tag=(e.target&&e.target.tagName)||"";
   const typing=(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT");
+  if(e.key==="Tab"){
+    trapModalFocus(e);
+    return;
+  }
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){
     e.preventDefault();
     if(

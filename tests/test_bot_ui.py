@@ -322,18 +322,33 @@ class TestAuditedBugfixes(unittest.TestCase):
 
     def test_rule_del_and_switch_do_not_swallow_errors(self):
         edits = []
+        kbs = []
+        now_ts = 1_800_000_000.0
         with mock.patch.object(tg_bot, "api"), \
-             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: edits.append(t)), \
+             mock.patch.object(tg_bot.time, "time", return_value=now_ts), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: (edits.append(t), kbs.append(inline_kb))), \
              mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
              mock.patch.object(tg_bot, "get_rules_data", return_value=("RULES", [])), \
-             mock.patch.object(bot_ext, "del_rule", return_value=False), \
+             mock.patch.object(bot_ext, "del_rule", return_value=False) as m_del, \
              mock.patch.object(bot_ext, "route_cmd", side_effect=lambda cmd, cb: cb("❌ Не удалось применить правило site.test: boom (выполнен откат)")):
-            tg_bot.handle_callback({"id": "c1", "from": {"id": tg_bot.ADM}, "data": "rule:del:site.test:1", "message": {"message_id": 10}})
-            tg_bot.handle_callback({"id": "c2", "from": {"id": tg_bot.ADM}, "data": "rule:впн:site.test:1", "message": {"message_id": 10}})
+            # Step 1: rule:del: asks for confirmation without deleting
+            tg_bot.handle_callback({"id": "c1", "from": {"id": tg_bot.ADM}, "data": "rule:del:site.test:1", "message": {"message_id": 10, "date": now_ts - 5}})
+            m_del.assert_not_called()
+            self.assertIn("Удалить правило?", edits[0])
+            confirm_cbs = [b["callback_data"] for r in kbs[0] for b in r]
+            self.assertIn("rule:delok:site.test:1", confirm_cbs)
+            # Step 2: stale rule:delok: is rejected
+            with mock.patch.object(tg_bot, "_CQ_CONFIRM_MONO", {}):
+                tg_bot.handle_callback({"id": "c1s", "from": {"id": tg_bot.ADM}, "data": "rule:delok:site.test:1", "message": {"message_id": 10, "date": now_ts - 500}})
+            m_del.assert_not_called()
+            # Step 3: fresh rule:delok: performs deletion and surfaces error
+            tg_bot.handle_callback({"id": "c1ok", "from": {"id": tg_bot.ADM}, "data": "rule:delok:site.test:1", "message": {"message_id": 10, "date": now_ts - 5}})
+            m_del.assert_called_once_with("site.test")
+            tg_bot.handle_callback({"id": "c2", "from": {"id": tg_bot.ADM}, "data": "rule:впн:site.test:1", "message": {"message_id": 10, "date": now_ts - 5}})
 
-        self.assertIn("Не удалось удалить", edits[0])
-        self.assertIn("выполнен откат", edits[1])
+        self.assertIn("Не удалось удалить", edits[1])
+        self.assertIn("выполнен откат", edits[2])
 
     def test_null_fields_in_callback_handled_safely(self):
         with mock.patch.object(tg_bot, "api"):
@@ -552,7 +567,8 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         self.assertIn("🟢 Dev12 (<code>192.168.0.62</code>)", t1)
         self.assertIn("Стр. <code>2/2</code>", t2)
         self.assertEqual([b["text"] for b in kb1[-3]], ["◀️", "1/2", "▶️"])
-        self.assertEqual([b["callback_data"] for b in kb1[-2]], ["nd:mute:toggle"])
+        self.assertEqual([b["callback_data"] for b in kb1[-2]], ["nd:mute:toggle:1"])
+        self.assertEqual([b["callback_data"] for b in kb2[-2]], ["nd:mute:toggle:2"])
         self.assertEqual([b["text"] for b in kb1[-1]], ["🔄 Обновить", "◀️ Статус"])
 
     def test_ai_menu_has_no_duplicate_extra_subs_line_and_hubs_work(self):
@@ -1588,6 +1604,69 @@ class TestStressAndUxFixes(unittest.TestCase):
             self.assertEqual(ch.count("<b>"), ch.count("</b>"))
         self.assertEqual(t_chunks[0], "<b>" + ("a" * 87) + "&amp;</b>")
         self.assertEqual(t_chunks[1], "<b>😀z</b>")
+
+    def test_pass3_log_filters_nd_mute_page_and_ai_pick_freshness(self):
+        # 1) ru-zone and vpnpi-cert in _LOG_FILTERS and logs_menu_data
+        keys = [k for k, _ in tg_bot._LOG_FILTERS]
+        self.assertIn("ru-zone", keys)
+        self.assertIn("vpnpi-cert", keys)
+        with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, [], "")):
+            _txt, kb = tg_bot.logs_menu_data(unit="ru-zone", level="warn")
+        cbs = [b["callback_data"] for r in kb for b in r]
+        self.assertIn("sys:logs:ru-zone:warn", cbs)
+        self.assertIn("sys:logs:vpnpi-cert:warn", cbs)
+
+        # 2) nd:mute:toggle:2 preserves page 2
+        pages_seen = []
+        with mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg"), \
+             mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(bot_ext, "new_devices_muted", return_value=False), \
+             mock.patch.object(bot_ext, "set_new_devices_muted", return_value=True), \
+             mock.patch.object(tg_bot, "devices_menu_data", side_effect=lambda page=1: (pages_seen.append(page) or ("DEV", []))):
+            tg_bot.handle_callback({"id": "m1", "from": {"id": tg_bot.ADM}, "data": "nd:mute:toggle:2", "message": {"message_id": 55}})
+        self.assertEqual(pages_seen, [2])
+
+        # 3) ai:pick:<idx> rejects stale message or superseded scan
+        now_ts = 1_800_000_000.0
+        answers = []
+        orig_map = dict(tg_bot._ai_scan_msg_ts)
+        orig_latest = tg_bot._ai_scan_latest_mid
+        try:
+            tg_bot._ai_scan_msg_ts.clear()
+            tg_bot._ai_scan_latest_mid = None
+            with mock.patch.object(tg_bot, "api", side_effect=lambda _m, d=None: answers.append(d)), \
+                 mock.patch.object(tg_bot.time, "time", return_value=now_ts), \
+                 mock.patch.object(tg_bot, "_CQ_CONFIRM_MONO", {}), \
+                 mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
+                 mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+                 mock.patch.object(bot_ext, "ai_install_best_candidate") as m_inst:
+                # Stale > AI_SCAN_TTL
+                tg_bot.handle_callback({"id": "p1", "from": {"id": tg_bot.ADM}, "data": "ai:pick:1", "message": {"message_id": 70, "date": now_ts - bot_ext._AI_SCAN_TTL - 10}})
+                m_inst.assert_not_called()
+                self.assertTrue(answers[-1].get("show_alert"))
+                # Superseded by newer scan on msg 72
+                tg_bot._record_ai_scan_msg(71, 1000)
+                tg_bot._record_ai_scan_msg(72, 2000)
+                tg_bot.handle_callback({"id": "p2", "from": {"id": tg_bot.ADM}, "data": "ai:pick:1", "message": {"message_id": 71, "date": now_ts - 5}})
+                m_inst.assert_not_called()
+                self.assertTrue(answers[-1].get("show_alert"))
+                # Latest scan message with mismatched payload ts
+                with mock.patch.object(bot_ext, "ai_load_scan_payload", return_value=(True, {"ts": 3000, "candidates": []}, "")):
+                    tg_bot.handle_callback({"id": "p3", "from": {"id": tg_bot.ADM}, "data": "ai:pick:1", "message": {"message_id": 72, "date": now_ts - 5}})
+                m_inst.assert_not_called()
+                # Latest scan message with matching payload ts -> allowed
+                with mock.patch.object(bot_ext, "ai_load_scan_payload", return_value=(True, {"ts": 2000, "candidates": []}, "")), \
+                     mock.patch.object(tg_bot, "edit_msg"), \
+                     mock.patch.object(tg_bot, "ai_menu_data", return_value=("AI", [])), \
+                     mock.patch.object(bot_ext, "ai_install_best_candidate", return_value=(True, "OK")) as m_inst_ok:
+                    tg_bot.handle_callback({"id": "p4", "from": {"id": tg_bot.ADM}, "data": "ai:pick:1", "message": {"message_id": 72, "date": now_ts - 5}})
+                m_inst_ok.assert_called_once_with(1)
+        finally:
+            tg_bot._ai_scan_msg_ts.clear()
+            tg_bot._ai_scan_msg_ts.update(orig_map)
+            tg_bot._ai_scan_latest_mid = orig_latest
 
 
 if __name__ == "__main__":

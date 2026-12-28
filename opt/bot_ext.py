@@ -1334,7 +1334,7 @@ def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
     if not isinstance(unit, str):
         return False, [], "Некорректный параметр unit."
     unit_s = unit.strip()
-    if unit_s != "all" and unit_s not in SERVICES_LIST:
+    if unit_s != "all" and unit_s not in SERVICES_LIST and unit_s not in JOURNAL_SYSLOG_TAGS:
         return False, [], f"Недопустимая служба: {unit_s[:40] or '-'}"
     if not isinstance(level, str):
         return False, [], "Некорректный параметр level."
@@ -1367,6 +1367,8 @@ def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
             if idx > 0:
                 cmd.append("+")
             cmd.append(term)
+    elif unit_s in JOURNAL_SYSLOG_TAGS:
+        cmd.append(f"SYSLOG_IDENTIFIER={unit_s}")
     else:
         cmd.extend(["-u", unit_s])
 
@@ -7060,6 +7062,7 @@ def ai_scan_nodes(progress_cb=None, timeout=4, batch_size=12, connect_timeout=2,
         payload = {"ts": int(time.time()), "candidates": top5, "tg_candidates": tg_selected}
         _atomic_write(AI_SCAN_CANDIDATES_FILE, json.dumps(payload, ensure_ascii=False) + N, mode=0o600, root_own=True)
         return True, {
+            "ts": payload["ts"],
             "total_valid": total_valid,
             "skipped_country": skipped_country,
             "unique_tested": total,
@@ -7278,7 +7281,7 @@ def ai_load_scan_payload():
         cands = data.get("candidates") or []
         tg_cands = data.get("tg_candidates") or []
         ok = bool(cands or tg_cands)
-        return ok, {"candidates": cands, "tg_candidates": tg_cands}, ("" if ok else "Список кандидатов пуст.")
+        return ok, {"ts": ts, "candidates": cands, "tg_candidates": tg_cands}, ("" if ok else "Список кандидатов пуст.")
     except Exception as e:
         return False, {}, f"Ошибка чтения кандидатов: {e}"
 
@@ -7770,6 +7773,28 @@ _ai_state_lock = threading.Lock()
 _ai_fail_alert_ts = 0.0
 
 
+def _human_http_code(code):
+    """Переводит HTTP/curl-код ответа в понятное человеку описание."""
+    s = str(code or "").strip()
+    if not s or s == "000":
+        return "нет ответа / таймаут"
+    if s == "403":
+        return "доступ запрещён"
+    if s == "401":
+        return "ошибка авторизации"
+    if s == "404":
+        return "не найдено"
+    if s == "429":
+        return "слишком много запросов"
+    if s in ("301", "302", "303", "307", "308"):
+        return "перенаправление"
+    if s.isdigit() and len(s) == 3 and s.startswith("5"):
+        return "ошибка сервера"
+    if s.isdigit() and len(s) == 3 and s.startswith("4"):
+        return "ошибка запроса"
+    return "сбой проверки"
+
+
 def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
     """Один 12-часовой шаг сторожа ИИ: при 2/2 сбоях best автоматически подбирает и ставит новый живой узел из подписки."""
     global _ai_fail_alert_ts
@@ -7818,7 +7843,10 @@ def ai_watchdog_step(notify_fn, sleep_fn=time.sleep):
     elif q2["google_captcha"]:
         reason = "Капча/блок Google"
     else:
-        reason = f"обрыв/сбой (NotebookLM {q2['nb_code']}, Gemini {q2['gem_code']})"
+        nb_raw = q2.get("nb_code")
+        gem_raw = q2.get("gem_code")
+        sys.stderr.write(f"[ai_watchdog] probe fail: nb_code={nb_raw!r} gem_code={gem_raw!r}\n")
+        reason = f"обрыв/сбой (NotebookLM: {_human_http_code(nb_raw)}, Gemini: {_human_http_code(gem_raw)})"
 
     old_lbl = ai_best_label()
     scan_kb = [[{"text": "🔎 Найти замену", "callback_data": "ai:scan"}]]

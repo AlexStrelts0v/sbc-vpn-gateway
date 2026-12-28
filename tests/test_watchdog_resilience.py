@@ -429,6 +429,8 @@ class TestAiWatchdogAutoReplace(unittest.TestCase):
         self.assertEqual(res1, "replace_failed")
         self.assertEqual(res2, "replace_failed")
         self.assertEqual(len(sent), 1)  # cooldown suppressed duplicate alert
+        self.assertNotIn("000", sent[0][0])
+        self.assertIn("нет ответа / таймаут", sent[0][0])
 
         # After cooldown expires -> alerts again
         with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
@@ -440,6 +442,21 @@ class TestAiWatchdogAutoReplace(unittest.TestCase):
             res3 = bot_ext.ai_watchdog_step(fake_notify, sleep_fn=lambda _s: None)
         self.assertEqual(res3, "replace_failed")
         self.assertEqual(len(sent), 2)
+
+        # Humanized 403 code in alert text
+        fail_403 = {"google_ok": False, "google_ru": False, "google_captcha": False, "nb_code": "403", "gem_code": "000"}
+        sent_403 = []
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="best"), \
+             mock.patch.object(bot_ext, "ai_best_label", return_value="OldNode"), \
+             mock.patch.object(bot_ext, "probe_node_quality", return_value=copy.deepcopy(fail_403)), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
+             mock.patch("time.monotonic", return_value=5000.0 + bot_ext._AI_FAIL_ALERT_COOLDOWN * 2):
+            bot_ext.ai_watchdog_step(lambda t, **kw: sent_403.append(t), sleep_fn=lambda _s: None)
+        self.assertEqual(len(sent_403), 1)
+        self.assertNotIn("403", sent_403[0])
+        self.assertNotIn("000", sent_403[0])
+        self.assertIn("доступ запрещён", sent_403[0])
+        self.assertIn("нет ответа / таймаут", sent_403[0])
 
     def test_ai_watchdog_no_sub_and_scan_busy(self):
         fail_probe = {"google_ok": False, "google_ru": True, "google_captcha": False, "nb_code": "302", "gem_code": "200"}

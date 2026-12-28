@@ -988,9 +988,15 @@ def wg_profiles_menu_data():
 def net_top_data(limit=10, back="diag"):
     """Формирует HTML-сводку самых активных устройств в сети (conntrack)."""
     rows = bot_ext.get_net_top(limit=limit)
+    if back == "probe":
+        refresh_cb = "st:nettop:probe"
+        back_btn = {"text": "◀️ Проверка связи", "callback_data": "st:probe"}
+    else:
+        refresh_cb = "st:nettop"
+        back_btn = {"text": "◀️ Диагностика", "callback_data": "st:diag"}
     btns = [
-        [{"text": "🔄 Обновить", "callback_data": "st:nettop"}],
-        [{"text": "◀️ Диагностика", "callback_data": "st:diag"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+        [{"text": "🔄 Обновить", "callback_data": refresh_cb}],
+        [back_btn, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     if not rows:
         return (
@@ -1024,6 +1030,8 @@ _LOG_FILTERS = (
     ("tg-bot", "tg-bot"),
     ("pi-dash", "pi-dash"),
     ("tailscaled", "tailscaled"),
+    ("ru-zone", "ru-zone"),
+    ("vpnpi-cert", "vpnpi-cert"),
 )
 _LOG_FILTER_SET = frozenset(u for u, _ in _LOG_FILTERS)
 _LOG_UNIT_SHORT = dict(_LOG_FILTERS)
@@ -1058,8 +1066,8 @@ def logs_menu_data(unit="all", level="warn"):
     btns = [
         [_fbtn("all", "Все"), _fbtn("wg-quick@wg0", "wg0"), _fbtn("AdGuardHome", "AdGuard")],
         [_fbtn("xray-ai", "xray-ai"), _fbtn("tg-bot", "tg-bot"), _fbtn("pi-dash", "pi-dash")],
+        [_fbtn("tailscaled", "tailscaled"), _fbtn("ru-zone", "ru-zone"), _fbtn("vpnpi-cert", "vpnpi-cert")],
         [
-            _fbtn("tailscaled", "tailscaled"),
             {"text": lv_lbl, "callback_data": f"sys:logs:{unit_s}:{next_lv}"},
             {"text": "🔄 Обновить", "callback_data": f"sys:logs:{unit_s}:{level_s}"},
         ],
@@ -1531,6 +1539,8 @@ def _run_ai_scan_and_reply(target_mid):
         edit_msg(target_mid, f"⏳ {esc(info['err'])}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "ai:node:status"}]])
         return
     txt, kb = _format_ai_scan_report(ok, info)
+    if ok and isinstance(info, dict):
+        _record_ai_scan_msg(target_mid, info.get("ts"))
     edit_msg(target_mid, txt, inline_kb=kb)
 
 
@@ -1707,7 +1717,7 @@ def devices_menu_data(page=1):
             {"text": "▶️", "callback_data": f"devmac:page:{next_p}"},
         ])
     muted = bot_ext.new_devices_muted()
-    btns.append([{"text": f"🔔 Новые устр.: {'ВЫКЛ' if muted else 'ВКЛ'}", "callback_data": "nd:mute:toggle"}])
+    btns.append([{"text": f"🔔 Новые устр.: {'ВЫКЛ' if muted else 'ВКЛ'}", "callback_data": f"nd:mute:toggle:{page}"}])
     btns.append([{"text": "🔄 Обновить", "callback_data": f"devmac:page:{page}"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}])
     txt = (
         f"{hdr}{N}<blockquote>{N.join(dev_lines)}</blockquote>{N}"
@@ -3215,7 +3225,51 @@ _CQ_CONFIRM_EXACT = frozenset((
     "vpn:restart", "vpn:xall:confirm:on", "vpn:xall:confirm:off",
     "pi:reboot", "sys:poweroff:confirm",
 ))
-_CQ_CONFIRM_PREFIXES = ("wg:prof:go:", "svc:restart:", "rb:do:")
+_CQ_CONFIRM_PREFIXES = ("wg:prof:go:", "svc:restart:", "rb:do:", "rule:delok:", "ai:pick:")
+_AI_SCAN_MSG_MAX = 32
+_AI_SCAN_MSG_LOCK = threading.Lock()
+_ai_scan_msg_ts = {}
+_ai_scan_latest_mid = None
+
+
+def _record_ai_scan_msg(mid, scan_ts):
+    """Привязывает сообщение отчёта сканирования к актуальному ts скана."""
+    global _ai_scan_latest_mid
+    if isinstance(mid, bool) or not isinstance(mid, (int, float)):
+        return
+    try:
+        ts_val = int(scan_ts or 0)
+    except (TypeError, ValueError):
+        ts_val = 0
+    if ts_val <= 0:
+        return
+    key = int(mid)
+    with _AI_SCAN_MSG_LOCK:
+        _ai_scan_msg_ts[key] = ts_val
+        _ai_scan_latest_mid = key
+        while len(_ai_scan_msg_ts) > _AI_SCAN_MSG_MAX:
+            oldest = min(_ai_scan_msg_ts, key=_ai_scan_msg_ts.get)
+            _ai_scan_msg_ts.pop(oldest, None)
+
+
+def _is_ai_pick_valid(cq_msg):
+    """Проверяет свежесть сообщения скана и привязку к актуальному скану."""
+    if not _is_cq_fresh(cq_msg, ttl=bot_ext._AI_SCAN_TTL):
+        return False, "⏳ Результаты сканирования устарели — запустите поиск заново."
+    mid = cq_msg.get("message_id") if isinstance(cq_msg, dict) else None
+    if isinstance(mid, bool) or not isinstance(mid, (int, float)):
+        return True, ""
+    key = int(mid)
+    with _AI_SCAN_MSG_LOCK:
+        latest_mid = _ai_scan_latest_mid
+        expected_ts = _ai_scan_msg_ts.get(key)
+    if latest_mid is not None and key != latest_mid:
+        return False, "⏳ Результаты сканирования устарели — выберите узел из последнего отчёта."
+    if expected_ts is not None:
+        ok_p, payload, _err = bot_ext.ai_load_scan_payload()
+        if not ok_p or int(payload.get("ts") or 0) != int(expected_ts):
+            return False, "⏳ Список узлов обновился после этого скана — выберите узел из последнего отчёта."
+    return True, ""
 
 
 def _kb_has_confirm_cb(inline_kb):
@@ -3387,7 +3441,7 @@ def handle_callback(cq):
             "rule:list", "ai:scan:tg", "ai:ping", "ai:sub",
             "info:guide", "info:features", "info:links",
         )
-        or (data == "nd:mute:toggle" and not _ctl_nd_mute_lock.locked())
+        or ((data == "nd:mute:toggle" or data.startswith("nd:mute:toggle:")) and not _ctl_nd_mute_lock.locked())
         or (data == "st:speed" and not _ctl_speed_lock.locked())
         or (data == "vpn:restart" and _is_cq_fresh(cq_msg) and not _ctl_restart_lock.locked())
         or (data in ("vpn:xall:confirm:on", "vpn:xall:confirm:off") and _is_cq_fresh(cq_msg) and not _ctl_xray_all_lock.locked())
@@ -3405,7 +3459,10 @@ def handle_callback(cq):
         or (data.startswith("svc:ask:"))
         or (data.startswith("rb:do:") and _is_cq_fresh(cq_msg) and not _ctl_rollback_lock.locked())
         or (data.startswith("rb:") and not data.startswith("rb:do:"))
-        or data.startswith(("rule:", "ai:node:", "tg:mode:", "ai:pick:", "devmac:page:", "nd:", "sys:logs:"))
+        or (data.startswith("rule:delok:") and _is_cq_fresh(cq_msg))
+        or (data.startswith("ai:pick:") and _is_cq_fresh(cq_msg, ttl=bot_ext._AI_SCAN_TTL))
+        or (data.startswith("rule:") and not data.startswith("rule:delok:"))
+        or data.startswith(("ai:node:", "tg:mode:", "devmac:page:", "nd:", "sys:logs:"))
         or (data.startswith("devmac:swp:") and not _ctl_devmac_lock.locked())
         or (data in ("ai:scan", "ai:scan:tgfast", "ai:scan:fast") and not bot_ext._ai_scan_lock.locked() and not _ctl_ai_scan_lock.locked())
         or (data == bot_ext.AI_SUB_RETRY_CB and not _ai_sub_retry_lock.locked())
@@ -3954,7 +4011,9 @@ def handle_callback(cq):
         except Exception:
             _ctl_dns_lock.release()
             raise
-    elif data == "nd:mute:toggle":
+    elif data == "nd:mute:toggle" or data.startswith("nd:mute:toggle:"):
+        raw_p = data.split(":", 3)[3] if data.count(":") >= 3 else "1"
+        page = int(raw_p) if _is_ascii_digits(raw_p) else 1
         if not _ctl_nd_mute_lock.acquire(blocking=False):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Переключение уже выполняется..."})
             return
@@ -3966,7 +4025,7 @@ def handle_callback(cq):
                     _ctl_nd_mute_lock.release()
                 toast = "🔕 Уведомления о новых устройствах выкл" if new_muted else "🔔 Уведомления о новых устройствах вкл"
                 api("answerCallbackQuery", {"callback_query_id": cq_id, "text": toast[:64]})
-                txt, kb = devices_menu_data(page=1)
+                txt, kb = devices_menu_data(page=page)
                 edit_msg(cq_mid, txt, inline_kb=kb)
 
             if _ui(_nd_mute) is False:
@@ -4126,10 +4185,17 @@ def handle_callback(cq):
             edit_msg(cq_mid, txt, inline_kb=kb)
 
         _ui(_rl_r)
-    elif data.startswith("rule:del:") and data.count(":") >= 2:
+    elif data.startswith("rule:delok:") and data.count(":") >= 2:
+        if not _is_cq_fresh(cq_msg):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Подтверждение устарело — откройте правила заново.", "show_alert": True})
+            return
         parts = data.split(":")
         domain = parts[2]
         page = int(parts[3]) if len(parts) >= 4 and _is_ascii_digits(parts[3]) else 1
+        if not bot_ext.parse_domain(domain):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректное правило", "show_alert": True})
+            return
+
         def _del_r():
             try:
                 ok_del = bot_ext.del_rule(domain)
@@ -4147,6 +4213,30 @@ def handle_callback(cq):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⏳ Очередь задач переполнена, повторите чуть позже.", "show_alert": True})
             return
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Удаляю {domain}..."})
+    elif data.startswith("rule:del:") and data.count(":") >= 2:
+        parts = data.split(":")
+        domain = parts[2]
+        page = int(parts[3]) if len(parts) >= 4 and _is_ascii_digits(parts[3]) else 1
+        if not bot_ext.parse_domain(domain):
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректное правило", "show_alert": True})
+            return
+        delok_cb = f"rule:delok:{domain}:{page}"
+        if len(delok_cb.encode("utf-8")) > 64:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Домен слишком длинный для кнопки подтверждения", "show_alert": True})
+            return
+        api("answerCallbackQuery", {"callback_query_id": cq_id})
+        txt = (
+            f"<b>🗑️ Удалить правило?</b>{N}"
+            f"<blockquote>Домен: <code>{esc(domain)}</code></blockquote>{N}"
+            "После удаления домен будет маршрутизироваться по общим правилам."
+        )
+        kb = [
+            [
+                {"text": "🗑️ Удалить", "callback_data": delok_cb},
+                {"text": "Отмена", "callback_data": f"rule:list:{page}"},
+            ],
+        ]
+        edit_msg(cq_mid, txt, inline_kb=kb)
     elif data.startswith("rule:") and data.count(":") >= 2:
         parts = data.split(":")
         mode, domain = parts[1], parts[2]
@@ -4230,6 +4320,10 @@ def handle_callback(cq):
         raw_idx = data.split(":", 2)[2]
         if not _is_ascii_digits(raw_idx):
             api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Некорректный номер", "show_alert": True})
+            return
+        ok_pick, pick_err = _is_ai_pick_valid(cq_msg)
+        if not ok_pick:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": pick_err, "show_alert": True})
             return
 
         def _ai_pick():

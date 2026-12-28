@@ -4077,8 +4077,9 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         # 1) Opaque #logunitmenu without nested backdrop-filter + elevated stacking context on open
         self.assertIn("--dd-bg:#11192b;", html)
         self.assertIn("--dd-bg:#ffffff;", html)
-        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", html)
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:45}", html)
         self.assertIn(".log-dd.open{z-index:46}", html)
+        self.assertIn(".log-dd-menu.align-right{left:auto;right:0}", html)
         m_menu_css = re.search(r"\.log-dd-menu\{([^}]*)\}", html)
         self.assertIsNotNone(m_menu_css)
         menu_css = m_menu_css.group(1)
@@ -4093,12 +4094,14 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertIn('sb.classList.remove("dd-open")', html)
         self.assertIn('closeLogUnitMenu(false)', html)
 
-        # 2) Detailed probe dot color synced with latency threshold (>= 120 ms -> warn)
+        # 2) Detailed probe dot color synced with latency threshold (>= 120 ms local, >= 350 ms remote)
+        self.assertIn('const PROBE_REMOTE_IDS=new Set(["wg0","best","fast","tg"]);', html)
+        self.assertIn("const thr=PROBE_REMOTE_IDS.has(String(id||\"\"))?350:120;", html)
         m_pmap = re.search(r"function renderProbeMap\(\)\{(.*?)\n\}", html, re.S)
         self.assertIsNotNone(m_pmap)
         pmap_js = m_pmap.group(1)
         self.assertIn(
-            'const isWarn=!!(r.ok&&(r.status==="warn"||r.code==="WARN"||(isNumVal(r.ms)&&Number(r.ms)>=120)));',
+            'const isWarn=!!(r.ok&&(r.status==="warn"||r.code==="WARN"||isProbeSlowMs(r.id,r.ms)));',
             pmap_js,
         )
         self.assertIn('lbl.appendChild(mkEl("span","dot "+(!r.ok?"off":(isWarn?"warn":"on"))));', pmap_js)
@@ -4108,7 +4111,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         # Mini chips share slowOrWarn check
         m_pmini = re.search(r"function renderProbeMini\(\)\{(.*?)\n\}", html, re.S)
         self.assertIsNotNone(m_pmini)
-        self.assertIn('const slowOrWarn=!!(r.status==="warn"||r.code==="WARN"||(isNumVal(r.ms)&&mv>=120));', m_pmini.group(1))
+        self.assertIn('const slowOrWarn=!!(r.status==="warn"||r.code==="WARN"||isProbeSlowMs(cid,r.ms));', m_pmini.group(1))
 
         # 3) Unified 6 service pill labels in Python & JS + 2-column mobile grid
         expected_svcs = (
@@ -4249,6 +4252,57 @@ class TestPiDashMiscRegressions(unittest.TestCase):
             pi_dash._probe_lock.release()
         finally:
             pi_dash.DASH_PIN = orig_pin
+
+    def test_pass3_ux_ui_invariants(self):
+        html = pi_dash.P
+        # 1) #logunitmenu above .topbar (40) and below .modal-bg (60) + align-right clamp on narrow screens
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:45}", html)
+        self.assertIn(".log-dd-menu.align-right{left:auto;right:0}", html)
+        self.assertIn('menu.classList.add("align-right")', html)
+
+        # 2) Smart RAM/Swap for swapless hosts (st === 0) + #memrb synced with #mb
+        self.assertIn('ramlbl.textContent=(hasSwapNum&&!hasSwap)?"RAM":"RAM / ZRAM"', html)
+        self.assertIn('if(ms)ms.textContent="отключён";', html)
+        self.assertIn('if(swapbar)swapbar.style.display="none";', html)
+        self.assertIn('if(mrb){mrb.style.width=mv+"%";mrb.className=memCls;}', html)
+        self.assertIn('mb.className=memCls;', html)
+
+        # 3) #agresbtn stays enabled when d.ag === "Пауза" even if agPauseUntil expired
+        m_ag = re.search(r"function updateAgTimerUi\(\)\{(.*?)\n\}\nfunction ensureAgTimerLoop", html, re.S)
+        self.assertIsNotNone(m_ag)
+        self.assertIn('const agPaused=!!(lastApiData&&lastApiData.ag==="Пауза");', m_ag.group(1))
+        self.assertIn("resBtn.disabled=isHttpDemo()||!agPaused;", m_ag.group(1))
+
+        # 4) Temperature err threshold aligned with bot overheat alert (> 70°C)
+        self.assertIn('tv<60?"var(--ok)":(tv<=70?"var(--warn)":"var(--err)")', html)
+        self.assertNotIn('tv<72?"var(--warn)"', html)
+
+        # 5) overflow-wrap, submitPin 429, renderCmd scrollIntoView, focus trap & return focus
+        m_dev = re.search(r"\.dev-name\{([^}]*)\}", html)
+        m_upd = re.search(r"\.upd-name\{([^}]*)\}", html)
+        self.assertIsNotNone(m_dev)
+        self.assertIsNotNone(m_upd)
+        self.assertIn("overflow-wrap:anywhere", m_dev.group(1))
+        self.assertIn("overflow-wrap:anywhere", m_upd.group(1))
+        m_pin = re.search(r"function submitPin\(ev\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_pin)
+        self.assertIn("r.status===429", m_pin.group(1))
+        self.assertIn("parseRetryAfterSec(r,60)", m_pin.group(1))
+        self.assertIn("Повторите через ", m_pin.group(1))
+        m_cmd = re.search(r"function renderCmd\(q\)\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_cmd)
+        self.assertIn('scrollIntoView({block:"nearest"})', m_cmd.group(1))
+        for modal_id in ("confirm-modal", "pinmodal", "authmodal", "cmdmodal"):
+            self.assertIn(f'saveModalTrigger("{modal_id}")', html)
+            self.assertIn(f'restoreModalTrigger("{modal_id}")', html)
+        self.assertIn("function trapModalFocus(e)", html)
+        self.assertIn('if(e.key==="Tab"){\n    trapModalFocus(e);', html)
+
+        # 6) ru-zone and vpnpi-cert in #logunitmenu and _ALLOWED_LOG_UNITS
+        self.assertIn("ru-zone", pi_dash._ALLOWED_LOG_UNITS)
+        self.assertIn("vpnpi-cert", pi_dash._ALLOWED_LOG_UNITS)
+        self.assertIn("data-val=ru-zone", html)
+        self.assertIn("data-val=vpnpi-cert", html)
 
 
 if __name__ == "__main__":

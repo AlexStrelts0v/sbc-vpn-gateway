@@ -776,11 +776,11 @@ class TestProjectSelfUpdate(unittest.TestCase):
         self.assertIn("ai:node:status", [b["callback_data"] for r in f_kb_ok for b in r])
         self.assertIn("ai:node:status", [b["callback_data"] for r in f_kb_err for b in r])
 
-        # net_top_data uses clean star topology (back to st:diag)
+        # net_top_data honors back parameter ("probe" -> st:probe, "diag" -> st:diag)
         with mock.patch.object(bot_ext, "get_net_top", return_value=[]):
             _, nt_probe = tg_bot.net_top_data(back="probe")
             _, nt_diag = tg_bot.net_top_data(back="diag")
-        self.assertEqual([b["callback_data"] for r in nt_probe for b in r], ["st:nettop", "st:diag", "st:refresh"])
+        self.assertEqual([b["callback_data"] for r in nt_probe for b in r], ["st:nettop:probe", "st:probe", "st:refresh"])
         self.assertEqual([b["callback_data"] for r in nt_diag for b in r], ["st:nettop", "st:diag", "st:refresh"])
 
         # ai_menu_data disambiguated labels
