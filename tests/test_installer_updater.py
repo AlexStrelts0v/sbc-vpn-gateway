@@ -1035,7 +1035,7 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
             with open(rpi_model, "wb") as f:
                 f.write(b"Raspberry Pi Zero 2 W Rev 1.0\x00")
             with open(x86_model, "wb") as f:
-                f.write(b"HP t520 Flexible Series TC\x00")
+                f.write(b"Generic x86_64 Host\x00")
             fn_rpi = re.search(r"(_is_rpi_host\(\)\s*\{.*?\n\})", rsh, re.S).group(1)
             fn_wr = re.search(r"(_write_dropin_file\(\)\s*\{.*?\n\})", rsh, re.S).group(1)
 
@@ -1336,7 +1336,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
 
             # 0) Non-Zero / missing model file -> exits 0 immediately without touching USB or logging
             for label, model_bytes in (
-                ("hp_t520", b"HP t520 Flexible Series TC\x00"),
+                ("x86_64_generic", b"Generic x86_64 Host\x00"),
                 ("rpi4", b"Raspberry Pi 4 Model B Rev 1.4\x00"),
                 ("missing", None),
             ):
@@ -1454,13 +1454,13 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                     return r.stdout.strip().splitlines()[-1], f.read().splitlines()
 
             # Non-Zero host with disabled unit -> neither enable nor disable
-            flags, calls = _run_manage(b"HP t520 Flexible Series TC\x00", "disabled")
+            flags, calls = _run_manage(b"Generic x86_64 Host\x00", "disabled")
             self.assertEqual(flags, "0:0")
             self.assertNotIn("enable usb-eth-recover.service", calls)
             self.assertNotIn("disable usb-eth-recover.service", calls)
 
             # Non-Zero host with stale enabled unit -> disabled and tracked for rollback
-            flags, calls = _run_manage(b"HP t520 Flexible Series TC\x00", "enabled")
+            flags, calls = _run_manage(b"Generic x86_64 Host\x00", "enabled")
             self.assertEqual(flags, "1:1")
             self.assertIn("disable usb-eth-recover.service", calls)
             self.assertNotIn("enable usb-eth-recover.service", calls)
@@ -1487,8 +1487,8 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             self.assertIsNotNone(m_r)
             restore_block = m_r.group(1)
             for model_bytes, state, want, forbid in (
-                (b"HP t520 Flexible Series TC\x00", "enabled", "disable usb-eth-recover.service", "enable usb-eth-recover.service"),
-                (b"HP t520 Flexible Series TC\x00", "disabled", None, "enable usb-eth-recover.service"),
+                (b"Generic x86_64 Host\x00", "enabled", "disable usb-eth-recover.service", "enable usb-eth-recover.service"),
+                (b"Generic x86_64 Host\x00", "disabled", None, "enable usb-eth-recover.service"),
                 (b"Raspberry Pi Zero 2 W Rev 1.0\x00", "disabled", "enable usb-eth-recover.service", "disable usb-eth-recover.service"),
             ):
                 with open(model_f, "wb") as f:
@@ -1517,7 +1517,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             self.assertIsNotNone(m_i)
             inst_block = m_i.group(1).replace("/etc/systemd/system/usb-eth-recover.service", unit_f.replace(os.sep, "/"))
             for model_bytes, expect_enable in (
-                (b"HP t520 Flexible Series TC\x00", False),
+                (b"Generic x86_64 Host\x00", False),
                 (b"Raspberry Pi Zero 2 W Rev 1.0\x00", True),
             ):
                 with open(model_f, "wb") as f:
@@ -1619,7 +1619,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                 return res, cfg_after, bak_after
 
         # Non-Zero / x86 / Pi 4 must never be touched
-        for other_model in ("HP t520 Flexible Series TC", "Raspberry Pi 4 Model B Rev 1.4"):
+        for other_model in ("Generic x86_64 Host", "Raspberry Pi 4 Model B Rev 1.4"):
             res, cfg_after, bak_after = _run_helper(other_model, sample_cfg, has_usb_nic=True)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(cfg_after, sample_cfg)

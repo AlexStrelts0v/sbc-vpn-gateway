@@ -2094,7 +2094,8 @@ done
 _install_profile_dropin() {
     local dst="$1"
     local content="$2"
-    local tmp="${TMP_DIR}/dropin-$(basename "$(dirname "$dst")")-$(basename "$dst")"
+    local tmp
+    tmp="${TMP_DIR}/dropin-$(basename "$(dirname "$dst")")-$(basename "$dst")"
     printf '%s' "$content" > "$tmp"
     if [ -f "$dst" ] && [ ! -L "$dst" ] && [ "$(sha256_file "$tmp")" = "$(sha256_file "$dst")" ]; then
         chmod 644 "$dst"

@@ -1135,7 +1135,8 @@ _check_std_dropin_install() {
     local rel="$1"
     local content="$2"
     local dst="/${rel}"
-    local src="${TMP_DIR}/std-$(printf '%s' "$rel" | tr '/' '_')"
+    local src
+    src="${TMP_DIR}/std-$(printf '%s' "$rel" | tr '/' '_')"
     printf '%s' "$content" > "$src"
     local src_sha dst_sha="" dst_meta=""
     src_sha=$(sha256_file "$src")
