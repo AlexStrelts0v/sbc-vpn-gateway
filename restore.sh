@@ -537,6 +537,15 @@ ensure_standard_mem_dropin() {
             echo "  [OK] ${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf (root:root 644)"
             _write_dropin_file "${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf" $'[Journal]\nStorage=persistent\nSystemMaxUse=100M\nSystemKeepFree=500M\nMaxRetentionSec=14day\n' || return 1
             echo "  [OK] ${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf (root:root 644)"
+            for _low_rm in \
+                "${root_prefix}/etc/sysctl.d/98-low-mem.conf" \
+                "${root_prefix}/etc/sysctl.d/98-rpi.conf" \
+                "${root_prefix}/etc/systemd/journald.conf.d/00-volatile.conf"; do
+                if [ -e "$_low_rm" ] || [ -L "$_low_rm" ]; then
+                    rm -f -- "$_low_rm"
+                    echo "  [REMOVE] ${_low_rm} (not used on standard host)"
+                fi
+            done
         fi
     elif [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
         rm -f -- \
@@ -584,7 +593,7 @@ ensure_lan_ipv6_sysctl() {
         lan_if="eth0"
     fi
     local sysctl_lan_if="${lan_if//./\/}"
-    _write_dropin_file "$dst" "# Disable IPv6 Router Advertisements on LAN interface (managed by restore.sh)"$'\n'"net.ipv6.conf.${sysctl_lan_if}.accept_ra = 0"$'\n' || return 1
+    _write_dropin_file "$dst" "# Disable IPv6 Router Advertisements on LAN interface (managed by vpnpi)"$'\n'"net.ipv6.conf.${sysctl_lan_if}.accept_ra = 0"$'\n' || return 1
     echo "  [OK] ${dst} (root:root 644, net.ipv6.conf.${sysctl_lan_if}.accept_ra=0)"
     if [ -z "$root_prefix" ] && [ -e "/proc/sys/net/ipv6/conf/${lan_if}/accept_ra" ]; then
         sysctl -q -w "net.ipv6.conf.${sysctl_lan_if}.accept_ra=0" 2>/dev/null || true
@@ -826,27 +835,40 @@ PY
 
 cleanup_tmp() {
     local rc=$?
-    local load_state="" svc=""
+    local load_state="" svc="" rb_sysctl=0 rb_journald=0 rel="" f=""
     if [ "${RESTORE_OK:-0}" -ne 1 ] && [ "${ROLLBACK_READY:-0}" -eq 1 ] && [ "${ROLLBACK_DONE:-0}" -eq 0 ]; then
         ROLLBACK_DONE=1
         echo "[WARN] Restore failed (code $rc) - rolling back files..." >&2
         if [ -d "${ROLLBACK_DIR:-}" ]; then
-            (
-                cd "$ROLLBACK_DIR" || exit 0
-                find . -mindepth 1 \( -type f -o -type l \) -print0 | while IFS= read -r -d '' f; do
-                    rel="${f#./}"
-                    mkdir -p "$(dirname "/$rel")"
-                    cp -a -- "$ROLLBACK_DIR/$rel" "/$rel" 2>/dev/null || true
-                done
-            )
+            while IFS= read -r -d '' f; do
+                rel="${f#./}"
+                mkdir -p "$(dirname "/$rel")"
+                cp -a -- "$ROLLBACK_DIR/$rel" "/$rel" 2>/dev/null || true
+                case "$rel" in
+                    etc/sysctl.d/*) rb_sysctl=1 ;;
+                    etc/systemd/journald.conf.d/*) rb_journald=1 ;;
+                esac
+            done < <(cd "$ROLLBACK_DIR" && find . -mindepth 1 \( -type f -o -type l \) -print0)
         fi
         if [ -f "${ROLLBACK_NEW_LIST:-}" ]; then
             while IFS= read -r rel; do
-                [ -n "$rel" ] && rm -f -- "/$rel" 2>/dev/null || true
+                if [ -n "$rel" ]; then
+                    rm -f -- "/$rel" 2>/dev/null || true
+                    case "$rel" in
+                        etc/sysctl.d/*) rb_sysctl=1 ;;
+                        etc/systemd/journald.conf.d/*) rb_journald=1 ;;
+                    esac
+                fi
             done < "$ROLLBACK_NEW_LIST"
+        fi
+        if [ "$rb_sysctl" -eq 1 ] && command -v sysctl >/dev/null 2>&1; then
+            sysctl --system >/dev/null 2>&1 || true
         fi
         if [ "${SERVICES_STOPPED:-0}" -eq 1 ]; then
             systemctl daemon-reload 2>/dev/null || true
+            if [ "$rb_journald" -eq 1 ]; then
+                systemctl restart systemd-journald 2>/dev/null || true
+            fi
             for svc in tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash; do
                 load_state=$(unit_load_state "$svc")
                 if [ "$load_state" = "not-found" ]; then
@@ -1286,8 +1308,8 @@ if [ "$KEEP_NETWORK" -eq 1 ] && [ -f "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yam
         if [ -n "$HOST_LAN_IF" ]; then
             host_addr_cidr=$(ip -4 -o addr show dev "$HOST_LAN_IF" scope global 2>/dev/null | awk 'NR==1 {print $4; exit}' || true)
             if [ -n "$host_addr_cidr" ]; then
-                [ -z "$HOST_LAN_IP" ] && HOST_LAN_IP="${host_addr_cidr%/*}"
-                [ -z "$HOST_LAN_CIDR" ] && HOST_LAN_CIDR="$host_addr_cidr"
+                HOST_LAN_IP="${host_addr_cidr%/*}"
+                HOST_LAN_CIDR="$host_addr_cidr"
             fi
         fi
     fi
@@ -1509,6 +1531,16 @@ for _rb_rel in \
     "etc/sysctl.d/99-vpnpi-lan-ipv6.conf"; do
     _register_rollback_path "$_rb_rel"
 done
+if [ "$HOST_IS_STANDARD" -eq 1 ]; then
+    for _rb_low in \
+        "etc/sysctl.d/98-low-mem.conf" \
+        "etc/sysctl.d/98-rpi.conf" \
+        "etc/systemd/journald.conf.d/00-volatile.conf"; do
+        if [ -e "/$_rb_low" ] || [ -L "/$_rb_low" ]; then
+            _register_rollback_path "$_rb_low"
+        fi
+    done
+fi
 ROLLBACK_READY=1
 
 echo "[INFO] Stopping services before extraction..."
@@ -1809,7 +1841,7 @@ fi
 [ -f /etc/wireguard/mute-new-devices ] && chmod 644 /etc/wireguard/mute-new-devices && chown root:root /etc/wireguard/mute-new-devices
 [ -f /etc/wireguard/ru.zone ] && chmod 644 /etc/wireguard/ru.zone && chown root:root /etc/wireguard/ru.zone
 [ -f /etc/default/tg-bot ] && chmod 600 /etc/default/tg-bot && chown root:root /etc/default/tg-bot
-[ -f /etc/tg-bot.env ] && chmod 600 /etc/tg-bot.env && chown root:root /etc/tg-bot.env
+[ -f /etc/tg-bot.env ] && [ ! -L /etc/tg-bot.env ] && chmod 600 /etc/tg-bot.env && chown root:root /etc/tg-bot.env
 [ -f /etc/default/pi-dash ] && chmod 600 /etc/default/pi-dash && chown root:root /etc/default/pi-dash
 [ -f /etc/default/ai-sub ] && chmod 600 /etc/default/ai-sub && chown root:root /etc/default/ai-sub
 [ -d /etc/vpnpi ] && chmod 755 /etc/vpnpi && chown root:root /etc/vpnpi
@@ -2051,11 +2083,11 @@ rm -f /etc/vpnpi-root.crontab
 
 echo "[INFO] Applying kernel parameters (sysctl)..."
 ensure_lan_ipv6_sysctl
+ensure_standard_mem_dropin
 modprobe nf_conntrack 2>/dev/null || true
 sysctl --system >/dev/null 2>&1 || true
 ensure_rpi_zero_dwc2
 
-ensure_standard_mem_dropin
 echo "[INFO] Restarting services..."
 systemctl daemon-reload
 systemctl restart systemd-journald 2>/dev/null || true

@@ -1629,20 +1629,33 @@ print_plan() {
         fi
         echo "  ${action} ${dst} (root:root ${mode})"
     done
-    local std_dst
-    if [ "$VPNPI_PROFILE" = "standard" ]; then
-        for std_dst in \
-            "/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf" \
-            "/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" \
-            "/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" \
-            "/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" \
-            "/etc/systemd/journald.conf.d/10-standard-journal.conf"; do
-            if [ -e "$std_dst" ] || [ -L "$std_dst" ]; then
-                echo "  [UPDATE] ${std_dst} (root:root 644)"
+    local std_dst sysctl_lan_if lan_ipv6_content
+    _plan_generated_file() {
+        local p_dst="$1"
+        local p_content="$2"
+        local p_suffix="${3:-}"
+        local p_act p_ssha p_dsha
+        if [ -f "$p_dst" ] && [ ! -L "$p_dst" ] && [ -r "$p_dst" ]; then
+            p_ssha=$(printf '%s' "$p_content" | sha256sum | awk '{print $1}')
+            p_dsha=$(sha256_file "$p_dst")
+            if [ "$p_ssha" = "$p_dsha" ]; then
+                p_act="[OK]"
             else
-                echo "  [CREATE] ${std_dst} (root:root 644)"
+                p_act="[UPDATE]"
             fi
-        done
+        elif [ -e "$p_dst" ] || [ -L "$p_dst" ]; then
+            p_act="[UPDATE]"
+        else
+            p_act="[CREATE]"
+        fi
+        echo "  ${p_act} ${p_dst}${p_suffix}"
+    }
+    if [ "$VPNPI_PROFILE" = "standard" ]; then
+        _plan_generated_file "/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf" $'[Service]\nMemoryHigh=256M\nMemoryMax=384M\n' " (root:root 644)"
+        _plan_generated_file "/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=256MiB"\nMemoryHigh=320M\nMemoryMax=512M\n' " (root:root 644)"
+        _plan_generated_file "/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=192MiB"\nMemoryHigh=256M\nMemoryMax=384M\n' " (root:root 644)"
+        _plan_generated_file "/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" $'[Service]\nMemoryHigh=160M\nMemoryMax=256M\n' " (root:root 644)"
+        _plan_generated_file "/etc/systemd/journald.conf.d/10-standard-journal.conf" $'[Journal]\nStorage=persistent\nSystemMaxUse=100M\nSystemKeepFree=500M\nMaxRetentionSec=14day\n' " (root:root 644)"
     elif [ "$VPNPI_PROFILE" = "low-mem" ]; then
         for std_dst in \
             "/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf" \
@@ -1660,19 +1673,13 @@ print_plan() {
     fi
     local std_wd_dst="/etc/systemd/system.conf.d/20-standard-watchdog.conf"
     if [ "$VPNPI_PROFILE" = "standard" ] || ! _is_rpi_host; then
-        if [ -e "$std_wd_dst" ] || [ -L "$std_wd_dst" ]; then
-            echo "  [UPDATE] ${std_wd_dst} (root:root 644, RuntimeWatchdogSec=60s)"
-        else
-            echo "  [CREATE] ${std_wd_dst} (root:root 644, RuntimeWatchdogSec=60s)"
-        fi
+        _plan_generated_file "$std_wd_dst" $'[Manager]\nRuntimeWatchdogSec=60s\n' " (root:root 644, RuntimeWatchdogSec=60s)"
     elif [ -e "$std_wd_dst" ] || [ -L "$std_wd_dst" ]; then
         echo "  [REMOVE] ${std_wd_dst} (not used on RPi low-mem profile)"
     fi
-    if [ -e "$LAN_IPV6_SYSCTL" ] || [ -L "$LAN_IPV6_SYSCTL" ]; then
-        echo "  [UPDATE] ${LAN_IPV6_SYSCTL} (root:root 644, net.ipv6.conf.${LAN_IF}.accept_ra=0)"
-    else
-        echo "  [CREATE] ${LAN_IPV6_SYSCTL} (root:root 644, net.ipv6.conf.${LAN_IF}.accept_ra=0)"
-    fi
+    sysctl_lan_if="${LAN_IF//./\/}"
+    lan_ipv6_content="# Disable IPv6 Router Advertisements on LAN interface (managed by vpnpi)"$'\n'"net.ipv6.conf.${sysctl_lan_if}.accept_ra = 0"$'\n'
+    _plan_generated_file "$LAN_IPV6_SYSCTL" "$lan_ipv6_content" " (root:root 644, net.ipv6.conf.${sysctl_lan_if}.accept_ra=0)"
     echo ""
     echo "Configs and secrets (not overwritten on re-run):"
     if [ ! -e "$INSTALL_ENV_FILE" ]; then
@@ -2054,7 +2061,7 @@ if [ ! -e "$INSTALL_ENV_FILE" ]; then
     atomic_install_file "$INSTALL_ENV_TMP" "$INSTALL_ENV_FILE" "644"
     echo "  [CREATE] ${INSTALL_ENV_FILE}"
 elif [ "$CLI_NETWORK_OR_PROFILE_SET" -eq 1 ]; then
-    BACKUP_DIR="/var/backups/vpnpi-install-${ts}"
+    BACKUP_DIR="/var/backups/vpnpi-install-${ts}-$$"
     prev_umask=$(umask)
     umask 077
     mkdir -p "$BACKUP_DIR"
@@ -2139,7 +2146,7 @@ fi
 sysctl_lan_if="${LAN_IF//./\/}"
 lan_ipv6_tmp="${TMP_DIR}/99-vpnpi-lan-ipv6.conf"
 {
-    echo "# Disable IPv6 Router Advertisements on LAN interface (managed by install.sh)"
+    echo "# Disable IPv6 Router Advertisements on LAN interface (managed by vpnpi)"
     echo "net.ipv6.conf.${sysctl_lan_if}.accept_ra = 0"
 } > "$lan_ipv6_tmp"
 if [ -f "$LAN_IPV6_SYSCTL" ] && [ ! -L "$LAN_IPV6_SYSCTL" ] && [ "$(sha256_file "$lan_ipv6_tmp")" = "$(sha256_file "$LAN_IPV6_SYSCTL")" ]; then

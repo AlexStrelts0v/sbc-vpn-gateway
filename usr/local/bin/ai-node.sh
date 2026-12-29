@@ -5,7 +5,7 @@ CFG="/etc/xray/config.json"
 SVC="xray-ai.service"
 
 usage() {
-    echo "Использование: $0 {best|status}" >&2
+    echo "Использование: $0 {best|status [--raw]}" >&2
     exit 1
 }
 

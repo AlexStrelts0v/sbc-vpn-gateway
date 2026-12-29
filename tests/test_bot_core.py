@@ -351,7 +351,7 @@ class TestEternalHubAndTgBotFixes(unittest.TestCase):
              mock.patch.object(tg_bot, "get_wg", return_value="WG"), \
              mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_rst, \
              mock.patch.object(tg_bot.time, "sleep"), \
-             mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()), \
+             mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: True, __exit__=lambda s, *a: False)), \
              mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
             tg_bot.handle_callback({"id": "c3", "from": {"id": tg_bot.ADM}, "data": "vpn:restart", "message": {"message_id": 16, "date": int(tg_bot.time.time())}})
         m_rst.assert_called_once()

@@ -139,12 +139,25 @@ class TestPiDashPingAndNetRates(unittest.TestCase):
             self.assertEqual(pi_dash.probe_pings(), (0.7, 44.8))
             m_http.assert_called_once_with("1.1.1.1", 80, timeout=2.0, iface="wg0")
 
-        # Normal mode with wg0 absent -> pext is None
+        # Normal mode with wg0 absent -> direct HTTP HEAD probes without SO_BINDTODEVICE (1.1.1.1:80, fallback 8.8.8.8:443 TLS)
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(pi_dash, "_wg_iface_present", return_value=False), \
-             mock.patch.object(pi_dash, "_ping_once", return_value=1.2):
-            self.assertEqual(pi_dash.probe_pings(), (1.2, None))
+             mock.patch.object(pi_dash, "_ping_once", return_value=1.2), \
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", return_value=23.4) as m_dir:
+            self.assertEqual(pi_dash.probe_pings(), (1.2, 23.4))
+            m_dir.assert_called_once_with("1.1.1.1", 80, timeout=2.0)
+
+        with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(pi_dash, "_wg_iface_present", return_value=False), \
+             mock.patch.object(pi_dash, "_ping_once", return_value=1.2), \
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", side_effect=[None, 31.8]) as m_dir_fb:
+            self.assertEqual(pi_dash.probe_pings(), (1.2, 31.8))
+            self.assertEqual(m_dir_fb.call_args_list[0].args, ("1.1.1.1", 80))
+            self.assertEqual(m_dir_fb.call_args_list[0].kwargs, {"timeout": 2.0})
+            self.assertEqual(m_dir_fb.call_args_list[1].args, ("8.8.8.8", 443))
+            self.assertEqual(m_dir_fb.call_args_list[1].kwargs, {"timeout": 2.0, "use_tls": True})
 
         # xray-all mode: prefers SOCKS5 RTT through 127.0.0.1:10810 (fast), NEVER pings eth0 directly
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
@@ -3921,7 +3934,8 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         with mock.patch.object(bot_ext, "_lan_gateway_ip", return_value="192.168.0.1"), \
              mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
              mock.patch.object(pi_dash, "_wg_iface_present", return_value=False), \
-             mock.patch.object(pi_dash, "_ping_once", return_value=1.0):
+             mock.patch.object(pi_dash, "_ping_once", return_value=1.0), \
+             mock.patch.object(pi_dash, "_http_head_rtt_ms", return_value=18.5):
             pi_dash.probe_pings()
             self.assertEqual(pi_dash._last_pext_src, "direct")
 
@@ -4077,7 +4091,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         # 1) Opaque #logunitmenu without nested backdrop-filter + elevated stacking context on open
         self.assertIn("--dd-bg:#11192b;", html)
         self.assertIn("--dd-bg:#ffffff;", html)
-        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:45}", html)
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", html)
         self.assertIn(".log-dd.open{z-index:46}", html)
         self.assertIn(".log-dd-menu.align-right{left:auto;right:0}", html)
         m_menu_css = re.search(r"\.log-dd-menu\{([^}]*)\}", html)
@@ -4256,7 +4270,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
     def test_pass3_ux_ui_invariants(self):
         html = pi_dash.P
         # 1) #logunitmenu above .topbar (40) and below .modal-bg (60) + align-right clamp on narrow screens
-        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:45}", html)
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", html)
         self.assertIn(".log-dd-menu.align-right{left:auto;right:0}", html)
         self.assertIn('menu.classList.add("align-right")', html)
 
@@ -4303,6 +4317,81 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertIn("vpnpi-cert", pi_dash._ALLOWED_LOG_UNITS)
         self.assertIn("data-val=ru-zone", html)
         self.assertIn("data-val=vpnpi-cert", html)
+
+    def test_prefinal_ui_ux_and_backend_fixes(self):
+        html = pi_dash.P
+        # 1) z-index 35 (< topbar 40), max-width on menu, closeLogUnitMenu on openCmd, desktop 3x2 .svcs grid
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", html)
+        self.assertIn("max-width:calc(100vw - 36px)", html)
+        self.assertIn("function openCmd(){\n  closeLogUnitMenu(false);", html)
+        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-top:auto;padding-top:13px}", html)
+        self.assertIn("justify-content:center;gap:6px;color:var(--text-muted)", html)
+
+        # 2) runFromCmd restores original trigger before launching next modal; hidden trigger ignored
+        self.assertIn("function runFromCmd(fn){", html)
+        self.assertIn('b.onclick=()=>{runFromCmd(it.run)};', html)
+        self.assertIn('runFromCmd(fn)', html)
+        self.assertIn('active.closest(".modal-bg:not(.open)")', html)
+
+        # 3) "unknown" AI mode -> "не настроен", HTTP 429 in act() -> "warn"
+        self.assertIn('const aiModeTxt=ai.mode==="best"?"Найденный":((!ai.mode||ai.mode==="unknown")?"не настроен":ai.mode);', html)
+        m_act = re.search(r"async function act\(url,btn,opts\)\{(.*?)\n\}\n\nconst PROBE_STORAGE_KEY", html, re.S)
+        self.assertIsNotNone(m_act)
+        self.assertIn('toast(errTxt,(r.status===409||r.status===429)?"warn":"err");', m_act.group(1))
+
+        # 4) Emoji stripping on pi-dash side only (ru_health.age_txt and /xray_all toast)
+        with mock.patch.object(bot_ext, "ru_zone_health", return_value={"ok": False, "status": "error", "age_days": 20, "count": 0}), \
+             mock.patch.object(bot_ext, "format_ru_zone_age", return_value="\u26a0\ufe0f 20 дн. (ошибка обновления)"):
+            rh = pi_dash._collect_ru_health()
+        self.assertEqual(rh["age_txt"], "20 дн. (ошибка обновления)")
+
+        h = _b1_mk_handler("POST", "/xray_all", headers={"X-Auth-Token": "654321"}, body={"enable": True})
+        with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "info": "\U0001f6a8 Режим ВКЛ"})):
+            h._call_ctl({"action": "xray_all", "enable": True}, ctl_timeout=5.0, sock_timeout=5.0, label="xray_all")
+        self.assertEqual(_b3_resp_json(h)["info"], "Режим ВКЛ")
+        h2 = _b1_mk_handler("POST", "/xray_all", headers={"X-Auth-Token": "654321"}, body={"enable": False})
+        with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "info": "\U0001f6e1\ufe0f Штатный восстановлен"})):
+            h2._call_ctl({"action": "xray_all", "enable": False}, ctl_timeout=5.0, sock_timeout=5.0, label="xray_all")
+        self.assertEqual(_b3_resp_json(h2)["info"], "Штатный восстановлен")
+
+        # 5) _schedule_delayed_systemctl resets cooldown on failure and sets _shutdown_scheduled before timer starts
+        orig_sh = pi_dash._shutdown_scheduled
+        orig_sr = pi_dash._self_restart_last_ts
+        orig_rb = pi_dash._sys_reboot_last_ts
+        orig_pin = pi_dash.DASH_PIN
+        try:
+            pi_dash.DASH_PIN = "654321"
+            pi_dash._shutdown_scheduled = False
+            pi_dash._self_restart_last_ts = 12345.0
+            with mock.patch.object(pi_dash.sp, "Popen", side_effect=OSError("boom")), \
+                 mock.patch.object(pi_dash, "_log_err_throttled"):
+                t = pi_dash._schedule_delayed_systemctl("restart", target="pi-dash", delay=0.01)
+                t.join(timeout=2.0)
+            self.assertFalse(pi_dash._shutdown_scheduled)
+            self.assertEqual(pi_dash._self_restart_last_ts, 0.0)
+
+            pi_dash._shutdown_scheduled = True
+            pi_dash._sys_reboot_last_ts = 54321.0
+            fp = mock.Mock(returncode=2)
+            fp.wait.return_value = 2
+            with mock.patch.object(pi_dash.sp, "Popen", return_value=fp), \
+                 mock.patch.object(pi_dash, "_log_err_throttled"):
+                t2 = pi_dash._schedule_delayed_systemctl("reboot", delay=0.01)
+                t2.join(timeout=2.0)
+            self.assertFalse(pi_dash._shutdown_scheduled)
+            self.assertEqual(pi_dash._sys_reboot_last_ts, 0.0)
+
+            seen_flag = []
+            h_rb = _b1_mk_handler("POST", "/api/system/reboot", headers={"X-Auth-Token": "654321"}, body={})
+            with mock.patch.object(pi_dash, "_schedule_delayed_systemctl", side_effect=lambda *a, **k: seen_flag.append(pi_dash._shutdown_scheduled)):
+                h_rb.do_POST()
+            self.assertEqual(seen_flag, [True])
+            self.assertEqual(h_rb._status, 200)
+        finally:
+            pi_dash._shutdown_scheduled = orig_sh
+            pi_dash._self_restart_last_ts = orig_sr
+            pi_dash._sys_reboot_last_ts = orig_rb
+            pi_dash.DASH_PIN = orig_pin
 
 
 if __name__ == "__main__":

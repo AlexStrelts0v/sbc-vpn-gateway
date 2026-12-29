@@ -136,16 +136,17 @@ if [ "$FLUSH_ONLY" -eq 0 ]; then
         fi
     fi
     export LAN_IF GW_IP LAN_IP LAN_CIDR VPNPI_PROFILE
-    sysctl -w net.ipv4.ip_forward=1 >/dev/null
-    sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0
-    ip link set dev wg0 mtu 1280 2>/dev/null || true
-
     if [ -f /etc/wireguard/xray-all.flag ]; then
         XRAY_ALL=1
     fi
     VPN_KILLSWITCH_ACTIVE=0
     if [ -f /etc/wireguard/wg0.conf ] || ip link show dev wg0 >/dev/null 2>&1 || [ "$XRAY_ALL" -eq 1 ]; then
         VPN_KILLSWITCH_ACTIVE=1
+    fi
+    sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0
+    if [ "$VPN_KILLSWITCH_ACTIVE" -eq 1 ]; then
+        sysctl -w net.ipv4.ip_forward=1 >/dev/null
+        ip link set dev wg0 mtu 1280 2>/dev/null || true
     fi
 fi
 
@@ -338,7 +339,7 @@ if [ "$FLUSH_ONLY" -eq 0 ]; then
         RU_UPDATE_ATTEMPTED=1
         RU_TMP=$(mktemp /tmp/ru.XXXXXX)
         RU_CLEAN=$(mktemp /tmp/ru-clean.XXXXXX)
-        if curl -4fsSL --http1.1 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M "$U" -o "$RU_TMP" || curl -4fsSL --http1.1 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M --interface wg0 "$U" -o "$RU_TMP"; then
+        if curl -4fsSL --http1.1 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M "$U" -o "$RU_TMP" || { ip link show dev wg0 >/dev/null 2>&1 && curl -4fsSL --http1.1 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M --interface wg0 "$U" -o "$RU_TMP"; }; then
             filter_valid_cidrs < "$RU_TMP" > "$RU_CLEAN" || true
             cnt=$(wc -l < "$RU_CLEAN" | tr -d '[:space:]')
             if [ "${cnt:-0}" -gt 5000 ]; then
@@ -563,25 +564,9 @@ IPT_RULES=$(
             echo "-A VPN_POSTROUTING -o ${LAN_IF} -j MASQUERADE"
             echo "COMMIT"
         else
-            # Без wg0.conf, интерфейса wg0 и xray-all.flag очищаем MARK 100 в *mangle и *nat перехваты, не активируя killswitch
-            echo "*mangle"
-            echo ":PREROUTING ACCEPT [0:0]"
-            echo ":OUTPUT ACCEPT [0:0]"
-            echo ":POSTROUTING ACCEPT [0:0]"
-            echo "-F PREROUTING"
-            echo "-F OUTPUT"
-            echo "-F POSTROUTING"
-            echo "COMMIT"
-            echo "*nat"
-            echo ":PREROUTING ACCEPT [0:0]"
-            echo ":BYPASS_MAC - [0:0]"
-            echo ":BYPASS_MAC_DNS - [0:0]"
-            echo ":VPN_POSTROUTING - [0:0]"
-            echo "-F PREROUTING"
-            echo "-F BYPASS_MAC"
-            echo "-F BYPASS_MAC_DNS"
-            echo "-F VPN_POSTROUTING"
-            echo "COMMIT"
+            # Без wg0.conf, интерфейса wg0 и xray-all.flag не сбрасываем встроенные цепочки *mangle/*nat хоста;
+            # адресная очистка правил и пользовательских цепочек vpnpi выполняется после iptables-restore.
+            :
         fi
 
         echo "*filter"
@@ -654,7 +639,25 @@ _del_bounded() {
     done
 }
 
-# Идемпотентные переходы в nat POSTROUTING (без сброса ts-postrouting)
+_del_matching_rules() {
+    local tbl="$1"
+    local chain="$2"
+    local pattern="$3"
+    local line del_line
+    local -a args
+    local rules_out=""
+    rules_out=$(iptables -w 5 -t "$tbl" -S "$chain" 2>/dev/null || true)
+    [ -n "$rules_out" ] || return 0
+    while IFS= read -r line; do
+        if [[ "$line" == "-A ${chain} "* ]] && [[ "$line" =~ $pattern ]]; then
+            del_line="-D ${line#-A }"
+            read -r -a args <<< "$del_line"
+            iptables -w 5 -t "$tbl" "${args[@]}" 2>/dev/null || true
+        fi
+    done <<< "$rules_out"
+}
+
+# Идемпотентные переходы в nat POSTROUTING и очистка *mangle/*nat при переходе 1 -> 0 (без сброса ts-postrouting/хоста)
 if [ "$VPN_KILLSWITCH_ACTIVE" -eq 1 ]; then
     _del_bounded iptables -w 5 -t nat -D POSTROUTING -o wg0 -j MASQUERADE
     _del_bounded iptables -w 5 -t nat -D POSTROUTING -o "$LAN_IF" -j MASQUERADE
@@ -668,6 +671,18 @@ if [ "$VPN_KILLSWITCH_ACTIVE" -eq 1 ]; then
     fi
 else
     _del_bounded iptables -w 5 -t nat -D POSTROUTING -j VPN_POSTROUTING
+    _del_matching_rules nat PREROUTING '-j (BYPASS_MAC|BYPASS_MAC_DNS)$|--to-ports 12345$|-p (udp|tcp) --dport 53 -j REDIRECT --to-ports 53$|-p (udp|tcp) --dport 53 -j DNAT --to-destination 8\.8\.8\.8:53$'
+    for c in BYPASS_MAC BYPASS_MAC_DNS VPN_POSTROUTING; do
+        iptables -w 5 -t nat -F "$c" 2>/dev/null || true
+        iptables -w 5 -t nat -X "$c" 2>/dev/null || true
+    done
+    _del_matching_rules mangle PREROUTING '-j (BYPASS_MAC|TG_DIRECT|AI_DIRECT|CUSTOM_MANGLE)$|--set-xmark 0x64/0xff|--set-mark 0x64|-m mark --mark (0xff|255)/0xff -j ACCEPT$'
+    _del_matching_rules mangle OUTPUT '--set-xmark 0x64/0xff|--set-mark 0x64'
+    _del_matching_rules mangle POSTROUTING '^-A POSTROUTING -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu$'
+    for c in BYPASS_MAC TG_DIRECT AI_DIRECT; do
+        iptables -w 5 -t mangle -F "$c" 2>/dev/null || true
+        iptables -w 5 -t mangle -X "$c" 2>/dev/null || true
+    done
 fi
 
 # Идемпотентный переход в filter INPUT (VPN_INPUT строго на позиции 1, без сброса ts-input)
@@ -692,21 +707,31 @@ for i in "$LAN_IF" tailscale+; do
     _del_bounded iptables -w 5 -D FORWARD -i "$i" -p udp -m multiport ! --dports 53,123 -m set ! --match-set ru_ips dst ! -d 224.0.0.0/4 -j REJECT --reject-with icmp-port-unreachable
 done
 
-if iptables -w 5 -L ts-forward -n >/dev/null 2>&1; then
-    iptables -w 5 -C FORWARD -j ts-forward 2>/dev/null || iptables -w 5 -A FORWARD -j ts-forward
-fi
-fwd_ok=$(iptables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j TS_ISOLATE"){c1++; p1=idx} if ($0=="-A FORWARD -j VPN_FORWARD"){c2++; p2=idx} if ($0=="-A FORWARD -j ts-forward"){cts++; pts=idx} if ($0=="-A FORWARD -j ACCEPT"){ca++; pa=idx}} END{print (c1==1 && p1==1 && c2==1 && p2==2 && ca==1 && (!pts || (cts==1 && pts<pa))) ? 1 : 0}' || true)
-if [ "${fwd_ok:-0}" -ne 1 ]; then
-    _del_bounded iptables -w 5 -D FORWARD -j TS_ISOLATE
-    _del_bounded iptables -w 5 -D FORWARD -j VPN_FORWARD
-    _del_bounded iptables -w 5 -D FORWARD -j ACCEPT
+if [ "$VPN_KILLSWITCH_ACTIVE" -eq 1 ]; then
     if iptables -w 5 -L ts-forward -n >/dev/null 2>&1; then
-        _del_bounded iptables -w 5 -D FORWARD -j ts-forward
-        iptables -w 5 -A FORWARD -j ts-forward
+        iptables -w 5 -C FORWARD -j ts-forward 2>/dev/null || iptables -w 5 -A FORWARD -j ts-forward
     fi
-    iptables -w 5 -A FORWARD -j ACCEPT
-    iptables -w 5 -I FORWARD 1 -j VPN_FORWARD
-    iptables -w 5 -I FORWARD 1 -j TS_ISOLATE
+    fwd_ok=$(iptables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j TS_ISOLATE"){c1++; p1=idx} if ($0=="-A FORWARD -j VPN_FORWARD"){c2++; p2=idx} if ($0=="-A FORWARD -j ts-forward"){cts++; pts=idx} if ($0=="-A FORWARD -j ACCEPT"){ca++; pa=idx}} END{print (c1==1 && p1==1 && c2==1 && p2==2 && ca==1 && (!pts || (cts==1 && pts<pa))) ? 1 : 0}' || true)
+    if [ "${fwd_ok:-0}" -ne 1 ]; then
+        _del_bounded iptables -w 5 -D FORWARD -j TS_ISOLATE
+        _del_bounded iptables -w 5 -D FORWARD -j VPN_FORWARD
+        _del_bounded iptables -w 5 -D FORWARD -j ACCEPT
+        if iptables -w 5 -L ts-forward -n >/dev/null 2>&1; then
+            _del_bounded iptables -w 5 -D FORWARD -j ts-forward
+            iptables -w 5 -A FORWARD -j ts-forward
+        fi
+        iptables -w 5 -A FORWARD -j ACCEPT
+        iptables -w 5 -I FORWARD 1 -j VPN_FORWARD
+        iptables -w 5 -I FORWARD 1 -j TS_ISOLATE
+    fi
+else
+    fwd_ok=$(iptables -w 5 -S FORWARD | awk '/^-A FORWARD /{idx++; if ($0=="-A FORWARD -j TS_ISOLATE"){c1++; p1=idx} if ($0=="-A FORWARD -j VPN_FORWARD"){c2++; p2=idx}} END{print (c1==1 && p1==1 && c2==1 && p2==2) ? 1 : 0}' || true)
+    if [ "${fwd_ok:-0}" -ne 1 ]; then
+        _del_bounded iptables -w 5 -D FORWARD -j TS_ISOLATE
+        _del_bounded iptables -w 5 -D FORWARD -j VPN_FORWARD
+        iptables -w 5 -I FORWARD 1 -j VPN_FORWARD
+        iptables -w 5 -I FORWARD 1 -j TS_ISOLATE
+    fi
 fi
 
 rules=$(ip -4 rule show 2>/dev/null || true)
@@ -765,8 +790,10 @@ else
     while IFS= read -r stale_from; do
         [ -n "$stale_from" ] && _del_bounded ip -4 rule del from "$stale_from" table 100
     done < <(awk '/lookup 100([[:space:]]|$)/ && /from / {for (i = 1; i <= NF; i++) if ($i == "from" && $(i + 1) != "all") print $(i + 1)}' <<< "$rules" || true)
-    ip route del blackhole default metric 1000 table 100 2>/dev/null || true
-    ip route del default dev wg0 metric 100 table 100 2>/dev/null || true
+    ip route flush table 100 2>/dev/null || {
+        ip route del blackhole default table 100 2>/dev/null || true
+        _del_bounded ip route del default dev wg0 table 100
+    }
 fi
 ip route del 149.154.160.0/20 dev wg0 2>/dev/null || true
 ip route del 91.108.4.0/22 dev wg0 2>/dev/null || true

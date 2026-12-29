@@ -1210,6 +1210,8 @@ def _format_ai_status_line():
             lim = " ⚠️ лимит" if bot_ext.ai_best_is_limited() else ""
             return f"Xray ({best_rem[:24]}){lim}"
         return "Xray (не выбран)"
+    if not mode or mode == "unknown":
+        return "не настроен"
     return bot_ext.AI_MODES.get(mode, mode)
 
 
@@ -1360,7 +1362,7 @@ def ai_menu_data():
     mode_lbl = (
         f"⚡ Найденный ({best_rem[:24]}){' ⚠️ лимит' if best_lim else ''}"
         if (mode == "best" and best_rem)
-        else bot_ext.AI_MODES.get(mode, mode)
+        else ("не настроен" if (not mode or mode == "unknown") else bot_ext.AI_MODES.get(mode, mode))
     )
     sub_ok = bot_ext.ai_sub_configured()
     sub_st = bot_ext.ai_sub_status()
@@ -3294,14 +3296,23 @@ def _mark_cq_confirm(mid, now_m=None):
     key = int(mid)
     ts_m = time.monotonic() if now_m is None else float(now_m)
     ttl_f = float(_CQ_CONFIRM_TTL_SEC)
+    ai_ttl_f = float(getattr(bot_ext, "_AI_SCAN_TTL", 1800))
+    with _AI_SCAN_MSG_LOCK:
+        ai_mids = set(_ai_scan_msg_ts)
     with _CQ_CONFIRM_MONO_LOCK:
         _CQ_CONFIRM_MONO[key] = ts_m
         if len(_CQ_CONFIRM_MONO) > _CQ_CONFIRM_MONO_MAX:
-            stale = [k for k, t_val in _CQ_CONFIRM_MONO.items() if (ts_m - t_val) > ttl_f or (t_val - ts_m) > ttl_f]
+            stale = [
+                k for k, t_val in _CQ_CONFIRM_MONO.items()
+                if (ts_m - t_val) > (ai_ttl_f if k in ai_mids else ttl_f)
+                or (t_val - ts_m) > (ai_ttl_f if k in ai_mids else ttl_f)
+            ]
             for k in stale:
                 _CQ_CONFIRM_MONO.pop(k, None)
             while len(_CQ_CONFIRM_MONO) > _CQ_CONFIRM_MONO_MAX:
-                oldest = min(_CQ_CONFIRM_MONO, key=_CQ_CONFIRM_MONO.get)
+                non_ai = [k for k in _CQ_CONFIRM_MONO if k not in ai_mids]
+                pool = non_ai if non_ai else list(_CQ_CONFIRM_MONO)
+                oldest = min(pool, key=_CQ_CONFIRM_MONO.get)
                 _CQ_CONFIRM_MONO.pop(oldest, None)
 
 
@@ -3376,17 +3387,19 @@ def _run_svc_restart_cb(svc, cq_id, cq_mid):
                 edit_msg(cq_mid, f"⏳ Перезапускаю <b>{esc(svc_lbl)}</b>...")
                 if svc == "wg-quick@wg0":
                     try:
-                        with bot_ext._wg_file_lock():
-                            res = subprocess.run(["systemctl", "restart", "wg-quick@wg0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
+                        with bot_ext._try_wg_file_lock() as got_lock:
+                            if not got_lock:
+                                ok_s, info_s = False, "WireGuard сейчас занят другой операцией — повторите через несколько секунд."
+                            else:
+                                res = subprocess.run(["systemctl", "restart", "wg-quick@wg0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
+                                if res.returncode == 0:
+                                    ok_s, info_s = True, f"Служба {svc_lbl} перезапущена."
+                                    reset_tg_conn_pool()
+                                else:
+                                    err_s = (res.stderr or "").strip() or f"код {res.returncode}"
+                                    ok_s, info_s = False, f"Ошибка рестарта {svc_lbl}: {err_s}"
                     except Exception as e:
                         ok_s, info_s = False, f"Ошибка рестарта {svc_lbl}: {e}"
-                    else:
-                        if res.returncode == 0:
-                            ok_s, info_s = True, f"Служба {svc_lbl} перезапущена."
-                            reset_tg_conn_pool()
-                        else:
-                            err_s = (res.stderr or "").strip() or f"код {res.returncode}"
-                            ok_s, info_s = False, f"Ошибка рестарта {svc_lbl}: {err_s}"
                 elif svc == "AdGuardHome":
                     ok_s, err_d = _restart_agh_and_wait()
                     info_s = f"Служба {svc_lbl} перезапущена." if ok_s else f"Ошибка перезапуска {svc_lbl}: {err_d}"
@@ -3514,7 +3527,12 @@ def handle_callback(cq):
             def _vpn_r():
                 edit_msg(cq_mid, "⏳ Перезапускаю VPN...")
                 try:
-                    with bot_ext._wg_file_lock():
+                    with bot_ext._try_wg_file_lock() as got_lock:
+                        if not got_lock:
+                            _ctl_restart_lock.release()
+                            txt, kb = net_menu_data()
+                            edit_msg(cq_mid, f"⏳ WireGuard сейчас занят другой операцией — повторите через несколько секунд.{N}{N}{txt}", inline_kb=kb)
+                            return
                         res = subprocess.run(["systemctl", "restart", "wg-quick@wg0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
                 except Exception as e:
                     _ctl_restart_lock.release()
@@ -4340,6 +4358,11 @@ def handle_callback(cq):
             return
         api("answerCallbackQuery", {"callback_query_id": cq_id, "text": f"Устанавливаю узел #{raw_idx}..."})
     elif data == "ai:scan:tg":
+        ok_pick, pick_err = _is_ai_pick_valid(cq_msg)
+        if not ok_pick:
+            api("answerCallbackQuery", {"callback_query_id": cq_id, "text": pick_err, "show_alert": True})
+            return
+
         def _ai_scan_tg():
             edit_msg(cq_mid, "⏳ Обновляю каналы Telegram (tg1/tg2)...")
             ok_t, info_t = bot_ext.ai_install_tg_from_scan()

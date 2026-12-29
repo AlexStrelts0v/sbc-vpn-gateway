@@ -1746,7 +1746,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
             rsh = f.read()
         self.assertIn('"etc/tg-bot.env",', rsh)
-        self.assertIn("chmod 600 /etc/tg-bot.env && chown root:root /etc/tg-bot.env", rsh)
+        self.assertIn("[ -f /etc/tg-bot.env ] && [ ! -L /etc/tg-bot.env ] && chmod 600 /etc/tg-bot.env && chown root:root /etc/tg-bot.env", rsh)
         with open(INSTALL_SH_PATH, encoding="utf-8") as f:
             ish = f.read()
         with open(UPDATE_SH_PATH, encoding="utf-8") as f:
@@ -1778,6 +1778,101 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                     ctxt = f.read()
                 self.assertIn("^(wg|tailscale|tun|lo)", ctxt, rel)
                 self.assertIn("^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$", ctxt, rel)
+
+    def test_prefinal_idempotent_lan_ipv6_selective_restart_and_restore_fixes(self):
+        with open(INSTALL_SH_PATH, encoding="utf-8") as f:
+            ish = f.read()
+        with open(UPDATE_SH_PATH, encoding="utf-8") as f:
+            ush = f.read()
+        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
+            rsh = f.read()
+
+        # 1) Unified header in install.sh, update.sh, restore.sh
+        hdr = "# Disable IPv6 Router Advertisements on LAN interface (managed by vpnpi)"
+        for name, txt in (("install.sh", ish), ("update.sh", ush), ("restore.sh", rsh)):
+            self.assertIn(hdr, txt, name)
+            self.assertNotIn(f"(managed by {name})", txt, name)
+
+        # 2) install.sh print_plan SHA-256 checks, VLAN name, BACKUP_DIR -$$
+        self.assertIn("_plan_generated_file(", ish)
+        self.assertIn('net.ipv6.conf.${sysctl_lan_if}.accept_ra=0', ish)
+        self.assertNotIn('net.ipv6.conf.${LAN_IF}.accept_ra=0', ish)
+        self.assertIn('BACKUP_DIR="/var/backups/vpnpi-install-${ts}-$$"', ish)
+
+        # 3) update.sh selective restart (no unconditional tg-bot / pi-dash)
+        self.assertIn('if [ "$TG_BOT_CHANGED" -eq 1 ]; then', ush)
+        self.assertIn('if [ "$PI_DASH_CHANGED" -eq 1 ]; then', ush)
+        self.assertIn("TG_BOT_CHANGED=0", ush)
+        self.assertIn("PI_DASH_CHANGED=0", ush)
+
+        # 4) restore.sh P2 fixes: live IP priority, standard host removes low-mem files, cleanup_tmp sysctl/journald
+        self.assertIn('HOST_LAN_IP="${host_addr_cidr%/*}"', rsh)
+        self.assertIn('"${root_prefix}/etc/sysctl.d/98-low-mem.conf"', rsh)
+        self.assertIn('"${root_prefix}/etc/systemd/journald.conf.d/00-volatile.conf"', rsh)
+        self.assertIn("rb_sysctl=1", rsh)
+        self.assertIn("rb_journald=1", rsh)
+        self.assertIn("sysctl --system", rsh.split("cleanup_tmp()", 1)[1].split("trap 'cleanup_tmp'", 1)[0])
+        self.assertIn("systemctl restart systemd-journald", rsh.split("cleanup_tmp()", 1)[1].split("trap 'cleanup_tmp'", 1)[0])
+        self.assertLess(rsh.index("ensure_standard_mem_dropin\nmodprobe"), rsh.index("sysctl --system >/dev/null 2>&1 || true\nensure_rpi_zero_dwc2"))
+
+        # 5) bot_ext.py sanitized env for temp xray + VPNPI_GIT_TOKEN / DASH_PIN redaction
+        with open(os.path.join(REPO_ROOT, "opt", "bot_ext.py"), encoding="utf-8") as f:
+            btxt = f.read()
+        self.assertNotIn("env = dict(os.environ)", btxt)
+        self.assertIn('env = _sanitized_subprocess_env({"GOMEMLIMIT": gomemlimit})', btxt)
+        self.assertIn('env = _sanitized_subprocess_env({"GOMEMLIMIT": get_xray_temp_gomemlimit()})', btxt)
+        self.assertIn('(PROJECT_UPDATE_ENV_ALT, "VPNPI_GIT_TOKEN")', btxt)
+        self.assertIn('for k in ("VPNPI_GIT_TOKEN", "TG_BOT_TOKEN", "DASH_PIN"):', btxt)
+        from unittest import mock
+        if OPT_DIR not in sys.path:
+            sys.path.insert(0, OPT_DIR)
+        import bot_ext
+        with tempfile.TemporaryDirectory() as td:
+            tb_env = os.path.join(td, "tg-bot")
+            leg_env = os.path.join(td, "tg-bot.env")
+            pd_env = os.path.join(td, "pi-dash")
+            with open(tb_env, "w", encoding="utf-8") as f:
+                f.write("TG_BOT_TOKEN=111:AAA\nVPNPI_GIT_TOKEN=ghp_NEWTOKEN1\n")
+            with open(leg_env, "w", encoding="utf-8") as f:
+                f.write("VPNPI_GIT_TOKEN=ghp_OLDTOKEN2\n")
+            with open(pd_env, "w", encoding="utf-8") as f:
+                f.write("DASH_PIN=987654\n")
+            with mock.patch.object(bot_ext, "AI_SUB_ENV", os.path.join(td, "none")), \
+                 mock.patch.object(bot_ext, "TG_BOT_ENV", tb_env), \
+                 mock.patch.object(bot_ext, "PROJECT_UPDATE_ENV_ALT", leg_env), \
+                 mock.patch.object(bot_ext, "PI_DASH_ENV", pd_env):
+                _env, secs = bot_ext._load_log_redact_context()
+            for tok in ("111:AAA", "ghp_NEWTOKEN1", "ghp_OLDTOKEN2", "987654"):
+                self.assertIn(tok, secs)
+
+        # 6) Behavioral test: real update.sh restart selection skips tg-bot/pi-dash on sysctl-only changes
+        bash = _find_bash()
+        if bash:
+            m_case = re.search(r'(        case "\$rel" in\n            opt/bot_ext\.py\)\n.*?\n        esac)', ush, re.S)
+            m_rst = re.search(r'(if \[ "\$NO_RESTART" -eq 0 \] && \[ "\$TOTAL_CHANGES" -gt 0 \]; then\n.*?\nfi)', ush, re.S)
+            self.assertIsNotNone(m_case)
+            self.assertIsNotNone(m_rst)
+            for rel_changed, exp in (
+                ("etc/sysctl.d/99-net-tune.conf", "R="),
+                ("opt/pi-dash.py", "R=pi-dash"),
+                ("opt/tg-bot.py", "R=tg-bot"),
+                ("opt/bot_ext.py", "R=tg-bot pi-dash"),
+            ):
+                harness = (
+                    '#!/bin/bash\n'
+                    'set -euo pipefail\n'
+                    'NO_RESTART=0; TOTAL_CHANGES=1; NEED_AGH_UPGRADE=0; NEED_XRAY_UPGRADE=0\n'
+                    'AGH_UNIT_CHANGED=0; XRAY_UNIT_CHANGED=0; TG_BOT_CHANGED=0; PI_DASH_CHANGED=0\n'
+                    'RESTART_SVCS=()\n'
+                    '_maybe_add_restart_svc() { RESTART_SVCS+=("$1"); }\n'
+                    f'rel="{rel_changed}"\n'
+                    f'{m_case.group(1)}\n'
+                    f'{m_rst.group(1)}\n'
+                    'echo "R=${RESTART_SVCS[*]}"\n'
+                )
+                res = subprocess.run([bash, "-c", harness], capture_output=True, text=True, timeout=10)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), exp, rel_changed)
 
 
 if __name__ == "__main__":

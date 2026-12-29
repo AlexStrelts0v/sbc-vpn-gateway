@@ -426,10 +426,29 @@ def _recv_status_line(sock, deadline, max_bytes=128):
     return bytes(buf).split(b"\n", 1)[0].rstrip(b"\r")
 
 
-def _http_head_rtt_ms(host="1.1.1.1", port=80, timeout=2.0, iface=None):
+_UI_STRIP_EMOJI_RE = re.compile("[\u26a0\U0001f6a8\U0001f6e1]\ufe0f?\\s*")
+_direct_probe_ssl_ctx = None
+_direct_probe_ssl_lock = threading.Lock()
+
+
+def _strip_ui_emoji(text):
+    """Убирает Telegram-эмодзи предупреждений и щита из строк для веб-интерфейса."""
+    return _UI_STRIP_EMOJI_RE.sub("", str(text or "")).strip()
+
+
+def _get_direct_probe_ssl_ctx():
+    global _direct_probe_ssl_ctx
+    with _direct_probe_ssl_lock:
+        if _direct_probe_ssl_ctx is None:
+            _direct_probe_ssl_ctx = ssl.create_default_context()
+        return _direct_probe_ssl_ctx
+
+
+def _http_head_rtt_ms(host="1.1.1.1", port=80, timeout=2.0, iface=None, use_tls=False):
     """Замеряет честный сквозной RTT (HTTP HEAD / после TCP connect) через заданный интерфейс без утечки в eth0."""
     deadline = time.monotonic() + max(0.2, float(timeout))
     sock = None
+    conn = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(max(0.05, deadline - time.monotonic()))
@@ -441,22 +460,33 @@ def _http_head_rtt_ms(host="1.1.1.1", port=80, timeout=2.0, iface=None):
         rem = deadline - time.monotonic()
         if rem <= 0:
             return None
+        sock.settimeout(max(0.05, rem))
+        if use_tls:
+            conn = _get_direct_probe_ssl_ctx().wrap_socket(sock, server_hostname=str(host))
+            sock = None
+        else:
+            conn = sock
+            sock = None
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
         # TCP SYN-ACK может отдавать ближайший узел/прокси (2-7 мс) — мерим именно ответ HTTP HEAD.
         t_probe = time.monotonic()
-        sock.settimeout(max(0.05, rem))
-        sock.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
-        status_line = _recv_status_line(sock, deadline, max_bytes=128)
+        conn.settimeout(max(0.05, rem))
+        conn.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        status_line = _recv_status_line(conn, deadline, max_bytes=128)
         if not _HTTP_STATUS_OK_RE.match(status_line):
             return None
         return round((time.monotonic() - t_probe) * 1000.0, 1)
     except Exception:
         return None
     finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
+        for s_obj in (conn, sock):
+            if s_obj is not None:
+                try:
+                    s_obj.close()
+                except Exception:
+                    pass
 
 
 def _recv_exact(sock, size, deadline):
@@ -687,7 +717,9 @@ def probe_pings():
             pext = _http_head_rtt_ms("1.0.0.1", 80, timeout=2.0, iface="wg0")
     else:
         _last_pext_src = "direct"
-        pext = None
+        pext = _http_head_rtt_ms("1.1.1.1", 80, timeout=2.0)
+        if pext is None:
+            pext = _http_head_rtt_ms("8.8.8.8", 443, timeout=2.0, use_tls=True)
     return pgw, pext
 
 
@@ -1660,7 +1692,7 @@ def _collect_ru_health():
             "ok": bool(h.get("ok")),
             "status": str(h.get("status") or ""),
             "age_days": h.get("age_days"),
-            "age_txt": str(bot_ext.format_ru_zone_age(h)),
+            "age_txt": _strip_ui_emoji(bot_ext.format_ru_zone_age(h)),
             "count": int(h.get("count") or 0),
         }
     except Exception:
@@ -2010,8 +2042,8 @@ button:focus-visible,input:focus-visible{outline:none;box-shadow:var(--focus-rin
 .ov-bottom.single{grid-template-columns:1fr}
 .ov-bottom .card,.sys-bottom .card{margin-bottom:0;display:flex;flex-direction:column}
 .sys-bottom{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:13px;align-items:stretch}
-.svcs{display:flex;flex-wrap:wrap;gap:7px;margin-top:auto;padding-top:13px}
-.svc{background:var(--card-sub);border:1px solid var(--glass-border-soft);border-radius:999px;padding:4px 10px;font-size:11px;font-weight:600;display:inline-flex;align-items:center;gap:6px;color:var(--text-muted);box-shadow:var(--glass-spec-soft)}
+.svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-top:auto;padding-top:13px}
+.svc{background:var(--card-sub);border:1px solid var(--glass-border-soft);border-radius:999px;padding:4px 10px;font-size:11px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:6px;color:var(--text-muted);box-shadow:var(--glass-spec-soft)}
 .svc-btn{cursor:pointer;font-family:inherit;transition:background .15s,border-color .15s,color .15s}
 .svc-btn:hover{background:var(--card-hover);border-color:var(--glass-border-strong);color:var(--text)}
 .demo-banner{display:none;align-items:center;gap:8px;margin-bottom:12px;padding:8px 12px;border-radius:11px;border:1px solid var(--glass-border-strong);background:var(--glass-sub);color:var(--text-muted);font-size:12px;font-weight:500;box-shadow:var(--glass-spec-soft)}
@@ -2155,7 +2187,7 @@ button.actbtn.info-tint:hover{border-color:rgba(192,132,252,.42);background:rgba
 .log-lv.err{background:var(--err-bg);color:var(--err)}
 .log-txt{color:var(--text);overflow-wrap:anywhere;flex:1;min-width:160px}
 .log-ctrls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.card.dd-open,#sysbottom.dd-open{position:relative;z-index:45}
+.card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}
 .log-dd{position:relative;display:inline-flex;align-items:center}
 .log-dd.open{z-index:46}
 .log-dd-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:7px;height:30px;min-width:128px;max-width:200px;padding:0 9px 0 10px;border-radius:9px;border:1px solid var(--glass-border);background:var(--ctrl-bg);color:var(--ctrl-text);font-size:11.5px;font-weight:600;font-family:inherit;outline:none;cursor:pointer;box-shadow:var(--glass-spec-soft);transition:background .15s,border-color .15s,box-shadow .15s}
@@ -3159,7 +3191,7 @@ function setTab(name){
 const modalTriggers={};
 function saveModalTrigger(id){
   const active=document.activeElement;
-  if(active&&active!==document.body&&active!==document.documentElement)modalTriggers[id]=active;
+  if(active&&active!==document.body&&active!==document.documentElement&&!(active.closest&&active.closest(".modal-bg:not(.open)")))modalTriggers[id]=active;
 }
 function restoreModalTrigger(id){
   const el=modalTriggers[id];
@@ -3751,7 +3783,7 @@ async function act(url,btn,opts){
       return d||{ok:true};
     }else{
       const errTxt=(d&&d.info)?d.info:("Ошибка HTTP "+r.status);
-      toast(errTxt,r.status===409?"warn":"err");
+      toast(errTxt,(r.status===409||r.status===429)?"warn":"err");
       return null;
     }
   }catch(e){
@@ -4323,7 +4355,7 @@ function renderGateway(d){
   const ai=d.ai||{};
   const aidot=document.getElementById("aidot");
   if(aidot)aidot.className="dot "+(ai.node?"on":"stale");
-  const aiModeTxt=ai.mode==="best"?"Найденный":(ai.mode||"—");
+  const aiModeTxt=ai.mode==="best"?"Найденный":((!ai.mode||ai.mode==="unknown")?"не настроен":ai.mode);
   document.getElementById("aim").textContent="Режим: "+aiModeTxt;
   setLimBadge(document.getElementById("ain"),"Узел: "+(ai.node||"—"),!!ai.limited);
 
@@ -5025,6 +5057,7 @@ const CMD_ITEMS=[
 ];
 let cmdOpen=false,cmdFiltered=[],cmdSel=0,cmdFocusTimer=null;
 function openCmd(){
+  closeLogUnitMenu(false);
   const m=document.getElementById("cmdmodal"),inp=document.getElementById("cmdinp");
   if(!m||!inp)return;
   if(cmdFocusTimer){clearTimeout(cmdFocusTimer);cmdFocusTimer=null;}
@@ -5043,6 +5076,17 @@ function closeCmd(restoreFocus){
   cmdOpen=false;
   if(wasOpen&&restoreFocus!==false)restoreModalTrigger("cmdmodal");
 }
+function runFromCmd(fn){
+  const trig=modalTriggers["cmdmodal"];
+  closeCmd(false);
+  modalTriggers["cmdmodal"]=null;
+  if(trig&&trig.isConnected&&!trig.disabled&&typeof trig.focus==="function"){
+    try{trig.focus()}catch(_){}
+  }else if(document.activeElement&&document.activeElement.id==="cmdinp"){
+    try{document.activeElement.blur()}catch(_){}
+  }
+  fn();
+}
 function renderCmd(q){
   const box=document.getElementById("cmdlist");if(!box)return;
   const s=(q||"").trim().toLowerCase();
@@ -5060,7 +5104,7 @@ function renderCmd(q){
     b.type="button";
     b.appendChild(mkEl("span","cmd-item-l",it.label));
     b.appendChild(mkEl("span","cmd-grp",it.grp));
-    b.onclick=()=>{closeCmd(false);it.run()};
+    b.onclick=()=>{runFromCmd(it.run)};
     box.appendChild(b);
   });
   const selEl=box.querySelector(".cmd-item.sel");
@@ -5269,7 +5313,7 @@ document.getElementById("cmdinp").addEventListener("input",e=>{cmdSel=0;renderCm
 document.getElementById("cmdinp").addEventListener("keydown",e=>{
   if(e.key==="ArrowDown"){e.preventDefault();cmdSel=(cmdSel+1)%Math.max(1,cmdFiltered.length);renderCmd(e.target.value)}
   else if(e.key==="ArrowUp"){e.preventDefault();cmdSel=(cmdSel-1+Math.max(1,cmdFiltered.length))%Math.max(1,cmdFiltered.length);renderCmd(e.target.value)}
-  else if(e.key==="Enter"){e.preventDefault();if(cmdFiltered[cmdSel]){const fn=cmdFiltered[cmdSel].run;closeCmd(false);fn()}}
+  else if(e.key==="Enter"){e.preventDefault();if(cmdFiltered[cmdSel]){const fn=cmdFiltered[cmdSel].run;runFromCmd(fn)}}
 });
 document.getElementById("devsearch").addEventListener("input",e=>{devQuery=e.target.value;renderDevices()});
 document.querySelectorAll("#devflt button").forEach(b=>{
@@ -5386,6 +5430,15 @@ _ICON_512_PNG = base64.b64decode(
 )
 
 
+def _reset_delayed_action_state(action, target=None):
+    global _self_restart_last_ts, _sys_reboot_last_ts
+    H._set_shutdown_scheduled(False)
+    if action == "reboot":
+        _sys_reboot_last_ts = 0.0
+    elif action == "restart" and target == "pi-dash":
+        _self_restart_last_ts = 0.0
+
+
 def _schedule_delayed_systemctl(action, target=None, delay=_DELAYED_ACTION_SEC):
     """Отложенно запускает systemctl restart pi-dash или systemctl reboot через threading.Timer."""
     if action == "reboot":
@@ -5415,10 +5468,10 @@ def _schedule_delayed_systemctl(action, target=None, delay=_DELAYED_ACTION_SEC):
             eff_rc = proc.returncode if isinstance(proc.returncode, int) else rc
             if isinstance(eff_rc, int) and eff_rc != 0:
                 _log_err_throttled(f"delayed_systemctl.{action}.rc", RuntimeError(f"systemctl rc={eff_rc}"))
-                H._set_shutdown_scheduled(False)
+                _reset_delayed_action_state(action, target)
         except Exception as e:
             _log_err_throttled(f"delayed_systemctl.{action}", e)
-            H._set_shutdown_scheduled(False)
+            _reset_delayed_action_state(action, target)
 
     timer = threading.Timer(float(delay), _fire)
     timer.daemon = True
@@ -6050,6 +6103,9 @@ class H(http.server.BaseHTTPRequestHandler):
             st_c, body_c = bot_ext.ctl_request(payload, timeout=ctl_timeout)
             s._restore_sock_timeout(5.0)
             _invalidate_cache()
+            if label == "xray_all" and isinstance(body_c, dict) and isinstance(body_c.get("info"), str):
+                body_c = dict(body_c)
+                body_c["info"] = _strip_ui_emoji(body_c["info"])
             s._send_json(body_c, status=st_c)
             return
         except TimeoutError as e:
@@ -6361,14 +6417,15 @@ class H(http.server.BaseHTTPRequestHandler):
                     try:
                         prev_ts = _self_restart_last_ts
                         _self_restart_last_ts = now_m
+                        s._set_shutdown_scheduled(True)
                         try:
                             _schedule_delayed_systemctl("restart", target="pi-dash", delay=_DELAYED_ACTION_SEC)
                         except Exception as e:
+                            s._set_shutdown_scheduled(False)
                             _self_restart_last_ts = prev_ts
                             _log_err_throttled("service_restart.pi_dash_timer", e)
                             s._send_json({"ok": False, "info": "Не удалось запланировать перезапуск веб-панели."}, status=500)
                             return
-                        s._set_shutdown_scheduled(True)
                         s._send_json(
                             {
                                 "ok": True,
@@ -6424,14 +6481,15 @@ class H(http.server.BaseHTTPRequestHandler):
                     try:
                         prev_ts = _sys_reboot_last_ts
                         _sys_reboot_last_ts = now_m
+                        s._set_shutdown_scheduled(True)
                         try:
                             _schedule_delayed_systemctl("reboot", delay=_DELAYED_ACTION_SEC)
                         except Exception as e:
+                            s._set_shutdown_scheduled(False)
                             _sys_reboot_last_ts = prev_ts
                             _log_err_throttled("system_reboot.timer", e)
                             s._send_json({"ok": False, "info": "Не удалось запланировать перезагрузку шлюза."}, status=500)
                             return
-                        s._set_shutdown_scheduled(True)
                         s._send_json(
                             {
                                 "ok": True,

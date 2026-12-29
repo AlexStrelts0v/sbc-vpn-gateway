@@ -1289,11 +1289,17 @@ def _load_log_redact_context(extra_secrets=()):
     except Exception:
         env = {}
     secrets = list(extra_secrets or ())
-    for sec_path, sec_key in ((TG_BOT_ENV, "TG_BOT_TOKEN"), (PI_DASH_ENV, "DASH_PIN")):
+    for sec_path, sec_key in (
+        (TG_BOT_ENV, "TG_BOT_TOKEN"),
+        (TG_BOT_ENV, "VPNPI_GIT_TOKEN"),
+        (PROJECT_UPDATE_ENV_ALT, "TG_BOT_TOKEN"),
+        (PROJECT_UPDATE_ENV_ALT, "VPNPI_GIT_TOKEN"),
+        (PI_DASH_ENV, "DASH_PIN"),
+    ):
         try:
             sec_env = load_env_file(sec_path)
             val = str(sec_env.get(sec_key) or "").strip()
-            if val:
+            if val and val not in secrets:
                 secrets.append(val)
         except Exception:
             pass
@@ -4814,8 +4820,7 @@ def _start_temp_xray(outbounds, gomemlimit=None):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd_owned = False
             json.dump(probe_cfg, f, ensure_ascii=False)
-        env = dict(os.environ)
-        env["GOMEMLIMIT"] = gomemlimit
+        env = _sanitized_subprocess_env({"GOMEMLIMIT": gomemlimit})
         stderr_f = tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=probe_dir)
         proc = sp.Popen([XRAY_BIN, "run", "-c", tmp_cfg], stdout=sp.DEVNULL, stderr=stderr_f, text=True, env=env)
         proc._stderr_file = stderr_f
@@ -6346,8 +6351,7 @@ def _validate_xray_cfg_text(cfg_text):
                 if hasattr(os, "fchown") and hasattr(os, "geteuid") and os.geteuid() == 0:
                     os.fchown(f.fileno(), 0, 0)
                 f.write(cfg_text)
-            env = dict(os.environ)
-            env["GOMEMLIMIT"] = get_xray_temp_gomemlimit()
+            env = _sanitized_subprocess_env({"GOMEMLIMIT": get_xray_temp_gomemlimit()})
             chk = sp.run([XRAY_BIN, "run", "-test", "-format", "json", "-c", tmp_cfg], stdout=sp.PIPE, stderr=sp.PIPE, text=True, timeout=15, env=env)
             if chk.returncode != 0:
                 return False, _format_xray_test_err(chk.stderr, chk.stdout)
@@ -9605,7 +9609,7 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             '                    secrets.append(v)\n'
             '    except OSError:\n'
             '        pass\n'
-            'for k in ("VPNPI_GIT_TOKEN", "TG_BOT_TOKEN"):\n'
+            'for k in ("VPNPI_GIT_TOKEN", "TG_BOT_TOKEN", "DASH_PIN"):\n'
             '    v = os.environ.get(k, "").strip()\n'
             '    if v:\n'
             '        secrets.append(v)\n'

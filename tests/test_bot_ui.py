@@ -216,7 +216,7 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
             m_reset.assert_called_once()
         self.assertTrue(m_api.called)
 
-        # wg-quick@wg0 uses _wg_file_lock and resets TG pool, returns to services_menu_data
+        # wg-quick@wg0 uses non-blocking _try_wg_file_lock and resets TG pool, returns to services_menu_data
         wg_edits = []
         with mock.patch.object(tg_bot, "api"), \
              mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: wg_edits.append((mid, t, inline_kb))), \
@@ -224,7 +224,7 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
              mock.patch.object(tg_bot, "services_menu_data", return_value=("SVC", [])), \
              mock.patch.object(tg_bot, "reset_tg_conn_pool") as m_wg_reset, \
-             mock.patch.object(bot_ext, "_wg_file_lock", mock.MagicMock()) as m_wg_lock, \
+             mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: True, __exit__=lambda s, *a: False)) as m_wg_lock, \
              mock.patch.object(tg_bot.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
             cq_wg = self._cq("svc:restart:wg-quick@wg0")
             cq_wg["message"]["date"] = int(tg_bot.time.time())
@@ -232,6 +232,21 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
             m_wg_lock.assert_called_once()
             m_wg_reset.assert_called_once()
         self.assertIn("SVC", wg_edits[-1][1])
+
+        # Busy WG lock returns immediately without running systemctl restart
+        wg_busy_edits = []
+        with mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: wg_busy_edits.append((mid, t, inline_kb))), \
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot, "services_menu_data", return_value=("SVC", [])), \
+             mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: False, __exit__=lambda s, *a: False)), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_busy_run:
+            cq_wg_b = self._cq("svc:restart:wg-quick@wg0")
+            cq_wg_b["message"]["date"] = int(tg_bot.time.time())
+            tg_bot.handle_callback(cq_wg_b)
+            m_busy_run.assert_not_called()
+        self.assertIn("занят", wg_busy_edits[-1][1])
 
         # tg-bot edits message FIRST, then spawns delayed restart
         order = []
@@ -1667,6 +1682,82 @@ class TestStressAndUxFixes(unittest.TestCase):
             tg_bot._ai_scan_msg_ts.clear()
             tg_bot._ai_scan_msg_ts.update(orig_map)
             tg_bot._ai_scan_latest_mid = orig_latest
+
+    def test_prefinal_ai_pick_ttl_scan_tg_freshness_unknown_and_vpn_restart_lock(self):
+        # 1) ai:pick message survives 120s eviction in _mark_cq_confirm until _AI_SCAN_TTL (1800s)
+        orig_map = dict(tg_bot._ai_scan_msg_ts)
+        orig_latest = tg_bot._ai_scan_latest_mid
+        orig_mono = dict(tg_bot._CQ_CONFIRM_MONO)
+        try:
+            tg_bot._ai_scan_msg_ts.clear()
+            tg_bot._CQ_CONFIRM_MONO.clear()
+            tg_bot._record_ai_scan_msg(9001, 12345)
+            tg_bot._CQ_CONFIRM_MONO[9001] = 100.0
+            for idx in range(1, tg_bot._CQ_CONFIRM_MONO_MAX + 5):
+                tg_bot._mark_cq_confirm(2000 + idx, now_m=400.0)
+            self.assertIn(9001, tg_bot._CQ_CONFIRM_MONO)
+            # After > _AI_SCAN_TTL (1800s) it may be evicted cleanly
+            tg_bot._mark_cq_confirm(3999, now_m=100.0 + bot_ext._AI_SCAN_TTL + 50.0)
+            self.assertNotIn(9001, tg_bot._CQ_CONFIRM_MONO)
+
+            # 2) ai:scan:tg checks _is_ai_pick_valid(cq_msg)
+            now_ts = 1_800_000_000.0
+            answers = []
+            tg_bot._ai_scan_msg_ts.clear()
+            tg_bot._ai_scan_latest_mid = None
+            tg_bot._CQ_CONFIRM_MONO.clear()
+            with mock.patch.object(tg_bot, "api", side_effect=lambda _m, d=None: answers.append(d)), \
+                 mock.patch.object(tg_bot.time, "time", return_value=now_ts), \
+                 mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
+                 mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+                 mock.patch.object(bot_ext, "ai_install_tg_from_scan") as m_tg_inst:
+                tg_bot.handle_callback({"id": "t1", "from": {"id": tg_bot.ADM}, "data": "ai:scan:tg", "message": {"message_id": 80, "date": now_ts - bot_ext._AI_SCAN_TTL - 10}})
+                m_tg_inst.assert_not_called()
+                self.assertTrue(answers[-1].get("show_alert"))
+                tg_bot._record_ai_scan_msg(81, 100)
+                tg_bot._record_ai_scan_msg(82, 200)
+                tg_bot.handle_callback({"id": "t2", "from": {"id": tg_bot.ADM}, "data": "ai:scan:tg", "message": {"message_id": 81, "date": now_ts - 5}})
+                m_tg_inst.assert_not_called()
+                self.assertTrue(answers[-1].get("show_alert"))
+                with mock.patch.object(bot_ext, "ai_load_scan_payload", return_value=(True, {"ts": 200}, "")), \
+                     mock.patch.object(tg_bot, "edit_msg"), \
+                     mock.patch.object(tg_bot, "ai_menu_data", return_value=("AI", [])), \
+                     mock.patch.object(bot_ext, "ai_install_tg_from_scan", return_value=(True, "OK")) as m_tg_ok:
+                    tg_bot.handle_callback({"id": "t3", "from": {"id": tg_bot.ADM}, "data": "ai:scan:tg", "message": {"message_id": 82, "date": now_ts - 5}})
+                m_tg_ok.assert_called_once()
+        finally:
+            tg_bot._ai_scan_msg_ts.clear()
+            tg_bot._ai_scan_msg_ts.update(orig_map)
+            tg_bot._ai_scan_latest_mid = orig_latest
+            tg_bot._CQ_CONFIRM_MONO.clear()
+            tg_bot._CQ_CONFIRM_MONO.update(orig_mono)
+
+        # 3) "unknown" AI mode displays as "не настроен" in status and ai_menu_data
+        with mock.patch.object(bot_ext, "ai_get_mode", return_value="unknown"), \
+             mock.patch.object(bot_ext, "ai_service_active", return_value=False), \
+             mock.patch.object(bot_ext, "ai_best_exists", return_value=False), \
+             mock.patch.object(bot_ext, "ai_sub_configured", return_value=False), \
+             mock.patch.object(bot_ext, "tg_get_mode", return_value="wg0"), \
+             mock.patch.object(bot_ext, "xray_all_get_mode", return_value=False), \
+             mock.patch.object(bot_ext, "ai_fast_summary", return_value="—"):
+            self.assertEqual(tg_bot._format_ai_status_line(), "не настроен")
+            ai_txt, _kb = tg_bot.ai_menu_data()
+            self.assertIn("не настроен", ai_txt)
+            self.assertNotIn("unknown", ai_txt)
+
+        # 4) vpn:restart uses non-blocking _try_wg_file_lock and returns busy fast
+        edits = []
+        with mock.patch.object(tg_bot, "api"), \
+             mock.patch.object(tg_bot, "edit_msg", side_effect=lambda mid, t, inline_kb=None: edits.append(t)), \
+             mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: fn(*a)), \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction"), \
+             mock.patch.object(tg_bot, "net_menu_data", return_value=("NET", [])), \
+             mock.patch.object(bot_ext, "_try_wg_file_lock", return_value=mock.MagicMock(__enter__=lambda s: False, __exit__=lambda s, *a: False)), \
+             mock.patch.object(tg_bot.subprocess, "run") as m_vpn_run:
+            tg_bot.handle_callback(self._fresh_cq("vpn:restart"))
+        m_vpn_run.assert_not_called()
+        self.assertFalse(tg_bot._ctl_restart_lock.locked())
+        self.assertIn("занят", edits[-1])
 
 
 if __name__ == "__main__":

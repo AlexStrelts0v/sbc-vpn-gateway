@@ -1123,6 +1123,8 @@ fi
 CHANGED_ENTRIES=()
 AGH_UNIT_CHANGED=0
 XRAY_UNIT_CHANGED=0
+TG_BOT_CHANGED=0
+PI_DASH_CHANGED=0
 REMOVE_LEGACY_98_RPI=0
 REMOVE_LEGACY_98_LOW_MEM=0
 REMOVE_LEGACY_00_VOLATILE=0
@@ -1150,6 +1152,8 @@ _check_std_dropin_install() {
         case "$rel" in
             etc/systemd/system/AdGuardHome.service.d/*) AGH_UNIT_CHANGED=1 ;;
             etc/systemd/system/xray-ai.service.d/*) XRAY_UNIT_CHANGED=1 ;;
+            etc/systemd/system/tg-bot.service.d/*) TG_BOT_CHANGED=1 ;;
+            etc/systemd/system/pi-dash.service.d/*) PI_DASH_CHANGED=1 ;;
             etc/systemd/journald.conf.d/*) JOURNALD_RESTART_NEEDED=1 ;;
         esac
     fi
@@ -1161,6 +1165,10 @@ _check_std_dropin_remove() {
     if [ -e "$dst" ] || [ -L "$dst" ]; then
         STD_DROPIN_REMOVE_RELS+=("$rel")
         case "$rel" in
+            etc/systemd/system/AdGuardHome.service.d/*) AGH_UNIT_CHANGED=1 ;;
+            etc/systemd/system/xray-ai.service.d/*) XRAY_UNIT_CHANGED=1 ;;
+            etc/systemd/system/tg-bot.service.d/*) TG_BOT_CHANGED=1 ;;
+            etc/systemd/system/pi-dash.service.d/*) PI_DASH_CHANGED=1 ;;
             etc/systemd/journald.conf.d/*) JOURNALD_RESTART_NEEDED=1 ;;
         esac
     fi
@@ -1181,10 +1189,20 @@ for entry in "${MANIFEST[@]}"; do
     if [ "$src_sha" != "$dst_sha" ] || [ "$dst_meta" != "${mode}:0:0" ]; then
         CHANGED_ENTRIES+=("$entry")
         case "$rel" in
-            etc/systemd/system/AdGuardHome.service|etc/systemd/system/AdGuardHome.service.d/respawn.conf)
+            opt/bot_ext.py)
+                TG_BOT_CHANGED=1
+                PI_DASH_CHANGED=1
+                ;;
+            opt/tg-bot.py|etc/systemd/system/tg-bot.service|etc/systemd/system/tg-bot.service.d/*)
+                TG_BOT_CHANGED=1
+                ;;
+            opt/pi-dash.py|etc/systemd/system/pi-dash.service|etc/systemd/system/pi-dash.service.d/*)
+                PI_DASH_CHANGED=1
+                ;;
+            etc/systemd/system/AdGuardHome.service|etc/systemd/system/AdGuardHome.service.d/*)
                 AGH_UNIT_CHANGED=1
                 ;;
-            etc/systemd/system/xray-ai.service|etc/systemd/system/xray-ai.service.d/respawn.conf)
+            etc/systemd/system/xray-ai.service|etc/systemd/system/xray-ai.service.d/*)
                 XRAY_UNIT_CHANGED=1
                 ;;
         esac
@@ -1256,7 +1274,7 @@ LAN_IPV6_DST="/${LAN_IPV6_REL}"
 LAN_IPV6_SRC="${TMP_DIR}/99-vpnpi-lan-ipv6.conf"
 UPDATE_LAN_IPV6_SYSCTL=0
 {
-    echo "# Disable IPv6 Router Advertisements on LAN interface (managed by update.sh)"
+    echo "# Disable IPv6 Router Advertisements on LAN interface (managed by vpnpi)"
     echo "net.ipv6.conf.${UPDATE_SYSCTL_LAN_IF}.accept_ra = 0"
 } > "$LAN_IPV6_SRC"
 lan6_src_sha=$(sha256_file "$LAN_IPV6_SRC")
@@ -1289,8 +1307,12 @@ if [ "$NO_RESTART" -eq 0 ] && [ "$TOTAL_CHANGES" -gt 0 ]; then
     if [ "$XRAY_UNIT_CHANGED" -eq 1 ] || [ "$NEED_XRAY_UPGRADE" -eq 1 ]; then
         _maybe_add_restart_svc "xray-ai"
     fi
-    _maybe_add_restart_svc "tg-bot"
-    _maybe_add_restart_svc "pi-dash"
+    if [ "$TG_BOT_CHANGED" -eq 1 ]; then
+        _maybe_add_restart_svc "tg-bot"
+    fi
+    if [ "$PI_DASH_CHANGED" -eq 1 ]; then
+        _maybe_add_restart_svc "pi-dash"
+    fi
 fi
 
 _sanitize_env_val() {
