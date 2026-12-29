@@ -1,4 +1,4 @@
-🔗 ПОЛЕЗНЫЕ ССЫЛКИ (замените IP при иной подсети и укажите свой Tailscale IP):
+🔗 ПОЛЕЗНЫЕ ССЫЛКИ (замените IP при иной подсети, укажите свой <TS_DOMAIN> и <TAILSCALE_IP>):
 
 🔒 Дашборд (HTTPS / PWA): https://<TS_DOMAIN>/
 🛡 AdGuard Home: http://192.168.0.2
