@@ -31,7 +31,7 @@ tg_bot = _load_tg_bot()
 
 SAMPLE_WG_CONF = (
     "[Interface]\n"
-    "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+    "PrivateKey = " + "A" * 43 + "=\n"
     "Address = 10.0.0.2/32\n"
     "\n"
     "[Peer]\n"
