@@ -619,7 +619,9 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
         with open(vr_path, encoding="utf-8", newline="") as f:
             txt = f.read()
         self.assertIn("ip route flush table 100", txt)
-        self.assertIn("ip link show dev wg0 >/dev/null 2>&1 && curl", txt)
+        self.assertIn("if ip link show dev wg0 >/dev/null 2>&1; then", txt)
+        self.assertIn("socks5h://127.0.0.1:10808", txt)
+        self.assertIn("socks5h://127.0.0.1:10810", txt)
         bash = _find_bash()
         if not bash:
             self.skipTest("bash not available")

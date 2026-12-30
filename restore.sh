@@ -78,6 +78,9 @@ ROLLBACK_NEW_LIST=""
 ROLLBACK_READY=0
 ROLLBACK_DONE=0
 SERVICES_STOPPED=0
+CRONTAB_MODIFIED=0
+HOST_CRONTAB_HAD=0
+HOST_CRONTAB_BAK=""
 RESTORE_OK=0
 XRAY_BIN="/usr/local/bin/xray"
 AGH_BIN="/opt/AdGuardHome/AdGuardHome"
@@ -187,6 +190,84 @@ wg0_is_configured() {
     grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*$' "$conf" || return 1
     grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*[^[:space:]]+' "$conf" || return 1
     return 0
+}
+
+_wg0_has_domain_endpoint() {
+    local conf="${1:-/etc/wireguard/wg0.conf}"
+    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -r "$conf" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$conf" <<'PY'
+import ipaddress, re, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+        txt = f.read()
+except OSError:
+    raise SystemExit(1)
+for line in txt.splitlines():
+    s = line.split("#", 1)[0].strip()
+    m = re.match(r"^Endpoint\s*=\s*(.+)$", s, re.I)
+    if not m:
+        continue
+    val = m.group(1).strip()
+    if val.startswith("["):
+        end = val.find("]")
+        if end == -1:
+            raise SystemExit(0)
+        host = val[1:end]
+    elif val.count(":") == 1:
+        host = val.rsplit(":", 1)[0]
+    else:
+        host = val
+    host = host.strip()
+    if not host:
+        continue
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+_resolv_conf_has_nameserver() {
+    local rf="${1:-/etc/resolv.conf}"
+    [ -f "$rf" ] && [ -r "$rf" ] || return 1
+    grep -Eq '^[[:space:]]*nameserver[[:space:]]+[^[:space:]#]+' "$rf"
+}
+
+_check_resolv_for_wg0() {
+    local resolv_conf="${1:-/etc/resolv.conf}"
+    local wg0_conf="${2:-/etc/wireguard/wg0.conf}"
+    local gw_hint="${3:-}"
+    local managed_by_resolved=0
+    if ! _wg0_has_domain_endpoint "$wg0_conf"; then
+        return 0
+    fi
+    if _resolv_conf_has_nameserver "$resolv_conf"; then
+        return 0
+    fi
+    if [ -L "$resolv_conf" ]; then
+        case "$(readlink "$resolv_conf" 2>/dev/null || true)" in
+            *systemd/resolve/*) managed_by_resolved=1 ;;
+        esac
+    fi
+    if [ "$managed_by_resolved" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        managed_by_resolved=1
+    fi
+    if [ -z "$gw_hint" ]; then
+        gw_hint=$(_read_env_value /etc/vpnpi/install.env GW_IP 2>/dev/null || true)
+    fi
+    if [ -z "$gw_hint" ] && command -v ip >/dev/null 2>&1; then
+        gw_hint=$(ip -4 route show default 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true)
+    fi
+    [ -n "$gw_hint" ] || gw_hint="<GW_IP>"
+    echo "[WARN] wg-quick@wg0 skipped: ${resolv_conf} is missing or has no working nameserver while ${wg0_conf} uses a domain Endpoint" >&2
+    if [ "$managed_by_resolved" -eq 1 ]; then
+        echo "[WARN] Safe step: ${resolv_conf} appears managed by systemd-resolved; restore DNS resolution first, then run: sudo systemctl enable --now wg-quick@wg0" >&2
+    else
+        echo "[WARN] Safe step: add working nameservers to ${resolv_conf} (e.g. 'nameserver 127.0.0.1' and 'nameserver ${gw_hint}'), then run: sudo systemctl enable --now wg-quick@wg0" >&2
+    fi
+    return 1
 }
 
 ensure_wg0_postup_skip_ru_download() {
@@ -864,6 +945,13 @@ cleanup_tmp() {
         if [ "$rb_sysctl" -eq 1 ] && command -v sysctl >/dev/null 2>&1; then
             sysctl --system >/dev/null 2>&1 || true
         fi
+        if [ "${CRONTAB_MODIFIED:-0}" -eq 1 ] && command -v crontab >/dev/null 2>&1; then
+            if [ "${HOST_CRONTAB_HAD:-0}" -eq 1 ] && [ -n "${HOST_CRONTAB_BAK:-}" ] && [ -f "$HOST_CRONTAB_BAK" ]; then
+                crontab "$HOST_CRONTAB_BAK" 2>/dev/null || true
+            else
+                crontab -r 2>/dev/null || true
+            fi
+        fi
         if [ "${SERVICES_STOPPED:-0}" -eq 1 ]; then
             systemctl daemon-reload 2>/dev/null || true
             if [ "$rb_journald" -eq 1 ]; then
@@ -875,7 +963,10 @@ cleanup_tmp() {
                     continue
                 fi
                 case "$svc" in
-                    wg-quick@wg0) wg0_is_configured || continue ;;
+                    wg-quick@wg0)
+                        wg0_is_configured || continue
+                        _check_resolv_for_wg0 || continue
+                        ;;
                     tg-bot) tg_bot_is_configured || continue ;;
                     xray-ai) xray_is_configured || continue ;;
                 esac
@@ -1629,7 +1720,7 @@ print(len(selected))
 PY
 )
 if [ "${extract_count:-0}" -gt 0 ]; then
-    (umask 077 && tar --no-same-owner --no-same-permissions --no-wildcards --no-recursion --null -T "$EXTRACT_LIST" -xzf "$WORK_ARCHIVE" -C /)
+    (umask 077 && tar --no-same-owner --no-same-permissions --no-wildcards --no-recursion -C / --null -T "$EXTRACT_LIST" -xzf "$WORK_ARCHIVE")
 fi
 if [ "$AGH_ADAPTED" -eq 1 ] && [ -f "$AGH_ADAPTED_FILE" ]; then
     mkdir -p /opt/AdGuardHome
@@ -1984,12 +2075,29 @@ PY
     then
         filtered_cron="$STAGE_DIR/filtered.crontab"
         host_cron="$STAGE_DIR/host.crontab"
-        (umask 077 && : > "$host_cron")
+        cron_err="$STAGE_DIR/host-cron.err"
+        cron_can_edit=1
+        (umask 077 && : > "$host_cron" && : > "$cron_err")
         if command -v crontab >/dev/null 2>&1; then
-            crontab -l > "$host_cron" 2>/dev/null || : > "$host_cron"
+            host_ct_rc=0
+            LC_ALL=C crontab -l > "$host_cron" 2>"$cron_err" || host_ct_rc=$?
+            if [ "$host_ct_rc" -eq 0 ]; then
+                HOST_CRONTAB_HAD=1
+                HOST_CRONTAB_BAK="$host_cron"
+            elif grep -qi 'no crontab' "$cron_err" 2>/dev/null; then
+                HOST_CRONTAB_HAD=0
+                : > "$host_cron"
+            else
+                echo "[WARN] Failed to read existing root crontab (rc=${host_ct_rc}); skipping etc/vpnpi-root.crontab merge" >&2
+                cron_can_edit=0
+            fi
+        else
+            echo "[WARN] crontab command not found; skipping etc/vpnpi-root.crontab merge" >&2
+            cron_can_edit=0
         fi
-        cron_rc=0
-        python3 - /etc/vpnpi-root.crontab /etc/cron.d/vpnpi "$filtered_cron" "$host_cron" <<'PY' || cron_rc=$?
+        if [ "$cron_can_edit" -eq 1 ]; then
+            cron_rc=0
+            python3 - /etc/vpnpi-root.crontab /etc/cron.d/vpnpi "$filtered_cron" "$host_cron" <<'PY' || cron_rc=$?
 import os, re, sys
 
 ct_path, crond_path, out_path = sys.argv[1:4]
@@ -1999,6 +2107,9 @@ ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 def _norm_line(s):
     return " ".join(s.strip().split())
 
+def _is_vr_line(s):
+    return "vpn-route.sh" in s or "UPDATE_RU_ZONE=1" in s
+
 has_vr = False
 has_bk = False
 if os.path.isfile(crond_path) and not os.path.islink(crond_path):
@@ -2007,7 +2118,7 @@ if os.path.isfile(crond_path) and not os.path.islink(crond_path):
             s = raw.strip()
             if not s or s.startswith("#"):
                 continue
-            if "vpn-route.sh" in s:
+            if _is_vr_line(s):
                 has_vr = True
             if "bot_ext.backup()" in s:
                 has_bk = True
@@ -2022,7 +2133,7 @@ if host_ct_path and os.path.isfile(host_ct_path) and not os.path.islink(host_ct_
         if not s or s.startswith("#"):
             continue
         host_active_norm.add(_norm_line(s))
-        if "vpn-route.sh" in s:
+        if _is_vr_line(s):
             has_vr = True
         if "bot_ext.backup()" in s:
             has_bk = True
@@ -2037,7 +2148,7 @@ with open(ct_path, "r", encoding="utf-8") as f:
             norm = _norm_line(s)
             if norm in host_active_norm:
                 continue
-            if has_vr and "vpn-route.sh" in s:
+            if has_vr and _is_vr_line(s):
                 print("[WARN] Skipping duplicate vpn-route.sh entry from etc/vpnpi-root.crontab (already present)", file=sys.stderr)
                 continue
             if has_bk and "bot_ext.backup()" in s:
@@ -2070,10 +2181,15 @@ fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
     out.write("\n".join(merged).rstrip("\n") + "\n")
 PY
-        if [ "$cron_rc" -eq 0 ]; then
-            crontab "$filtered_cron" || echo "[WARN] Failed to install crontab" >&2
-        elif [ "$cron_rc" -ne 10 ]; then
-            echo "[WARN] Failed to filter etc/vpnpi-root.crontab against /etc/cron.d/vpnpi" >&2
+            if [ "$cron_rc" -eq 0 ]; then
+                if crontab "$filtered_cron"; then
+                    CRONTAB_MODIFIED=1
+                else
+                    echo "[WARN] Failed to install crontab" >&2
+                fi
+            elif [ "$cron_rc" -ne 10 ]; then
+                echo "[WARN] Failed to filter etc/vpnpi-root.crontab against /etc/cron.d/vpnpi" >&2
+            fi
         fi
     else
         echo "[WARN] Skipped etc/vpnpi-root.crontab: failed safety/syntax validation" >&2
@@ -2104,6 +2220,7 @@ if [ "$(unit_load_state "usb-eth-recover.service")" != "not-found" ]; then
 fi
 
 SKIPPED_SVCS=" "
+SKIP_WG_DNS=0
 RESTART_FAILED_SVCS=" "
 for svc in tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash; do
     load_state=$(unit_load_state "$svc")
@@ -2116,6 +2233,12 @@ for svc in tailscaled wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash; do
         wg-quick@wg0)
             if ! wg0_is_configured; then
                 echo "   [SKIP] $svc: missing or template /etc/wireguard/wg0.conf"
+                SKIPPED_SVCS="${SKIPPED_SVCS}${svc} "
+                continue
+            fi
+            if ! _check_resolv_for_wg0; then
+                echo "   [SKIP] $svc: no nameserver in /etc/resolv.conf for domain Endpoint"
+                SKIP_WG_DNS=1
                 SKIPPED_SVCS="${SKIPPED_SVCS}${svc} "
                 continue
             fi
@@ -2155,7 +2278,11 @@ for svc in wg-quick@wg0 AdGuardHome xray-ai tg-bot pi-dash tailscaled; do
     [ -n "$status" ] || status="unknown"
     case "$SKIPPED_SVCS" in
         *" ${svc} "*)
-            echo "   [SKIP] $svc: $status (not configured)"
+            if [ "$svc" = "wg-quick@wg0" ] && [ "$SKIP_WG_DNS" -eq 1 ]; then
+                echo "   [SKIP] $svc: $status (no nameserver in /etc/resolv.conf)"
+            else
+                echo "   [SKIP] $svc: $status (not configured)"
+            fi
             continue
             ;;
     esac

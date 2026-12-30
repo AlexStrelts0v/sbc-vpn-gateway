@@ -268,6 +268,22 @@ class TestInstallShStaticAndContracts(unittest.TestCase):
                 self.assertIn("    range_end: 10.0.5.200\n", agh_txt)
                 self.assertIn("    subnet_mask: 255.255.255.0\n", agh_txt)
             self.assertIn("    - 10.0.5.1\n", agh_txt)
+            # dns.private_networks includes RFC1918, loopback, link-local, Tailscale CGNAT and IPv6 local ranges
+            m_priv = re.search(r"^  private_networks:\n((?:    - [^\n]+\n)+)", agh_txt, re.M)
+            self.assertIsNotNone(m_priv, "dns.private_networks list missing in generated AdGuardHome.yaml")
+            priv_entries = [ln.strip()[2:].strip() for ln in m_priv.group(1).splitlines()]
+            for net in (
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "100.64.0.0/10",
+                "::1/128",
+                "fc00::/7",
+                "fe80::/10",
+            ):
+                self.assertIn(net, priv_entries)
             # Non-/24 subnets recalculate DHCP range_start/range_end/subnet_mask properly
             small_in = os.path.join(td, "small.yaml")
             small_out = os.path.join(td, "small_out.yaml")
@@ -1873,6 +1889,88 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                 res = subprocess.run([bash, "-c", harness], capture_output=True, text=True, timeout=10)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stdout.strip(), exp, rel_changed)
+
+    def test_update_sh_sha_flag_and_version_file_fallback(self):
+        with open(UPDATE_SH_PATH, encoding="utf-8") as f:
+            ush = f.read()
+        for tok in ("--sha)", "--sha=*)", "${SRC_DIR}/.vpnpi-version", "VPNPI_INSTALLED_SHA is empty"):
+            self.assertIn(tok, ush)
+        m_san = re.search(r"(_sanitize_env_val\(\)\s*\{.*?\n\})", ush, re.S)
+        m_has = re.search(r"(has_installed_meta\(\)\s*\{.*?\n\})", ush, re.S)
+        m_wr = re.search(r"(write_installed_env\(\)\s*\{.*?\n\})", ush, re.S)
+        self.assertIsNotNone(m_san)
+        self.assertIsNotNone(m_has)
+        self.assertIsNotNone(m_wr)
+        bash = _find_bash()
+        if not bash:
+            return
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = os.path.join(td, "src")
+            tmp_dir = os.path.join(td, "tmp")
+            os.makedirs(src_dir)
+            os.makedirs(tmp_dir)
+            with open(os.path.join(src_dir, "VERSION"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("2.0.0\n")
+            src_p = src_dir.replace("\\", "/")
+            tmp_p = tmp_dir.replace("\\", "/")
+            out_p = os.path.join(td, "installed.env").replace("\\", "/")
+
+            def _run_wr(cli_sha="", env_sha="", ver_file=None):
+                vf = os.path.join(src_dir, ".vpnpi-version")
+                if ver_file is None:
+                    if os.path.exists(vf):
+                        os.unlink(vf)
+                else:
+                    with open(vf, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(ver_file)
+                harness = (
+                    '#!/bin/bash\n'
+                    'set -euo pipefail\n'
+                    f'SRC_DIR="{src_p}"\n'
+                    f'TMP_DIR="{tmp_p}"\n'
+                    f'CLI_SHA="{cli_sha}"\n'
+                    f'VPNPI_INSTALL_SHA="{env_sha}"\n'
+                    'VPNPI_INSTALL_REF="main"\n'
+                    f'atomic_install_file() {{ cp "$1" "{out_p}"; }}\n'
+                    f'{m_san.group(1)}\n'
+                    f'{m_has.group(1)}\n'
+                    f'{m_wr.group(1)}\n'
+                    'write_installed_env\n'
+                )
+                r = subprocess.run([bash, "-c", harness], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(out_p, encoding="utf-8") as f:
+                    return f.read(), r.stderr
+
+            sha_cli = "9ddb45cfc47ed890e8c3cf6bab366f3aa7dc2aed"
+            sha_env = "1111111222222233333334444444555555566666"
+            sha_vf = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
+
+            # 1) --sha overrides env and .vpnpi-version
+            content, err = _run_wr(cli_sha=sha_cli, env_sha=sha_env, ver_file=sha_vf + "\n")
+            self.assertIn(f"VPNPI_INSTALLED_SHA={sha_cli}", content)
+            self.assertEqual(err, "")
+            # 2) env overrides .vpnpi-version
+            content, err = _run_wr(env_sha=sha_env, ver_file=sha_vf + "\n")
+            self.assertIn(f"VPNPI_INSTALLED_SHA={sha_env}", content)
+            self.assertEqual(err, "")
+            # 3) .vpnpi-version fallback when no .git / flag / env
+            content, err = _run_wr(ver_file=sha_vf + "\n")
+            self.assertIn(f"VPNPI_INSTALLED_SHA={sha_vf}", content)
+            self.assertEqual(err, "")
+            # 4) Empty SHA emits warning
+            content, err = _run_wr()
+            self.assertIn("VPNPI_INSTALLED_SHA=\n", content)
+            self.assertIn("VPNPI_INSTALLED_SHA is empty", err)
+            # 5) Invalid .vpnpi-version ignored with warning
+            content, err = _run_wr(ver_file="not-a-sha\n")
+            self.assertIn("VPNPI_INSTALLED_SHA=\n", content)
+            self.assertIn("Ignoring invalid install SHA format", err)
+
+        # CLI rejects invalid --sha immediately
+        bad = subprocess.run([bash, UPDATE_SH_PATH, "--dry-run", "--sha", "bad!sha"], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("invalid --sha", bad.stderr)
 
 
 if __name__ == "__main__":

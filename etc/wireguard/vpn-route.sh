@@ -329,6 +329,57 @@ flush_transit_conntrack() {
     return 0
 }
 
+_try_download_ru_zone() {
+    local label="$1"
+    shift
+    local cnt=0
+    : > "$RU_TMP"
+    : > "$RU_CLEAN"
+    if ! curl -4fsSL --http1.1 --connect-timeout 8 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M "$@" "$U" -o "$RU_TMP"; then
+        RU_UPDATE_ERR="${label}: download failed"
+        log_ru_zone "WARN: ru.zone attempt via ${label} failed"
+        return 1
+    fi
+    if [ ! -s "$RU_TMP" ]; then
+        RU_UPDATE_ERR="${label}: empty file"
+        log_ru_zone "WARN: ru.zone attempt via ${label} returned empty file"
+        return 1
+    fi
+    filter_valid_cidrs < "$RU_TMP" > "$RU_CLEAN" || true
+    cnt=$(wc -l < "$RU_CLEAN" | tr -d '[:space:]')
+    if [ "${cnt:-0}" -gt 5000 ]; then
+        RU_READY=1
+        RU_COUNT="$cnt"
+        RU_UPDATE_ERR=""
+        if [ "$label" != "direct" ]; then
+            log_ru_zone "INFO: downloaded ru.zone via ${label} (${cnt} CIDRs)"
+        fi
+        return 0
+    fi
+    RU_UPDATE_ERR="${label}: invalid line count (${cnt:-0} <= 5000)"
+    log_ru_zone "WARN: ru.zone validation failed via ${label}: ${cnt:-0} <= 5000"
+    return 1
+}
+
+download_ru_zone() {
+    if _try_download_ru_zone "direct" --noproxy '*'; then
+        return 0
+    fi
+    if _try_download_ru_zone "xray-10808" --proxy socks5h://127.0.0.1:10808; then
+        return 0
+    fi
+    if _try_download_ru_zone "xray-10810" --proxy socks5h://127.0.0.1:10810; then
+        return 0
+    fi
+    if ip link show dev wg0 >/dev/null 2>&1; then
+        if _try_download_ru_zone "wg0" --noproxy '*' --interface wg0; then
+            return 0
+        fi
+    fi
+    log_ru_zone "ERROR: failed to download ru.zone (${RU_UPDATE_ERR:-download failed})"
+    return 1
+}
+
 # Загружаем и валидируем ru.zone ДО захвата /run/vpn-route.lock (под локом только mv / ipset swap / firewall)
 if [ "$FLUSH_ONLY" -eq 0 ]; then
     if [ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]; then
@@ -339,20 +390,7 @@ if [ "$FLUSH_ONLY" -eq 0 ]; then
         RU_UPDATE_ATTEMPTED=1
         RU_TMP=$(mktemp /tmp/ru.XXXXXX)
         RU_CLEAN=$(mktemp /tmp/ru-clean.XXXXXX)
-        if curl -4fsSL --http1.1 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M "$U" -o "$RU_TMP" || { ip link show dev wg0 >/dev/null 2>&1 && curl -4fsSL --http1.1 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M --interface wg0 "$U" -o "$RU_TMP"; }; then
-            filter_valid_cidrs < "$RU_TMP" > "$RU_CLEAN" || true
-            cnt=$(wc -l < "$RU_CLEAN" | tr -d '[:space:]')
-            if [ "${cnt:-0}" -gt 5000 ]; then
-                RU_READY=1
-                RU_COUNT="$cnt"
-            else
-                RU_UPDATE_ERR="invalid line count (${cnt:-0} <= 5000)"
-                log_ru_zone "ERROR: ru.zone validation failed: $RU_UPDATE_ERR"
-            fi
-        else
-            RU_UPDATE_ERR="download failed"
-            log_ru_zone "ERROR: failed to download ru.zone"
-        fi
+        download_ru_zone || true
     fi
 fi
 

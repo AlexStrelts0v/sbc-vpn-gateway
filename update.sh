@@ -6,10 +6,11 @@ umask 022
 # ==============================================================================
 # vpnpi: Атомарное обновление [CODE/SYSTEM] файлов и опционально бинарников.
 # Использование:
-#   ./update.sh [--from-dir <dir>] [--dry-run] [--upgrade-bins] [--no-restart] [--yes]
+#   ./update.sh [--from-dir <dir>] [--sha <commit>] [--dry-run] [--upgrade-bins] [--no-restart] [--yes]
 # ==============================================================================
 
 FROM_DIR=""
+CLI_SHA=""
 DRY_RUN=0
 UPGRADE_BINS=0
 NO_RESTART=0
@@ -21,6 +22,7 @@ Usage: ./update.sh [options]
 
 Options:
   --from-dir <dir>   Source directory (default: directory of update.sh)
+  --sha <commit>     Commit SHA (7-40 hex) to record in /etc/vpnpi-installed.env
   --dry-run          Show planned changes without modifying the system (root not required)
   --upgrade-bins     Upgrade AdGuardHome and xray binaries to versions from versions.env
   --no-restart       Install files and run daemon-reload without restarting services
@@ -51,6 +53,26 @@ while [ "$#" -gt 0 ]; do
             FROM_DIR="${1#--from-dir=}"
             if [ -z "$FROM_DIR" ]; then
                 echo "[FAIL] Error: --from-dir requires a directory path" >&2
+                exit 1
+            fi
+            shift
+            ;;
+        --sha)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "[FAIL] Error: --sha requires a commit SHA (7-40 hex chars)" >&2
+                exit 1
+            fi
+            CLI_SHA="$2"
+            if [[ ! "$CLI_SHA" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+                echo "[FAIL] Error: invalid --sha format (expected 7-40 hex chars)" >&2
+                exit 1
+            fi
+            shift 2
+            ;;
+        --sha=*)
+            CLI_SHA="${1#--sha=}"
+            if [ -z "$CLI_SHA" ] || [[ ! "$CLI_SHA" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+                echo "[FAIL] Error: invalid --sha format (expected 7-40 hex chars)" >&2
                 exit 1
             fi
             shift
@@ -1323,7 +1345,10 @@ has_installed_meta() {
     if [ -f "${SRC_DIR}/VERSION" ] && [ ! -L "${SRC_DIR}/VERSION" ]; then
         return 0
     fi
-    if [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ]; then
+    if [ -f "${SRC_DIR}/.vpnpi-version" ] && [ ! -L "${SRC_DIR}/.vpnpi-version" ] && [ -s "${SRC_DIR}/.vpnpi-version" ]; then
+        return 0
+    fi
+    if [ -n "${CLI_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ]; then
         return 0
     fi
     return 1
@@ -1332,7 +1357,7 @@ has_installed_meta() {
 write_installed_env() {
     local ver sha ref ts tmp
     ver=$(_sanitize_env_val "${VPNPI_INSTALL_VERSION:-}")
-    sha=$(_sanitize_env_val "${VPNPI_INSTALL_SHA:-}")
+    sha=$(_sanitize_env_val "${CLI_SHA:-${VPNPI_INSTALL_SHA:-}}")
     ref=$(_sanitize_env_val "${VPNPI_INSTALL_REF:-}")
     if [ -z "$ver" ] && [ -f "${SRC_DIR}/VERSION" ] && [ ! -L "${SRC_DIR}/VERSION" ]; then
         ver=$(_sanitize_env_val "$(head -n 1 "${SRC_DIR}/VERSION" 2>/dev/null || true)")
@@ -1340,9 +1365,15 @@ write_installed_env() {
     if [ -z "$sha" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
         sha=$(_sanitize_env_val "$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)")
     fi
+    if [ -z "$sha" ] && [ -f "${SRC_DIR}/.vpnpi-version" ] && [ ! -L "${SRC_DIR}/.vpnpi-version" ]; then
+        sha=$(_sanitize_env_val "$(head -n 1 "${SRC_DIR}/.vpnpi-version" 2>/dev/null || true)")
+    fi
     if [ -n "$sha" ] && [[ ! "$sha" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-        echo "[WARN] Ignoring invalid VPNPI_INSTALL_SHA format" >&2
+        echo "[WARN] Ignoring invalid install SHA format" >&2
         sha=""
+    fi
+    if [ -z "$sha" ]; then
+        echo "[WARN] VPNPI_INSTALLED_SHA is empty (no .git in source dir; pass --sha <commit>, set VPNPI_INSTALL_SHA, or add .vpnpi-version)" >&2
     fi
     if [ -z "$ver" ] && [ -z "$sha" ] && [ -z "$ref" ]; then
         return 0
@@ -1368,7 +1399,7 @@ if [ "$TOTAL_CHANGES" -eq 0 ]; then
         if [ "${USB_ETH_RECOVER_TOUCHED:-0}" -eq 1 ]; then
             systemctl daemon-reload
         fi
-        if [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ]; then
+        if [ -n "${CLI_SHA:-}" ] || [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ] || { [ -f "${SRC_DIR}/.vpnpi-version" ] && [ ! -L "${SRC_DIR}/.vpnpi-version" ] && [ -s "${SRC_DIR}/.vpnpi-version" ]; }; then
             write_installed_env
         fi
     fi
