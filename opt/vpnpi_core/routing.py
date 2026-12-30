@@ -209,9 +209,9 @@ def xray(t, msg, edit=None):
         (edit(mid, text, inline_kb=kb) if (edit and mid) else msg(text, inline_kb=kb))
 
     if ip == "0.0.0.0":
-        return _out(f"{chr(0x1f6d1)} {d} заблокирован AdGuard!{_be.N}Причина: фильтр рекламы.{_be.N}{chr(0x1f527)} Фикс: нажми «Пауза AdGuard».")
+        return _out(f"{chr(0x1f6d1)} {d} заблокирован AdGuard!{_be.N}Причина: фильтр рекламы.{_be.N}{chr(0x1f527)} Решение: нажмите «Пауза AdGuard».")
     if not ip:
-        return _out(f"{chr(0x274c)} {d}: DNS не найден! Проверь адрес.")
+        return _out(f"{chr(0x274c)} {d}: DNS не найден! Проверьте адрес.")
     in_ai = _be._ipset_has("ai_ips", ip)
     in_vpn = _be._ipset_has("vpn_ips", ip)
     in_ru = _be._ipset_has("ru_zone", ip) or _be._ipset_has("ru_ips", ip)
@@ -237,7 +237,7 @@ def xray(t, msg, edit=None):
         ms = round((time.monotonic() - t0) * 1000)
         fx = ""
         if not st or " 403" in st or " 451" in st:
-            fx = f"{_be.N}{_be.N}{chr(0x26a0)} Сайт не отвечает или режет Xray-узел. Проверь слоты fast/best."
+            fx = f"{_be.N}{_be.N}{chr(0x26a0)} Сайт не отвечает или режет Xray-узел. Проверьте слоты fast/best."
     else:
         rt = (chr(0x1f30d) + " Внутри VPN (wg0)") if vp else chr(0x1f1f7) + chr(0x1f1fa) + " Напрямую (РФ)"
         lan_if = _be._lan_if_name()
@@ -251,11 +251,11 @@ def xray(t, msg, edit=None):
             al = _be._curl_head(alt_if, d, ip, timeout=4)
             if al and " 403" not in al and " 451" not in al:
                 m = "мимо" if vp else "впн"
-                fx = f"{_be.N}{_be.N}{chr(0x1f6e0)} Причина: " + ("сайт режет VPN!" if vp else "блок провайдера!") + f"{_be.N}{chr(0x1f4a1)} Нажми кнопку ниже для переключения -> {m.upper()} VPN ({al})."
+                fx = f"{_be.N}{_be.N}{chr(0x1f6e0)} Причина: " + ("сайт режет VPN!" if vp else "блок провайдера!") + f"{_be.N}{chr(0x1f4a1)} Нажмите кнопку ниже для переключения -> {m.upper()} VPN ({al})."
             elif not _be.wg_ok():
-                fx = f"{_be.N}{_be.N}{chr(0x26a0)} Причина: сбой VPN (wg0 не отвечает).{_be.N}{chr(0x1f527)} Нажми «Рестарт VPN»."
+                fx = f"{_be.N}{_be.N}{chr(0x26a0)} Причина: сбой VPN (wg0 не отвечает).{_be.N}{chr(0x1f527)} Нажмите «Рестарт VPN»."
             else:
-                fx = f"{_be.N}{_be.N}{chr(0x26a0)} Причина: сайт не отвечает ни из VPN, ни из РФ.{_be.N}{chr(0x1f527)} Фикс: впн {d} | мимо {d}"
+                fx = f"{_be.N}{_be.N}{chr(0x26a0)} Причина: сайт не отвечает ни из VPN, ни из РФ.{_be.N}{chr(0x1f527)} Решение: впн {d} | мимо {d}"
     btns = []
     if not in_ai:
         route_row = []
@@ -272,13 +272,14 @@ def xray(t, msg, edit=None):
         last_row.append({"text": "⚡ Узлы Xray", "callback_data": "ai:node:status"})
     if last_row:
         btns.append(last_row)
+    btns.append([{"text": "◀️ Статус", "callback_data": "st:refresh"}])
     ok_hint = (
         f"{_be.N}{_be.N}{chr(0x2705)} ИИ-домен работает через Xray."
         if in_ai else
-        f"{_be.N}{_be.N}{chr(0x2705)} Сайт работает! Не грузит в браузере -> нажми «Сброс DNS».{_be.N}{chr(0x1f4a1)} впн {d} | мимо {d}"
+        f"{_be.N}{_be.N}{chr(0x2705)} Сайт работает! Не грузится в браузере -> нажмите «Сброс DNS».{_be.N}{chr(0x1f4a1)} впн {d} | мимо {d}"
     )
     _out(
-        f"{chr(0x1f50e)} РЕНТГЕН: {d}{_be.N}{_be.N}DNS: {ip}{_be.N}Путь: {rt}{_be.N}Ответ: {st or 'Нет ответа'} ({ms} мс)" +
+        f"{chr(0x1f50e)} Проверка сайта: {d}{_be.N}{_be.N}DNS: {ip}{_be.N}Путь: {rt}{_be.N}Ответ: {st or 'Нет ответа'} ({ms} мс)" +
         (fx or ok_hint),
         btns or None
     )
@@ -573,7 +574,7 @@ def tg_set_mode(mode):
         return False, f"Неизвестный режим Telegram: {mode}"
     with _be.vpn_route_file_lock():
         if mode == "wg0" and _be.xray_all_get_mode():
-            return False, "Нельзя переключить Telegram на wg0 при активном режиме «Всё через Xray» — сначала верни штатный режим."
+            return False, "Нельзя переключить Telegram на wg0 при активном режиме «Всё через Xray» — сначала верните штатный режим."
         prev_wg = os.path.exists(_be.TG_WG_FLAG)
         if mode == "wg0":
             try:
@@ -778,7 +779,7 @@ def p2p_block_set(enabled):
                 os.unlink(_be.P2P_BLOCK_FLAG)
                 _be._fsync_dir(os.path.dirname(_be.P2P_BLOCK_FLAG) or ".")
         except OSError as e:
-            return False, f"Ошибка обновления p2p-block.flag: {e}"
+            return False, f"Ошибка обновления настройки блокировки торрентов: {e}"
         env = _be._sanitized_subprocess_env({
             "SKIP_RU_DOWNLOAD": "1",
             "VPN_ROUTE_LOCK_HELD": "1",

@@ -687,10 +687,15 @@ def _init_alerts_tracker():
         dl(item["mid"], delay=delay, sent_ts=item["sent_ts"])
 
 
-def _send_tail_chunks(chunks, inline_kb=None, parse_mode="HTML", auto_dl=True):
+_EPHEMERAL_DEFAULT_TTL_SEC = 300
+_LONG_REPLY_TTL_SEC = 1800
+
+
+def _send_tail_chunks(chunks, inline_kb=None, parse_mode="HTML", auto_dl=True, dl_delay=None):
     """Отправляет дополнительные чанки уже разбитого сообщения, ставя inline_kb строго на финальный чанк."""
     last_mid = None
     sent_ts = int(time.time())
+    eff_delay = _EPHEMERAL_DEFAULT_TTL_SEC if dl_delay is None else dl_delay
     for idx, ch in enumerate(chunks):
         is_last = idx == len(chunks) - 1
         d = {"chat_id": ADM, "text": ch}
@@ -703,15 +708,16 @@ def _send_tail_chunks(chunks, inline_kb=None, parse_mode="HTML", auto_dl=True):
         mid = res_obj.get("message_id") if (isinstance(r, dict) and r.get("ok") and isinstance(res_obj, dict)) else None
         if mid:
             if auto_dl or not is_last:
-                dl(mid, sent_ts=sent_ts)
+                dl(mid, delay=eff_delay, sent_ts=sent_ts)
             last_mid = mid
     return last_mid
 
 
-def msg(t, k=False, inline_kb=None, silent=False, alert=None, remove_kb=False):
+def msg(t, k=False, inline_kb=None, silent=False, alert=None, remove_kb=False, dl_delay=None):
     """Отправляет HTML-сообщение администратору с безопасной разбивкой чанков, трекером алертов и автоудалением."""
     try:
         is_alert = bool(k and inline_kb is not None) if alert is None else bool(alert)
+        eff_delay = _EPHEMERAL_DEFAULT_TTL_SEC if dl_delay is None else dl_delay
         chunks = bot_ext._split_tg_chunks(t)
         last_mid = None
         sent_ts = int(time.time())
@@ -733,7 +739,7 @@ def msg(t, k=False, inline_kb=None, silent=False, alert=None, remove_kb=False):
                 if is_alert:
                     bot_ext.register_tg_alert(mid, base_kb=inline_kb if is_last else None, has_btn=is_last, sent_ts=sent_ts)
                 elif not k:
-                    dl(mid, sent_ts=sent_ts)
+                    dl(mid, delay=eff_delay, sent_ts=sent_ts)
                 if is_last and inline_kb:
                     _track_confirm_kb(mid, inline_kb)
                 last_mid = mid
@@ -749,11 +755,12 @@ def send_alert(t, k=True, inline_kb=None, silent=False, is_html=False):
     return msg(body, k=k, inline_kb=inline_kb, silent=silent, alert=True)
 
 
-def edit_msg(mid, t, inline_kb=None, is_html=True):
+def edit_msg(mid, t, inline_kb=None, is_html=True, dl_delay=None):
     """Редактирует HTML-сообщение mid, хранит вечный хаб, делает plain fallback при 400 parse error и не плодит дубли."""
     body = t if is_html else esc(t)
+    eff_delay = _EPHEMERAL_DEFAULT_TTL_SEC if dl_delay is None else dl_delay
     if not mid:
-        return msg(body, inline_kb=inline_kb)
+        return msg(body, inline_kb=inline_kb, dl_delay=eff_delay)
     is_hub = _is_hub_mid(mid)
     try:
         chunks = bot_ext._split_tg_chunks(body)
@@ -770,13 +777,14 @@ def edit_msg(mid, t, inline_kb=None, is_html=True):
             if is_hub:
                 cancel_dl(mid)
             else:
-                dl(mid)
+                dl(mid, delay=eff_delay)
             if len(chunks) > 1:
                 _send_tail_chunks(
                     chunks[1:],
                     inline_kb=None if is_hub else inline_kb,
                     parse_mode="HTML",
-                    auto_dl=not is_hub,
+                    auto_dl=True,
+                    dl_delay=eff_delay,
                 )
             return
         if r_dict.get("error_code") == 400 and "can't parse entities" in desc:
@@ -792,19 +800,20 @@ def edit_msg(mid, t, inline_kb=None, is_html=True):
                 if is_hub:
                     cancel_dl(mid)
                 else:
-                    dl(mid)
+                    dl(mid, delay=eff_delay)
                 if len(chunks) > 1:
                     _send_tail_chunks(
                         chunks[1:],
                         inline_kb=None if is_hub else inline_kb,
                         parse_mode=None,
-                        auto_dl=not is_hub,
+                        auto_dl=True,
+                        dl_delay=eff_delay,
                     )
                 return
             if rp_dict and rp_dict.get("error_code") != 429:
                 cancel_dl(mid)
                 bot_ext.remove_tg_alerts([mid])
-                new_mid = _send_tail_chunks(chunks, inline_kb=inline_kb, parse_mode=None, auto_dl=not is_hub)
+                new_mid = _send_tail_chunks(chunks, inline_kb=inline_kb, parse_mode=None, auto_dl=not is_hub, dl_delay=eff_delay)
                 if is_hub and new_mid:
                     cancel_dl(new_mid)
                     _set_hub_mid(new_mid)
@@ -819,7 +828,7 @@ def edit_msg(mid, t, inline_kb=None, is_html=True):
                     cancel_dl(new_mid)
                     _set_hub_mid(new_mid)
             else:
-                msg(body, inline_kb=inline_kb)
+                msg(body, inline_kb=inline_kb, dl_delay=eff_delay)
     except Exception as e:
         sys.stderr.write(f"[edit_msg] Ошибка редактирования сообщения: {_mask_tok(e)}\n")
 
@@ -949,7 +958,7 @@ def services_menu_data():
         ],
         [
             {"text": "🔄 tg-bot", "callback_data": "svc:ask:tg-bot"},
-            {"text": "🔄 pi-dash", "callback_data": "svc:ask:pi-dash"},
+            {"text": "🔄 Веб-панель", "callback_data": "svc:ask:pi-dash"},
         ],
         [
             {"text": "♻️ Ребут", "callback_data": "pi:ask"},
@@ -1042,10 +1051,10 @@ _LOG_FILTERS = (
     ("AdGuardHome", "AdGuard"),
     ("xray-ai", "xray-ai"),
     ("tg-bot", "tg-bot"),
-    ("pi-dash", "pi-dash"),
-    ("tailscaled", "tailscaled"),
-    ("ru-zone", "ru-zone"),
-    ("vpnpi-cert", "vpnpi-cert"),
+    ("pi-dash", "Веб-панель"),
+    ("tailscaled", "Tailscale"),
+    ("ru-zone", "База РФ"),
+    ("vpnpi-cert", "TLS"),
 )
 _LOG_FILTER_SET = frozenset(u for u, _ in _LOG_FILTERS)
 _LOG_UNIT_SHORT = dict(_LOG_FILTERS)
@@ -1111,9 +1120,11 @@ def logs_menu_data(unit="all", level="warn", since=None):
     since_lbl = _LOG_SINCE_BTN[since_s]
     next_since = _LOG_SINCE_NEXT[since_s]
     btns = [
-        [_fbtn("all", "Все"), _fbtn("wg-quick@wg0", "wg0"), _fbtn("AdGuardHome", "AdGuard")],
-        [_fbtn("xray-ai", "xray-ai"), _fbtn("tg-bot", "tg-bot"), _fbtn("pi-dash", "pi-dash")],
-        [_fbtn("tailscaled", "tailscaled"), _fbtn("ru-zone", "ru-zone"), _fbtn("vpnpi-cert", "vpnpi-cert")],
+        [_fbtn("all", "Все")],
+        [_fbtn("wg-quick@wg0", "wg0"), _fbtn("AdGuardHome", "AdGuard")],
+        [_fbtn("xray-ai", "xray-ai"), _fbtn("tg-bot", "tg-bot")],
+        [_fbtn("pi-dash", "Веб-панель"), _fbtn("tailscaled", "Tailscale")],
+        [_fbtn("ru-zone", "База РФ"), _fbtn("vpnpi-cert", "TLS")],
         [
             {"text": lv_lbl, "callback_data": f"sys:logs:{unit_s}:{next_lv}:{since_s}"},
             {"text": since_lbl, "callback_data": f"sys:logs:{unit_s}:{level_s}:{next_since}"},
@@ -1232,7 +1243,7 @@ def smoke_probe_data():
 
 def help_menu_data():
     """Формирует HTML-текст и клавиатуру меню «Справка»."""
-    txt = f"<b>{esc(BTN_HELP)} по шлюзу vpnpi</b>{N}<blockquote>Выберите раздел:</blockquote>"
+    txt = f"<b>{esc(BTN_HELP)} по шлюзу NetGate</b>{N}<blockquote>Выберите раздел:</blockquote>"
     btns = [
         [{"text": "📖 Инструкция", "callback_data": "info:guide"}, {"text": "⚡ Возможности", "callback_data": "info:features"}],
         [{"text": "🔗 Полезные ссылки", "callback_data": "info:links"}],
@@ -1348,7 +1359,7 @@ def get_status_text():
         f"{chr(0x1f321)}{chr(0xfe0f)} CPU: <code>{esc(tp)} °C</code> · RAM: <code>{esc(mu)}/{esc(mt)} МБ</code>{N}"
         f"{chr(0x23f1)} Аптайм: <code>{esc(up)}</code>{disk_line}"
     )
-    return f"<b>{chr(0x1f4ca)} Статус шлюза vpnpi</b>{N}<blockquote>{block_contours}</blockquote>{N}<blockquote>{block_hw}</blockquote>"
+    return f"<b>{chr(0x1f4ca)} Статус шлюза NetGate</b>{N}<blockquote>{block_contours}</blockquote>{N}<blockquote>{block_hw}</blockquote>"
 
 
 def get_rules_data(page=1):
@@ -1458,17 +1469,22 @@ def ai_menu_data():
         f"{fast_line}{N}"
         f"Telegram: {tg_lbl}{N}"
         f"Подписка: {sub_line}</blockquote>{N}"
+        f"Fast и TG подбирают и ставят лучший узел автоматически.{N}"
         f"{chr(0x1f4a1)} <code>подписка [доп] URL</code> · сброс: <code>подписка сброс подтвердить</code>"
     )
 
-    tg_toggle_btn = (
-        {"text": "✈️ TG: Xray → wg0", "callback_data": "tg:mode:wg0"}
-        if tg_mode == "xray"
-        else {"text": "🛡️ TG: wg0 → Xray", "callback_data": "tg:mode:xray"}
-    )
+    if xall:
+        tg_row = [{"text": "✈️ Найти TG", "callback_data": "ai:scan:tgfast"}]
+    else:
+        tg_toggle_btn = (
+            {"text": "✈️ TG: Xray → wg0", "callback_data": "tg:mode:wg0"}
+            if tg_mode == "xray"
+            else {"text": "🛡️ TG: wg0 → Xray", "callback_data": "tg:mode:xray"}
+        )
+        tg_row = [{"text": "✈️ Найти TG", "callback_data": "ai:scan:tgfast"}, tg_toggle_btn]
     btns = [
         [{"text": "🔎 Найти ИИ", "callback_data": "ai:scan"}, {"text": "⚡ Найти Fast", "callback_data": "ai:scan:fast"}],
-        [{"text": "✈️ Найти TG", "callback_data": "ai:scan:tgfast"}, tg_toggle_btn],
+        tg_row,
         [{"text": "📡 Тест узлов", "callback_data": "ai:ping"}, {"text": "📥 Подписка", "callback_data": "ai:sub"}],
     ]
     if best_exists and mode != "best":
@@ -1574,7 +1590,8 @@ def _format_ai_scan_report(ok, info):
         body.append(f"{N}✈️ TG-пул: подходящие узлы не найдены")
     if fetch_errs:
         body.append(f"{N}⚠️ Ошибки подписок: {esc('; '.join(str(e) for e in fetch_errs[:2]))}")
-    btns.append([{"text": "🔄 Повторить поиск", "callback_data": "ai:scan"}, {"text": "◀️ Назад", "callback_data": "ai:node:status"}])
+    btns.append([{"text": "🔄 Повторить поиск", "callback_data": "ai:scan"}])
+    btns.append([{"text": "◀️ Назад", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}])
     return f"{hdr}{N}<blockquote>{N.join(body)}</blockquote>", btns
 
 
@@ -1590,7 +1607,11 @@ def _run_ai_scan_and_reply(target_mid):
 
     ok, info = bot_ext.ai_scan_nodes(progress_cb=_on_progress)
     if not ok and info.get("busy"):
-        edit_msg(target_mid, f"⏳ {esc(info['err'])}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "ai:node:status"}]])
+        edit_msg(
+            target_mid,
+            f"⏳ {esc(info['err'])}",
+            inline_kb=[[{"text": "◀️ Назад", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+        )
         return
     txt, kb = _format_ai_scan_report(ok, info)
     if ok and isinstance(info, dict):
@@ -1603,7 +1624,10 @@ def _format_fast_scan_report(ok, info):
         err = info.get("err", str(info)) if isinstance(info, dict) else str(info)
         return (
             f"<blockquote>❌ Поиск узла fast: {esc(err)}</blockquote>",
-            [[{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}, {"text": "◀️ Назад", "callback_data": "ai:node:status"}]],
+            [
+                [{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}],
+                [{"text": "◀️ Назад", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
+            ],
         )
     ch = info.get("chosen") or {}
     lim = " ⚠️ лимит" if ch.get("limited") else ""
@@ -1622,7 +1646,8 @@ def _format_fast_scan_report(ok, info):
             ads_tag = " [без рекл.]" if item.get("no_yt_ads") else ""
             body.append(f"{i}. {esc(item.get('remark', '?'))}{ads_tag} — <code>{float(item.get('mbps') or 0.0):.1f} Мбит/с</code> · <code>{int(item.get('ms') or 0)} мс</code>")
     btns = [
-        [{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}, {"text": "◀️ Назад", "callback_data": "ai:node:status"}],
+        [{"text": "🔄 Повторить", "callback_data": "ai:scan:fast"}],
+        [{"text": "◀️ Назад", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}],
     ]
     return f"<b>✅ Слот fast обновлён</b> (<code>{esc(info.get('elapsed', 0))} с</code>){N}<blockquote>{N.join(body)}</blockquote>{fb_note}", btns
 
@@ -1642,7 +1667,11 @@ def _run_fast_scan_and_reply(target_mid):
 
     ok_f, info_f = bot_ext.ai_scan_fast_node(progress_cb=_prog)
     if not ok_f and isinstance(info_f, dict) and info_f.get("busy"):
-        edit_msg(target_mid, f"⏳ {esc(info_f.get('err') or 'Сканирование уже выполняется...')}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "ai:node:status"}]])
+        edit_msg(
+            target_mid,
+            f"⏳ {esc(info_f.get('err') or 'Сканирование уже выполняется...')}",
+            inline_kb=[[{"text": "◀️ Назад", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+        )
         return
     txt, btns = _format_fast_scan_report(ok_f, info_f)
     edit_msg(target_mid, txt, inline_kb=btns)
@@ -1671,7 +1700,11 @@ def _run_tg_fast_scan_and_reply(target_mid):
         edit_msg(target_mid, f"{N.join(lines)}{N}{N}{txt}", inline_kb=kb)
         return
     if "уже выполняется" in str(summary):
-        edit_msg(target_mid, f"⏳ {esc(summary)}", inline_kb=[[{"text": "◀️ Назад", "callback_data": "ai:node:status"}]])
+        edit_msg(
+            target_mid,
+            f"⏳ {esc(summary)}",
+            inline_kb=[[{"text": "◀️ Назад", "callback_data": "ai:node:status"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+        )
         return
     txt, kb = ai_menu_data()
     edit_msg(target_mid, f"❌ {esc(summary)}{N}{N}{txt}", inline_kb=kb)
@@ -1730,8 +1763,12 @@ def devices_menu_data(page=1):
     btns = []
     if page_devs:
         name_counts = {}
+        trunc_counts = {}
         for d in devs:
-            name_counts[d["name"]] = name_counts.get(d["name"], 0) + 1
+            nm_d = d["name"]
+            name_counts[nm_d] = name_counts.get(nm_d, 0) + 1
+            short_d = f"{nm_d[:9]}…" if len(nm_d) > 10 else nm_d
+            trunc_counts[short_d] = trunc_counts.get(short_d, 0) + 1
         row = []
         for d in page_devs:
             on_icon = chr(0x1f7e2) if d.get("online") else chr(0x26aa)
@@ -1748,12 +1785,13 @@ def devices_menu_data(page=1):
             dev_lines.append(f"{on_icon} {disp} · {mode_txt}")
 
             lbl_name = d["name"]
-            if name_counts.get(lbl_name, 0) > 1 and ip_val:
+            short_lbl = f"{lbl_name[:9]}…" if len(lbl_name) > 10 else lbl_name
+            if (name_counts.get(lbl_name, 0) > 1 or trunc_counts.get(short_lbl, 0) > 1) and ip_val:
                 oct_s = f".{ip_val.rsplit('.', 1)[-1]}"
                 max_n = max(4, 10 - len(oct_s))
                 lbl_name = f"{lbl_name[:max_n]} {oct_s}"
-            elif len(lbl_name) > 10:
-                lbl_name = f"{lbl_name[:9]}…"
+            else:
+                lbl_name = short_lbl
             row.append({"text": f"{vpn_icon} {lbl_name} ({mode_txt})", "callback_data": f"devmac:swp:{page}:{d['mac']}"})
             if len(row) == 2:
                 btns.append(row)
@@ -1893,11 +1931,11 @@ def _ask_poweroff(mid=None, cancel_cb=None):
         msg(txt, inline_kb=kb)
 
 
-def _heat_kb():
-    return [[
-        {"text": "🔄 Перезагрузить", "callback_data": "pi:ask:alert"},
-        {"text": "🔌 Выключить", "callback_data": "sys:poweroff:alert"},
-    ]]
+def _heat_kb(tp=None):
+    row = [{"text": "🔄 Перезагрузить", "callback_data": "pi:ask:alert"}]
+    if tp is None or tp >= 70:
+        row.append({"text": "🔌 Выключить", "callback_data": "sys:poweroff:alert"})
+    return [row]
 
 
 _ALERT_COOLDOWN = 43200
@@ -2088,7 +2126,10 @@ def _check_new_devices(first_tick, last_alert_mem, notify_fn=None, now_int=None,
             if len(new_alerts) > 15:
                 items.append(f"<i>(и ещё {len(new_alerts) - 15})</i>")
             lines.append(f"<blockquote>{N.join(items)}</blockquote>")
-            btns = [[{"text": f"{chr(0x1f4f1)} Открыть Устройства", "callback_data": "devmac:page:1"}]]
+            btns = [[
+                {"text": f"{chr(0x1f4f1)} Открыть Устройства", "callback_data": "devmac:page:1"},
+                {"text": "🔕 Не беспокоить", "callback_data": "nd:mute:toggle:1"},
+            ]]
             if notify_fn is msg:
                 notify_fn(N.join(lines), k=True, inline_kb=btns, alert=True)
             else:
@@ -2212,6 +2253,18 @@ def _reset_wg_guard_auto_state(state, reset_backoff=False):
         state["wg_stable_since"] = 0.0
 
 
+def _emit_alert_with_kb(notify_fn, text, k=True, inline_kb=None):
+    fn = notify_fn or send_alert
+    if inline_kb and (fn is send_alert or getattr(fn, "_accepts_kb", False)):
+        return fn(text, k=k, inline_kb=inline_kb)
+    if fn is send_alert:
+        return fn(text, k=k)
+    try:
+        return fn(text)
+    except TypeError:
+        return fn(text, k=k)
+
+
 def _restart_wg_with_alert(state, now_m, notify_fn, reason=""):
     if now_m - state.get("last_restart_ts", -_WG_RESTART_COOLDOWN_SEC) < _WG_RESTART_COOLDOWN_SEC:
         return "cooldown"
@@ -2232,17 +2285,19 @@ def _restart_wg_with_alert(state, now_m, notify_fn, reason=""):
         except (subprocess.TimeoutExpired, OSError) as e:
             ok = False
             err_detail = str(e)[:160]
+    diag_kb = [[{"text": "🩺 Диагностика", "callback_data": "st:diag"}]]
     if ok:
         reset_tg_conn_pool()
         print(f"[wg_guard] restart wg-quick@wg0{suffix}", flush=True)
         if now_m - state.get("last_restart_alert", -_WG_RESTART_ALERT_COOLDOWN_SEC) >= _WG_RESTART_ALERT_COOLDOWN_SEC:
             state["last_restart_alert"] = now_m
-            notify_fn("Авто-сторож: VPN перезапущен!")
+            reason_txt = f" ({reason})" if reason else ""
+            _emit_alert_with_kb(notify_fn, f"Авто-сторож: VPN перезапущен!{reason_txt}", inline_kb=diag_kb)
         return True
     sys.stderr.write(f"[wg_guard] restart wg-quick@wg0 FAILED{suffix}: {err_detail}\n")
     if now_m - state.get("last_restart_alert", -_WG_RESTART_ALERT_COOLDOWN_SEC) >= _WG_RESTART_ALERT_COOLDOWN_SEC:
         state["last_restart_alert"] = now_m
-        notify_fn(f"{chr(0x26a0)} Авто-сторож: не удалось перезапустить wg-quick@wg0 ({err_detail})")
+        _emit_alert_with_kb(notify_fn, f"{chr(0x26a0)} Авто-сторож: не удалось перезапустить wg-quick@wg0 ({err_detail})", inline_kb=diag_kb)
     return False
 
 
@@ -2460,8 +2515,10 @@ def wg_watchdog_loop():
     wg_state = _new_wg_guard_state()
     next_tick = time.monotonic() + _cold_boot_delay(_WG_GUARD_INTERVAL, _WG_GUARD_BOOT_DELAY)
 
-    def _notify_async(text):
-        _ui(send_alert, text)
+    def _notify_async(text, k=True, inline_kb=None):
+        _ui(send_alert, text, k=k, inline_kb=inline_kb)
+
+    _notify_async._accepts_kb = True
 
     while True:
         rem = next_tick - time.monotonic()
@@ -2507,6 +2564,7 @@ def guard():
     first_tick = True
     last_warm_alert = -1800.0
     last_heat_alert = -1800.0
+    warm_alert_active = False
     last_prune = -21600.0
     while True:
         time.sleep(120)
@@ -2525,13 +2583,17 @@ def guard():
             tval = bot_ext.read_cpu_temp_c()
             if tval is not None:
                 tp = int(tval)
+                if tp < 55:
+                    warm_alert_active = False
                 if tp > 70 and (now_m - last_heat_alert >= 1800):
                     last_heat_alert = now_m
                     last_warm_alert = now_m
-                    send_alert(f"{chr(0x1f525)} Перегрев CPU: {tp} °C!", inline_kb=_heat_kb())
-                elif tp >= 60 and (now_m - last_warm_alert >= 1800):
+                    warm_alert_active = True
+                    send_alert(f"{chr(0x1f525)} Перегрев CPU: {tp} °C!", inline_kb=_heat_kb(tp))
+                elif tp >= 60 and not warm_alert_active and (now_m - last_warm_alert >= 1800):
                     last_warm_alert = now_m
-                    send_alert(f"{chr(0x1f321)}{chr(0xfe0f)} Температура CPU достигла {tp} °C!", inline_kb=_heat_kb())
+                    warm_alert_active = True
+                    send_alert(f"{chr(0x1f321)}{chr(0xfe0f)} Температура CPU достигла {tp} °C!", inline_kb=_heat_kb(tp))
         except Exception as e:
             sys.stderr.write(f"[guard] Ошибка сторожа: {e}\n")
 
@@ -2561,11 +2623,15 @@ def _check_ru_zone_alert(notify_fn=None):
     age_txt = bot_ext.format_ru_zone_age(health)
     status = health.get("status") or "неизвестен"
     fn = notify_fn or send_alert
-    fn(
+    ru_txt = (
         f"{chr(0x26a0)} Проблема с базой подсетей РФ (ru.zone): {age_txt}.{N}"
-        f"Статус последнего крона: {status}. Проверьте journalctl -t ru-zone и сеть.",
-        k=True,
+        f"Статус последнего обновления: {status}. Проверьте логи и сеть."
     )
+    ru_kb = [[{"text": "📋 Логи ru-zone", "callback_data": "sys:logs:ru-zone:warn:24h"}]]
+    if fn is send_alert or getattr(fn, "_accepts_kb", False):
+        fn(ru_txt, k=True, inline_kb=ru_kb)
+    else:
+        fn(ru_txt, k=True)
     return "alerted"
 
 
@@ -2680,7 +2746,7 @@ def _pick_xray_all_socks_proxy():
         return bot_ext.AI_SOCKS, "fallback best"
 
 
-def speed(mid=None):
+def speed(mid=None, reply_ttl=None):
     """Замеряет внешний IP, задержку и скорость скачивания (через wg0 или fast/fallback best в режиме Xray-All)."""
     xall = bot_ext.xray_all_get_mode()
     if xall:
@@ -2692,9 +2758,9 @@ def speed(mid=None):
         curl_route = ["--interface", "wg0"]
     loading_txt = f"{chr(0x23f3)} Замеряю скорость {esc(lbl)} (5 сек)..."
     if mid:
-        edit_msg(mid, loading_txt)
+        edit_msg(mid, loading_txt, dl_delay=reply_ttl)
     else:
-        mid = msg(loading_txt)
+        mid = msg(loading_txt, dl_delay=reply_ttl)
     info = {}
     try:
         res_ip = subprocess.run(
@@ -2749,7 +2815,7 @@ def speed(mid=None):
         f"Отклик: <code>{esc(pg)} мс</code>{N}"
         f"{chr(0x1f680)} Скорость: <code>{esc(mbps)} Мбит/с</code></blockquote>"
     )
-    edit_msg(mid, out, inline_kb=btns)
+    edit_msg(mid, out, inline_kb=btns, dl_delay=reply_ttl)
 
 
 AG_PAUSE_FILE = bot_ext.AG_PAUSE_FILE
@@ -3236,7 +3302,7 @@ def handle_document(doc, caption=""):
     if m_prof:
         prof_name = (m_prof.group(1) or "").strip()
         if not bot_ext._is_valid_wg_profile_name(prof_name):
-            msg("❌ Некорректное имя профиля. Используй: <code>профиль &lt;имя&gt;</code> (латиница, цифры, ._- до 40 символов).")
+            msg("❌ Некорректное имя профиля. Используйте: <code>профиль &lt;имя&gt;</code> (латиница, цифры, ._- до 40 символов).")
             return
         save_mid = msg(f"⏳ Проверяю и сохраняю профиль <code>{esc(prof_name)}</code>...")
         ok_p, info_p = bot_ext.wg_save_profile(prof_name, raw)
@@ -3825,12 +3891,20 @@ def _cb_vpn_restart(cq_id, cq_mid, cq_msg, data):
                     res = subprocess.run(["systemctl", "restart", "wg-quick@wg0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
             except Exception as e:
                 _ctl_restart_lock.release()
-                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(e)}", inline_kb=[[{"text": "◀️ VPN и DNS", "callback_data": "net:menu"}]])
+                edit_msg(
+                    cq_mid,
+                    f"❌ Ошибка перезапуска VPN: {esc(e)}",
+                    inline_kb=[[{"text": "◀️ VPN и DNS", "callback_data": "net:menu"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+                )
                 return
             if res.returncode != 0:
                 _ctl_restart_lock.release()
                 err_s = (res.stderr or "").strip() or f"код {res.returncode}"
-                edit_msg(cq_mid, f"❌ Ошибка перезапуска VPN: {esc(err_s)}", inline_kb=[[{"text": "◀️ VPN и DNS", "callback_data": "net:menu"}]])
+                edit_msg(
+                    cq_mid,
+                    f"❌ Ошибка перезапуска VPN: {esc(err_s)}",
+                    inline_kb=[[{"text": "◀️ VPN и DNS", "callback_data": "net:menu"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+                )
                 return
             _ctl_restart_lock.release()
             reset_tg_conn_pool()
@@ -4383,8 +4457,12 @@ def _cb_selfupd_prep(cq_id, cq_mid, cq_msg, data):
                 prev = str(res.get("preview") or "").strip()
                 body = f"<b>❌ Не удалось подготовить обновление</b>{N}<blockquote>{err_txt}</blockquote>"
                 if prev:
-                    body += f"{N}<pre>{_tail_esc_utf16(prev, 1600)}</pre>"
-                edit_msg(cq_mid, body, inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}]])
+                    body += f"{N}<blockquote expandable><pre>{_tail_esc_utf16(prev, 1600)}</pre></blockquote>"
+                edit_msg(
+                    cq_mid,
+                    body,
+                    inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
+                )
                 return
             raw_ver = str(res.get("version") or "").strip()
             raw_sha = str(res.get("sha") or "").strip()
@@ -4403,7 +4481,7 @@ def _cb_selfupd_prep(cq_id, cq_mid, cq_msg, data):
                 f"Подтвердите установку (пакет хранится 15 мин):</blockquote>"
             )
             if prev:
-                txt += f"{N}<pre>{_tail_esc_utf16(prev, 1800)}</pre>"
+                txt += f"{N}<blockquote expandable><pre>{_tail_esc_utf16(prev, 1800)}</pre></blockquote>"
             kb = [
                 [{"text": "✅ Установить (код)", "callback_data": f"act:selfupd:apply:code:{prep_ts}"}],
             ]
@@ -4443,7 +4521,7 @@ def _cb_selfupd_apply(cq_id, cq_mid, cq_msg, data):
                 edit_msg(
                     cq_mid,
                     f"<b>❌ Не удалось запустить обновление</b>{N}<blockquote>{esc(res.get('error') or 'ошибка')}</blockquote>",
-                    inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}]],
+                    inline_kb=[[{"text": "◀️ К обновлениям", "callback_data": "act:updates"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]],
                 )
                 return
             mode_lbl = "код + бинарники" if upgrade_bins else "код"
@@ -4454,7 +4532,6 @@ def _cb_selfupd_apply(cq_id, cq_mid, cq_msg, data):
                 cq_mid,
                 f"<b>🚀 Обновление запущено</b>{N}"
                 f"<blockquote>Цель: <code>{esc(tgt)}</code> ({esc(mode_lbl)}){N}"
-                f"Юнит: <code>{esc(res.get('unit') or 'vpnpi-self-update')}</code>{N}"
                 f"Бот может кратковременно перезапуститься — после завершения пришлю отчёт.</blockquote>",
                 inline_kb=[[{"text": "◀️ Статус", "callback_data": "st:refresh"}]],
             )
@@ -5014,14 +5091,22 @@ def _txt_devices_menu(t, t_low, mid):
 
 
 def _txt_diag(t, t_low, mid):
-    _heavy(bot_ext.diag, msg, edit_msg, None, True)
+    def _d_msg(*a, **kw):
+        kw.setdefault("dl_delay", _LONG_REPLY_TTL_SEC)
+        return msg(*a, **kw)
+
+    def _d_edit(*a, **kw):
+        kw.setdefault("dl_delay", _LONG_REPLY_TTL_SEC)
+        return edit_msg(*a, **kw)
+
+    _heavy(bot_ext.diag, _d_msg, _d_edit, None, True)
     return False
 
 
 def _txt_nettop(t, t_low, mid):
     def _nt_txt():
         txt, kb = net_top_data()
-        msg(txt, inline_kb=kb)
+        msg(txt, inline_kb=kb, dl_delay=_LONG_REPLY_TTL_SEC)
 
     _heavy(_nt_txt)
     return False
@@ -5050,7 +5135,7 @@ def _txt_guide(t, t_low, mid):
     def _g_txt():
         content = _read_bot_info_file("/etc/bot-guide.txt")
         if content is not None:
-            msg(esc(content), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]])
+            msg(esc(content), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]], dl_delay=_LONG_REPLY_TTL_SEC)
 
     _ui(_g_txt)
     return False
@@ -5060,7 +5145,7 @@ def _txt_features(t, t_low, mid):
     def _f_txt():
         content = _read_bot_info_file("/etc/bot-features.txt")
         if content is not None:
-            msg(esc(content), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]])
+            msg(esc(content), inline_kb=[[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]], dl_delay=_LONG_REPLY_TTL_SEC)
 
     _ui(_f_txt)
     return False
@@ -5071,16 +5156,16 @@ def _txt_links(t, t_low, mid):
         kb = [[{"text": "◀️ Справка", "callback_data": "nav:help"}, {"text": "◀️ Статус", "callback_data": "st:refresh"}]]
         content = _read_bot_info_file("/etc/bot-links.txt")
         if content is not None:
-            msg(esc(content), inline_kb=kb)
+            msg(esc(content), inline_kb=kb, dl_delay=_LONG_REPLY_TTL_SEC)
         else:
-            msg("❌ Файл /etc/bot-links.txt не найден.", inline_kb=kb)
+            msg("❌ Файл /etc/bot-links.txt не найден.", inline_kb=kb, dl_delay=_LONG_REPLY_TTL_SEC)
 
     _ui(_l_txt)
     return False
 
 
 def _txt_speed(t, t_low, mid):
-    _heavy(speed)
+    _heavy(speed, None, _LONG_REPLY_TTL_SEC)
     return False
 
 
@@ -5089,7 +5174,7 @@ def _txt_updates(t, t_low, mid):
         msg("⏳ Проверка обновлений уже выполняется, подождите...")
     else:
         try:
-            u_mid = msg("⏳ Проверяю обновления проекта, AdGuard Home и Xray-core...")
+            u_mid = msg("⏳ Проверяю обновления проекта, AdGuard Home и Xray-core...", dl_delay=_LONG_REPLY_TTL_SEC)
 
             def _upd_txt():
                 try:
@@ -5099,7 +5184,7 @@ def _txt_updates(t, t_low, mid):
                     txt = bot_ext.format_bin_updates_html(res)
                 finally:
                     _ctl_updates_lock.release()
-                edit_msg(u_mid, txt, inline_kb=_updates_kb(proj))
+                edit_msg(u_mid, txt, inline_kb=_updates_kb(proj), dl_delay=_LONG_REPLY_TTL_SEC)
 
             if _heavy(_upd_txt) is False:
                 _ctl_updates_lock.release()

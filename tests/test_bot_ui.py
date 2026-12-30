@@ -644,7 +644,7 @@ class TestMenusStatusAndPagination(unittest.TestCase):
         self.assertIn("Службы и питание", svc_txt)
         self.assertEqual(len(svc_kb), 4)
         svc_flat = [b["text"] for row in svc_kb for b in row]
-        for lbl in ("🔄 wg0", "🔄 AdGuard", "🔄 xray-ai", "🔄 tg-bot", "🔄 pi-dash", "♻️ Ребут", "🔌 Выключить"):
+        for lbl in ("🔄 wg0", "🔄 AdGuard", "🔄 xray-ai", "🔄 tg-bot", "🔄 Веб-панель", "♻️ Ребут", "🔌 Выключить"):
             self.assertIn(lbl, svc_flat)
         svc_cb_map = {b["text"]: b.get("callback_data") for row in svc_kb for b in row}
         self.assertEqual(svc_cb_map.get("🔌 Выключить"), "sys:poweroff")
@@ -688,7 +688,7 @@ class TestGuideAndFeaturesDocs(unittest.TestCase):
 
         feats_low = feats.lower()
         for token in (
-            "проверка связи", "откат", "лог", "wg0", "adguard", "xray-ai", "tg-bot", "pi-dash", "tailscaled",
+            "проверка связи", "откат", "лог", "wg0", "adguard", "xray-ai", "tg-bot", "веб-панель", "tailscaled",
             "→ все логи / → только важные", "15м / 30м / 1ч", "кто шумит", "профил", "торрент",
             "обновлен", "10 мин", "6 мин", "службы и питание", "новые устр.",
             "штатный (wg)", "всё через xray", "vpn и dns", "система", "🔌 выключить",
@@ -1240,9 +1240,9 @@ class TestBotUiPolishPass(unittest.TestCase):
 
         with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, [], "")):
             ltxt, lkb = tg_bot.logs_menu_data(unit="tailscaled", level="warn")
-        self.assertIn("tailscaled", ltxt)
+        self.assertIn("Tailscale", ltxt)
         flat = [b["text"] for r in lkb for b in r]
-        self.assertIn("✅ tailscaled", flat)
+        self.assertIn("✅ Tailscale", flat)
         self.assertIn("→ Все логи", flat)
 
     def test_device_buttons_short_and_no_missing_fe0f(self):
@@ -1404,7 +1404,7 @@ class TestStressAndUxFixes(unittest.TestCase):
              mock.patch.object(tg_bot, "cancel_dl"):
             tg_bot.edit_msg(100, "body", inline_kb=kb)
         self.assertIn("reply_markup", calls[0][1])
-        self.assertEqual(tail_calls[0][1].get("auto_dl"), False)
+        self.assertEqual(tail_calls[0][1].get("auto_dl"), True)
         self.assertIsNone(tail_calls[0][1].get("inline_kb"))
 
     def test_heavy_full_does_not_erase_keyboard_and_releases_lock(self):

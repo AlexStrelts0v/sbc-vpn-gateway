@@ -783,7 +783,7 @@ def format_project_update_html(proj, alert_only=False):
         err = str(p.get("error") or "").strip()
         if err:
             return f"<blockquote>⚠️ <b>Проект (Git)</b>: {_be._esc_html(err)}</blockquote>"
-        return "<blockquote>⚪ <b>Проект (Git)</b>: не настроен (<code>VPNPI_GIT_REPO</code> не задан)</blockquote>"
+        return "<blockquote>⚪ <b>Проект (Git)</b>: не настроен (репозиторий не задан в настройках бота)</blockquote>"
     mode = str(p.get("mode") or "releases")
     if mode == "branch":
         cur_sha = str(p.get("installed_sha") or "").strip()
@@ -1315,7 +1315,7 @@ def prepare_project_update():
     stage_dir = ""
     try:
         if _be._self_update_active():
-            return {"ok": False, "error": "Обновление уже выполняется (vpnpi-self-update / vpnpi-update.lock)."}
+            return {"ok": False, "error": "Обновление уже выполняется."}
         cfg = _be._load_project_update_config()
         if not cfg["configured"]:
             return {"ok": False, "error": cfg["error"] or "Обновление проекта не настроено."}
@@ -1495,7 +1495,7 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
         return {"ok": False, "error": "Подготовка или установка обновления уже выполняется."}
     try:
         if _be._self_update_active():
-            return {"ok": False, "error": "Самообновление уже выполняется (vpnpi-self-update / vpnpi-update.lock)."}
+            return {"ok": False, "error": "Самообновление уже выполняется."}
         if not os.path.isfile(_be.PROJECT_PREP_FILE) or os.path.islink(_be.PROJECT_PREP_FILE):
             return {"ok": False, "error": "Нет подготовленного обновления. Сначала нажмите «Подготовить обновление»."}
         try:
@@ -1696,7 +1696,7 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
                 pass
             err_msg = (proc.stderr or proc.stdout or "").strip()[:300]
             if "already loaded" in err_msg.lower() or "exists" in err_msg.lower():
-                return {"ok": False, "error": "Самообновление уже выполняется (юнит vpnpi-self-update активен)."}
+                return {"ok": False, "error": "Самообновление уже выполняется."}
             return {"ok": False, "error": f"Ошибка systemd-run (код {proc.returncode}): {err_msg}"}
         return {
             "ok": True,

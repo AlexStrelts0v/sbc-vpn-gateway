@@ -6,8 +6,8 @@
       <div class=brand-mark aria-hidden=true>
         <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
       </div>
-      <span class=brand-name>vpnpi</span>
-      <button id=modepill type=button class=mode-pill title="Переключить режим маршрутизации"><span class=mp-full>Штатный (WG)</span><span class=mp-short>WG</span></button>
+      <span class=brand-name>NetGate</span>
+      <button id=modepill type=button class=mode-pill title="Переключить режим маршрутизации"><span class=mp-full>Штатный (WG)</span><span class=mp-short>WG</span><svg class="ico mp-chev" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2.4 stroke-linecap=round stroke-linejoin=round aria-hidden=true><polyline points="6 9 12 15 18 9"/></svg></button>
       <span id=demobadge class="badge gw" style="display:none">Витрина</span>
     </div>
     <div class=hdr-right>
@@ -32,7 +32,7 @@
   </div>
   <div id=offlinebar class=offline-bar role=alert>
     <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-    <span id=offlinetxt>Нет связи с сервером pi-dash. Повторная попытка...</span>
+    <span id=offlinetxt>Нет связи со шлюзом NetGate. Повторная попытка...</span>
     <button id=reauthbtn type=button class=mini-btn style="display:none;margin-left:auto">Повторить вход</button>
   </div>
 
@@ -209,6 +209,7 @@
           <button type=button data-r=24h>24ч</button>
         </div>
       </div>
+      <div id=ss class=chart-meta>Ожидание замеров...</div>
       <div class=chart-wrap>
         <svg id=schart viewBox="0 0 600 185"></svg>
         <div class=chart-leg>
@@ -299,7 +300,7 @@
         </h2>
         <button id=nettopbtn type=button class=mini-btn>Показать топ</button>
       </div>
-      <div id=nettoplist class=nettop-list><div class=sub>Нажмите «Показать топ», чтобы увидеть самые активные устройства (нужен PIN и HTTPS).</div></div>
+      <div id=nettoplist class=nettop-list><div class=sub>Нажмите «Показать топ», чтобы увидеть самые активные устройства.</div></div>
     </div>
   </section>
 
@@ -390,12 +391,17 @@
                 <button type=button class=log-dd-opt role=option data-val=pi-dash aria-selected=false>Веб-панель</button>
                 <button type=button class=log-dd-opt role=option data-val=tailscaled aria-selected=false>Tailscale</button>
                 <button type=button class=log-dd-opt role=option data-val=ru-zone aria-selected=false>База РФ (ru-zone)</button>
-                <button type=button class=log-dd-opt role=option data-val=vpnpi-cert aria-selected=false>TLS-серт. (vpnpi-cert)</button>
+                <button type=button class=log-dd-opt role=option data-val=vpnpi-cert aria-selected=false>TLS-серт.</button>
               </div>
             </div>
             <div class=seg id=loglvl role=group aria-label="Уровень журнала">
               <button type=button data-lv=warn class=active>Важные</button>
               <button type=button data-lv=info>Все</button>
+            </div>
+            <div class=seg id=logsince role=group aria-label="Период журнала">
+              <button type=button data-since=24h class=active>24ч</button>
+              <button type=button data-since=boot>Запуск</button>
+              <button type=button data-since=all>Всё</button>
             </div>
             <button type=button id=logrefbtn class=mini-btn>Обновить</button>
           </div>
@@ -454,7 +460,7 @@
       <span>Смена PIN</span>
     </h3>
     <div class=mfld><label for=pincur>Текущий PIN</label><input id=pincur type=password autocomplete=current-password required></div>
-    <div class=mfld><label for=pinnew>Новый PIN (4–32 символа)</label><input id=pinnew type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
+    <div class=mfld><label for=pinnew>Новый PIN (4–32 символа; без пробелов и ' " $ ` \)</label><input id=pinnew type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
     <div class=mfld><label for=pinrep>Повторите новый PIN</label><input id=pinrep type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
     <div id=pinerr class=merr></div>
     <div class=mbtns>
@@ -471,7 +477,7 @@
       <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
       <span>Введите PIN</span>
     </h3>
-    <div class=mfld><label for=authinp>PIN доступа (латиница, цифры, символы)</label><input id=authinp type=password autocomplete=current-password required></div>
+    <div class=mfld><label for=authinp>PIN доступа (указан в /etc/default/pi-dash на шлюзе)</label><input id=authinp type=password autocomplete=current-password required></div>
     <div id=autherr class=merr></div>
     <div class=mbtns>
       <button type=submit class=mbtn>Продолжить</button>

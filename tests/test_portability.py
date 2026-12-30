@@ -253,8 +253,8 @@ class TestBatch4HardwareDecoupling(unittest.TestCase):
     def test_pi_dash_dynamic_title_csp_and_xray_device_header(self):
         with mock.patch.object(bot_ext, "load_install_env", return_value={"DEVICE_MODEL": "AMD <MiniPC>"}):
             dash = _load_pi_dash()
-        self.assertIn("<title>vpnpi · AMD &lt;MiniPC&gt;</title>", dash.P)
-        self.assertIn("<title>vpnpi</title>", dash.P_DEMO)
+        self.assertIn("<title>NetGate · AMD &lt;MiniPC&gt;</title>", dash.P)
+        self.assertIn("<title>NetGate</title>", dash.P_DEMO)
         self.assertNotIn("AMD", dash.P_DEMO)
         self.assertNotIn("Pi Zero 2W", dash.P)
         self.assertNotIn("__VPNPI_TITLE__", dash.P)
@@ -264,7 +264,7 @@ class TestBatch4HardwareDecoupling(unittest.TestCase):
              mock.patch("os.path.isfile", return_value=False), \
              mock.patch.object(bot_ext.socket, "gethostname", return_value="secret-host-name"):
             dash_nohost = _load_pi_dash()
-        self.assertIn("<title>vpnpi</title>", dash_nohost.P)
+        self.assertIn("<title>NetGate</title>", dash_nohost.P)
         self.assertNotIn("secret-host-name", dash_nohost.P)
         self.assertNotIn("secret-host-name", dash_nohost.P_DEMO)
 

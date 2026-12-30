@@ -806,7 +806,7 @@ class TestPiDashEndpoints(unittest.TestCase):
             "pinmodal", "submitPin", "Сменить PIN", "Выйти", "xallbtn", "xall-off", "xall-on",
             "Состояние шлюза", "Нагрузка, RAM и температура", "RAM (%)", "RAM пик:",
             "hrdot", "schart", "pchart", "hchart", "devlist", "modepill",
-            "ZRAM / Swap", "memrb", "memsb", "Шлюз", "Всё через Xray · АВТО", "Штатный (WG)", "Проверка связи",
+            "ZRAM / Swap", "memrb", "memsb", "Шлюз", "Всё через Xray · авто", "Штатный (WG)", "Проверка связи",
             "pane-overview", "pane-telemetry", "pane-devices", "pane-system",
             "Ctrl+K", "Shift+T", "data-theme", "tabular-nums", "15м", "1ч", "6ч", "24ч",
             "ov-bottom", "ctl-grid", "sys-bottom", "probemin", "Управление",
@@ -1812,7 +1812,7 @@ class TestPiDashAuditRound2(unittest.TestCase):
         self.assertEqual(hm._status, 200)
         self.assertIn("application/manifest+json", hm._resp_headers.get("content-type", ""))
         man = json.loads(hm.wfile.getvalue().decode("utf-8"))
-        self.assertEqual((man["name"], man["short_name"], man["start_url"], man["scope"], man["display"]), ("vpnpi", "vpnpi", "/", "/", "standalone"))
+        self.assertEqual((man["name"], man["short_name"], man["start_url"], man["scope"], man["display"]), ("NetGate", "NetGate", "/", "/", "standalone"))
         self.assertEqual(man["background_color"], "#05070e")
         self.assertEqual(man["theme_color"], "#05070e")
         icon_map = {ic["src"]: ic for ic in man["icons"]}
@@ -3846,7 +3846,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
             self.assertNotIn(leak, dumped, leak)
         # Frontend renders live devices with empty MAC hidden and badge instead of disabled switch in demo
         app_js = _dash_static_text("app.js")
-        self.assertIn("renderDevices(d.devices||[],d.devices_summary)", app_js)
+        self.assertIn("renderDevices(d.devices||[])", app_js)
         self.assertIn('swWrap.appendChild(mkEl("span",d.bypass?"badge":"badge ok",d.bypass?"Мимо":"VPN"));', app_js)
         self.assertIn("}else if(d.mac){", app_js)
         self.assertEqual(pi_dash._CSP_HEADER, pi_dash._build_csp_header(pi_dash.P))

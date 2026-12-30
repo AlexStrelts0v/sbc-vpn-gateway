@@ -837,7 +837,7 @@ def wg_switch_profile(name):
             try:
                 _be._atomic_write(_be.WG_PROFILE_NAME_FILE, name + _be.N, mode=0o600, root_own=True)
             except Exception as e:
-                return _rollback(f"Ошибка записи wg-profile.name ({_be._redact_sub_secrets(e)}) — выполнен откат.")
+                return _rollback(f"Ошибка сохранения активного профиля ({_be._redact_sub_secrets(e)}) — выполнен откат.")
             return True, f"Профиль WireGuard переключён на {name}."
         except Exception as e:
             if applied:

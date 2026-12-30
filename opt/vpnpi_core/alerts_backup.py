@@ -669,7 +669,7 @@ def backup(tok=None, adm=None):
             filename = os.path.basename(f)
             head = (
                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{adm}\r\n"
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{chr(0x1f4be)} Бэкап настроек vpnpi\r\n"
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{chr(0x1f4be)} Бэкап настроек NetGate\r\n"
                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\nContent-Type: application/gzip\r\n\r\n"
             ).encode()
             tail = f"\r\n--{boundary}--\r\n".encode()

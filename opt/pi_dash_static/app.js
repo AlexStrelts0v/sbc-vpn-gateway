@@ -53,18 +53,18 @@ function applyHttpDemoUi(on){
     if(next)document.body.setAttribute("data-http-demo","1");
     else document.body.removeAttribute("data-http-demo");
   }
-  const hideIds=["authbtn","openpinbtn","logoutbtn","xallbtn","p2pbtn","dnsbtn","rtbtn","nettopbtn","nettopcard","wgprofwrap","agresbtn","updcard","svcmgrcard","sysbottom","updcheckbtn","rebootbtn","logunit","loglvl","logrefbtn","expbtn"];
+  const hideIds=["authbtn","openpinbtn","logoutbtn","xallbtn","p2pbtn","dnsbtn","rtbtn","nettopbtn","nettopcard","wgprofwrap","agresbtn","updcard","svcmgrcard","sysbottom","updcheckbtn","rebootbtn","logunit","loglvl","logsince","logrefbtn","expbtn"];
   for(const id of hideIds){
     const el=document.getElementById(id);
     if(!el)continue;
     if(next){
       if("disabled"in el)el.disabled=true;
       el.style.display="none";
-      if(id==="loglvl"||id==="logunit")el.querySelectorAll("button").forEach(b=>{b.disabled=true});
+      if(id==="loglvl"||id==="logsince"||id==="logunit")el.querySelectorAll("button").forEach(b=>{b.disabled=true});
     }else if(changed){
       el.style.display="";
       if(id!=="agresbtn"&&"disabled"in el)el.disabled=false;
-      if(id==="loglvl"||id==="logunit")el.querySelectorAll("button").forEach(b=>{b.disabled=false});
+      if(id==="loglvl"||id==="logsince"||id==="logunit")el.querySelectorAll("button").forEach(b=>{b.disabled=false});
     }
   }
   const dban=document.getElementById("demobanner");
@@ -164,8 +164,25 @@ function updateAuthUi(){
   }
 }
 
-let sysLogEntries=[],logUnit="all",logLevel="warn",sysLogCtrl=null,sysLogState="nopin",sysLogMsg="";
-const LOG_UNIT_SHORT={"wg-quick@wg0":"wg0","AdGuardHome":"AdGuard","xray-ai":"xray-ai","tg-bot":"tg-bot","pi-dash":"pi-dash","tailscaled":"tailscaled","ru-zone":"ru-zone","vpnpi-cert":"vpnpi-cert"};
+let sysLogEntries=[],logUnit="all",logLevel="warn",logSince="24h",logSinceManual=false,sysLogCtrl=null,sysLogState="nopin",sysLogMsg="";
+const LOG_UNIT_SHORT={"wg-quick@wg0":"wg0","AdGuardHome":"AdGuard","xray-ai":"xray-ai","tg-bot":"tg-bot","pi-dash":"pi-dash","tailscaled":"tailscaled","ru-zone":"ru-zone","vpnpi-cert":"TLS-серт."};
+const LOG_SINCE_LBL={"24h":"за 24 ч","boot":"с запуска","all":"за всё время"};
+function syncLogSinceButtons(){
+  document.querySelectorAll("#logsince button").forEach(x=>x.classList.toggle("active",x.dataset.since===logSince));
+}
+function syncLogLevelButtons(){
+  document.querySelectorAll("#loglvl button").forEach(x=>x.classList.toggle("active",x.dataset.lv===logLevel));
+}
+function resetLogFilters(){
+  logUnit="all";
+  logLevel="warn";
+  logSince="24h";
+  logSinceManual=false;
+  setLogUnit("all",false);
+  syncLogLevelButtons();
+  syncLogSinceButtons();
+  loadSystemLogs(false,true);
+}
 function fmtTimeSec(d){
   return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")+":"+String(d.getSeconds()).padStart(2,"0");
 }
@@ -177,13 +194,14 @@ function fmtLogTs(ts){
 function renderSystemLogs(){
   const box=document.getElementById("evlog");
   if(!box)return;
+  box.removeAttribute("aria-busy");
   box.textContent="";
   if(sysLogState==="nopin"){
     const wrap=mkEl("div","log-empty");
     wrap.appendChild(mkEl("span","",sysLogMsg||"Для просмотра системного журнала нужен PIN."));
     const btn=mkEl("button","mini-btn","Ввести PIN");
     btn.type="button";
-    btn.addEventListener("click",()=>{openAuthModal().then(p=>{if(p)loadSystemLogs(false)})});
+    btn.addEventListener("click",()=>{openAuthModal().then(p=>{if(p)loadSystemLogs(false,true)})});
     wrap.appendChild(btn);
     box.appendChild(wrap);
     return;
@@ -210,12 +228,35 @@ function renderSystemLogs(){
   }
   if(!sysLogEntries.length){
     const wrap=mkEl("div","log-empty");
-    wrap.appendChild(mkEl("span","","Записей по выбранному фильтру не найдено."));
+    const sinceTxt=LOG_SINCE_LBL[logSince]||"за выбранный период";
+    const emptyTxt=logLevel==="warn"?("Ошибок и предупреждений "+sinceTxt+" нет."):("Записей в журнале "+sinceTxt+" нет.");
+    wrap.appendChild(mkEl("span","",emptyTxt));
+    const acts=mkEl("div","log-empty-acts");
+    if(logSince!=="all"){
+      const allBtn=mkEl("button","mini-btn","Показать всё");
+      allBtn.type="button";
+      allBtn.addEventListener("click",()=>{
+        logSince="all";
+        logSinceManual=true;
+        syncLogSinceButtons();
+        loadSystemLogs(false,true);
+      });
+      acts.appendChild(allBtn);
+    }
+    if(logUnit!=="all"||logLevel!=="warn"||logSince!=="24h"){
+      const rstBtn=mkEl("button","mini-btn","Сбросить фильтр");
+      rstBtn.type="button";
+      rstBtn.addEventListener("click",resetLogFilters);
+      acts.appendChild(rstBtn);
+    }
+    if(acts.childNodes.length)wrap.appendChild(acts);
     box.appendChild(wrap);
     return;
   }
+  const nowSec=Date.now()/1000;
   for(const e of sysLogEntries){
-    const r=mkEl("div","log-row");
+    const isStale=(logSince==="all"&&isNumVal(e.ts)&&Number(e.ts)>0&&(nowSec-Number(e.ts))>86400);
+    const r=mkEl("div","log-row"+(isStale?" stale":""));
     r.appendChild(mkEl("span","log-ts",fmtLogTs(e.ts)));
     r.appendChild(mkEl("span","log-unit",LOG_UNIT_SHORT[e.unit]||e.unit||"sys"));
     const lv=(e.level==="err"||e.level==="warn"||e.level==="info")?e.level:"info";
@@ -224,7 +265,7 @@ function renderSystemLogs(){
     box.appendChild(r);
   }
 }
-async function loadSystemLogs(promptPin){
+async function loadSystemLogs(promptPin,clearRows){
   if(isHttpDemo()){
     sysLogEntries=[];
     sysLogState="https_only";
@@ -244,17 +285,28 @@ async function loadSystemLogs(promptPin){
   if(sysLogCtrl){try{sysLogCtrl.abort()}catch(_){}sysLogCtrl=null}
   const ctrl=new AbortController();
   sysLogCtrl=ctrl;
+  const box=document.getElementById("evlog");
   const refBtn=document.getElementById("logrefbtn");
-  if(refBtn)refBtn.disabled=true;
-  sysLogState="loading";
-  sysLogMsg="";
-  renderSystemLogs();
+  const keepRows=(!clearRows&&sysLogState==="ok"&&sysLogEntries.length>0);
+  if(refBtn){
+    refBtn.disabled=true;
+    refBtn.textContent="";
+    refBtn.appendChild(makeSpinnerSvg());
+    refBtn.appendChild(mkEl("span","","..."));
+  }
+  if(keepRows&&box){
+    box.setAttribute("aria-busy","true");
+  }else{
+    sysLogState="loading";
+    sysLogMsg="";
+    renderSystemLogs();
+  }
   const tOut=setTimeout(()=>ctrl.abort(),15000);
   try{
     const r=await fetch("/api/logs",{
       method:"POST",
       headers:{"X-Auth-Token":pin,"Content-Type":"application/json"},
-      body:JSON.stringify({unit:logUnit,level:logLevel,limit:60}),
+      body:JSON.stringify({unit:logUnit,level:logLevel,since:logSince,limit:60}),
       signal:ctrl.signal
     });
     if(sysLogCtrl!==ctrl)return;
@@ -265,6 +317,20 @@ async function loadSystemLogs(promptPin){
       sysLogMsg="Неверный PIN — введите его заново.";
       renderSystemLogs();
       toast("Неверный PIN","err");
+      return;
+    }
+    if(r.status===429){
+      const waitSec=parseRetryAfterSec(r,60);
+      const msg429="Слишком много неверных попыток PIN — повтор через "+waitSec+" с.";
+      if(keepRows&&box){
+        box.removeAttribute("aria-busy");
+        toast(msg429,"warn");
+      }else{
+        sysLogEntries=[];
+        sysLogState="error";
+        sysLogMsg=msg429;
+        renderSystemLogs();
+      }
       return;
     }
     let d=null;try{d=await r.json()}catch(_){}
@@ -282,21 +348,36 @@ async function loadSystemLogs(promptPin){
       renderSystemLogs();
       return;
     }
-    sysLogEntries=[];
-    sysLogState="error";
-    sysLogMsg=(d&&d.info)||("Ошибка HTTP "+r.status);
-    renderSystemLogs();
+    if(keepRows&&box){
+      box.removeAttribute("aria-busy");
+      toast((d&&d.info)||("Ошибка HTTP "+r.status),"err");
+    }else{
+      sysLogEntries=[];
+      sysLogState="error";
+      sysLogMsg=(d&&d.info)||("Ошибка HTTP "+r.status);
+      renderSystemLogs();
+    }
   }catch(e){
     if(sysLogCtrl!==ctrl)return;
-    sysLogEntries=[];
-    sysLogState="error";
-    sysLogMsg=(e&&e.name==="AbortError")?"Таймаут загрузки журнала.":"Сбой сети при загрузке журнала.";
-    renderSystemLogs();
+    const errTxt=(e&&e.name==="AbortError")?"Таймаут загрузки журнала.":"Сбой сети при загрузке журнала.";
+    if(keepRows&&box){
+      box.removeAttribute("aria-busy");
+      toast(errTxt,"err");
+    }else{
+      sysLogEntries=[];
+      sysLogState="error";
+      sysLogMsg=errTxt;
+      renderSystemLogs();
+    }
   }finally{
     clearTimeout(tOut);
     if(sysLogCtrl===ctrl){
       sysLogCtrl=null;
-      if(refBtn)refBtn.disabled=false;
+      if(box)box.removeAttribute("aria-busy");
+      if(refBtn){
+        refBtn.disabled=isHttpDemo();
+        refBtn.textContent="Обновить";
+      }
     }
   }
 }
@@ -378,8 +459,8 @@ function setTab(name){
   if(name==="system"){
     if(isHttpDemo()){
       sysLogEntries=[];sysLogState="https_only";sysLogMsg="Системный журнал доступен только по HTTPS (:443).";renderSystemLogs();
-    }else{
-      if(readStoredPin()){loadSystemLogs(false);}
+    }else if(firstPollDone){
+      if(readStoredPin()){loadSystemLogs(false,false);}
       else{sysLogEntries=[];sysLogState="nopin";sysLogMsg="";renderSystemLogs();}
       loadUpdates(false);
     }
@@ -456,7 +537,7 @@ async function confirmToggleXrayAll(triggerBtn){
   const ok=await openConfirmModal(isXall?{
     title:"Вернуть «Штатный (WG)»?",
     text:(isAuto
-      ?"Внимание: режим «Всё через Xray · АВТО» был включён автоматически (возможно, из-за недоступности wg0). При ручном возврате зарубежный трафик может пропасть, если туннель ещё не восстановился. "
+      ?"Внимание: режим «Всё через Xray · авто» был включён автоматически (возможно, из-за недоступности wg0). При ручном возврате зарубежный трафик может пропасть, если туннель ещё не восстановился. "
       :"")+"Весь зарубежный трафик вернётся в «Штатный (WG)» через WireGuard (wg0). Активные соединения кратковременно переподключатся.",
     confirmLabel:"Штатный (WG)",
     tone:"warn"
@@ -526,7 +607,9 @@ async function restartServiceConfirm(svc,btn){
     timeout:55000,
     onOk:res=>{
       if(res&&res.delayed&&svc==="pi-dash"){
-        setTimeout(()=>{u();},3500);
+        selfRestartUntilMs=Date.now()+12000;
+        setConnState(false,"restarting",{restarting:true});
+        setTimeout(()=>{u();},3000);
       }
     }
   });
@@ -610,7 +693,7 @@ function renderUpdates(data){
     nm.appendChild(mkEl("span",bCls,bTxt));
     main.appendChild(nm);
     if(!pr.configured){
-      main.appendChild(mkEl("div","sub",pr.error?String(pr.error):"Репозиторий проекта не настроен в параметрах бота."));
+      main.appendChild(mkEl("div","sub",pr.error?String(pr.error):"Репозиторий не задан — обновление проекта проверяется после настройки на шлюзе."));
     }else{
       const isBr=pr.mode==="branch";
       const inst=isBr?(pr.installed_sha?String(pr.installed_sha).slice(0,12):"не определён"):(pr.installed_version||"не определена");
@@ -777,6 +860,7 @@ async function loadUpdates(force,btn){
     const r=await fetch("/api/updates",{headers:hdrs,signal:ctrl.signal});
     if(gen!==updatesGen)return;
     if(r.status===401){
+      if(curPin)clearStoredPin();
       updatesLoadedAt=0;
       box.textContent="";
       const wrap=mkEl("div","log-empty");
@@ -788,6 +872,14 @@ async function loadUpdates(force,btn){
         wrap.appendChild(pb);
       }
       box.appendChild(wrap);
+      return;
+    }
+    if(r.status===429){
+      const waitSec=parseRetryAfterSec(r,60);
+      updatesLoadedAt=0;
+      box.textContent="";
+      box.appendChild(mkEl("div","sub","Слишком много неверных попыток PIN — повтор через "+waitSec+" с."));
+      setConnState(false,"429",{retrySec:waitSec});
       return;
     }
     let d=null;try{d=await r.json();}catch(_){}
@@ -849,6 +941,21 @@ async function getPin(){
 function logoutPin(){
   clearStoredPin();
   if(sysLogCtrl){try{sysLogCtrl.abort()}catch(_){}sysLogCtrl=null}
+  if(updatesCtrl){try{updatesCtrl.abort()}catch(_){}updatesCtrl=null}
+  updatesGen++;
+  lastUpdatesData=null;
+  updatesLoadedAt=0;
+  const updBox=document.getElementById("updlist"),updMeta=document.getElementById("updmeta");
+  if(updBox){
+    updBox.textContent="";
+    updBox.appendChild(mkEl("div","sub","Для просмотра обновлений нужен PIN."));
+  }
+  if(updMeta)updMeta.textContent="";
+  const ntBox=document.getElementById("nettoplist");
+  if(ntBox){
+    ntBox.textContent="";
+    ntBox.appendChild(mkEl("div","sub","Нажмите «Показать топ», чтобы увидеть самые активные устройства."));
+  }
   sysLogEntries=[];
   sysLogState="nopin";
   sysLogMsg="";
@@ -952,7 +1059,9 @@ async function act(url,btn,opts){
   const savedNodes=btn?cloneChildren(btn):null;
   const mp=document.getElementById("modepill");
   const isXallReq=(url==="/xray_all");
-  if(isXallReq&&mp)mp.disabled=true;
+  const isP2pReq=(url==="/p2p_block");
+  if(isXallReq){busyXall=true;if(mp)mp.disabled=true;}
+  if(isP2pReq)busyP2p=true;
   if(btn){
     btn.disabled=true;
     btn.textContent="";
@@ -990,7 +1099,8 @@ async function act(url,btn,opts){
     toast(errTxt,"err");
     return null;
   }finally{
-    if(isXallReq&&mp)mp.disabled=isHttpDemo();
+    if(isXallReq){busyXall=false;if(mp)mp.disabled=isHttpDemo();}
+    if(isP2pReq)busyP2p=false;
     if(btn){
       if(btn.id==="agresbtn")updateAgTimerUi();
       else btn.disabled=isHttpDemo();
@@ -1032,18 +1142,19 @@ function applyProbeResult(res){
 }
 async function runProbe(triggerBtn){
   const b1=document.getElementById("prbbtn"),b2=document.getElementById("prbbtn2");
-  const btn=triggerBtn||b1;
-  if(isHttpDemo()){
-    if(btn&&btn.disabled)return null;
-    const savedNodes=btn?cloneChildren(btn):null;
-    if(b1)b1.disabled=true;
-    if(b2)b2.disabled=true;
-    if(btn){
-      btn.textContent="";
-      btn.appendChild(makeSpinnerSvg());
-      btn.appendChild(mkEl("span","","..."));
-    }
-    try{
+  if(busyProbe)return null;
+  const btns=[b1,b2].filter(Boolean);
+  if(triggerBtn&&!btns.includes(triggerBtn))btns.push(triggerBtn);
+  const saved=btns.map(el=>[el,cloneChildren(el)]);
+  busyProbe=true;
+  for(const el of btns){
+    el.disabled=true;
+    el.textContent="";
+    el.appendChild(makeSpinnerSvg());
+    el.appendChild(mkEl("span","","..."));
+  }
+  try{
+    if(isHttpDemo()){
       const r=await fetchWithTimeout("/probe",{method:"POST"},15000);
       let j=null;try{j=await r.json()}catch(_){}
       if(r.ok&&j){
@@ -1053,19 +1164,18 @@ async function runProbe(triggerBtn){
       const errTxt=(j&&j.info)?j.info:("Ошибка HTTP "+r.status);
       toast(errTxt,(r.status===409||r.status===429)?"warn":"err");
       return null;
-    }catch(e){
-      toast((e&&e.name==="AbortError")?"Таймаут запроса":"Сбой сети","err");
-      return null;
-    }finally{
-      if(btn&&savedNodes)restoreChildren(btn,savedNodes);
-      if(b1)b1.disabled=false;
-      if(b2)b2.disabled=false;
+    }
+    return await act("/probe",null,{label:"Проверка связи",okText:"Проверка завершена",timeout:15000,silentMsg:true,onOk:applyProbeResult});
+  }catch(e){
+    toast((e&&e.name==="AbortError")?"Таймаут запроса":"Сбой сети","err");
+    return null;
+  }finally{
+    busyProbe=false;
+    for(const [el,nodes] of saved){
+      el.disabled=false;
+      restoreChildren(el,nodes);
     }
   }
-  const d=await act("/probe",btn,{label:"Проверка связи",okText:"Проверка завершена",timeout:15000,silentMsg:true,onOk:applyProbeResult});
-  if(b1&&b1!==btn)b1.disabled=false;
-  if(b2&&b2!==btn)b2.disabled=false;
-  return d;
 }
 
 const PROBE_SHORT={dns:"DNS",wg0:"WG",best:"AI",fast:"Fast",tg:"TG"};
@@ -1210,7 +1320,121 @@ function ensureAgTimerLoop(){
   }
 }
 
+const pendingBypassMacs=new Set();
+let busyXall=false,busyP2p=false,busyProbe=false;
+let lastDevicesSig="",lastSvcsSig="";
 let allDevices=[],devFilter="all",devQuery="";
+function resetDeviceFilters(){
+  devQuery="";
+  devFilter="all";
+  const inp=document.getElementById("devsearch");
+  if(inp)inp.value="";
+  document.querySelectorAll("#devflt button").forEach(x=>x.classList.toggle("active",(x.dataset.flt||"all")==="all"));
+  renderDevices();
+}
+function deviceRowKey(d){
+  if(d.mac)return "m:"+d.mac;
+  return "i:"+(d.ip||"")+"|"+(d.name||"");
+}
+function buildDeviceRow(d,demo){
+  const key=deviceRowKey(d);
+  const row=mkEl("div","dev-row");
+  row.setAttribute("data-key",key);
+  if(d.mac)row.setAttribute("data-mac",d.mac);
+  const main=mkEl("div","dev-main");
+  const dot=mkEl("span","dot "+(d.online?"on":"stale"));
+  dot.setAttribute("data-role","dot");
+  main.appendChild(dot);
+  const txt=mkEl("div","dev-txt");
+  const nm=mkEl("div","dev-name");
+  const nmSpan=mkEl("span","",d.name||"Устройство");
+  nmSpan.setAttribute("data-role","name");
+  nm.appendChild(nmSpan);
+  const gwB=mkEl("span","badge gw","Шлюз");
+  gwB.setAttribute("data-role","gw");
+  gwB.style.display=d.is_gw?"":"none";
+  nm.appendChild(gwB);
+  const bypB=mkEl("span","badge","Мимо VPN");
+  bypB.setAttribute("data-role","byp");
+  bypB.style.display=d.bypass?"":"none";
+  nm.appendChild(bypB);
+  const chips=mkEl("div","dev-chips");
+  chips.setAttribute("data-role","chips");
+  txt.appendChild(nm);
+  txt.appendChild(chips);
+  main.appendChild(txt);
+  row.appendChild(main);
+  const swWrap=mkEl("div","sw-wrap");
+  swWrap.setAttribute("data-role","sw-wrap");
+  row.appendChild(swWrap);
+  updateDeviceRow(row,d,demo);
+  return row;
+}
+function updateDeviceRow(row,d,demo){
+  const dot=row.querySelector('[data-role="dot"]');
+  if(dot)dot.className="dot "+(d.online?"on":"stale");
+  const nmSpan=row.querySelector('[data-role="name"]');
+  if(nmSpan)nmSpan.textContent=d.name||"Устройство";
+  const gwB=row.querySelector('[data-role="gw"]');
+  if(gwB)gwB.style.display=d.is_gw?"":"none";
+  const bypB=row.querySelector('[data-role="byp"]');
+  if(bypB)bypB.style.display=d.bypass?"":"none";
+  const chips=row.querySelector('[data-role="chips"]');
+  if(chips){
+    const cSig=(d.ip||"")+"|"+(d.mac||"");
+    if(chips.getAttribute("data-csig")!==cSig){
+      chips.setAttribute("data-csig",cSig);
+      chips.textContent="";
+      if(d.ip){
+        const ic=mkEl("button","copy-chip",d.ip);
+        ic.type="button";
+        ic.title="Нажмите, чтобы скопировать IP";
+        ic.onclick=()=>copyText(d.ip,d.ip);
+        chips.appendChild(ic);
+      }
+      if(d.mac){
+        const mc=mkEl("button","copy-chip",d.mac);
+        mc.type="button";
+        mc.title="Нажмите, чтобы скопировать MAC";
+        mc.onclick=()=>copyText(d.mac,d.mac);
+        chips.appendChild(mc);
+      }
+    }
+  }
+  const swWrap=row.querySelector('[data-role="sw-wrap"]');
+  if(swWrap){
+    const isPending=!!(d.mac&&pendingBypassMacs.has(d.mac));
+    if(demo){
+      swWrap.setAttribute("data-mode","demo");
+      swWrap.textContent="";
+      swWrap.appendChild(mkEl("span",d.bypass?"badge":"badge ok",d.bypass?"Мимо":"VPN"));
+    }else if(d.mac){
+      const canDisableOnly=(d.is_gw&&!d.bypass);
+      let sw=swWrap.querySelector(".sw");
+      let lbl=swWrap.querySelector(".sw-lbl");
+      if(swWrap.getAttribute("data-mode")!=="sw"||!sw||!lbl){
+        swWrap.setAttribute("data-mode","sw");
+        swWrap.textContent="";
+        lbl=mkEl("span","sw-lbl","");
+        sw=mkEl("button","sw");
+        sw.type="button";
+        sw.setAttribute("role","switch");
+        swWrap.appendChild(lbl);
+        swWrap.appendChild(sw);
+      }
+      lbl.textContent=d.is_gw&&d.bypass?"Снять":(d.bypass?"Мимо":"VPN");
+      sw.setAttribute("data-mac",d.mac);
+      sw.setAttribute("aria-checked",d.bypass?"true":"false");
+      sw.setAttribute("aria-label","Мимо VPN для "+(d.name||d.ip||"устройства"));
+      sw.disabled=canDisableOnly||isPending;
+      sw.title=canDisableOnly?"Шлюз по умолчанию защищён от обхода VPN":"";
+      sw.onclick=canDisableOnly?null:()=>toggleBypass(d.mac,sw,sw.getAttribute("aria-checked")!=="true",!!d.is_gw);
+    }else{
+      swWrap.setAttribute("data-mode","none");
+      swWrap.textContent="";
+    }
+  }
+}
 function renderDevices(devs){
   if(Array.isArray(devs))allDevices=devs;
   const box=document.getElementById("devlist"),cnt=document.getElementById("devcnt");
@@ -1226,68 +1450,56 @@ function renderDevices(devs){
     }
     return true;
   });
+  const pendingKey=Array.from(pendingBypassMacs).sort().join(",");
+  const sig=[
+    demo?"1":"0",
+    devFilter,
+    q,
+    pendingKey,
+    allDevices.length,
+    filtered.map(d=>deviceRowKey(d)+"\t"+(d.name||"")+"\t"+(d.ip||"")+"\t"+(d.online?1:0)+"\t"+(d.bypass?1:0)+"\t"+(d.is_gw?1:0)).join("\n")
+  ].join("|");
   if(cnt)cnt.textContent=filtered.length+" / "+allDevices.length;
-  box.textContent="";
+  if(sig===lastDevicesSig)return;
+  lastDevicesSig=sig;
   if(!filtered.length){
-    box.appendChild(mkEl("div","sub",allDevices.length?"По фильтру ничего не найдено":"Устройств нет"));
+    box.textContent="";
+    if(allDevices.length){
+      const wrap=mkEl("div","empty-row");
+      wrap.appendChild(mkEl("div","sub","По фильтру ничего не найдено"));
+      const rstBtn=mkEl("button","mini-btn","Сбросить фильтр");
+      rstBtn.type="button";
+      rstBtn.addEventListener("click",resetDeviceFilters);
+      wrap.appendChild(rstBtn);
+      box.appendChild(wrap);
+    }else{
+      box.appendChild(mkEl("div","sub","Устройств нет"));
+    }
     return;
   }
-  for(const d of filtered){
-    const row=mkEl("div","dev-row");
-    const main=mkEl("div","dev-main");
-    main.appendChild(mkEl("span","dot "+(d.online?"on":"stale")));
-    const txt=mkEl("div","dev-txt");
-    const nm=mkEl("div","dev-name");
-    nm.appendChild(mkEl("span","",d.name||"Устройство"));
-    if(d.is_gw){
-      nm.appendChild(mkEl("span","badge gw","Шлюз"));
+  const existingByKey=new Map();
+  for(const ch of Array.from(box.children)){
+    const k=ch.getAttribute&&ch.getAttribute("data-key");
+    if(k)existingByKey.set(k,ch);
+  }
+  if(existingByKey.size===0)box.textContent="";
+  const keepKeys=new Set();
+  for(let i=0;i<filtered.length;i++){
+    const d=filtered[i];
+    const k=deviceRowKey(d);
+    keepKeys.add(k);
+    let row=existingByKey.get(k);
+    if(row){
+      updateDeviceRow(row,d,demo);
+    }else{
+      row=buildDeviceRow(d,demo);
     }
-    if(d.bypass){
-      nm.appendChild(mkEl("span","badge","Мимо VPN"));
-    }
-    const chips=mkEl("div","dev-chips");
-    if(d.ip){
-      const ic=mkEl("button","copy-chip",d.ip);
-      ic.type="button";
-      ic.title="Нажмите, чтобы скопировать IP";
-      ic.onclick=()=>copyText(d.ip,d.ip);
-      chips.appendChild(ic);
-    }
-    if(d.mac){
-      const mc=mkEl("button","copy-chip",d.mac);
-      mc.type="button";
-      mc.title="Нажмите, чтобы скопировать MAC";
-      mc.onclick=()=>copyText(d.mac,d.mac);
-      chips.appendChild(mc);
-    }
-    txt.appendChild(nm);
-    txt.appendChild(chips);
-    main.appendChild(txt);
-    row.appendChild(main);
-
-    if(demo){
-      const swWrap=mkEl("div","sw-wrap");
-      swWrap.appendChild(mkEl("span",d.bypass?"badge":"badge ok",d.bypass?"Мимо":"VPN"));
-      row.appendChild(swWrap);
-    }else if(d.mac){
-      const swWrap=mkEl("div","sw-wrap");
-      const canDisableOnly=(d.is_gw&&!d.bypass);
-      swWrap.appendChild(mkEl("span","sw-lbl",d.is_gw&&d.bypass?"Снять":(d.bypass?"Мимо":"VPN")));
-      const sw=mkEl("button","sw");
-      sw.type="button";
-      sw.setAttribute("role","switch");
-      sw.setAttribute("aria-checked",d.bypass?"true":"false");
-      sw.setAttribute("aria-label","Мимо VPN для "+(d.name||d.ip||"устройства"));
-      if(canDisableOnly){
-        sw.disabled=true;
-        sw.title="Шлюз по умолчанию защищён от обхода VPN";
-      }else{
-        sw.onclick=()=>toggleBypass(d.mac,sw,sw.getAttribute("aria-checked")!=="true",!!d.is_gw);
-      }
-      swWrap.appendChild(sw);
-      row.appendChild(swWrap);
-    }
-    box.appendChild(row);
+    const curAt=box.children[i];
+    if(curAt!==row)box.insertBefore(row,curAt||null);
+  }
+  for(const ch of Array.from(box.children)){
+    const k=ch.getAttribute&&ch.getAttribute("data-key");
+    if(!k||!keepKeys.has(k))box.removeChild(ch);
   }
 }
 
@@ -1297,8 +1509,10 @@ async function toggleBypass(mac,btn,nextVal,isGw){
     toast("Нельзя включить обход для шлюза","err");
     return;
   }
+  if(pendingBypassMacs.has(mac))return;
   const p=await getPin();
   if(!p)return;
+  pendingBypassMacs.add(mac);
   btn.disabled=true;
   try{
     const r=await fetchWithTimeout("/bypass",{
@@ -1315,12 +1529,14 @@ async function toggleBypass(mac,btn,nextVal,isGw){
       u();
     }else{
       const err=(d&&d.info)?d.info:"Ошибка переключения";
-      toast(err,"err");
+      toast(err,(r.status===409||r.status===429)?"warn":"err");
     }
   }catch(_){
     toast("Сбой сети","err");
   }finally{
-    btn.disabled=false;
+    pendingBypassMacs.delete(mac);
+    lastDevicesSig="";
+    renderDevices();
   }
 }
 
@@ -1506,6 +1722,21 @@ function fmtWgBytesRu(raw){
     .replace(/\bPB\b/g,"ПБ").replace(/\bTB\b/g,"ТБ").replace(/\bGB\b/g,"ГБ")
     .replace(/\bMB\b/g,"МБ").replace(/\bKB\b/g,"КБ").replace(/\bB\b/g,"Б");
 }
+function truncRemark(val,maxLen){
+  const s=String(val||"").trim();
+  const lim=maxLen||28;
+  if(s.length<=lim)return s;
+  return s.slice(0,Math.max(1,lim-1))+"…";
+}
+function getPextLabel(d){
+  const src=d&&d.pext_src;
+  if(src==="wg0")return "Внешний (wg0)";
+  if(src==="xray")return "Интернет (Xray)";
+  if(src==="direct")return "Интернет (прямой)";
+  if(d&&d.xray_all)return "Интернет (Xray)";
+  if(d&&d.wg_info&&d.wg_info.active)return "Внешний (wg0)";
+  return "Внешний";
+}
 function renderGateway(d){
   const demo=isHttpDemo();
   const wg=d.wg_info||{};
@@ -1519,7 +1750,7 @@ function renderGateway(d){
   renderWgProfiles(d.wg_profile,d.wg_profiles);
 
   const p2pb=document.getElementById("p2pbtn");
-  if(p2pb){
+  if(p2pb&&!busyP2p){
     const p2pOn=!!d.p2p_block;
     p2pb.className="actbtn wide "+(p2pOn?"p2p-on":"xall-off");
     p2pb.textContent="Блок торрентов: "+(p2pOn?"ВКЛ":"ВЫКЛ");
@@ -1527,14 +1758,16 @@ function renderGateway(d){
 
   const xall=!!d.xray_all,xauto=!!d.xray_all_auto;
   const modeLabel=xall?(xauto?"Всё через Xray · авто":"Всё через Xray"):"Штатный (WG)";
-  const modeShort=xall?(xauto?"Xray · АВТО":"Xray"):"WG";
+  const modeShort=xall?(xauto?"Xray · авто":"Xray"):"WG";
   const pill=document.getElementById("modepill");
   if(pill){
     pill.textContent="";
     pill.appendChild(mkEl("span","mp-full",modeLabel));
     pill.appendChild(mkEl("span","mp-short",modeShort));
+    pill.appendChild(makeIcon([["polyline",{points:"6 9 12 15 18 9"}]],"ico mp-chev"));
     pill.className="mode-pill"+(xall?" xall":"")+(demo?" demo-live":"");
     pill.setAttribute("aria-label",modeLabel);
+    if(!busyXall)pill.disabled=demo;
   }
   const nm=document.getElementById("netmode");
   if(nm){
@@ -1545,9 +1778,9 @@ function renderGateway(d){
   const sysm=document.getElementById("sysmode");
   if(sysm)sysm.textContent=modeLabel;
   const xb=document.getElementById("xallbtn");
-  if(xb){
+  if(xb&&!busyXall){
     xb.className="actbtn wide "+(xall?"xall-on":"xall-off");
-    xb.textContent=xall?(xauto?"Всё через Xray · АВТО (вернуть WG)":"Всё через Xray (вернуть WG)"):"Всё через Xray: ВЫКЛ";
+    xb.textContent=xall?(xauto?"Всё через Xray · авто (вернуть WG)":"Всё через Xray (вернуть WG)"):"Всё через Xray: ВЫКЛ";
   }
 
   const ai=d.ai||{};
@@ -1555,7 +1788,10 @@ function renderGateway(d){
   if(aidot)aidot.className="dot "+(ai.node?"on":"stale");
   const aiModeTxt=ai.mode==="best"?"Найденный":((!ai.mode||ai.mode==="unknown")?"не настроен":ai.mode);
   document.getElementById("aim").textContent="Режим: "+aiModeTxt;
-  setLimBadge(document.getElementById("ain"),"Узел: "+(ai.node||"—"),!!ai.limited);
+  const ainEl=document.getElementById("ain");
+  const aiNodeFull=String(ai.node||"").trim();
+  ainEl.title=aiNodeFull;
+  setLimBadge(ainEl,"Узел: "+(aiNodeFull?truncRemark(aiNodeFull,28):"—"),!!ai.limited);
 
   const svcs=d.services||{};
   const fast=d.fast;
@@ -1565,13 +1801,16 @@ function renderGateway(d){
   if(fastdot)fastdot.className="dot "+(fastActive?"on":(fastReady?"off":"stale"));
   const fastn=document.getElementById("fastn"),fasts=document.getElementById("fasts");
   if(fastReady){
-    setLimBadge(fastn,fast.remark,!!fast.limited,fast.no_yt_ads?"без рекл. YT":"");
+    const fastFull=String(fast.remark).trim();
+    fastn.title=fastFull;
+    setLimBadge(fastn,truncRemark(fastFull,28),!!fast.limited,fast.no_yt_ads?"без рекл. YT":"");
     const parts=[];
     if(isNumVal(fast.mbps))parts.push(Number(fast.mbps).toFixed(1)+" Мбит/с");
     if(isNumVal(fast.ms))parts.push(Math.round(Number(fast.ms))+" мс");
     fasts.textContent=parts.length?parts.join(" · "):"—";
   }else{
-    fastn.textContent="не выбран (fallback на best)";
+    fastn.title="";
+    fastn.textContent="не выбран (используется ИИ-узел)";
     fasts.textContent="—";
   }
 
@@ -1580,30 +1819,36 @@ function renderGateway(d){
   if(tgdot)tgdot.className="dot "+((tg.mode==="wg0"||(tg.nodes&&tg.nodes.length))?"on":"stale");
   document.getElementById("tgm").textContent="Режим: "+(tg.mode==="wg0"?"Напрямую (wg0)":"Xray");
   const tgn=document.getElementById("tgn");
-  const tgList=(tg.nodes&&tg.nodes.length)?tg.nodes.join(", "):"—";
+  const tgNodesArr=Array.isArray(tg.nodes)?tg.nodes.map(x=>String(x||"").trim()).filter(Boolean):[];
+  const tgListFull=tgNodesArr.join(", ");
+  const tgListShort=tgNodesArr.length?tgNodesArr.map(x=>truncRemark(x,18)).join(", "):"—";
+  tgn.title=tg.mode==="wg0"?"":tgListFull;
   if(tg.mode==="wg0")setLimBadge(tgn,"Канал: wg0 напрямую",false);
-  else setLimBadge(tgn,"Узлы: "+tgList,!!tg.limited);
+  else setLimBadge(tgn,"Узлы: "+tgListShort,!!tg.limited);
 
-  const sc=document.getElementById("svcs");
-  sc.textContent="";
-  for(const [unit,lbl] of SVC_LIST){
-    const item=demo?mkEl("span","svc"):mkEl("button","svc svc-btn");
-    if(!demo){
-      item.type="button";
-      item.title="Открыть журнал службы "+lbl;
-      item.onclick=()=>{
-        setTab("system");
-        setLogUnit(unit,true);
-      };
+  const svcsSig=(demo?"1":"0")+"|"+SVC_LIST.map(([unit])=>svcs[unit]?"1":"0").join("");
+  if(svcsSig!==lastSvcsSig){
+    lastSvcsSig=svcsSig;
+    const sc=document.getElementById("svcs");
+    sc.textContent="";
+    for(const [unit,lbl] of SVC_LIST){
+      const item=demo?mkEl("span","svc"):mkEl("button","svc svc-btn");
+      if(!demo){
+        item.type="button";
+        item.title="Открыть журнал службы "+lbl;
+        item.onclick=()=>{
+          setTab("system");
+          setLogUnit(unit,true);
+        };
+      }
+      item.appendChild(mkEl("span","dot "+(svcs[unit]?"on":"off")));
+      item.appendChild(document.createTextNode(lbl));
+      sc.appendChild(item);
     }
-    item.appendChild(mkEl("span","dot "+(svcs[unit]?"on":"off")));
-    item.appendChild(document.createTextNode(lbl));
-    sc.appendChild(item);
   }
   const pextLeg=document.getElementById("pextleg");
   if(pextLeg){
-    const src=d.pext_src||(d.xray_all?"xray":(wg.active?"wg0":"direct"));
-    pextLeg.textContent=src==="wg0"?"Внешний (wg0)":(src==="xray"?"Интернет (Xray)":"Интернет (прямой)");
+    pextLeg.textContent=getPextLabel(d);
   }
 }
 
@@ -1618,6 +1863,21 @@ function slicedPts(){
 function fmtStepLbl(sec){
   const s=Number(sec)||30;
   return s>=60?Math.round(s/60)+" мин":s+" с";
+}
+function fmtChartWindowMeta(pts,stepSec){
+  const n=pts.length;
+  const rngTxt=RANGE_LBL[curRange]||curRange;
+  const stepTxt=fmtStepLbl(stepSec);
+  if(n<2)return rngTxt+" · "+n+" т. (шаг "+stepTxt+")";
+  const spanSec=Math.max(0,(Number(pts[n-1].ts)||0)-(Number(pts[0].ts)||0));
+  const actualStep=spanSec>0?Math.max(1,Math.round(spanSec/(n-1))):(Number(stepSec)||30);
+  const targetSec={"15m":900,"1h":3600,"6h":21600,"24h":86400}[curRange]||3600;
+  const cold=(spanSec>0&&spanSec<targetSec*0.7);
+  if(cold){
+    const winTxt=spanSec>=3600?(spanSec/3600).toFixed(1)+" ч":(spanSec>=60?Math.round(spanSec/60)+" мин":Math.round(spanSec)+" с");
+    return "окно "+winTxt+" · "+n+" т. (шаг ~"+fmtStepLbl(actualStep)+")";
+  }
+  return rngTxt+" · "+n+" т. ("+stepTxt+")";
 }
 function setRange(rng){
   const norm=(rng==="15m"||rng==="1h"||rng==="6h"||rng==="24h")?rng:"1h";
@@ -1709,12 +1969,16 @@ function buildSeries(pts,L,W,T,H,key,yMin,yMax){
   return {ys:arr,segs:segs};
 }
 
-function updateChartTip(idx){
+function updateChartTip(idx,isManual){
   const tip=document.getElementById("htip"),cur=document.getElementById("hcur");
   const pts=slicedPts("h");
   if(!pts.length){tip.textContent="Нет данных";return}
-  if(idx<0||idx>=pts.length)idx=pts.length-1;
-  selIdx.h=idx;
+  if(isManual===true){
+    if(idx<0||idx>=pts.length)idx=pts.length-1;
+    selIdx.h=idx;
+  }else{
+    idx=(selIdx.h>=0&&selIdx.h<pts.length)?selIdx.h:(pts.length-1);
+  }
   const p=pts[idx];
   tip.textContent=fmtTs(p.ts)+" · T: "+(isNumVal(p.temp)?Number(p.temp).toFixed(1)+"°C":"н/д")+" · CPU: "+(isNumVal(p.cpu)?Number(p.cpu).toFixed(1)+"%":"н/д")+" · RAM: "+(isNumVal(p.ram)?Number(p.ram).toFixed(1)+"%":"н/д");
   if(cur&&pts.length>=2){
@@ -1737,8 +2001,7 @@ function renderHistory(){
     const cpuPk=Math.max(...pts.map(p=>Number(p.cpu)||0));
     const rams=pts.map(p=>p.ram).filter(isNumVal).map(Number);
     const temps=pts.map(p=>p.temp).filter(isNumVal).map(Number);
-    const rngTxt=RANGE_LBL[curRange]||curRange;
-    hs.textContent=(n<2?"Собираем... · ":"")+"CPU пик: "+cpuPk.toFixed(0)+"% · RAM пик: "+(rams.length?Math.max(...rams).toFixed(1)+"%":"--")+" · Темп. пик: "+(temps.length?Math.max(...temps).toFixed(1)+" °C":"--")+" · "+rngTxt+" · "+n+" т. ("+fmtStepLbl(histStep)+")";
+    hs.textContent=(n<2?"Собираем... · ":"")+"CPU пик: "+cpuPk.toFixed(0)+"% · RAM пик: "+(rams.length?Math.max(...rams).toFixed(1)+"%":"--")+" · Темп. пик: "+(temps.length?Math.max(...temps).toFixed(1)+" °C":"--")+" · "+fmtChartWindowMeta(pts,histStep);
   }
   const L=36,R=564,T=12,B=158,W=R-L,H=B-T;
   const tempsAll=pts.map(p=>p.temp).filter(isNumVal).map(Number);
@@ -1788,15 +2051,19 @@ function renderHistory(){
   makeGlowDot(g,"htdot",cTemp,strokeDot,3.8);
   g._xs=xs;g._yCpu=sCpu.ys;g._yRam=sRam.ys;g._yTmp=sTmp.ys;
   svg.appendChild(g);
-  updateChartTip(selIdx.h>=0&&selIdx.h<n?selIdx.h:n-1);
+  updateChartTip(-1,false);
 }
 
-function updateSpeedTip(idx){
+function updateSpeedTip(idx,isManual){
   const tip=document.getElementById("stip"),cur=document.getElementById("scur");
   const pts=slicedPts("s");
   if(!pts.length){tip.textContent="Нет данных";return}
-  if(idx<0||idx>=pts.length)idx=pts.length-1;
-  selIdx.s=idx;
+  if(isManual===true){
+    if(idx<0||idx>=pts.length)idx=pts.length-1;
+    selIdx.s=idx;
+  }else{
+    idx=(selIdx.s>=0&&selIdx.s<pts.length)?selIdx.s:(pts.length-1);
+  }
   const p=pts[idx],fv=v=>isNumVal(v)?Number(v).toFixed(2):"н/д";
   tip.textContent=fmtTs(p.ts)+" · LAN "+fv(p.rx)+"↓/"+fv(p.tx)+"↑ · WG "+fv(p.vrx)+"↓/"+fv(p.vtx)+"↑ Мбит/с";
   if(cur&&pts.length>=2){
@@ -1809,10 +2076,20 @@ function updateSpeedTip(idx){
 }
 
 function renderSpeedChart(){
-  const svg=document.getElementById("schart");
+  const svg=document.getElementById("schart"),ss=document.getElementById("ss");
   if(!svg)return;
   svg.textContent="";
   const pts=slicedPts("s");
+  if(ss){
+    if(!pts.length){ss.textContent="Ожидание замеров..."}
+    else{
+      const rxs=pts.map(p=>p.rx).filter(isNumVal).map(Number);
+      const txs=pts.map(p=>p.tx).filter(isNumVal).map(Number);
+      const pkRx=rxs.length?Math.max(...rxs).toFixed(1):"0.0";
+      const pkTx=txs.length?Math.max(...txs).toFixed(1):"0.0";
+      ss.textContent=(pts.length<2?"Собираем... · ":"")+"LAN пик: "+pkRx+"↓ / "+pkTx+"↑ Мбит/с · "+fmtChartWindowMeta(pts,histStep);
+    }
+  }
   const L=42,R=584,T=12,B=158,W=R-L,H=B-T;
   const all=[];
   for(const p of pts)for(const k of ["rx","tx","vrx","vtx"])if(!hiddenSeries.s[k]&&isNumVal(p[k]))all.push(Number(p[k]));
@@ -1853,17 +2130,21 @@ function renderSpeedChart(){
   makeGlowDot(g,"svtd",cVtx,strokeDot,3.2);
   g._xs=xs;g._rx=sRx.ys;g._tx=sTx.ys;g._vrx=sVrx.ys;g._vtx=sVtx.ys;
   svg.appendChild(g);
-  updateSpeedTip(selIdx.s>=0&&selIdx.s<n?selIdx.s:n-1);
+  updateSpeedTip(-1,false);
 }
 
-function updatePingTip(idx){
+function updatePingTip(idx,isManual){
   const tip=document.getElementById("ptip"),cur=document.getElementById("pcur");
   const pts=slicedPts("p");
   if(!pts.length){tip.textContent="Нет данных";return}
-  if(idx<0||idx>=pts.length)idx=pts.length-1;
-  selIdx.p=idx;
+  if(isManual===true){
+    if(idx<0||idx>=pts.length)idx=pts.length-1;
+    selIdx.p=idx;
+  }else{
+    idx=(selIdx.p>=0&&selIdx.p<pts.length)?selIdx.p:(pts.length-1);
+  }
   const p=pts[idx];
-  const extLbl=(lastApiData&&lastApiData.pext_src==="wg0")?"Внешний (wg0)":((lastApiData&&(lastApiData.pext_src==="xray"||lastApiData.xray_all))?"Интернет (Xray)":"Интернет (прямой)");
+  const extLbl=getPextLabel(lastApiData);
   tip.textContent=fmtTs(p.ts)+" · Шлюз: "+(isNumVal(p.pgw)?Number(p.pgw).toFixed(1)+" мс":"потеря")+" · "+extLbl+": "+(isNumVal(p.pext)?Number(p.pext).toFixed(1)+" мс":"потеря");
   if(cur&&pts.length>=2){
     const x=cur._xs[idx];cur.setAttribute("visibility","visible");
@@ -1881,12 +2162,13 @@ function renderPingChart(){
   const pts=slicedPts("p");
   const gws=pts.map(p=>p.pgw).filter(isNumVal).map(Number);
   const exts=pts.map(p=>p.pext).filter(isNumVal).map(Number);
+  const extLbl=getPextLabel(lastApiData);
   if(!pts.length){ps.textContent="Ожидание замеров..."}
   else{
     const avg=a=>(a.reduce((x,y)=>x+y,0)/a.length).toFixed(1)+" мс";
     const gwTxt=gws.length?avg(gws):"100% потерь";
     const extTxt=exts.length?(avg(exts)+" (макс "+Math.max(...exts).toFixed(0)+" мс)"):"100% потерь / —";
-    ps.textContent="Среднее: Шлюз "+gwTxt+" · Внешний "+extTxt;
+    ps.textContent="Среднее: Шлюз "+gwTxt+" · "+extLbl+" "+extTxt+" · "+fmtChartWindowMeta(pts,histStep);
   }
   const L=42,R=584,T=12,B=158,W=R-L,H=B-T;
   const all=(hiddenSeries.p.pgw?[]:gws).concat(hiddenSeries.p.pext?[]:exts);
@@ -1921,7 +2203,7 @@ function renderPingChart(){
   makeGlowDot(g,"pedot",cExt,strokeDot,3.6);
   g._xs=xs;g._gw=sGw.ys;g._ext=sExt.ys;
   svg.appendChild(g);
-  updatePingTip(selIdx.p>=0&&selIdx.p<n?selIdx.p:n-1);
+  updatePingTip(-1,false);
 }
 
 function renderAllCharts(){
@@ -1938,38 +2220,51 @@ function bindChart(id,chartKey,L,R,cb){
     const rect=svg.getBoundingClientRect();if(!rect.width)return;
     const vx=((clientX-rect.left)/rect.width)*600;
     const frac=Math.min(1,Math.max(0,(vx-L)/(R-L)));
-    cb(Math.round(frac*(pts.length-1)));
+    cb(Math.round(frac*(pts.length-1)),true);
   }
   svg.addEventListener("mousemove",e=>pick(e.clientX));
   svg.addEventListener("click",e=>pick(e.clientX));
+  svg.addEventListener("mouseleave",()=>{selIdx[chartKey]=-1;cb(-1,false)});
   svg.addEventListener("touchstart",e=>{if(e.touches&&e.touches[0])pick(e.touches[0].clientX)},{passive:true});
+  svg.addEventListener("touchmove",e=>{if(e.touches&&e.touches[0])pick(e.touches[0].clientX)},{passive:true});
 }
 
 let lastApiData=null,offlineStreak=0,tm=null,htm=null,pollCtrl=null,pollGen=0;
-function setConnState(online,errDetail){
+let firstPollDone=false,histStarted=false,selfRestartUntilMs=0;
+function setConnState(online,errDetail,opts){
+  const cfg=opts||{};
   const dot=document.getElementById("conndot"),bar=document.getElementById("offlinebar"),txt=document.getElementById("offlinetxt"),rb=document.getElementById("reauthbtn");
   if(rb)rb.style.display="none";
   if(online){
     offlineStreak=0;
     if(dot)dot.className="dot on";
-    if(bar)bar.classList.remove("show");
+    if(bar){bar.classList.remove("show");bar.classList.remove("neutral");}
+  }else if(cfg.restarting){
+    if(dot)dot.className="dot warn";
+    if(bar){bar.classList.add("show");bar.classList.add("neutral");}
+    if(txt)txt.textContent="Веб-панель перезапускается, переподключение...";
+  }else if(cfg.retrySec){
+    offlineStreak++;
+    if(dot)dot.className="dot warn";
+    if(bar){bar.classList.add("show");bar.classList.remove("neutral");}
+    if(txt)txt.textContent="Слишком много неверных попыток PIN — повтор через "+cfg.retrySec+" с.";
   }else{
     offlineStreak++;
     if(dot)dot.className="dot off";
-    if(bar)bar.classList.add("show");
-    if(txt)txt.textContent="Нет связи с сервером pi-dash ("+(errDetail||"сетевая ошибка")+"). Повтор...";
+    if(bar){bar.classList.add("show");bar.classList.remove("neutral");}
+    if(txt)txt.textContent="Нет связи со шлюзом NetGate ("+(errDetail||"сетевая ошибка")+"). Повторная попытка...";
   }
 }
 
-function setReauthBar(show){
+function setReauthBar(show,cancelled){
   const bar=document.getElementById("offlinebar"),txt=document.getElementById("offlinetxt"),rb=document.getElementById("reauthbtn");
   if(show){
-    if(bar)bar.classList.add("show");
-    if(txt)txt.textContent="Для загрузки данных нужен PIN.";
+    if(bar){bar.classList.add("show");bar.classList.remove("neutral");}
+    if(txt)txt.textContent=cancelled?"Ввод PIN отменён. PIN указан в /etc/default/pi-dash на шлюзе.":"Для загрузки данных нужен PIN.";
     if(rb)rb.style.display="";
   }else{
     if(rb)rb.style.display="none";
-    if(bar&&offlineStreak===0)bar.classList.remove("show");
+    if(bar&&offlineStreak===0){bar.classList.remove("show");bar.classList.remove("neutral");}
   }
 }
 
@@ -1982,8 +2277,13 @@ async function promptGetAuth(hadPin){
   authPromptActive=true;
   try{
     const p=await openAuthModal();
-    if(p){setReauthBar(false);u();uh(true);}
-    else{setReauthBar(true);}
+    if(p){
+      setReauthBar(false);
+      u();
+      if(histStarted)uh(true);
+    }else{
+      setReauthBar(true,true);
+    }
   }finally{
     authPromptActive=false;
   }
@@ -2104,7 +2404,7 @@ function applyApiSnapshot(d){
   }
 
   renderGateway(d);
-  renderDevices(d.devices||[],d.devices_summary);
+  renderDevices(d.devices||[]);
 }
 async function u(){
   if(tm){clearTimeout(tm);tm=null}
@@ -2127,7 +2427,7 @@ async function u(){
       if(d401&&d401.auth_required){
         httpDemoMode=false;
         serverDemoChecked=true;
-        if(!curPin&&readStoredPin()){u();uh(true);return;}
+        if(!curPin&&readStoredPin()){u();return;}
         promptGetAuth(!!curPin);
         return;
       }
@@ -2136,18 +2436,34 @@ async function u(){
     if(resp.status===429){
       const waitSec=parseRetryAfterSec(resp,15);
       nextDelayMs=waitSec*1000;
-      setConnState(false,"HTTP 429, повтор через "+waitSec+" с");
+      setConnState(false,"429",{retrySec:waitSec});
       return;
     }
     if(!resp.ok)throw new Error("HTTP "+resp.status);
     const d=await resp.json();
     if(gen!==pollGen)return;
+    selfRestartUntilMs=0;
     serverDemoChecked=true;
+    firstPollDone=true;
     applyApiSnapshot(d);
+    if(!histStarted){
+      histStarted=true;
+      uh(false);
+    }
+    if(activeTab==="system"&&!isHttpDemo()){
+      if(readStoredPin()&&sysLogState==="nopin"&&!sysLogCtrl)loadSystemLogs(false,false);
+      if(!updatesLoadedAt&&!updatesCtrl)loadUpdates(false);
+    }
   }catch(e){
     if(gen!==pollGen)return;
-    const msg=(e&&e.name==="AbortError")?"таймаут":(e&&e.message?e.message:"сбой сети");
-    setConnState(false,msg);
+    if(selfRestartUntilMs>Date.now()){
+      nextDelayMs=1500;
+      setConnState(false,"restarting",{restarting:true});
+    }else{
+      selfRestartUntilMs=0;
+      const msg=(e&&e.name==="AbortError")?"таймаут":(e&&e.message?e.message:"сбой сети");
+      setConnState(false,msg);
+    }
   }finally{
     clearTimeout(tOut);
     if(pollCtrl===ctrl)pollCtrl=null;
@@ -2166,13 +2482,16 @@ async function uh(force){
   const ctrl=new AbortController();
   histCtrl=ctrl;
   const tOut=setTimeout(()=>ctrl.abort(),10000);
+  let nextHistMs=30000;
   try{
     const curPin=shouldSendPinHeader()?readStoredPin():"";
     const hdrs=curPin?{"X-Auth-Token":curPin}:{};
     const resp=await fetch("/api/history?range="+encodeURIComponent(reqRng),{headers:hdrs,signal:ctrl.signal});
     if(resp.status===401){
       if(isHttpDemo())return;
+      if(histCtrl!==ctrl)return;
       let d401=null;try{d401=await resp.json()}catch(_){}
+      if(histCtrl!==ctrl)return;
       if(d401&&d401.auth_required){
         httpDemoMode=false;
         serverDemoChecked=true;
@@ -2181,6 +2500,13 @@ async function uh(force){
         return;
       }
       throw new Error("HTTP 401");
+    }
+    if(resp.status===429){
+      if(histCtrl!==ctrl)return;
+      const waitSec=parseRetryAfterSec(resp,15);
+      nextHistMs=waitSec*1000;
+      setConnState(false,"429",{retrySec:waitSec});
+      return;
     }
     if(!resp.ok)throw new Error("HTTP "+resp.status);
     const r=await resp.json();
@@ -2198,7 +2524,7 @@ async function uh(force){
     clearTimeout(tOut);
     if(histCtrl===ctrl)histCtrl=null;
   }
-  if(document.hidden!==true)htm=setTimeout(uh,30000);
+  if(document.hidden!==true)htm=setTimeout(uh,nextHistMs);
 }
 
 function exportSnapshot(){
@@ -2214,7 +2540,7 @@ function exportSnapshot(){
     const url=URL.createObjectURL(blob);
     const a=document.createElement("a");
     a.href=url;
-    a.download="vpnpi-snapshot-"+Math.floor(Date.now()/1000)+".json";
+    a.download="netgate-snapshot-"+Math.floor(Date.now()/1000)+".json";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2242,16 +2568,16 @@ const CMD_ITEMS=[
   {id:"nettop",label:"Показать кто шумит в сети",grp:"Устройства",run:()=>{setTab("devices");loadNetTop(document.getElementById("nettopbtn"))}},
   {id:"rst",label:"Перезапустить WireGuard (wg0)",grp:"Управление",run:()=>restartServiceConfirm("wg-quick@wg0",document.querySelector('.svc-rst-btn[data-svc="wg-quick@wg0"]'))},
   {id:"dns",label:"Сброс DNS (AdGuard)",grp:"Управление",run:()=>act("/dns",document.getElementById("dnsbtn"),{label:"Сброс DNS",okText:"AdGuard перезапускается..."})},
-  {id:"rt",label:"Обновить маршруты (vpn-route.sh)",grp:"Управление",run:()=>act("/routes",document.getElementById("rtbtn"),{label:"Маршруты",okText:"Маршруты обновляются..."})},
+  {id:"rt",label:"Обновить маршруты",grp:"Управление",run:()=>act("/routes",document.getElementById("rtbtn"),{label:"Маршруты",okText:"Маршруты обновляются..."})},
   {id:"upd",label:"Проверить обновления компонентов",grp:"Управление",run:()=>{setTab("system");loadUpdates(true,document.getElementById("updcheckbtn"))}},
-  {id:"reboot",label:"Перезагрузить шлюз",grp:"Управление",run:()=>rebootSystemConfirm(document.getElementById("rebootbtn"))},
   {id:"ag15",label:"Пауза AdGuard на 15 мин",grp:"AdGuard",run:()=>pauseAg(15)},
   {id:"ag30",label:"Пауза AdGuard на 30 мин",grp:"AdGuard",run:()=>pauseAg(30)},
   {id:"ag60",label:"Пауза AdGuard на 1 час",grp:"AdGuard",run:()=>pauseAg(60)},
   {id:"ag0",label:"Возобновить защиту AdGuard",grp:"AdGuard",run:()=>pauseAg(0)},
   {id:"exp",label:"Снимок отладки (JSON)",grp:"Система",run:exportSnapshot},
   {id:"pin",label:"Сменить PIN",grp:"Доступ",run:openPinModal},
-  {id:"out",label:"Выйти (удалить PIN из браузера)",grp:"Доступ",run:confirmLogoutPin}
+  {id:"out",label:"Выйти (удалить PIN из браузера)",grp:"Доступ",run:confirmLogoutPin},
+  {id:"reboot",label:"Перезагрузить шлюз",grp:"Опасные действия",danger:true,run:()=>rebootSystemConfirm(document.getElementById("rebootbtn"))}
 ];
 let cmdOpen=false,cmdFiltered=[],cmdSel=0,cmdFocusTimer=null;
 function openCmd(){
@@ -2298,7 +2624,10 @@ function renderCmd(q){
     return;
   }
   cmdFiltered.forEach((it,idx)=>{
-    const b=mkEl("button","cmd-item"+(idx===cmdSel?" sel":""));
+    if(it.danger&&idx>0&&!cmdFiltered[idx-1].danger){
+      box.appendChild(mkEl("div","cmd-sep"));
+    }
+    const b=mkEl("button","cmd-item"+(it.danger?" danger-item":"")+(idx===cmdSel?" sel":""));
     b.type="button";
     b.appendChild(mkEl("span","cmd-item-l",it.label));
     b.appendChild(mkEl("span","cmd-grp",it.grp));
@@ -2372,7 +2701,7 @@ document.getElementById("authbtn").addEventListener("click",()=>{
 document.getElementById("openpinbtn").addEventListener("click",openPinModal);
 document.getElementById("logoutbtn").addEventListener("click",confirmLogoutPin);
 document.getElementById("expbtn").addEventListener("click",exportSnapshot);
-document.getElementById("logrefbtn").addEventListener("click",()=>{loadSystemLogs(true)});
+document.getElementById("logrefbtn").addEventListener("click",()=>{loadSystemLogs(true,false)});
 function getLogUnitOpts(){
   return Array.from(document.querySelectorAll("#logunitmenu .log-dd-opt"));
 }
@@ -2423,7 +2752,7 @@ function setLogUnit(unit,doLoad){
     o.setAttribute("aria-selected",sel?"true":"false");
     if(sel&&lbl)lbl.textContent=o.textContent;
   });
-  if(doLoad)loadSystemLogs(false);
+  if(doLoad)loadSystemLogs(false,true);
 }
 const logUnitBtn=document.getElementById("logunitbtn");
 const logUnitMenu=document.getElementById("logunitmenu");
@@ -2463,7 +2792,20 @@ document.querySelectorAll("#loglvl button").forEach(b=>{
   b.addEventListener("click",()=>{
     document.querySelectorAll("#loglvl button").forEach(x=>x.classList.toggle("active",x===b));
     logLevel=b.dataset.lv==="info"?"info":"warn";
-    loadSystemLogs(false);
+    if(!logSinceManual){
+      logSince=logLevel==="warn"?"24h":"all";
+      syncLogSinceButtons();
+    }
+    loadSystemLogs(false,true);
+  });
+});
+document.querySelectorAll("#logsince button").forEach(b=>{
+  b.addEventListener("click",()=>{
+    const raw=b.dataset.since;
+    logSince=(raw==="24h"||raw==="boot"||raw==="all")?raw:"24h";
+    logSinceManual=true;
+    syncLogSinceButtons();
+    loadSystemLogs(false,true);
   });
 });
 document.getElementById("pinform").addEventListener("submit",submitPin);
@@ -2495,8 +2837,10 @@ document.getElementById("authform").addEventListener("submit",async e=>{
     }
     let d=null;try{d=await r.json()}catch(_){}
     serverDemoChecked=true;
+    firstPollDone=true;
     saveStoredPin(val);
     if(d&&typeof d==="object")applyApiSnapshot(d);
+    if(!histStarted){histStarted=true;uh(true);}
     closeAuthModal(val);
   }catch(_){
     err.textContent="Сбой сети при проверке PIN.";
@@ -2571,8 +2915,9 @@ document.addEventListener("visibilitychange",()=>{
     if(tm){clearTimeout(tm);tm=null}
     if(htm){clearTimeout(htm);htm=null}
   }else{
-    u();uh();
+    u();
+    if(histStarted)uh();
   }
 });
-u();uh();
+u();
 if("serviceWorker"in navigator&&window.isSecureContext){navigator.serviceWorker.register("/sw.js").catch(()=>{})}

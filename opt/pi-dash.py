@@ -1897,8 +1897,8 @@ _STATIC_ROUTES = {
 }
 
 _DEVICE_MODEL = _safe_device_model()
-_NORMAL_TITLE = f"vpnpi · {html.escape(_DEVICE_MODEL, quote=True)}" if _DEVICE_MODEL else "vpnpi"
-P_DEMO = _HTML_WITH_ASSETS.replace("__VPNPI_TITLE__", "vpnpi", 1).replace("__VPNPI_BODY_ATTR__", ' data-http-demo="1"', 1)
+_NORMAL_TITLE = f"NetGate · {html.escape(_DEVICE_MODEL, quote=True)}" if _DEVICE_MODEL else "NetGate"
+P_DEMO = _HTML_WITH_ASSETS.replace("__VPNPI_TITLE__", "NetGate", 1).replace("__VPNPI_BODY_ATTR__", ' data-http-demo="1"', 1)
 P = _HTML_WITH_ASSETS.replace("__VPNPI_TITLE__", _NORMAL_TITLE, 1).replace("__VPNPI_BODY_ATTR__", "", 1)
 _CSP_HEADER = _build_csp_header(P)
 P_BYTES = P.encode("utf-8")
