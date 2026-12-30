@@ -1217,6 +1217,7 @@ ALLOWED_PREFIXES = (
     "etc/modules-load.d/",
     "etc/vpnpi/",
     "opt/vpnpi_core/",
+    "opt/pi_dash_static/",
 )
 
 ALLOWED_PATTERNS = (
@@ -1254,6 +1255,7 @@ ALLOWED_DIRS = {
     "etc/vpnpi",
     "opt",
     "opt/vpnpi_core",
+    "opt/pi_dash_static",
     "opt/AdGuardHome",
     "opt/AdGuardHome/data",
     "usr",
@@ -2066,6 +2068,16 @@ if [ -d /opt/vpnpi_core ] && [ ! -L /opt/vpnpi_core ]; then
         if [ -f "$pyf" ] && [ ! -L "$pyf" ]; then
             chmod 644 "$pyf"
             chown root:root "$pyf"
+        fi
+    done
+fi
+if [ -d /opt/pi_dash_static ] && [ ! -L /opt/pi_dash_static ]; then
+    chmod 755 /opt/pi_dash_static
+    chown root:root /opt/pi_dash_static
+    for sf in /opt/pi_dash_static/*; do
+        if [ -f "$sf" ] && [ ! -L "$sf" ]; then
+            chmod 644 "$sf"
+            chown root:root "$sf"
         fi
     done
 fi

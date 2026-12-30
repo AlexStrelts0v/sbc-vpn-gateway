@@ -1683,6 +1683,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
             for rel_changed, exp in (
                 ("etc/sysctl.d/99-net-tune.conf", "R="),
                 ("opt/pi-dash.py", "R=pi-dash"),
+                ("opt/pi_dash_static/app.js", "R=pi-dash"),
                 ("opt/tg-bot.py", "R=tg-bot"),
                 ("opt/bot_ext.py", "R=tg-bot pi-dash"),
                 ("opt/vpnpi_core/common.py", "R=tg-bot pi-dash"),

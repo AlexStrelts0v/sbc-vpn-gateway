@@ -1052,6 +1052,14 @@ MANIFEST=(
     "opt/vpnpi_core/ai_scan.py:644"
     "opt/vpnpi_core/updates.py:644"
     "opt/pi-dash.py:644"
+    "opt/pi_dash_static/index.html:644"
+    "opt/pi_dash_static/theme.js:644"
+    "opt/pi_dash_static/style.css:644"
+    "opt/pi_dash_static/app.js:644"
+    "opt/pi_dash_static/sw.js:644"
+    "opt/pi_dash_static/manifest.webmanifest:644"
+    "opt/pi_dash_static/icon-192.png:644"
+    "opt/pi_dash_static/icon-512.png:644"
     "opt/tg-bot.py:644"
     "etc/wireguard/vpn-route.sh:755"
     "usr/local/bin/ai-node.sh:755"
@@ -1429,7 +1437,7 @@ for entry in "${MANIFEST[@]}"; do
             opt/tg-bot.py|etc/systemd/system/tg-bot.service|etc/systemd/system/tg-bot.service.d/*)
                 TG_BOT_CHANGED=1
                 ;;
-            opt/pi-dash.py|etc/systemd/system/pi-dash.service|etc/systemd/system/pi-dash.service.d/*)
+            opt/pi-dash.py|opt/pi_dash_static/*|etc/systemd/system/pi-dash.service|etc/systemd/system/pi-dash.service.d/*)
                 PI_DASH_CHANGED=1
                 ;;
             etc/systemd/system/AdGuardHome.service|etc/systemd/system/AdGuardHome.service.d/*)
@@ -1898,6 +1906,10 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
     mode="${entry##*:}"
     atomic_install_file "${SRC_DIR}/${rel}" "/${rel}" "$mode"
 done
+if [ -d /opt/pi_dash_static ] && [ ! -L /opt/pi_dash_static ]; then
+    chmod 755 /opt/pi_dash_static
+    chown root:root /opt/pi_dash_static
+fi
 
 for _idx in "${!STD_DROPIN_INSTALL_RELS[@]}"; do
     atomic_install_file "${STD_DROPIN_INSTALL_SRCS[$_idx]}" "/${STD_DROPIN_INSTALL_RELS[$_idx]}" "644"

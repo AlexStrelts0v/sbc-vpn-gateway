@@ -1645,6 +1645,14 @@ MANIFEST=(
     "opt/vpnpi_core/ai_scan.py:644"
     "opt/vpnpi_core/updates.py:644"
     "opt/pi-dash.py:644"
+    "opt/pi_dash_static/index.html:644"
+    "opt/pi_dash_static/theme.js:644"
+    "opt/pi_dash_static/style.css:644"
+    "opt/pi_dash_static/app.js:644"
+    "opt/pi_dash_static/sw.js:644"
+    "opt/pi_dash_static/manifest.webmanifest:644"
+    "opt/pi_dash_static/icon-192.png:644"
+    "opt/pi_dash_static/icon-512.png:644"
     "opt/tg-bot.py:644"
     "etc/wireguard/vpn-route.sh:755"
     "usr/local/bin/ai-node.sh:755"
@@ -2268,6 +2276,7 @@ mkdir -p /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome /opt/
 chmod 700 /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome/data
 chmod 755 /opt/AdGuardHome
 chown root:root /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome /opt/AdGuardHome/data
+mkdir -p /opt/pi_dash_static && chmod 755 /opt/pi_dash_static && chown root:root /opt/pi_dash_static
 
 # [CODE/SYSTEM] манифест (идентично update.sh)
 for entry in "${MANIFEST[@]}"; do

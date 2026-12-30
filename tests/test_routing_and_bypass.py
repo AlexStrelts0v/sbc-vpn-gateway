@@ -270,8 +270,9 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
         data = json.loads(h_api.wfile.getvalue().decode("utf-8"))
         self.assertTrue(data["xray_all"])
         self.assertEqual(data["net_mode"], "Xray-All")
-        self.assertIn("/xray_all", pi_dash.P)
         self.assertIn("xallbtn", pi_dash.P)
+        with open(os.path.join(OPT_DIR, "pi_dash_static", "app.js"), encoding="utf-8") as f:
+            self.assertIn("/xray_all", f.read())
 
     def test_tg_bot_status_net_menu_and_callback_reflect_xray_all(self):
         with mock.patch.object(bot_ext, "xray_all_get_mode", return_value=True), \

@@ -53,6 +53,8 @@ class TestBatch1RestoreSh(unittest.TestCase):
             "opt/bot_ext.py",
             "opt/vpnpi_core/",
             "opt/vpnpi_core/common.py",
+            "opt/pi_dash_static/",
+            "opt/pi_dash_static/app.js",
             "opt/pi-dash.py",
             "opt/tg-bot.py",
             "opt/AdGuardHome/AdGuardHome.yaml",
@@ -78,6 +80,7 @@ class TestBatch1RestoreSh(unittest.TestCase):
             "etc/cron.d/backdoor",
             "../etc/wireguard/wg0.conf",
             "etc/wireguard/../../etc/shadow",
+            "opt/pi_dash_static/../../etc/shadow",
         ):
             bad_verb = f"-rw-r--r-- 0/0 10 2026-01-01 00:00 {bad_path}"
             res_bad = subprocess.run([sys.executable, "-c", py_code, bad_path, bad_verb], capture_output=True, text=True, timeout=5)

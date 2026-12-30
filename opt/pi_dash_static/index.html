@@ -1,0 +1,497 @@
+<!DOCTYPE html><html lang=ru><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>__VPNPI_TITLE__</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png"><meta name="theme-color" content="#05070e"><meta name="mobile-web-app-capable" content="yes"><script src="/theme.js?v=__VPNPI_THEME_VER__"></script><link rel="stylesheet" href="/style.css?v=__VPNPI_CSS_VER__"></head><body__VPNPI_BODY_ATTR__>
+
+<header class=topbar>
+  <div class=topbar-in>
+    <div class=brand>
+      <div class=brand-mark aria-hidden=true>
+        <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+      </div>
+      <span class=brand-name>vpnpi</span>
+      <button id=modepill type=button class=mode-pill title="Переключить режим маршрутизации"><span class=mp-full>Штатный (WG)</span><span class=mp-short>WG</span></button>
+      <span id=demobadge class="badge gw" style="display:none">Витрина</span>
+    </div>
+    <div class=hdr-right>
+      <span class=hdr-stat title="Аптайм системы">
+        <span id=conndot class="dot stale"></span>
+        <span id=uphdr class=num>--</span>
+      </span>
+      <button id=cmdbtn type=button class=hdr-btn title="Палитра команд (Ctrl+K)" aria-label="Палитра команд">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <span class="kbd cmd-kbd-lbl">Ctrl+K</span>
+      </button>
+      <button id=themebtn type=button class=hdr-btn title="Переключить тему (Shift+T)" aria-label="Переключить тему"></button>
+      <button id=authbtn type=button class=hdr-btn title="Авторизация PIN" aria-label="Авторизация PIN"></button>
+    </div>
+  </div>
+</header>
+
+<main class=wrap>
+  <div id=demobanner class=demo-banner role=note>
+    <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+    <span>Гостевая витрина: просмотр статуса, графиков и тест сети. Изменение настроек недоступно.</span>
+  </div>
+  <div id=offlinebar class=offline-bar role=alert>
+    <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+    <span id=offlinetxt>Нет связи с сервером pi-dash. Повторная попытка...</span>
+    <button id=reauthbtn type=button class=mini-btn style="display:none;margin-left:auto">Повторить вход</button>
+  </div>
+
+  <nav class=tabs role=tablist aria-label="Разделы панели">
+    <button type=button class=tab role=tab data-tab=overview aria-selected=true>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+      <span>Обзор</span>
+    </button>
+    <button type=button class=tab role=tab data-tab=telemetry aria-selected=false>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      <span>Телеметрия</span>
+    </button>
+    <button type=button class=tab role=tab data-tab=devices aria-selected=false>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+      <span>Устройства</span>
+    </button>
+    <button type=button class=tab role=tab data-tab=system aria-selected=false>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Система</span>
+    </button>
+  </nav>
+
+  <!-- TAB 1: OVERVIEW -->
+  <section id=pane-overview class="pane active" role=tabpanel>
+    <div class=kpi-grid>
+      <div class=kpi-card>
+        <div class=kpi-lbl><span>CPU / Темп.</span><span id=t class=num>-- °C</span></div>
+        <div class=kpi-val><span id=cpu>0</span>%</div>
+        <div class=bar><div id=cb class=fill style="width:0%"></div></div>
+      </div>
+      <div class=kpi-card>
+        <div class=kpi-lbl><span id=ramlbl>RAM / ZRAM</span><span id=mp class=num>0%</span></div>
+        <div class=kpi-val><span id=mu>0</span> / <span id=mt>0</span> МБ</div>
+        <div class=bar><div id=mb class=fill style="width:0%"></div></div>
+      </div>
+      <div class=kpi-card>
+        <div class=kpi-lbl><span>AdGuard</span><span id=agbadge></span></div>
+        <div id=ag class=kpi-val>--</div>
+        <div class=kpi-sub>Питание: <b id=pw>--</b></div>
+      </div>
+      <div class=kpi-card>
+        <div class=kpi-lbl><span>NAT / База РФ</span></div>
+        <div class=kpi-val><span id=cn>0</span> <span style="font-size:13px;font-weight:500;color:var(--text-muted)">сессий</span></div>
+        <div class=kpi-sub>Подсети РФ: <b id=ru>0</b></div>
+      </div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M3 3v18h18"/><path d="M18.7 8l-5.1 5.2-2.8-2.7L7 14.3"/></svg>
+          <span>Нагрузка, RAM и температура</span>
+        </h2>
+        <div class=seg data-win=h role=group aria-label="Диапазон графика нагрузки">
+          <button type=button data-r=15m>15м</button>
+          <button type=button data-r=1h class=active>1ч</button>
+          <button type=button data-r=6h>6ч</button>
+          <button type=button data-r=24h>24ч</button>
+        </div>
+      </div>
+      <div id=hs class=chart-meta>Загрузка истории...</div>
+      <div class=chart-wrap>
+        <svg id=hchart viewBox="0 0 600 185"></svg>
+        <div class=chart-leg>
+          <div class=leg-row id=hleg>
+            <button type=button class=leg-btn data-chart=h data-key=temp><span class=leg-sw style="background:var(--orange)"></span>Темп. (°C)</button>
+            <button type=button class=leg-btn data-chart=h data-key=cpu><span class=leg-sw style="background:var(--accent)"></span>CPU (%)</button>
+            <button type=button class=leg-btn data-chart=h data-key=ram><span class=leg-sw style="background:var(--purple)"></span>RAM (%)</button>
+            <span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--warn)"><span class="leg-sw dash"></span>60°C</span>
+          </div>
+          <div id=htip class=chart-tip>Нажмите на график</div>
+        </div>
+      </div>
+    </div>
+
+    <div id=ovbottom class=ov-bottom>
+      <div class=card>
+        <div class=card-hd>
+          <h2 class=card-title>
+            <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Состояние шлюза</span>
+          </h2>
+          <span id=netmode class="badge ok" style="margin-left:0">Штатный (WG)</span>
+        </div>
+        <div class=gw-grid>
+          <div class=box>
+            <div class=box-hd><span>WireGuard (wg0)</span><span id=wgdot class="dot stale"></span></div>
+            <div id=wgs class=sub>--</div>
+            <div id=wgh class=sub></div>
+            <div id=wgt class=sub></div>
+            <div id=wgprofwrap class=wgprof-row style="display:none"></div>
+          </div>
+          <div class=box>
+            <div class=box-hd><span>ИИ-шлюз (best)</span><span id=aidot class="dot stale"></span></div>
+            <div id=aim class=sub>--</div>
+            <div id=ain class=sub></div>
+          </div>
+          <div class=box>
+            <div class=box-hd><span>Слот fast</span><span id=fastdot class="dot stale"></span></div>
+            <div id=fastn class=sub>--</div>
+            <div id=fasts class=sub></div>
+          </div>
+          <div class=box>
+            <div class=box-hd><span>Telegram</span><span id=tgdot class="dot stale"></span></div>
+            <div id=tgm class=sub>--</div>
+            <div id=tgn class=sub></div>
+          </div>
+        </div>
+        <div id=svcs class=svcs></div>
+        <div class="card-note bot-hint">Правила сайтов, узлы Xray, подписки и переименование устройств — в Telegram-боте.</div>
+      </div>
+
+      <div id=ctrlcard class=card>
+        <div class=card-hd>
+          <h2 class=card-title>
+            <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
+            <span id=ctrltitle>Управление</span>
+          </h2>
+        </div>
+        <button id=xallbtn type=button class="actbtn wide xall-off" title="Аварийный режим маршрутизации зарубежного TCP через Xray (слот fast)">Всё через Xray: ВЫКЛ</button>
+        <button id=p2pbtn type=button class="actbtn wide xall-off" style="margin-top:8px" title="Блокировка торрентов (TCP/UDP 6881-6889, 6969, 51413, 1337) на wg0">Блок торрентов: ВЫКЛ</button>
+        <div class=ctl-grid>
+          <button id=dnsbtn type=button class="actbtn ok-tint">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/></svg>
+            <span>Сброс DNS</span>
+          </button>
+          <button id=rtbtn type=button class="actbtn warn-tint">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
+            <span>Обновить маршруты</span>
+          </button>
+          <button id=prbbtn type=button class="actbtn info-tint" style="grid-column:1 / -1">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>Проверка связи</span>
+          </button>
+        </div>
+
+        <div class=ag-pause-bar>
+          <div class=ag-pause-info>
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+            <span>Пауза AdGuard</span>
+            <span id=agtimer class=ag-timer></span>
+          </div>
+          <div class=ag-btns>
+            <button type=button class=mini-btn data-agp=15>15м</button>
+            <button type=button class=mini-btn data-agp=30>30м</button>
+            <button type=button class=mini-btn data-agp=60>1ч</button>
+            <button type=button id=agresbtn class="mini-btn resume" data-agp=0 disabled>Возобновить</button>
+          </div>
+        </div>
+
+        <div id=probemin class=probe-mini title="Нажмите для перехода к проверке связи"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: TELEMETRY -->
+  <section id=pane-telemetry class="pane" role=tabpanel>
+    <div class=live-strip>
+      <div class=live-box>VPN wg0<strong class=num><span id=vrx style="color:var(--green-line)">0</span>↓ · <span id=vtx style="color:var(--warn)">0</span>↑ Мбит/с</strong></div>
+      <div class=live-box>Кабель LAN<strong class=num><span id=rx style="color:var(--green-line)">0</span>↓ · <span id=tx style="color:var(--accent)">0</span>↑ Мбит/с</strong></div>
+      <div class="live-box live-ping">Пинг (live)<strong class=num><span id=pgwl>--</span> / <span id=pextl>--</span> мс</strong></div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4"/></svg>
+          <span>Скорость (Мбит/с)</span>
+        </h2>
+        <div class=seg data-win=s role=group aria-label="Диапазон графика скорости">
+          <button type=button data-r=15m>15м</button>
+          <button type=button data-r=1h class=active>1ч</button>
+          <button type=button data-r=6h>6ч</button>
+          <button type=button data-r=24h>24ч</button>
+        </div>
+      </div>
+      <div class=chart-wrap>
+        <svg id=schart viewBox="0 0 600 185"></svg>
+        <div class=chart-leg>
+          <div class=leg-row>
+            <button type=button class=leg-btn data-chart=s data-key=rx><span class=leg-sw style="background:var(--green-line)"></span>LAN ↓</button>
+            <button type=button class=leg-btn data-chart=s data-key=tx><span class=leg-sw style="background:var(--accent)"></span>LAN ↑</button>
+            <button type=button class=leg-btn data-chart=s data-key=vrx><span class="leg-sw dash" style="color:var(--ok)"></span>WG ↓</button>
+            <button type=button class=leg-btn data-chart=s data-key=vtx><span class="leg-sw dash" style="color:var(--warn)"></span>WG ↑</button>
+          </div>
+          <div id=stip class=chart-tip>Нажмите на график</div>
+        </div>
+      </div>
+    </div>
+
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+          <span>Пинг (мс)</span>
+        </h2>
+        <div class=seg data-win=p role=group aria-label="Диапазон графика пинга">
+          <button type=button data-r=15m>15м</button>
+          <button type=button data-r=1h class=active>1ч</button>
+          <button type=button data-r=6h>6ч</button>
+          <button type=button data-r=24h>24ч</button>
+        </div>
+      </div>
+      <div id=ps class=chart-meta>Ожидание замеров...</div>
+      <div class=chart-wrap>
+        <svg id=pchart viewBox="0 0 600 185"></svg>
+        <div class=chart-leg>
+          <div class=leg-row>
+            <button type=button class=leg-btn data-chart=p data-key=pgw><span class=leg-sw style="background:var(--green-line)"></span>Шлюз</button>
+            <button type=button class=leg-btn data-chart=p data-key=pext><span class=leg-sw style="background:var(--purple)"></span><span id=pextleg>Внешний (wg0)</span></button>
+          </div>
+          <div id=ptip class=chart-tip>Нажмите на график</div>
+        </div>
+      </div>
+    </div>
+
+    <div id=probecard class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          <span>Проверка связи</span>
+        </h2>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span id=probets class=sub style="margin:0">Не запускалась</span>
+          <button type=button id=prbbtn2 class="mini-btn">Проверить</button>
+        </div>
+      </div>
+      <div id=probemap class=probe-list>
+        <div class=sub>Нажмите «Проверить», чтобы измерить задержки DNS, WireGuard, ИИ-шлюза, слота fast, Telegram и маршрутов.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: DEVICES -->
+  <section id=pane-devices class="pane" role=tabpanel>
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>Устройства в сети</span>
+        </h2>
+        <span id=devcnt class=sub style="margin:0">0</span>
+      </div>
+      <div class=dev-toolbar>
+        <div class=search-box>
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id=devsearch class=search-inp type=search placeholder="Поиск по имени, IP или MAC..." autocomplete=off>
+        </div>
+        <div class=seg id=devflt role=group aria-label="Фильтр устройств">
+          <button type=button data-flt=all class=active>Все</button>
+          <button type=button data-flt=online>Онлайн</button>
+          <button type=button data-flt=bypass>Мимо VPN</button>
+        </div>
+      </div>
+      <div id=devlist class=dev-list><div class=sub>Загрузка...</div></div>
+      <div class="card-note bot-hint">Правила сайтов, узлы Xray, подписки и переименование устройств — в Telegram-боте.</div>
+    </div>
+
+    <div id=nettopcard class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></svg>
+          <span>Кто шумит в сети</span>
+        </h2>
+        <button id=nettopbtn type=button class=mini-btn>Показать топ</button>
+      </div>
+      <div id=nettoplist class=nettop-list><div class=sub>Нажмите «Показать топ», чтобы увидеть самые активные устройства (нужен PIN и HTTPS).</div></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: SYSTEM -->
+  <section id=pane-system class="pane" role=tabpanel>
+    <div class=card>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/></svg>
+          <span>Память и параметры системы</span>
+        </h2>
+      </div>
+      <div class=mem-grid>
+        <div class=mem-item>
+          <div class=mem-top><b>RAM</b><span id=memr>-- / -- МБ</span></div>
+          <div class=bar><div id=memrb class=fill style="width:0%"></div></div>
+          <div class=mem-sub id=memrs>Доступно: -- МБ</div>
+        </div>
+        <div id=swapitem class=mem-item>
+          <div class=mem-top><b id=swaplbl>ZRAM / Swap</b><span id=mems>-- / -- МБ</span></div>
+          <div id=swapbar class=bar><div id=memsb class="fill swap" style="width:0%"></div></div>
+          <div class=mem-sub id=memss>Использовано: --%</div>
+        </div>
+        <div class=mem-item style="grid-column:1 / -1">
+          <div class=mem-top><b>Диск (/)</b><span id=diskv>-- / -- ГБ</span></div>
+          <div class=bar><div id=diskb class=fill style="width:0%"></div></div>
+          <div class=mem-sub id=disks>Свободно: -- ГБ (--%)</div>
+        </div>
+      </div>
+      <div class=sys-kv>
+        <div class=kv-box><div class=kv-k>Аптайм</div><div id=up class=kv-v>--</div></div>
+        <div class=kv-box><div class=kv-k>Режим</div><div id=sysmode class=kv-v>--</div></div>
+        <div class=kv-box><div class=kv-k>Питание</div><div id=syspw class=kv-v>--</div></div>
+        <div class=kv-box><div class=kv-k>База РФ</div><div id=sysru class=kv-v>0</div></div>
+        <div class=kv-box><div class=kv-k>NAT сессии</div><div id=syscn class=kv-v>0</div></div>
+        <div class=kv-box><div class=kv-k>Опрос</div><div id=lastsync class=kv-v>--</div></div>
+      </div>
+    </div>
+
+    <div class=card id=demoinfocard style="display:none">
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <span>Гостевой режим</span>
+        </h2>
+        <span class="badge gw">Витрина</span>
+      </div>
+      <div class=sub style="margin:0">Гостевая витрина: доступны просмотр статуса, графиков, списка устройств и тест сети. Системный журнал, обновления и управление службами доступны по HTTPS (:443) после ввода PIN.</div>
+    </div>
+
+    <div class=card id=svcmgrcard>
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+          <span>Управление службами и шлюзом</span>
+        </h2>
+        <span class="badge gw">нужен PIN</span>
+      </div>
+      <div class=svc-mgr-grid>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=AdGuardHome><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>AdGuard</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=xray-ai><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>Xray</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=wg-quick@wg0><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>WireGuard (wg0)</span></button>
+        <button type=button class="actbtn prim svc-rst-btn" data-svc=tg-bot><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>Telegram-бот</span></button>
+        <button type=button class="actbtn warn-tint svc-rst-btn" data-svc=pi-dash><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>Веб-панель</span></button>
+        <button type=button id=rebootbtn class="actbtn danger-tint"><svg class="ico ico-sm" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span>Перезагрузить шлюз</span></button>
+      </div>
+    </div>
+
+    <div id=sysbottom class=sys-bottom>
+      <div class=card>
+        <div class=card-hd>
+          <h2 class=card-title>
+            <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span>Системный журнал</span>
+          </h2>
+          <div class=log-ctrls>
+            <div id=logunit class=log-dd>
+              <button type=button id=logunitbtn class=log-dd-btn aria-haspopup=listbox aria-expanded=false aria-controls=logunitmenu aria-label="Фильтр службы">
+                <span id=logunitlbl class=log-dd-lbl>Все службы</span>
+                <svg class="ico ico-sm log-dd-chev" viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div id=logunitmenu class=log-dd-menu role=listbox aria-label="Служба" hidden>
+                <button type=button class="log-dd-opt active" role=option data-val=all aria-selected=true>Все службы</button>
+                <button type=button class=log-dd-opt role=option data-val=wg-quick@wg0 aria-selected=false>WireGuard (wg0)</button>
+                <button type=button class=log-dd-opt role=option data-val=AdGuardHome aria-selected=false>AdGuard</button>
+                <button type=button class=log-dd-opt role=option data-val=xray-ai aria-selected=false>Xray</button>
+                <button type=button class=log-dd-opt role=option data-val=tg-bot aria-selected=false>Telegram-бот</button>
+                <button type=button class=log-dd-opt role=option data-val=pi-dash aria-selected=false>Веб-панель</button>
+                <button type=button class=log-dd-opt role=option data-val=tailscaled aria-selected=false>Tailscale</button>
+                <button type=button class=log-dd-opt role=option data-val=ru-zone aria-selected=false>База РФ (ru-zone)</button>
+                <button type=button class=log-dd-opt role=option data-val=vpnpi-cert aria-selected=false>TLS-серт. (vpnpi-cert)</button>
+              </div>
+            </div>
+            <div class=seg id=loglvl role=group aria-label="Уровень журнала">
+              <button type=button data-lv=warn class=active>Важные</button>
+              <button type=button data-lv=info>Все</button>
+            </div>
+            <button type=button id=logrefbtn class=mini-btn>Обновить</button>
+          </div>
+        </div>
+        <div id=evlog class=log-box><div class=log-empty><span>Для просмотра системного журнала нужен PIN.</span></div></div>
+      </div>
+
+      <div class=card>
+        <div class=card-hd>
+          <h2 class=card-title>
+            <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>Управление доступом</span>
+          </h2>
+          <span id=pinstate class="badge gw">PIN не сохранён</span>
+        </div>
+        <div id=pininfo class=sub style="margin:0 0 14px">PIN хранится только в вашем браузере и используется для подтверждения управляющих действий.</div>
+        <div class=pin-actions style="margin-top:auto">
+          <button type=button id=openpinbtn class="actbtn prim" style="flex:1;min-width:120px">Сменить PIN</button>
+          <button type=button id=logoutbtn class="actbtn" style="flex:1;min-width:100px">Выйти</button>
+          <button type=button id=expbtn class=actbtn style="flex:1 1 100%">Снимок отладки (JSON)</button>
+        </div>
+      </div>
+    </div>
+
+    <div class=card id=updcard style="margin-top:13px">
+      <div class=card-hd>
+        <h2 class=card-title>
+          <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span>Обновления компонентов</span>
+        </h2>
+        <button type=button id=updcheckbtn class=mini-btn>Проверить обновления</button>
+      </div>
+      <div id=updlist class=upd-list><div class=sub>Нажмите «Проверить обновления».</div></div>
+      <div id=updmeta class=upd-meta></div>
+    </div>
+  </section>
+</main>
+
+<!-- Confirm Modal -->
+<div id=confirm-modal class=modal-bg role=dialog aria-modal=true aria-labelledby=confirm-title aria-describedby=confirm-text>
+  <div class="modal confirm-modal">
+    <h3 id=confirm-title></h3>
+    <p id=confirm-text class=confirm-text></p>
+    <div class=mbtns>
+      <button id=confirm-cancel type=button class="mbtn sec">Отмена</button>
+      <button id=confirm-ok type=button class=mbtn>Подтвердить</button>
+    </div>
+  </div>
+</div>
+
+<!-- Change PIN Modal -->
+<div id=pinmodal class=modal-bg role=dialog aria-modal=true aria-labelledby=pintitle>
+  <form id=pinform class=modal>
+    <h3 id=pintitle>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      <span>Смена PIN</span>
+    </h3>
+    <div class=mfld><label for=pincur>Текущий PIN</label><input id=pincur type=password autocomplete=current-password required></div>
+    <div class=mfld><label for=pinnew>Новый PIN (4–32 символа)</label><input id=pinnew type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
+    <div class=mfld><label for=pinrep>Повторите новый PIN</label><input id=pinrep type=password autocomplete=new-password minlength=4 maxlength=32 required></div>
+    <div id=pinerr class=merr></div>
+    <div class=mbtns>
+      <button id=pinsave type=submit class=mbtn>Сохранить</button>
+      <button id=pincancel type=button class="mbtn sec">Отмена</button>
+    </div>
+  </form>
+</div>
+
+<!-- Enter PIN Modal -->
+<div id=authmodal class=modal-bg role=dialog aria-modal=true aria-labelledby=authtitle>
+  <form id=authform class=modal>
+    <h3 id=authtitle>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+      <span>Введите PIN</span>
+    </h3>
+    <div class=mfld><label for=authinp>PIN доступа (латиница, цифры, символы)</label><input id=authinp type=password autocomplete=current-password required></div>
+    <div id=autherr class=merr></div>
+    <div class=mbtns>
+      <button type=submit class=mbtn>Продолжить</button>
+      <button id=authcancel type=button class="mbtn sec">Отмена</button>
+    </div>
+  </form>
+</div>
+
+<!-- Command Palette -->
+<div id=cmdmodal class=modal-bg role=dialog aria-modal=true aria-label="Палитра команд">
+  <div class="modal cmd-modal">
+    <div class=cmd-inp-wrap>
+      <svg class=ico viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id=cmdinp class=cmd-inp type=text placeholder="Введите команду или раздел..." autocomplete=off>
+      <span class=kbd>Esc</span>
+    </div>
+    <div id=cmdlist class=cmd-list></div>
+  </div>
+</div>
+
+<div id=toasts class=toasts aria-live=polite></div>
+
+<script src="/app.js?v=__VPNPI_APP_VER__"></script></body></html>

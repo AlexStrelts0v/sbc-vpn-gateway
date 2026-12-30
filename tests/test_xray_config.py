@@ -391,11 +391,18 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
             for fn in sorted(os.listdir(core_dir))
             if fn.endswith(".py")
         )
+        static_dir = os.path.join(REPO_ROOT, "opt", "pi_dash_static")
+        static_rels = tuple(
+            os.path.join("opt", "pi_dash_static", fn)
+            for fn in sorted(os.listdir(static_dir))
+            if fn.endswith((".html", ".css", ".js", ".webmanifest"))
+        )
         rel_paths = (
             os.path.join("opt", "bot_ext.py"),
             *core_rels,
             os.path.join("opt", "tg-bot.py"),
             os.path.join("opt", "pi-dash.py"),
+            *static_rels,
             os.path.join("etc", "wireguard", "vpn-route.sh"),
             os.path.join("usr", "local", "bin", "ai-node.sh"),
             os.path.join("etc", "systemd", "system", "AdGuardHome.service"),

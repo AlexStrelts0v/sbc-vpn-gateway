@@ -29,6 +29,30 @@ import bot_ext  # noqa: E402
 
 pi_dash = load_pi_dash("pi_dash_test_mod")
 
+_DASH_STATIC_DIR = os.path.join(OPT_DIR, "pi_dash_static")
+_DASH_STATIC_TEXT_FILES = (
+    "index.html",
+    "style.css",
+    "theme.js",
+    "app.js",
+    "sw.js",
+    "manifest.webmanifest",
+)
+
+
+def _dash_static_text(name):
+    with open(os.path.join(_DASH_STATIC_DIR, name), encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def _dash_bundle():
+    return "\n".join((
+        pi_dash.P,
+        _dash_static_text("style.css"),
+        _dash_static_text("theme.js"),
+        _dash_static_text("app.js"),
+    ))
+
 
 class TestPiDashWgParser(unittest.TestCase):
     def test_parse_wg_summary_strips_keys_and_endpoint(self):
@@ -577,6 +601,39 @@ class TestPiDashEndpoints(unittest.TestCase):
         self.assertEqual(h404._status, 404)
         self.assertEqual(h404._resp_headers.get("x-frame-options"), "DENY")
 
+    def test_post_routes_table_complete_and_404(self):
+        expected_paths = {
+            "/api/service/restart",
+            "/api/system/reboot",
+            "/api/updates/check",
+            "/api/net_top",
+            "/wg_profile",
+            "/p2p_block",
+            "/api/logs",
+            "/change_pin",
+            "/bypass",
+            "/ag_pause",
+            "/probe",
+            "/restart",
+            "/routes",
+            "/xray_all",
+            "/dns",
+        }
+        self.assertEqual(set(pi_dash.H._POST_ROUTES.keys()), expected_paths)
+        self.assertEqual(len(pi_dash.H._POST_ROUTES), 15)
+        for path, handler_name in pi_dash.H._POST_ROUTES.items():
+            self.assertIsInstance(handler_name, str, msg=path)
+            handler = getattr(pi_dash.H, handler_name, None)
+            self.assertTrue(callable(handler), msg=f"{path} -> {handler_name}")
+
+        with pi_dash._pin_fail_lock:
+            pi_dash._pin_fails.clear()
+        pin = pi_dash._get_dash_pin()
+        h404 = self._make_post_handler("/api/nonexistent", pin=pin)
+        h404.do_POST()
+        self.assertEqual(h404._status, 404)
+        self.assertEqual(json.loads(h404.wfile.getvalue().decode("utf-8")), {"error": "Not Found"})
+
     def test_pi_dash_service_limits(self):
         svc_path = os.path.join(REPO_ROOT, "etc", "systemd", "system", "pi-dash.service")
         with open(svc_path, encoding="utf-8") as f:
@@ -730,8 +787,20 @@ class TestPiDashEndpoints(unittest.TestCase):
         h = self._make_get_handler("/")
         h.do_GET()
         html = h.wfile.getvalue().decode("utf-8")
+        style_css = _dash_static_text("style.css")
+        theme_js = _dash_static_text("theme.js")
+        app_js = _dash_static_text("app.js")
+        bundle = "\n".join((html, style_css, theme_js, app_js))
         self.assertEqual(h._status, 200)
         self.assertEqual(h._resp_headers.get("x-frame-options"), "DENY")
+        self.assertIsNone(re.search(r"<script>(.*?)</script>", html, re.S))
+        self.assertIsNone(re.search(r"<style\b[^>]*>.*?</style>", html, re.S | re.I))
+        for ver_link in (
+            r'<script src="/theme\.js\?v=[0-9a-f]{8}"></script>',
+            r'<link rel="stylesheet" href="/style\.css\?v=[0-9a-f]{8}">',
+            r'<script src="/app\.js\?v=[0-9a-f]{8}"></script>',
+        ):
+            self.assertRegex(html, ver_link)
         for token in (
             "/api/history", "/bypass", "/xray_all", "/change_pin", "/ag_pause", "/probe",
             "pinmodal", "submitPin", "Сменить PIN", "Выйти", "xallbtn", "xall-off", "xall-on",
@@ -744,12 +813,15 @@ class TestPiDashEndpoints(unittest.TestCase):
             "100% потерь", "execCommand", "AbortController", "isAsciiPin",
             "#confirm-modal{z-index:75}", "overflow-wrap:anywhere", "reauthbtn",
         ):
-            self.assertIn(token, html)
+            self.assertIn(token, bundle)
         for forbidden in ("<pre id=mem>", "/switch_wg", "swbtn", "https://", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "innerText", "id=rstbtn", ".mono{", ".ico-lg{", "--accent-btn:", "--border:", "--border-strong:", "--card:", "--shadow:"):
-            self.assertNotIn(forbidden, html)
-        self.assertNotIn("http://", html.replace("http://www.w3.org/2000/svg", ""))
-        emojis = [ch for ch in html if ord(ch) > 0x2600 or (0x1F000 <= ord(ch) <= 0x1FAFF)]
-        self.assertEqual(emojis, [])
+            self.assertNotIn(forbidden, bundle)
+        for fn in _DASH_STATIC_TEXT_FILES:
+            txt = _dash_static_text(fn)
+            self.assertNotIn("https://", txt, msg=fn)
+            self.assertNotIn("http://", txt.replace("http://www.w3.org/2000/svg", ""), msg=fn)
+            emojis = [ch for ch in txt if ord(ch) > 0x2600 or (0x1F000 <= ord(ch) <= 0x1FAFF)]
+            self.assertEqual(emojis, [], msg=fn)
 
         hp = self._make_post_handler("/restart", pin="wrong", ip="192.168.0.101")
         hp.do_POST()
@@ -767,15 +839,12 @@ class TestPiDashEndpoints(unittest.TestCase):
         import socket
         import threading
         import time as _time
-
-        import base64
-        import hashlib
         import re as _re
+
         scripts = _re.findall(r"<script>(.*?)</script>", pi_dash.P, _re.S)
-        self.assertEqual(len(scripts), 2)
-        hashes = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(s.encode('utf-8')).digest()).decode('ascii')}'" for s in scripts)
+        self.assertEqual(len(scripts), 0)
         expected_csp = (
-            f"default-src 'self'; script-src {hashes}; style-src 'unsafe-inline'; "
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )
         # 1) CSP header present on /, /api, 404, 403
@@ -1521,26 +1590,35 @@ class TestPiDashAuditRound2(unittest.TestCase):
         self.assertEqual(pi_dash.P_BYTES, pi_dash.P.encode("utf-8"))
         self.assertEqual(pi_dash.P_DEMO_BYTES, pi_dash.P_DEMO.encode("utf-8"))
         script_src = re.search(r"script-src ([^;]+)", csp).group(1)
+        self.assertEqual(script_src, "'self'")
         self.assertNotIn("'unsafe-inline'", script_src)
+        self.assertIn("style-src 'self' 'unsafe-inline'", csp)
 
-        scripts = re.findall(r"<script>(.*?)</script>", pi_dash.P, re.S)
-        self.assertEqual(len(scripts), 2)
-        for body in scripts:
-            digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
-            self.assertIn(f"'sha256-{digest}'", script_src)
+        self.assertEqual(re.findall(r"<script>(.*?)</script>", pi_dash.P, re.S), [])
+        self.assertEqual(re.findall(r"<script>(.*?)</script>", pi_dash.P_DEMO, re.S), [])
+        self.assertEqual(re.findall(r"<style\b[^>]*>.*?</style>", pi_dash.P, re.S | re.I), [])
+
+        # _build_csp_header still hashes inline <script> if passed directly
+        sample_inline = "<script>window.__t=1;</script>"
+        sample_digest = base64.b64encode(hashlib.sha256(b"window.__t=1;").digest()).decode("ascii")
+        inline_csp = pi_dash._build_csp_header(sample_inline)
+        self.assertIn(f"script-src 'self' 'sha256-{sample_digest}'", inline_csp)
 
         # Ensure no inline event handlers, native confirm/alert, or dangerous DOM sinks exist
-        html_no_scripts = re.sub(r"<script>.*?</script>", "", pi_dash.P, flags=re.S)
+        html_no_scripts = re.sub(r"<script\b[^>]*>.*?</script>", "", pi_dash.P, flags=re.S | re.I)
         self.assertIsNone(re.search(r"\son[a-z]+\s*=", html_no_scripts, re.I))
-        for sink in ("innerHTML", "outerHTML", "document.write"):
-            self.assertNotIn(sink, pi_dash.P)
-        self.assertIsNone(re.search(r"window\.confirm\b", pi_dash.P))
-        self.assertIsNone(re.search(r"window\.alert\b", pi_dash.P))
-        self.assertIsNone(re.search(r"\bconfirm\s*\(", pi_dash.P))
-        self.assertIsNone(re.search(r"\balert\s*\(", pi_dash.P))
-        self.assertNotIn('getElementById("devmsg")', pi_dash.P)
-        self.assertIn("«Проверить»", pi_dash.P)
-        self.assertIn("else if(savedNodes)restoreChildren(btn,savedNodes);", pi_dash.P)
+        bundle = _dash_bundle()
+        for fn in _DASH_STATIC_TEXT_FILES:
+            txt = _dash_static_text(fn)
+            for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+                self.assertNotIn(sink, txt, msg=f"{sink} in {fn}")
+            self.assertIsNone(re.search(r"window\.confirm\b", txt), msg=fn)
+            self.assertIsNone(re.search(r"window\.alert\b", txt), msg=fn)
+            self.assertIsNone(re.search(r"\bconfirm\s*\(", txt), msg=fn)
+            self.assertIsNone(re.search(r"\balert\s*\(", txt), msg=fn)
+        self.assertNotIn('getElementById("devmsg")', bundle)
+        self.assertIn("«Проверить»", bundle)
+        self.assertIn("else if(savedNodes)restoreChildren(btn,savedNodes);", bundle)
 
     def test_duplicate_origin_sec_fetch_site_and_auth_token_rejected(self):
         with pi_dash._pin_fail_lock:
@@ -1769,6 +1847,7 @@ class TestPiDashAuditRound2(unittest.TestCase):
         self.assertIn('pathname.startsWith("/api")', sw)
 
         # HTML meta, theme-color dynamic update, SW registration, mobile tab fix, safe-area
+        bundle = _dash_bundle()
         for needle in (
             'rel="manifest" href="/manifest.webmanifest"',
             'rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"',
@@ -1782,14 +1861,63 @@ class TestPiDashAuditRound2(unittest.TestCase):
             "overflow-x:hidden",
             "#e9eff8",
         ):
-            self.assertIn(needle, pi_dash.P, msg=needle)
+            self.assertIn(needle, bundle, msg=needle)
+
+    def test_static_assets_headers_versioning_no_auth_and_traversal(self):
+        orig_auth_get = pi_dash.DASH_REQUIRE_AUTH_GET
+        orig_tls = pi_dash._tls_active
+        orig_demo = pi_dash.DASH_HTTP_DEMO
+        try:
+            pi_dash.DASH_REQUIRE_AUTH_GET = True
+            pi_dash._tls_active = True
+            pi_dash.DASH_HTTP_DEMO = False
+            expected_csp = (
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            )
+            for route, fn, ctype, cc in (
+                ("/style.css", "style.css", "text/css; charset=utf-8", "public, max-age=31536000, immutable"),
+                ("/theme.js", "theme.js", "application/javascript; charset=utf-8", "public, max-age=31536000, immutable"),
+                ("/app.js", "app.js", "application/javascript; charset=utf-8", "public, max-age=31536000, immutable"),
+            ):
+                hs = _b3_mk_handler("GET", route, headers={"Host": "192.168.0.2:443"}, is_tls=True)
+                hs.do_GET()
+                self.assertEqual(hs._status, 200, msg=route)
+                self.assertEqual(hs._resp_headers.get("content-type"), ctype, msg=route)
+                self.assertEqual(hs._resp_headers.get("cache-control"), cc, msg=route)
+                self.assertEqual(hs._resp_headers.get("x-frame-options"), "DENY", msg=route)
+                self.assertEqual(hs._resp_headers.get("x-content-type-options"), "nosniff", msg=route)
+                self.assertEqual(hs._resp_headers.get("referrer-policy"), "no-referrer", msg=route)
+                self.assertEqual(hs._resp_headers.get("content-security-policy"), expected_csp, msg=route)
+                self.assertNotIn("strict-transport-security", hs._resp_headers, msg=route)
+                with open(os.path.join(_DASH_STATIC_DIR, fn), "rb") as f:
+                    raw = f.read()
+                self.assertEqual(hs._resp_headers.get("content-length"), str(len(raw)), msg=route)
+                self.assertEqual(hs.wfile.getvalue(), raw, msg=route)
+                ver = hashlib.sha256(raw).hexdigest()[:8]
+                self.assertIn(f"{route}?v={ver}", pi_dash.P, msg=route)
+                self.assertIn(f"{route}?v={ver}", pi_dash.P_DEMO, msg=route)
+
+            for bad_path in ("/../bot_ext.py", "/pi_dash_static/index.html", "/%2e%2e/bot_ext.py"):
+                hb = _b3_mk_handler("GET", bad_path, headers={"Host": "192.168.0.2:443"}, is_tls=True)
+                hb.do_GET()
+                self.assertEqual(hb._status, 404, msg=bad_path)
+            for bad_name in ("../bot_ext.py", "index.html\x00", "unknown.js"):
+                with self.assertRaises(ValueError):
+                    pi_dash._load_static_bytes(bad_name)
+        finally:
+            pi_dash.DASH_REQUIRE_AUTH_GET = orig_auth_get
+            pi_dash._tls_active = orig_tls
+            pi_dash.DASH_HTTP_DEMO = orig_demo
 
     def test_tls_server_missing_cert_handshake_and_ts_net_origin(self):
         self.assertEqual(pi_dash.DASH_TLS_PORT, 443)
-        self.assertNotIn("Strict-Transport-Security", pi_dash.P)
+        self.assertNotIn("Strict-Transport-Security", _dash_bundle())
         with open(os.path.join(OPT_DIR, "pi-dash.py"), encoding="utf-8") as f:
             src = f.read()
         self.assertNotIn("Strict-Transport-Security", src)
+        for fn in _DASH_STATIC_TEXT_FILES:
+            self.assertNotIn("Strict-Transport-Security", _dash_static_text(fn), msg=fn)
 
         # Missing cert/key must not fail and must not instantiate ThreadedTLSServer
         with tempfile.TemporaryDirectory() as tmp:
@@ -2237,10 +2365,11 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertEqual(_b3_resp_json(hp2)["error"], "Too Many Requests")
 
         # JS blocks PIN/mutations and checks location.protocol === "http:"
-        self.assertIn('location.protocol==="http:"', pi_dash.P)
-        self.assertIn("applyHttpDemoUi", pi_dash.P)
-        self.assertIn("shouldSendPinHeader", pi_dash.P)
-        self.assertIn("if(isHttpDemo())return Promise.resolve(null);", pi_dash.P)
+        app_js = _dash_static_text("app.js")
+        self.assertIn('location.protocol==="http:"', app_js)
+        self.assertIn("applyHttpDemoUi", app_js)
+        self.assertIn("shouldSendPinHeader", app_js)
+        self.assertIn("if(isHttpDemo())return Promise.resolve(null);", app_js)
 
     def test_fresh_install_http_without_tls_auth_get_flow(self):
         # End-to-end backend: _tls_active=False + DASH_REQUIRE_AUTH_GET=1
@@ -2267,8 +2396,8 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertEqual(b2["t"], 41.0)
 
         # 3) JS flow checks: 401 auth_required flips serverDemoChecked=true so X-Auth-Token is sent on http:
-        html = pi_dash.P
-        m_should = re.search(r"function shouldSendPinHeader\(\)\{(.*?)\n\}", html, re.S)
+        app_js = _dash_static_text("app.js")
+        m_should = re.search(r"function shouldSendPinHeader\(\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_should)
         self.assertIn("if(isHttpDemo())return false;", m_should.group(1))
         self.assertIn('if(location.protocol==="http:"&&!serverDemoChecked)return false;', m_should.group(1))
@@ -2276,22 +2405,24 @@ class TestBatch3DashSecurity(unittest.TestCase):
 
         # Both u() and uh() guard 401 with isHttpDemo() first, then clear httpDemoMode and set serverDemoChecked=true
         self.assertEqual(
-            html.count("if(resp.status===401){\n      if(isHttpDemo())return;"),
+            app_js.count("if(resp.status===401){\n      if(isHttpDemo())return;"),
             2,
         )
-        self.assertEqual(html.count("httpDemoMode=false;\n        serverDemoChecked=true;"), 2)
-        self.assertIn("applyHttpDemoUi(d.http_demo===true);", html)
+        self.assertEqual(app_js.count("httpDemoMode=false;\n        serverDemoChecked=true;"), 2)
+        self.assertIn("applyHttpDemoUi(d.http_demo===true);", app_js)
 
     def test_http_demo_ui_polish(self):
         html = pi_dash.P
+        app_js = _dash_static_text("app.js")
+        bundle = html + "\n" + app_js
         # 1) History charts stay enabled in HTTP demo mode (no HIST_DEMO_MSG/histBlocked lock)
-        self.assertNotIn("HIST_DEMO_MSG", html)
-        self.assertNotIn("histBlocked", html)
-        self.assertIn('"Собираем историю..."', html)
-        self.assertIn('"Собираем скорость..."', html)
-        self.assertIn('"Собираем пинг..."', html)
-        self.assertEqual(html.count('if(!pts.length){tip.textContent="Нет данных";return}'), 3)
-        m_uh = re.search(r"async function uh\(force\)\{(.*?)\n\}", html, re.S)
+        self.assertNotIn("HIST_DEMO_MSG", bundle)
+        self.assertNotIn("histBlocked", bundle)
+        self.assertIn('"Собираем историю..."', app_js)
+        self.assertIn('"Собираем скорость..."', app_js)
+        self.assertIn('"Собираем пинг..."', app_js)
+        self.assertEqual(app_js.count('if(!pts.length){tip.textContent="Нет данных";return}'), 3)
+        m_uh = re.search(r"async function uh\(force\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_uh)
         uh_body = m_uh.group(1)
         self.assertNotIn("histBlocked", uh_body)
@@ -2300,18 +2431,18 @@ class TestBatch3DashSecurity(unittest.TestCase):
 
         # 2) Header badge & access card badge show Витрина without clearing localStorage or mentioning PIN
         self.assertIn('<span id=demobadge class="badge gw" style="display:none">Витрина</span>', html)
-        m_auth = re.search(r"function updateAuthUi\(\)\{(.*?)\n\}", html, re.S)
+        m_auth = re.search(r"function updateAuthUi\(\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_auth)
         auth_body = m_auth.group(1)
         self.assertIn("const demo=isHttpDemo();", auth_body)
         self.assertIn('ps.textContent="Витрина";', auth_body)
-        self.assertNotIn("Демо (read-only)", html)
+        self.assertNotIn("Демо (read-only)", bundle)
         self.assertNotIn("clearStoredPin", auth_body)
         self.assertNotIn("removeItem", auth_body)
 
         # 3) Control card stays visible with #prbbtn/#probemin; mutating controls hidden; search/filter/disabled switches stay active
         self.assertIn("<div id=ctrlcard class=card>", html)
-        m_demo = re.search(r"function applyHttpDemoUi\(on\)\{(.*?)\n\}", html, re.S)
+        m_demo = re.search(r"function applyHttpDemoUi\(on\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_demo)
         demo_body = m_demo.group(1)
         m_hide = re.search(r"const hideIds=\[(.*?)\];", demo_body)
@@ -2329,13 +2460,13 @@ class TestBatch3DashSecurity(unittest.TestCase):
         self.assertIn("renderDevices();", demo_body)
 
         # 4) runProbe works in demo mode without PIN
-        m_probe = re.search(r"async function runProbe\(triggerBtn\)\{(.*?)\n\}", html, re.S)
+        m_probe = re.search(r"async function runProbe\(triggerBtn\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_probe)
         self.assertIn("if(isHttpDemo()){", m_probe.group(1))
         self.assertIn('fetchWithTimeout("/probe",{method:"POST"},15000)', m_probe.group(1))
 
         # 5) Command palette allows Диагностика (probe) and excludes Система (export) in demo mode
-        self.assertIn('const allowedGrps=new Set(["Раздел","Вид","Графики","Диагностика"]);', html)
+        self.assertIn('const allowedGrps=new Set(["Раздел","Вид","Графики","Диагностика"]);', app_js)
 
         # 6) Minor polish: Russian legend Temp label and handshake detail in run_smoke_probe
         self.assertIn("></span>Темп. (°C)</button>", html)
@@ -2831,10 +2962,11 @@ class TestBatch3DashConcurrencyAndBugs(unittest.TestCase):
             pi_dash._icmp_skip_until = orig_until
 
     def test_js_ag_timer_cleanup_and_no_hsts(self):
-        m = re.search(r"function updateAgTimerUi\(\)\{(.*?)\n\}\nfunction ensureAgTimerLoop", pi_dash.P, re.S)
+        app_js = _dash_static_text("app.js")
+        m = re.search(r"function updateAgTimerUi\(\)\{(.*?)\n\}\nfunction ensureAgTimerLoop", app_js, re.S)
         self.assertIsNotNone(m)
         self.assertIn("if(agTimerIv){clearInterval(agTimerIv);agTimerIv=null;}", m.group(1))
-        self.assertNotIn("Strict-Transport-Security", pi_dash.P)
+        self.assertNotIn("Strict-Transport-Security", _dash_bundle())
 
 
 def _b1_mk_handler(method, path, headers=None, body=None, is_tls=True, client_ip="192.168.0.50"):
@@ -2864,31 +2996,31 @@ def _b1_mk_handler(method, path, headers=None, body=None, is_tls=True, client_ip
 
 class TestPiDashConfirmModalAndColdAi(unittest.TestCase):
     def test_confirm_modal_wired_to_both_xray_all_toggles_services_and_reboot(self):
-        html = pi_dash.P
-        self.assertIn("id=confirm-modal", html)
-        self.assertIn("function openConfirmModal(opts)", html)
-        self.assertIn("function closeConfirmModal(result)", html)
-        self.assertIn("closeConfirmModal(false);", html)
-        self.assertIn('document.getElementById("modepill").addEventListener("click",()=>{\n  confirmToggleXrayAll(', html)
-        self.assertIn('document.getElementById("xallbtn").addEventListener("click",function(){confirmToggleXrayAll(this)});', html)
-        self.assertIn('run:()=>confirmToggleXrayAll(document.getElementById("xallbtn"))', html)
-        self.assertIn("const okConf=await openConfirmModal(", html)
-        self.assertIn("const ok=await openConfirmModal(meta);", html)
-        self.assertIn("rebootSystemConfirm(this)", html)
+        bundle = _dash_bundle()
+        self.assertIn("id=confirm-modal", bundle)
+        self.assertIn("function openConfirmModal(opts)", bundle)
+        self.assertIn("function closeConfirmModal(result)", bundle)
+        self.assertIn("closeConfirmModal(false);", bundle)
+        self.assertIn('document.getElementById("modepill").addEventListener("click",()=>{\n  confirmToggleXrayAll(', bundle)
+        self.assertIn('document.getElementById("xallbtn").addEventListener("click",function(){confirmToggleXrayAll(this)});', bundle)
+        self.assertIn('run:()=>confirmToggleXrayAll(document.getElementById("xallbtn"))', bundle)
+        self.assertIn("const okConf=await openConfirmModal(", bundle)
+        self.assertIn("const ok=await openConfirmModal(meta);", bundle)
+        self.assertIn("rebootSystemConfirm(this)", bundle)
         for svc in ("AdGuardHome", "xray-ai", "wg-quick@wg0", "tg-bot", "pi-dash"):
-            self.assertIn(f"data-svc={svc}", html)
-        self.assertIn("id=rebootbtn", html)
-        self.assertIn("id=updcard", html)
-        self.assertIn("id=updcheckbtn", html)
-        self.assertIn('target="_blank"', html)
-        self.assertIn('rel="noopener noreferrer"', html)
-        self.assertIn('a.target="_blank";', html)
-        self.assertIn('a.rel="noopener noreferrer";', html)
-        self.assertIn("isSafeGithubReleaseUrl(it.url)", html)
-        self.assertIn("status===\"warn\"||x.code===\"WARN\"", html)
-        self.assertIn("status===\"warn\"||r.code===\"WARN\"", html)
+            self.assertIn(f"data-svc={svc}", bundle)
+        self.assertIn("id=rebootbtn", bundle)
+        self.assertIn("id=updcard", bundle)
+        self.assertIn("id=updcheckbtn", bundle)
+        self.assertIn('target="_blank"', bundle)
+        self.assertIn('rel="noopener noreferrer"', bundle)
+        self.assertIn('a.target="_blank";', bundle)
+        self.assertIn('a.rel="noopener noreferrer";', bundle)
+        self.assertIn("isSafeGithubReleaseUrl(it.url)", bundle)
+        self.assertIn("status===\"warn\"||x.code===\"WARN\"", bundle)
+        self.assertIn("status===\"warn\"||r.code===\"WARN\"", bundle)
         for demo_hidden in ('"svcmgrcard"', '"updcheckbtn"', '"rebootbtn"'):
-            self.assertIn(demo_hidden, html)
+            self.assertIn(demo_hidden, bundle)
 
     def test_check_route_ai_distinguishes_empty_set_from_missing_set_and_rule(self):
         nat_ok = "-A PREROUTING -i eth0 -p tcp -m set --match-set ai_ips dst -j REDIRECT --to-ports 12345\n"
@@ -3713,19 +3845,25 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         for leak in ("aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"):
             self.assertNotIn(leak, dumped, leak)
         # Frontend renders live devices with empty MAC hidden and badge instead of disabled switch in demo
-        self.assertIn("renderDevices(d.devices||[],d.devices_summary)", pi_dash.P)
-        self.assertIn('swWrap.appendChild(mkEl("span",d.bypass?"badge":"badge ok",d.bypass?"Мимо":"VPN"));', pi_dash.P)
-        self.assertIn("}else if(d.mac){", pi_dash.P)
+        app_js = _dash_static_text("app.js")
+        self.assertIn("renderDevices(d.devices||[],d.devices_summary)", app_js)
+        self.assertIn('swWrap.appendChild(mkEl("span",d.bypass?"badge":"badge ok",d.bypass?"Мимо":"VPN"));', app_js)
+        self.assertIn("}else if(d.mac){", app_js)
         self.assertEqual(pi_dash._CSP_HEADER, pi_dash._build_csp_header(pi_dash.P))
 
     def test_ui_polish_contrast_mobile_demo_copy_and_safety(self):
-        # Strict security invariants on opt/pi-dash.py source
-        src_path = os.path.join(REPO_ROOT, "opt", "pi-dash.py")
-        with open(src_path, encoding="utf-8") as f:
-            src = f.read()
-        for pat in (r"innerHTML", r"outerHTML", r"insertAdjacentHTML", r"\beval\(", r"\bconfirm\(", r"\balert\(", r'"https://', r"'https://"):
-            self.assertIsNone(re.search(pat, src), f"Forbidden pattern {pat} in opt/pi-dash.py")
-        self.assertIsNone(re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", src))
+        # Strict security invariants on opt/pi-dash.py and all text files in opt/pi_dash_static/
+        targets = [("opt/pi-dash.py", os.path.join(REPO_ROOT, "opt", "pi-dash.py"))]
+        targets.extend(
+            (f"opt/pi_dash_static/{fn}", os.path.join(_DASH_STATIC_DIR, fn))
+            for fn in _DASH_STATIC_TEXT_FILES
+        )
+        for label, path in targets:
+            with open(path, encoding="utf-8", newline="") as f:
+                src = f.read()
+            for pat in (r"innerHTML", r"outerHTML", r"insertAdjacentHTML", r"\beval\(", r"\bconfirm\(", r"\balert\(", r'"https://', r"'https://"):
+                self.assertIsNone(re.search(pat, src), f"Forbidden pattern {pat} in {label}")
+            self.assertIsNone(re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", src), f"Emoji found in {label}")
         self.assertEqual(pi_dash._CSP_HEADER, pi_dash._build_csp_header(pi_dash.P))
 
         # /bypass invalid MAC typo fixed
@@ -3751,9 +3889,10 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertIn('<body data-http-demo="1">', pi_dash.P_DEMO)
         self.assertNotIn('data-http-demo="1">', pi_dash.P)
         self.assertEqual(pi_dash._build_csp_header(pi_dash.P), pi_dash._build_csp_header(pi_dash.P_DEMO))
-        self.assertIn('body[data-http-demo="1"] #demobanner{display:flex}', pi_dash.P)
-        self.assertIn('body[data-http-demo="1"] #sysbottom,', pi_dash.P)
-        self.assertIn('body[data-http-demo="1"] #demoinfocard{display:block}', pi_dash.P)
+        style_css = _dash_static_text("style.css")
+        self.assertIn('body[data-http-demo="1"] #demobanner{display:flex}', style_css)
+        self.assertIn('body[data-http-demo="1"] #sysbottom,', style_css)
+        self.assertIn('body[data-http-demo="1"] #demoinfocard{display:block}', style_css)
 
         # 2) POST /api/updates/check does NOT acquire _read_sem (even when _read_sem is fully exhausted)
         orig_upd_ts = pi_dash._updates_last_attempt_ts
@@ -3854,8 +3993,10 @@ class TestPiDashMiscRegressions(unittest.TestCase):
 
         # 6) Mobile CSS, System card order, expbtn location, and frontend reliability guards
         html = pi_dash.P
-        self.assertIn(".live-strip .live-box.live-ping{grid-column:1 / -1}", html)
-        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}", html)
+        style_css = _dash_static_text("style.css")
+        app_js = _dash_static_text("app.js")
+        self.assertIn(".live-strip .live-box.live-ping{grid-column:1 / -1}", style_css)
+        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}", style_css)
         self.assertLess(html.index("id=svcmgrcard"), html.index("id=sysbottom"))
         self.assertLess(html.index("id=sysbottom"), html.index("id=updcard"))
         log_ctrls = re.search(r"<div class=log-ctrls>(.*?)</div>", html, re.S).group(1)
@@ -3875,7 +4016,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
             "Интернет (прямой)",
             "Внешний (wg0)",
         ):
-            self.assertIn(needle, html, needle)
+            self.assertIn(needle, app_js, needle)
 
     def test_wg0_http_head_rtt_fallback_binding_and_cold_boot_delay(self):
         # 1) ICMP blocked + 1.1.1.1:80 fails -> falls back to 1.0.0.1:80 via wg0 with src='wg0'
@@ -3978,6 +4119,8 @@ class TestPiDashMiscRegressions(unittest.TestCase):
 
     def test_journal_custom_dropdown_labels_aria_and_no_native_select(self):
         html = pi_dash.P
+        app_js = _dash_static_text("app.js")
+        bundle = _dash_bundle()
         self.assertNotIn("<select", html.lower())
         self.assertIn('id=logunitbtn class=log-dd-btn aria-haspopup=listbox aria-expanded=false', html)
         self.assertIn('id=logunitmenu class=log-dd-menu role=listbox aria-label="Служба" hidden', html)
@@ -3992,39 +4135,40 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         ):
             self.assertIn(f'data-val={val} ', html)
             self.assertIn(f">{lbl}</button>", html)
-        self.assertIn("closeLogUnitMenu(true)", html)
-        self.assertIn("setLogUnit(unit,true)", html)
-        self.assertIn("ArrowDown", html)
-        self.assertIn("ArrowUp", html)
+        self.assertIn("closeLogUnitMenu(true)", app_js)
+        self.assertIn("setLogUnit(unit,true)", app_js)
+        self.assertIn("ArrowDown", app_js)
+        self.assertIn("ArrowUp", app_js)
         for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "confirm(", "alert("):
-            self.assertNotIn(bad, html)
+            self.assertNotIn(bad, bundle)
 
     def test_logunitmenu_opaque_stacking_probe_dot_and_unified_svc_labels(self):
-        html = pi_dash.P
+        style_css = _dash_static_text("style.css")
+        app_js = _dash_static_text("app.js")
         # 1) Opaque #logunitmenu without nested backdrop-filter + elevated stacking context on open
-        self.assertIn("--dd-bg:#11192b;", html)
-        self.assertIn("--dd-bg:#ffffff;", html)
-        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", html)
-        self.assertIn(".log-dd.open{z-index:46}", html)
-        self.assertIn(".log-dd-menu.align-right{left:auto;right:0}", html)
-        m_menu_css = re.search(r"\.log-dd-menu\{([^}]*)\}", html)
+        self.assertIn("--dd-bg:#11192b;", style_css)
+        self.assertIn("--dd-bg:#ffffff;", style_css)
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", style_css)
+        self.assertIn(".log-dd.open{z-index:46}", style_css)
+        self.assertIn(".log-dd-menu.align-right{left:auto;right:0}", style_css)
+        m_menu_css = re.search(r"\.log-dd-menu\{([^}]*)\}", style_css)
         self.assertIsNotNone(m_menu_css)
         menu_css = m_menu_css.group(1)
         self.assertIn("background:var(--dd-bg)", menu_css)
         self.assertIn("max-height:min(340px,65vh)", menu_css)
         self.assertIn("overflow-y:auto", menu_css)
         self.assertNotIn("backdrop-filter", menu_css)
-        self.assertIn('[data-theme="light"] .log-dd-opt:hover', html)
-        self.assertIn('lc.classList.add("dd-open")', html)
-        self.assertIn('sb.classList.add("dd-open")', html)
-        self.assertIn('lc.classList.remove("dd-open")', html)
-        self.assertIn('sb.classList.remove("dd-open")', html)
-        self.assertIn('closeLogUnitMenu(false)', html)
+        self.assertIn('[data-theme="light"] .log-dd-opt:hover', style_css)
+        self.assertIn('lc.classList.add("dd-open")', app_js)
+        self.assertIn('sb.classList.add("dd-open")', app_js)
+        self.assertIn('lc.classList.remove("dd-open")', app_js)
+        self.assertIn('sb.classList.remove("dd-open")', app_js)
+        self.assertIn('closeLogUnitMenu(false)', app_js)
 
         # 2) Detailed probe dot color synced with latency threshold (>= 120 ms local, >= 350 ms remote)
-        self.assertIn('const PROBE_REMOTE_IDS=new Set(["wg0","best","fast","tg"]);', html)
-        self.assertIn("const thr=PROBE_REMOTE_IDS.has(String(id||\"\"))?350:120;", html)
-        m_pmap = re.search(r"function renderProbeMap\(\)\{(.*?)\n\}", html, re.S)
+        self.assertIn('const PROBE_REMOTE_IDS=new Set(["wg0","best","fast","tg"]);', app_js)
+        self.assertIn("const thr=PROBE_REMOTE_IDS.has(String(id||\"\"))?350:120;", app_js)
+        m_pmap = re.search(r"function renderProbeMap\(\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_pmap)
         pmap_js = m_pmap.group(1)
         self.assertIn(
@@ -4036,7 +4180,7 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertIn('bf.style.background=!r.ok?"var(--grad-err)":(isWarn?"var(--grad-warn)":"var(--grad-ok)");', pmap_js)
 
         # Mini chips share slowOrWarn check
-        m_pmini = re.search(r"function renderProbeMini\(\)\{(.*?)\n\}", html, re.S)
+        m_pmini = re.search(r"function renderProbeMini\(\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_pmini)
         self.assertIn('const slowOrWarn=!!(r.status==="warn"||r.code==="WARN"||isProbeSlowMs(cid,r.ms));', m_pmini.group(1))
 
@@ -4051,8 +4195,8 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         )
         self.assertEqual(pi_dash._SERVICES, expected_svcs)
         for unit, lbl in expected_svcs:
-            self.assertIn(f'["{unit}","{lbl}"]', html)
-        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}", html)
+            self.assertIn(f'["{unit}","{lbl}"]', app_js)
+        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}", style_css)
 
     def test_pass2_delayed_systemctl_resets_shutdown_on_failure(self):
         orig = pi_dash._shutdown_scheduled
@@ -4182,48 +4326,50 @@ class TestPiDashMiscRegressions(unittest.TestCase):
 
     def test_pass3_ux_ui_invariants(self):
         html = pi_dash.P
+        style_css = _dash_static_text("style.css")
+        app_js = _dash_static_text("app.js")
         # 1) #logunitmenu above .topbar (40) and below .modal-bg (60) + align-right clamp on narrow screens
-        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", html)
-        self.assertIn(".log-dd-menu.align-right{left:auto;right:0}", html)
-        self.assertIn('menu.classList.add("align-right")', html)
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", style_css)
+        self.assertIn(".log-dd-menu.align-right{left:auto;right:0}", style_css)
+        self.assertIn('menu.classList.add("align-right")', app_js)
 
         # 2) Smart RAM/Swap for swapless hosts (st === 0) + #memrb synced with #mb
-        self.assertIn('ramlbl.textContent=(hasSwapNum&&!hasSwap)?"RAM":"RAM / ZRAM"', html)
-        self.assertIn('if(ms)ms.textContent="отключён";', html)
-        self.assertIn('if(swapbar)swapbar.style.display="none";', html)
-        self.assertIn('if(mrb){mrb.style.width=mv+"%";mrb.className=memCls;}', html)
-        self.assertIn('mb.className=memCls;', html)
+        self.assertIn('ramlbl.textContent=(hasSwapNum&&!hasSwap)?"RAM":"RAM / ZRAM"', app_js)
+        self.assertIn('if(ms)ms.textContent="отключён";', app_js)
+        self.assertIn('if(swapbar)swapbar.style.display="none";', app_js)
+        self.assertIn('if(mrb){mrb.style.width=mv+"%";mrb.className=memCls;}', app_js)
+        self.assertIn('mb.className=memCls;', app_js)
 
         # 3) #agresbtn stays enabled when d.ag === "Пауза" even if agPauseUntil expired
-        m_ag = re.search(r"function updateAgTimerUi\(\)\{(.*?)\n\}\nfunction ensureAgTimerLoop", html, re.S)
+        m_ag = re.search(r"function updateAgTimerUi\(\)\{(.*?)\n\}\nfunction ensureAgTimerLoop", app_js, re.S)
         self.assertIsNotNone(m_ag)
         self.assertIn('const agPaused=!!(lastApiData&&lastApiData.ag==="Пауза");', m_ag.group(1))
         self.assertIn("resBtn.disabled=isHttpDemo()||!agPaused;", m_ag.group(1))
 
         # 4) Temperature err threshold aligned with bot overheat alert (> 70°C)
-        self.assertIn('tv<60?"var(--ok)":(tv<=70?"var(--warn)":"var(--err)")', html)
-        self.assertNotIn('tv<72?"var(--warn)"', html)
+        self.assertIn('tv<60?"var(--ok)":(tv<=70?"var(--warn)":"var(--err)")', app_js)
+        self.assertNotIn('tv<72?"var(--warn)"', app_js)
 
         # 5) overflow-wrap, submitPin 429, renderCmd scrollIntoView, focus trap & return focus
-        m_dev = re.search(r"\.dev-name\{([^}]*)\}", html)
-        m_upd = re.search(r"\.upd-name\{([^}]*)\}", html)
+        m_dev = re.search(r"\.dev-name\{([^}]*)\}", style_css)
+        m_upd = re.search(r"\.upd-name\{([^}]*)\}", style_css)
         self.assertIsNotNone(m_dev)
         self.assertIsNotNone(m_upd)
         self.assertIn("overflow-wrap:anywhere", m_dev.group(1))
         self.assertIn("overflow-wrap:anywhere", m_upd.group(1))
-        m_pin = re.search(r"function submitPin\(ev\)\{(.*?)\n\}", html, re.S)
+        m_pin = re.search(r"function submitPin\(ev\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_pin)
         self.assertIn("r.status===429", m_pin.group(1))
         self.assertIn("parseRetryAfterSec(r,60)", m_pin.group(1))
         self.assertIn("Повторите через ", m_pin.group(1))
-        m_cmd = re.search(r"function renderCmd\(q\)\{(.*?)\n\}", html, re.S)
+        m_cmd = re.search(r"function renderCmd\(q\)\{(.*?)\n\}", app_js, re.S)
         self.assertIsNotNone(m_cmd)
         self.assertIn('scrollIntoView({block:"nearest"})', m_cmd.group(1))
         for modal_id in ("confirm-modal", "pinmodal", "authmodal", "cmdmodal"):
-            self.assertIn(f'saveModalTrigger("{modal_id}")', html)
-            self.assertIn(f'restoreModalTrigger("{modal_id}")', html)
-        self.assertIn("function trapModalFocus(e)", html)
-        self.assertIn('if(e.key==="Tab"){\n    trapModalFocus(e);', html)
+            self.assertIn(f'saveModalTrigger("{modal_id}")', app_js)
+            self.assertIn(f'restoreModalTrigger("{modal_id}")', app_js)
+        self.assertIn("function trapModalFocus(e)", app_js)
+        self.assertIn('if(e.key==="Tab"){\n    trapModalFocus(e);', app_js)
 
         # 6) ru-zone and vpnpi-cert in #logunitmenu and _ALLOWED_LOG_UNITS
         self.assertIn("ru-zone", pi_dash._ALLOWED_LOG_UNITS)
@@ -4232,23 +4378,24 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertIn("data-val=vpnpi-cert", html)
 
     def test_prefinal_ui_ux_and_backend_fixes(self):
-        html = pi_dash.P
+        style_css = _dash_static_text("style.css")
+        app_js = _dash_static_text("app.js")
         # 1) z-index 35 (< topbar 40), max-width on menu, closeLogUnitMenu on openCmd, desktop 3x2 .svcs grid
-        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", html)
-        self.assertIn("max-width:calc(100vw - 36px)", html)
-        self.assertIn("function openCmd(){\n  closeLogUnitMenu(false);", html)
-        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-top:auto;padding-top:13px}", html)
-        self.assertIn("justify-content:center;gap:6px;color:var(--text-muted)", html)
+        self.assertIn(".card.dd-open,#sysbottom.dd-open{position:relative;z-index:35}", style_css)
+        self.assertIn("max-width:calc(100vw - 36px)", style_css)
+        self.assertIn("function openCmd(){\n  closeLogUnitMenu(false);", app_js)
+        self.assertIn(".svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-top:auto;padding-top:13px}", style_css)
+        self.assertIn("justify-content:center;gap:6px;color:var(--text-muted)", style_css)
 
         # 2) runFromCmd restores original trigger before launching next modal; hidden trigger ignored
-        self.assertIn("function runFromCmd(fn){", html)
-        self.assertIn('b.onclick=()=>{runFromCmd(it.run)};', html)
-        self.assertIn('runFromCmd(fn)', html)
-        self.assertIn('active.closest(".modal-bg:not(.open)")', html)
+        self.assertIn("function runFromCmd(fn){", app_js)
+        self.assertIn('b.onclick=()=>{runFromCmd(it.run)};', app_js)
+        self.assertIn('runFromCmd(fn)', app_js)
+        self.assertIn('active.closest(".modal-bg:not(.open)")', app_js)
 
         # 3) "unknown" AI mode -> "не настроен", HTTP 429 in act() -> "warn"
-        self.assertIn('const aiModeTxt=ai.mode==="best"?"Найденный":((!ai.mode||ai.mode==="unknown")?"не настроен":ai.mode);', html)
-        m_act = re.search(r"async function act\(url,btn,opts\)\{(.*?)\n\}\n\nconst PROBE_STORAGE_KEY", html, re.S)
+        self.assertIn('const aiModeTxt=ai.mode==="best"?"Найденный":((!ai.mode||ai.mode==="unknown")?"не настроен":ai.mode);', app_js)
+        m_act = re.search(r"async function act\(url,btn,opts\)\{(.*?)\n\}\n\nconst PROBE_STORAGE_KEY", app_js, re.S)
         self.assertIsNotNone(m_act)
         self.assertIn('toast(errTxt,(r.status===409||r.status===429)?"warn":"err");', m_act.group(1))
 

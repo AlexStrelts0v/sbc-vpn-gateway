@@ -515,6 +515,7 @@ def backup(tok=None, adm=None):
         "/opt/AdGuardHome/data/leases.json",
         *glob.glob("/opt/*.py"),
         *glob.glob("/opt/vpnpi_core/*.py"),
+        "/opt/pi_dash_static",
         "/etc/tg-bot.env",
         "/etc/default/tg-bot",
         "/etc/default/pi-dash",

@@ -35,7 +35,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, subprocess, sys
-          exts = (".py", ".sh", ".inc", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf", ".example", ".nmconnection", ".env")
+          exts = (".py", ".sh", ".inc", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf", ".example", ".nmconnection", ".env", ".html", ".css", ".js", ".webmanifest")
           exact = {"VERSION", "LICENSE"}
           files = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
           checked = 0
@@ -184,28 +184,31 @@ jobs:
 
       - name: Check dashboard JS syntax (node --check)
         run: |
+          shopt -s nullglob
+          js_files=(opt/pi_dash_static/*.js)
+          if [ "${#js_files[@]}" -eq 0 ]; then
+            echo "No JS files found in opt/pi_dash_static/" >&2
+            exit 1
+          fi
+          for f in "${js_files[@]}"; do
+            node --check "$f"
+          done
           python3 - <<'PY'
-          import importlib.util, os, re, subprocess, sys, tempfile
-          os.environ["DASH_PIN"] = "ci-syntax-check"
-          os.environ["DASH_HTTP_DEMO"] = "1"
-          sys.path.insert(0, "opt")
-          spec = importlib.util.spec_from_file_location("pi_dash", "opt/pi-dash.py")
-          pi_dash = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(pi_dash)
-          scripts = re.findall(r"<script>(.*?)</script>", pi_dash.P, re.S)
-          if len(scripts) < 2:
-              sys.exit(f"Expected >= 2 <script> blocks in pi_dash.P, found {len(scripts)}")
-          sw_js = pi_dash._SW_JS_BYTES.decode("utf-8")
-          blocks = [(f"script-{i}.js", code) for i, code in enumerate(scripts, 1)]
-          blocks.append(("sw.js", sw_js))
-          with tempfile.TemporaryDirectory() as td:
-              for name, code in blocks:
-                  path = os.path.join(td, name)
-                  with open(path, "w", encoding="utf-8", newline="\n") as f:
-                      f.write(code)
-                  subprocess.run(["node", "--check", path], check=True)
-          print(f"Dashboard JS syntax OK ({len(scripts)} <script> blocks + sw.js)")
+          import pathlib, re, sys
+          html = pathlib.Path("opt/pi_dash_static/index.html").read_text(encoding="utf-8")
+          inline_scripts = [
+              m.group(0)
+              for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html, re.S | re.I)
+              if not re.search(r"\bsrc\s*=", m.group(1), re.I) or m.group(2).strip()
+          ]
+          inline_styles = re.findall(r"<style\b[^>]*>.*?</style>", html, re.S | re.I)
+          if inline_scripts:
+              sys.exit(f"Found {len(inline_scripts)} inline <script> block(s) in index.html")
+          if inline_styles:
+              sys.exit(f"Found {len(inline_styles)} inline <style> block(s) in index.html")
+          print("Dashboard index.html OK (0 inline <script>, 0 inline <style>)")
           PY
+          echo "Dashboard JS syntax OK (${#js_files[@]} files)"
 
       - name: Validate embedded Python heredocs in shell scripts
         run: |
