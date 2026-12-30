@@ -115,7 +115,13 @@ class TestVlessFlatFormatAndMigration(unittest.TestCase):
             self.assertEqual(ob["streamSettings"]["sockopt"], {"mark": 255})
         self.assertEqual(by_tag["wg-direct"]["protocol"], "freedom")
         self.assertEqual(by_tag["wg-direct"]["streamSettings"]["sockopt"]["mark"], 100)
-        self.assertEqual(by_tag["block"]["protocol"], "blackhole")
+        self.assertEqual(by_tag["block"], {
+            "tag": "block",
+            "protocol": "freedom",
+            "settings": {
+                "firewall": [{"action": "block", "delay": 0, "logLevel": "none"}],
+            },
+        })
 
     def test_generators_produce_flat_settings_and_omit_empty_flow(self):
         uri_with_flow = (

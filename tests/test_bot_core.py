@@ -619,7 +619,12 @@ class TestBotExtBatch4SecurityAndReliability(unittest.TestCase):
              mock.patch.object(bot_ext.socket, "create_connection", return_value=mock.MagicMock()):
             proc, tmp_cfg, _ = bot_ext._start_temp_xray([{"tag": "n1", "protocol": "vless"}])
             bot_ext._stop_temp_xray(proc, tmp_cfg)
-        self.assertTrue(any(o.get("tag") == "block" and o.get("protocol") == "blackhole" for o in written_cfgs[0]["outbounds"]))
+        self.assertTrue(any(
+            o.get("tag") == "block"
+            and o.get("protocol") == "freedom"
+            and o.get("settings", {}).get("firewall") == [{"action": "block", "delay": 0, "logLevel": "none"}]
+            for o in written_cfgs[0]["outbounds"]
+        ))
         rules = written_cfgs[0]["routing"]["rules"]
         self.assertEqual(rules[0]["outboundTag"], "block")
         self.assertIn("127.0.0.0/8", rules[0]["ip"])

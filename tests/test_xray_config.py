@@ -83,6 +83,12 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         ex_cfg = _load_example_cfg()
         ex_wg = next(ob for ob in ex_cfg["outbounds"] if ob.get("tag") == "wg-direct")
         self.assertEqual(ex_wg["streamSettings"]["sockopt"].get("domainStrategy"), "UseIPv4")
+        ex_block = next(ob for ob in ex_cfg["outbounds"] if ob.get("tag") == "block")
+        self.assertEqual(ex_block["protocol"], "freedom")
+        self.assertEqual(
+            ex_block.get("settings", {}).get("firewall"),
+            [{"action": "block", "delay": 0, "logLevel": "none"}],
+        )
         ex_fast_in = next(inb for inb in ex_cfg["inbounds"] if inb.get("tag") == "socks-fast-in")
         self.assertEqual((ex_fast_in["listen"], ex_fast_in["port"], ex_fast_in["protocol"]), ("127.0.0.1", 10810, "socks"))
         self.assertFalse(ex_fast_in["settings"]["udp"])

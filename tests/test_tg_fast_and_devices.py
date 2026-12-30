@@ -193,8 +193,8 @@ class TestFastTgScan(unittest.TestCase):
         self.assertTrue(all(c["limited"] for c in inst_b))
 
     def test_fast_tg_scan_prioritizes_reality_and_interleaves_sources(self):
-        # AI subscription has slow xhttp/tls and 1 grpc/reality; PL subscription has tcp/reality.
-        # Priority must be: tcp/reality -> other reality -> xhttp/tls (with source interleaving).
+        # AI subscription has xhttp/tls and 1 deprecated grpc/reality; PL subscription has tcp/reality.
+        # Priority must be: tcp/reality -> non-gRPC reality -> non-gRPC others (xhttp/tls) -> grpc (demoted).
         ai_nodes = [
             _mk_node("AI-xhttp-1", "10.0.1.1", net="xhttp", sec="tls"),
             _mk_node("AI-xhttp-2", "10.0.1.2", net="xhttp", sec="tls"),
@@ -234,12 +234,18 @@ class TestFastTgScan(unittest.TestCase):
         self.assertTrue(ok)
         # Batch 1 has 6 items:
         # Tier 0 (tcp/reality) interleaved across AI (10.0.3.1) and PL (20.0.1.1, 20.0.1.2),
-        # then Tier 1 (grpc/reality) AI (10.0.2.1),
-        # then Tier 2 (xhttp/tls) interleaved AI (10.0.1.1) and PL (20.0.2.1)!
+        # then Tier 2 (xhttp/tls) interleaved AI (10.0.1.1), PL (20.0.2.1), AI (10.0.1.2),
+        # while deprecated gRPC/reality (10.0.2.1) is demoted to Tier 3 (excluded from batch 1)!
         self.assertEqual(
             tested_order[:6],
-            ["10.0.3.1", "20.0.1.1", "20.0.1.2", "10.0.2.1", "10.0.1.1", "20.0.2.1"],
+            ["10.0.3.1", "20.0.1.1", "20.0.1.2", "10.0.1.1", "20.0.2.1", "10.0.1.2"],
         )
+        self.assertNotIn("10.0.2.1", tested_order[:6])
+        self.assertEqual(bot_ext._tg_transport_tier({"node": ai_nodes[2]}), 3)
+        self.assertEqual(bot_ext._tg_transport_tier({"node": ai_nodes[0]}), 2)
+        self.assertEqual(bot_ext._tg_transport_tier({"node": ai_nodes[3]}), 0)
+        ws_real = _mk_node("WS-real", "30.0.0.1", net="ws", sec="reality")
+        self.assertEqual(bot_ext._tg_transport_tier({"node": ws_real}), 1)
 
     def test_fast_tg_scan_slow_first_batch_does_not_early_exit_and_slow_only_picks_best_two(self):
         # Case 1: Batch 1 has 6 slow nodes (> 700 ms) -> NO early exit; Batch 2 has 3 fast nodes (<= 700 ms) on 2 hosts -> stops after Batch 2!

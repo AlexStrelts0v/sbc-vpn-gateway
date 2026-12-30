@@ -4800,7 +4800,15 @@ def _start_temp_xray(outbounds, gomemlimit=None):
         ]
     probe_outbounds = list(outbounds)
     if not any(isinstance(ob, dict) and ob.get("tag") == "block" for ob in probe_outbounds):
-        probe_outbounds.append({"tag": "block", "protocol": "blackhole"})
+        probe_outbounds.append({
+            "tag": "block",
+            "protocol": "freedom",
+            "settings": {
+                "firewall": [
+                    {"action": "block", "delay": 0, "logLevel": "none"}
+                ]
+            },
+        })
 
     probe_cfg = {
         "log": {"loglevel": "none", "access": "none"},
@@ -7084,10 +7092,12 @@ def ai_scan_nodes(progress_cb=None, timeout=4, batch_size=12, connect_timeout=2,
 
 
 def _tg_transport_tier(item):
-    """Возвращает приоритет транспорта для TG-скана: 0=tcp/reality, 1=прочий reality, 2=остальные."""
+    """Возвращает приоритет транспорта для TG-скана: 0=tcp/reality, 1=не-gRPC reality, 2=прочие не-gRPC, 3=gRPC."""
     ss = ((item.get("node") or {}).get("outbound") or {}).get("streamSettings") or {}
     sec = str(ss.get("security") or "none").lower()
     net = str(ss.get("network") or "tcp").lower()
+    if net == "grpc":
+        return 3
     if sec == "reality" and net == "tcp":
         return 0
     if sec == "reality":
@@ -7096,14 +7106,14 @@ def _tg_transport_tier(item):
 
 
 def _sort_tg_fast_candidates(cands):
-    """Сортирует кандидатов: tcp/reality -> прочий reality -> прочие, с чередованием источников."""
-    buckets = {0: {}, 1: {}, 2: {}}
+    """Сортирует кандидатов: tcp/reality -> не-gRPC reality -> прочие не-gRPC -> gRPC, с чередованием источников."""
+    buckets = {0: {}, 1: {}, 2: {}, 3: {}}
     for item in cands:
         tier = _tg_transport_tier(item)
         src = str(item.get("sub_key") or item.get("src_label") or "").strip()
         buckets[tier].setdefault(src, []).append(item)
     ordered = []
-    for tier in (0, 1, 2):
+    for tier in (0, 1, 2, 3):
         by_src = buckets[tier]
         if not by_src:
             continue
