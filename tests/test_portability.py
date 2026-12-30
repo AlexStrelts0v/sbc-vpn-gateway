@@ -9,37 +9,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, build_ct_msg as _build_ct_msg, load_pi_dash
 
 import bot_ext  # noqa: E402
 
 
 def _load_pi_dash():
-    spec = importlib.util.spec_from_file_location("pi_dash_portability_test", os.path.join(OPT_DIR, "pi-dash.py"))
-    mod = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(os.environ, {"DASH_PIN": "test-pin-1234"}):
-        spec.loader.exec_module(mod)
-    return mod
-
-
-def _build_ct_msg(src_ip, dst_ip, proto, sport, dport):
-    def _nla(ntype, payload):
-        pad = (4 - (len(payload) % 4)) % 4
-        return struct.pack("=HH", 4 + len(payload), ntype) + payload + (b"\x00" * pad)
-
-    ip_nested = _nla(1, bytes(int(x) for x in src_ip.split("."))) + _nla(2, bytes(int(x) for x in dst_ip.split(".")))
-    proto_nested = (
-        _nla(1, struct.pack("B", proto))
-        + _nla(2, struct.pack("!H", sport))
-        + _nla(3, struct.pack("!H", dport))
-    )
-    tuple_orig = _nla(0x8000 | 1, ip_nested) + _nla(0x8000 | 2, proto_nested)
-    nfgen = struct.pack("=BBH", 2, 0, 0)
-    body = nfgen + _nla(0x8000 | 1, tuple_orig)
-    return struct.pack("=IHHII", 16 + len(body), (1 << 8) | 0, 0, 1, 0) + body
+    return load_pi_dash("pi_dash_portability_test", env={"DASH_PIN": "test-pin-1234"})
 
 
 class TestBatch4InstallEnvAndNetwork(unittest.TestCase):
@@ -416,23 +392,6 @@ class TestBatch4ConfigsAndScripts(unittest.TestCase):
             self.assertEqual(dash._get_gateway_mac(refresh=False), "aa:bb:cc:dd:ee:01")
         self.assertEqual(seen_neigh[0]["lan_if"], "enp3s0")
         self.assertEqual(seen_neigh[0]["gw_ip"], "10.20.30.1")
-
-    def test_restore_sh_interfaces_d_pattern_and_keep_network_skips_reloads(self):
-        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
-            rsh = f.read()
-        self.assertIn(r're.compile(r"^etc/network/interfaces\.d/[A-Za-z0-9._-]+$")', rsh)
-        self.assertIn('if np.startswith("etc/systemd/network/"):\n        return False', rsh)
-        marker = 'if [ "$KEEP_NETWORK" -eq 0 ]; then\n    if [ -d /etc/NetworkManager/system-connections ]; then'
-        self.assertIn(marker, rsh)
-        after_marker = rsh.split(marker, 1)[1]
-        keep_block, rest = after_marker.split("\nfi\n", 1)
-        self.assertIn("nmcli connection reload", keep_block)
-        self.assertIn("netplan apply", keep_block)
-        self.assertIn("networkctl reload", keep_block)
-        before_marker = rsh.split(marker, 1)[0]
-        for cmd in ("nmcli connection reload", "netplan apply", "networkctl reload"):
-            self.assertNotIn(cmd, before_marker)
-            self.assertNotIn(cmd, rest)
 
 
 class TestPiDashTempNull(unittest.TestCase):

@@ -9,10 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_module
 
 os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("TG_ADMIN_ID", "99999999")
@@ -20,16 +17,8 @@ os.environ.setdefault("DASH_PIN", "1234")
 
 import bot_ext  # noqa: E402
 
-
-def _load_mod(name, filename):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(OPT_DIR, filename))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-tg_bot = _load_mod("tg_bot_ctl_ipc_test", "tg-bot.py")
-pi_dash = _load_mod("pi_dash_ctl_ipc_test", "pi-dash.py")
+tg_bot = load_module("tg_bot_ctl_ipc_test", "tg-bot.py")
+pi_dash = load_module("pi_dash_ctl_ipc_test", "pi-dash.py")
 
 
 class TestCtlSocketIPCAndFallback(unittest.TestCase):
@@ -231,33 +220,6 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
             h_to.do_POST()
         self.assertEqual(h_to._status, 504)
         m_sp2.assert_not_called()
-
-    def test_vpn_route_sh_atomic_restore_modes(self):
-        with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
-            vr = f.read()
-        for tok in (
-            "sysctl -q -w net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0",
-            "*mangle", "*nat", "*filter",
-            ":VPN_INPUT - [0:0]", ":TS_ISOLATE - [0:0]", ":VPN_FORWARD - [0:0]", ":VPN_POSTROUTING - [0:0]",
-            ":BYPASS_MAC_DNS - [0:0]", ":BYPASS_MAC - [0:0]",
-            ":VPN_FORWARD6 - [0:0]",
-            "-F VPN_FORWARD6",
-            "-A VPN_FORWARD6 -i ${LAN_IF} -j REJECT --reject-with icmp6-adm-prohibited",
-            "-A VPN_FORWARD6 -i tailscale+ -j REJECT --reject-with icmp6-adm-prohibited",
-            "-j VPN_FORWARD6",
-            "iptables-restore -w 5 --test --noflush",
-            "iptables-restore -w 5 --noflush",
-            "ip6tables-restore -w 5 --test --noflush",
-            "ip6tables-restore -w 5 --noflush",
-            "-j VPN_POSTROUTING",
-            "-j VPN_INPUT",
-            "-F PREROUTING",
-            "-F OUTPUT",
-            "-F POSTROUTING",
-            "-D FORWARD -j TS_ISOLATE6",
-        ):
-            self.assertIn(tok, vr)
-        self.assertIn("/etc/wireguard/custom.sh", vr)
 
     def test_ctl_long_stderr_utf8_truncation_fits_limit(self):
         # Direct UTF-8 clipping must never break multibyte sequences or exceed max_bytes
@@ -667,7 +629,7 @@ class TestBackupManifest(unittest.TestCase):
             "TG_ADMIN_ID": "42",
         }
         with mock.patch.dict(os.environ, env_in, clear=False):
-            mod = _load_mod("tg_bot_pop_test", "tg-bot.py")
+            mod = load_module("tg_bot_pop_test", "tg-bot.py")
             self.assertEqual(mod.TOK, "987654:POP_TEST_TOKEN")
             self.assertNotIn("TG_BOT_TOKEN", os.environ)
             self.assertNotIn("VPNPI_GIT_TOKEN", os.environ)

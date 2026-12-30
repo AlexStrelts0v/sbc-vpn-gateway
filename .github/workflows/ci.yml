@@ -23,6 +23,11 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Install PyYAML
         run: python3 -m pip install --disable-pip-version-check --quiet pyyaml
 
@@ -173,6 +178,31 @@ jobs:
 
       - name: Python syntax check
         run: python3 -m py_compile opt/*.py tests/*.py
+
+      - name: Check dashboard JS syntax (node --check)
+        run: |
+          python3 - <<'PY'
+          import importlib.util, os, re, subprocess, sys, tempfile
+          os.environ["DASH_PIN"] = "ci-syntax-check"
+          os.environ["DASH_HTTP_DEMO"] = "1"
+          sys.path.insert(0, "opt")
+          spec = importlib.util.spec_from_file_location("pi_dash", "opt/pi-dash.py")
+          pi_dash = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(pi_dash)
+          scripts = re.findall(r"<script>(.*?)</script>", pi_dash.P, re.S)
+          if len(scripts) < 2:
+              sys.exit(f"Expected >= 2 <script> blocks in pi_dash.P, found {len(scripts)}")
+          sw_js = pi_dash._SW_JS_BYTES.decode("utf-8")
+          blocks = [(f"script-{i}.js", code) for i, code in enumerate(scripts, 1)]
+          blocks.append(("sw.js", sw_js))
+          with tempfile.TemporaryDirectory() as td:
+              for name, code in blocks:
+                  path = os.path.join(td, name)
+                  with open(path, "w", encoding="utf-8", newline="\n") as f:
+                      f.write(code)
+                  subprocess.run(["node", "--check", path], check=True)
+          print(f"Dashboard JS syntax OK ({len(scripts)} <script> blocks + sw.js)")
+          PY
 
       - name: Validate embedded Python heredocs in shell scripts
         run: |

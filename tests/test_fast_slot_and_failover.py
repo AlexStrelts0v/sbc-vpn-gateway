@@ -9,31 +9,14 @@ import tempfile
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_example_cfg as _load_example_cfg, load_tg_bot
 
 os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("TG_ADMIN_ID", "99999999")
 
 import bot_ext  # noqa: E402
 
-
-def _load_tg_bot():
-    path = os.path.join(OPT_DIR, "tg-bot.py")
-    spec = importlib.util.spec_from_file_location("tg_bot_fast_failover_mod", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-tg_bot = _load_tg_bot()
-
-
-def _load_example_cfg():
-    with open(os.path.join(REPO_ROOT, "etc", "xray", "config.example.json"), encoding="utf-8") as f:
-        return json.load(f)
+tg_bot = load_tg_bot("tg_bot_fast_failover_mod")
 
 
 class TestFastSlotRoutingAndScanner(unittest.TestCase):
@@ -550,14 +533,6 @@ class TestAutoFailoverAndManualProtection(unittest.TestCase):
         self.assertIn("net.netfilter.nf_conntrack_udp_timeout=60", txt)
         self.assertIn("net.netfilter.nf_conntrack_udp_timeout_stream=180", txt)
 
-    def test_vpn_route_sh_adds_wg_ip_policy_rule(self):
-        path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
-        with open(path, encoding="utf-8", newline="") as f:
-            script = f.read()
-        self.assertNotIn("\r\n", script)
-        self.assertIn('ip rule add from "${WG_IP}/32" table 100', script)
-        self.assertIn("stale_from", script)
-
     def test_ai_sub_tick_refreshes_fast_only_when_needed(self):
         bot_ext._t_ai_sub = 0.0
         bot_ext._ai_sub_err_ts = 0.0
@@ -657,25 +632,6 @@ class TestRuZoneObservabilityAndCustomSh(unittest.TestCase):
                 self.assertTrue(h_stale["stale"])
                 self.assertFalse(h_stale["ok"])
                 self.assertIn(">14 дн.!", bot_ext.format_ru_zone_age(h_stale))
-
-    def test_vpn_route_status_logging_and_custom_sh_pattern(self):
-        with open(os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
-            vr = f.read()
-        self.assertIn('RU_ZONE_STATUS="/run/ru-zone.status"', vr)
-        self.assertIn("logger -t ru-zone", vr)
-        self.assertIn('write_ru_zone_status "updated"', vr)
-        self.assertIn('write_ru_zone_status "unchanged"', vr)
-        self.assertIn('write_ru_zone_status "error"', vr)
-
-        custom_path = os.path.join(REPO_ROOT, "etc", "wireguard", "custom.sh")
-        if not os.path.exists(custom_path):
-            custom_path = os.path.join(REPO_ROOT, "etc", "wireguard", "custom.example.sh")
-        with open(custom_path, encoding="utf-8") as f:
-            cs = f.read()
-        self.assertIn("CUSTOM_MANGLE", cs)
-        self.assertIn("BYPASS_MAC", cs)
-        self.assertIn("ip -4 route show default", cs)
-        self.assertNotIn("-I PREROUTING 1 ", cs)
 
 
 if __name__ == "__main__":

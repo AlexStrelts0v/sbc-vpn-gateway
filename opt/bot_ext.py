@@ -50,7 +50,6 @@ _NLM_F_REQUEST = 1
 _NLM_F_DUMP = 0x300
 _NLMSG_ERROR = 2
 _NLMSG_DONE = 3
-_NLA_F_NESTED = 0x8000
 _NLA_TYPE_MASK = 0x3FFF
 _CTA_TUPLE_ORIG = 1
 _CTA_TUPLE_IP = 1
@@ -4341,19 +4340,6 @@ def xray_all_set_mode(enable, auto=False):
                 if xray_cfg_corrupt:
                     return True, f"{chr(0x1f6e1)}{chr(0xfe0f)} Режим «Штатный (WG)» восстановлен (внимание: config.json Xray повреждён)."
                 return True, f"{chr(0x1f6e1)}{chr(0xfe0f)} Режим «Штатный (WG)» восстановлен."
-
-
-def ai_probe(timeout=8):
-    """Проверяет внешний IP и отклик Gemini через Xray."""
-    t0 = time.monotonic()
-    raw_ip = _run_out(["curl", "-4", "-s", "-m", str(timeout), "--proxy", AI_SOCKS, "https://ifconfig.me"], timeout=timeout + 2).strip()
-    ip = raw_ip if is_ipv4(raw_ip) else ""
-    gem = _run_out([
-        "curl", "-4", "-sI", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}",
-        "-m", str(timeout), "--proxy", AI_SOCKS, "https://gemini.google.com/app"
-    ], timeout=timeout + 2).strip()
-    ms = round((time.monotonic() - t0) * 1000)
-    return ip, gem, ms
 
 
 def _alloc_local_ports(count):

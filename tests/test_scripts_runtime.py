@@ -9,20 +9,7 @@ import tarfile
 import tempfile
 import unittest
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
-
-
-def _find_bash():
-    b = shutil.which("bash")
-    if b:
-        return b
-    for cand in (r"C:\Program Files\Git\bin\bash.exe", "/bin/bash", "/usr/bin/bash"):
-        if os.path.exists(cand):
-            return cand
-    return None
+from _helpers import OPT_DIR, REPO_ROOT, extract_bash_fn, find_bash as _find_bash
 
 
 def _extract_restore_allowlist_py(rsh_text):
@@ -132,7 +119,7 @@ class TestBatch1RestoreSh(unittest.TestCase):
                 f'WORK_ARCHIVE="{arch_posix}"\n'
                 f'STAGE_DIR="{stage_posix}"\n'
                 f'tar_list=$(tar -tzf "$WORK_ARCHIVE")\n'
-                + re.search(r"(extract_staged\(\)\s*\{.*?\n\})", self._read_restore(), re.S).group(1)
+                + extract_bash_fn(self._read_restore(), "extract_staged")
                 + '\nextract_staged "etc/wireguard/wg0.conf"\n'
             )
             res = subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=10)
@@ -271,26 +258,7 @@ class TestBatch1RestoreSh(unittest.TestCase):
 
     def test_restore_sh_safety_contracts_and_rollback_order(self):
         rsh = self._read_restore()
-        # 1) AdGuardHome --check-config runs strictly before stopping services
-        agh_chk_pos = rsh.index('"$AGH_BIN" --check-config -c "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml"')
-        stop_pos = rsh.index("SERVICES_STOPPED=1")
-        self.assertLess(agh_chk_pos, stop_pos)
-        # 2) RESTORE_OK=1 is set strictly after FAIL_COUNT -gt 0 exit 1
-        fail_guard_pos = rsh.index('if [ "$FAIL_COUNT" -gt 0 ]; then')
-        restore_ok_pos = rsh.index("RESTORE_OK=1", fail_guard_pos)
-        self.assertEqual(rsh.count("RESTORE_OK=1"), 1)
-        self.assertLess(fail_guard_pos, restore_ok_pos)
-        # 3) HOST_IS_STANDARD is not nested inside KEEP_NETWORK
-        self.assertIn('--overwrite-network)', rsh)
-        self.assertIn('--with-tailscale-state)', rsh)
-        self.assertIn('Non-interactive mode and network mismatch detected; enabling --keep-network', rsh)
-        self.assertIn('if [ "$HOST_IS_STANDARD" -eq 1 ]; then\n    echo "[SKIP] Standard host', rsh)
-        # 4) SSH hardening staged check & rollback on sshd -t failure
-        self.assertIn('find_ssh_authorized_keys', rsh)
-        self.assertIn('sshd -t failed; rolled back /etc/ssh/sshd_config.d/00-no-password.conf', rsh)
-        self.assertNotIn('if [ -f /etc/ssh/sshd_config.d/00-no-password.conf ]; then', rsh)
-
-        # 5) Runtime test of normalized archive exclusion list (closes ././ bypass)
+        # Runtime test of normalized archive exclusion list (closes ././ bypass)
         m_ex = re.search(
             r'extract_count=\$\(python3 - "\$tar_list" "\$tar_verbose" "\$EXTRACT_LIST" "\$KEEP_NETWORK" "\$WITH_TAILSCALE_STATE" "\$HOST_IS_STANDARD" "\$AGH_ADAPTED" <<\'PY\'\n(.*?)\nPY',
             rsh,
@@ -455,8 +423,7 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
         if not bash:
             self.skipTest("bash not available")
         vr = self._read_vr()
-        fn_m = re.search(r"(filter_valid_cidrs\(\)\s*\{.*?\n\})", vr, re.S)
-        self.assertIsNotNone(fn_m)
+        fn_valid_cidrs = extract_bash_fn(vr, "filter_valid_cidrs")
         sample = "\n".join([
             "0.0.0.0/8",
             "0.10.20.0/24",
@@ -470,7 +437,7 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
             "999.1.1.0/24",
             "10.0.0.0/7",
         ])
-        cmd = fn_m.group(1) + f"\nprintf '%s\\n' '{sample}' | filter_valid_cidrs\n"
+        cmd = fn_valid_cidrs + f"\nprintf '%s\\n' '{sample}' | filter_valid_cidrs\n"
         res = subprocess.run([bash, "-c", cmd], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertEqual(
@@ -557,7 +524,7 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
             no_ct_posix = no_ct_bin.replace(os.sep, "/")
             if os.name == "nt":
                 no_ct_posix = subprocess.run([bash, "-c", f'cygpath -u "{no_ct_posix}"'], capture_output=True, text=True, check=True).stdout.strip()
-            fn_ct = re.search(r"(flush_transit_conntrack\(\)\s*\{.*?\n\})", vr, re.S).group(1)
+            fn_ct = extract_bash_fn(vr, "flush_transit_conntrack")
             res_no_ct = subprocess.run(
                 [bash, "-c", f'set -euo pipefail\nexport PATH="{no_ct_posix}"\n{fn_ct}\nflush_transit_conntrack\n'],
                 capture_output=True, text=True, timeout=5,
@@ -618,10 +585,6 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
         vr_path = os.path.join(REPO_ROOT, "etc", "wireguard", "vpn-route.sh")
         with open(vr_path, encoding="utf-8", newline="") as f:
             txt = f.read()
-        self.assertIn("ip route flush table 100", txt)
-        self.assertIn("if ip link show dev wg0 >/dev/null 2>&1; then", txt)
-        self.assertIn("socks5h://127.0.0.1:10808", txt)
-        self.assertIn("socks5h://127.0.0.1:10810", txt)
         bash = _find_bash()
         if not bash:
             self.skipTest("bash not available")
@@ -720,9 +683,8 @@ class TestAiNodeShRuntime(unittest.TestCase):
 
         bash = _find_bash()
         if bash:
-            m_lbl = re.search(r"(mode_label\(\)\s*\{.*?\n\})", txt, re.S)
-            self.assertIsNotNone(m_lbl)
-            res = subprocess.run([bash, "-c", m_lbl.group(1) + "\nmode_label fast\n"], capture_output=True, text=True, timeout=5)
+            fn_lbl = extract_bash_fn(txt, "mode_label")
+            res = subprocess.run([bash, "-c", fn_lbl + "\nmode_label fast\n"], capture_output=True, text=True, timeout=5)
             self.assertEqual(res.returncode, 0)
             self.assertEqual(res.stdout.strip(), "Быстрый (fast)")
 

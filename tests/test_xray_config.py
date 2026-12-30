@@ -8,18 +8,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_example_cfg as _load_example_cfg
 
 import bot_ext  # noqa: E402
-
-
-def _load_example_cfg():
-    path = os.path.join(REPO_ROOT, "etc", "xray", "config.example.json")
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
 
 
 class TestXrayConfigRulesAndObservatory(unittest.TestCase):

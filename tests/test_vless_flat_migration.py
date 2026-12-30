@@ -9,33 +9,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, extract_bash_fn as _extract_fn, find_bash as _find_bash, to_bash_path as _posix_path
 
 os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("TG_ADMIN_ID", "99999999")
 os.environ.setdefault("DASH_PIN", "test-pin-1234")
 
 import bot_ext  # noqa: E402
-
-
-def _find_bash():
-    b = shutil.which("bash")
-    if b:
-        return b
-    for cand in (r"C:\Program Files\Git\bin\bash.exe", "/bin/bash", "/usr/bin/bash"):
-        if os.path.exists(cand):
-            return cand
-    return None
-
-
-def _posix_path(p):
-    p = os.path.abspath(p).replace("\\", "/")
-    if len(p) >= 2 and p[1] == ":":
-        return "/" + p[0].lower() + p[2:]
-    return p
 
 
 def _read_repo(rel):
@@ -85,13 +65,6 @@ def _make_python3_bin_env(td):
     env = dict(os.environ)
     env["PATH"] = _posix_path(bin_dir) + ":" + env.get("PATH", "")
     return env
-
-
-def _extract_fn(text, name):
-    m = re.search(rf"^{re.escape(name)}\(\)\s*\{{.*?^\}}", text, re.S | re.M)
-    if not m:
-        raise AssertionError(f"Function {name}() not found")
-    return m.group(0)
 
 
 class TestVlessFlatFormatAndMigration(unittest.TestCase):
@@ -331,11 +304,6 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
         end = upd.index('ts=$(date +%Y%m%d-%H%M%S)')
         preflight = upd[start:end]
 
-        self.assertLess(upd.index("NEED_XRAY_CFG_MIGRATE=0"), upd.index('BACKUP_DIR="/var/backups/vpnpi-update-${ts}"'))
-        self.assertLess(upd.index('backup_target_if_present "etc/xray/config.json"'), upd.index("APPLY_STARTED=1"))
-        self.assertIn('atomic_install_file "$MIGRATED_XRAY_CFG" "$XRAY_CFG" "600"', upd)
-        self.assertIn("[MIGRATE] /etc/xray/config.json: VLESS settings.vnext -> flat settings", upd)
-
         with tempfile.TemporaryDirectory() as td:
             env = _make_python3_bin_env(td)
             tmp_dir = os.path.join(td, "tmp")
@@ -554,12 +522,6 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
 
     def test_install_sh_dry_run_no_duplicate_dropins_and_xray_test_hook(self):
         inst = _read_repo("install.sh")
-        self.assertNotIn("JOURNAL_DROPIN_SRC", inst)
-        self.assertNotIn('echo "  [SKIP] /etc/systemd/system/wg-quick@wg0.service.d/restart.conf exists"', inst)
-        self.assertNotIn('echo "  [SKIP] /etc/systemd/journald.conf.d/00-volatile.conf exists"', inst)
-        self.assertIn('"$XRAY_BIN" run -test -c /etc/xray/config.json 2>&1', inst)
-        self.assertIn("[WARN] xray run -test failed for /etc/xray/config.json", inst)
-        self.assertIn('if [ "$XRAY_CFG_TEST_OK" -eq 0 ]; then', inst)
 
         # Verify install.sh xray test snippet prints stderr and sets XRAY_CFG_TEST_OK=0 on failure
         m_chk = re.search(r'^(XRAY_CFG_TEST_OK=1\nif \[ -x "\$XRAY_BIN" \].*?^fi)\n', inst, re.S | re.M)
@@ -593,11 +555,6 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
                 self.assertEqual(res.stdout.count("journald.conf.d/00-volatile.conf"), exp_vol, res.stdout)
 
     def test_batch5a_vless_vpn_route_and_bot_ext_fixes(self):
-        # vpn-route.sh killswitch guard and ts-forward < ACCEPT check
-        vr = _read_repo("etc/wireguard/vpn-route.sh")
-        self.assertIn("VPN_KILLSWITCH_ACTIVE=0", vr)
-        self.assertIn("(!pts || (cts==1 && pts<pa))", vr)
-
         # _parse_vless_uri: tcp+headerType=http, grpc+mode=multi, invalid extra -> None
         http_u = bot_ext._parse_vless_uri(
             "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443"

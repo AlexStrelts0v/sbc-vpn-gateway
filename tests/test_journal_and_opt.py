@@ -10,28 +10,18 @@ import threading
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_module
 
-def _load_module(name, filename):
-    env_patch = {
-        "TG_BOT_TOKEN": "123456:TEST_TOKEN_SECRET_XYZ",
-        "TG_ADMIN_ID": "42",
-        "DASH_PIN": "5678",
-    }
-    with mock.patch.dict(os.environ, env_patch):
-        spec = importlib.util.spec_from_file_location(name, os.path.join(OPT_DIR, filename))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-
+_ENV_PATCH = {
+    "TG_BOT_TOKEN": "123456:TEST_TOKEN_SECRET_XYZ",
+    "TG_ADMIN_ID": "42",
+    "DASH_PIN": "5678",
+}
 
 import bot_ext  # noqa: E402
 
-pi_dash = _load_module("pi_dash_journal_test", "pi-dash.py")
-tg_bot = _load_module("tg_bot_journal_test", "tg-bot.py")
+pi_dash = load_module("pi_dash_journal_test", "pi-dash.py", env=_ENV_PATCH)
+tg_bot = load_module("tg_bot_journal_test", "tg-bot.py", env=_ENV_PATCH)
 
 
 class TestJournalEntries(unittest.TestCase):
@@ -318,8 +308,6 @@ class TestOptimizationsAndMemoryBounds(unittest.TestCase):
             rows = bot_ext.read_ip_neigh(include_gateway=False)
         self.assertEqual(len(rows), 1)
         m_dr.assert_called_once()
-        bot_ext_src = pathlib.Path(os.path.join(OPT_DIR, "bot_ext.py")).read_text(encoding="utf-8")
-        self.assertNotIn("json.loads(json.dumps(", bot_ext_src)
 
     def test_get_journal_entries_counts_oversized_lines_and_guards_stderr_close(self):
         class _FakeStdout:

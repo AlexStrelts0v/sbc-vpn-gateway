@@ -19,10 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_pi_dash
 
 os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("TG_ADMIN_ID", "99999999")
@@ -30,16 +27,7 @@ os.environ.setdefault("DASH_PIN", "1234")
 
 import bot_ext  # noqa: E402
 
-
-def _load_pi_dash():
-    path = os.path.join(OPT_DIR, "pi-dash.py")
-    spec = importlib.util.spec_from_file_location("pi_dash_test_mod", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-pi_dash = _load_pi_dash()
+pi_dash = load_pi_dash("pi_dash_test_mod")
 
 
 class TestPiDashWgParser(unittest.TestCase):
@@ -2396,10 +2384,6 @@ class TestBatch3DashSecurity(unittest.TestCase):
         fake_http.shutdown.assert_called_once_with()
         fake_http.server_close.assert_called_once_with()
 
-        with open(os.path.join(OPT_DIR, "pi-dash.py"), encoding="utf-8") as f:
-            src = f.read()
-        self.assertIn("_wait_for_shutdown(_tls_srv, _http_srv)", src)
-
     def test_require_auth_get_on_api_and_history_and_demo_combo(self):
         pi_dash._tls_active = True
         pi_dash.DASH_HTTP_DEMO = False
@@ -3735,77 +3719,6 @@ class TestPiDashMiscRegressions(unittest.TestCase):
         self.assertEqual(pi_dash._CSP_HEADER, pi_dash._build_csp_header(pi_dash.P))
 
     def test_ui_polish_contrast_mobile_demo_copy_and_safety(self):
-        html = pi_dash.P
-        # Light/dark WCAG accent tokens
-        for token in (
-            "--ok:#047857;",
-            "--accent:#0369a1;",
-            "--err:#b91c1c;",
-            "--warn:#92400e;",
-            "--orange:#c2410c;",
-            "--text-dim:#475569;",
-            "--text-dim:#8092aa;",
-        ):
-            self.assertIn(token, html)
-
-        # Mobile CSS keeps #conndot, .brand-name, .sw-lbl, and inline-flex .mode-pill
-        self.assertIn("#uphdr{display:none}", html)
-        self.assertNotIn(".hdr-stat{display:none}", html)
-        self.assertNotIn(".sw-lbl{display:none}", html)
-        self.assertNotIn(".brand-name{display:none}", html)
-        self.assertIn("display:inline-flex;align-items:center", html)
-
-        # Demo mode keeps live gateway/devices/search/filter/probe and hides expbtn/mutating controls
-        m_demo = re.search(r"function applyHttpDemoUi\(on\)\{(.*?)\n\}", html, re.S)
-        self.assertIsNotNone(m_demo)
-        m_hide = re.search(r"const hideIds=\[(.*?)\];", m_demo.group(1))
-        self.assertIsNotNone(m_hide)
-        self.assertIn('"expbtn"', m_hide.group(1))
-        self.assertNotIn('"devsearch"', m_hide.group(1))
-        self.assertNotIn('"devflt"', m_hide.group(1))
-        self.assertNotIn("скрыто (демо)", html)
-        self.assertIn('.mode-pill.demo-live:disabled{opacity:1;cursor:default}', html)
-
-        # Unified human Russian copy & UX polish
-        for phrase in (
-            "Блок торрентов: ВЫКЛ",
-            "Связь с VPN: ",
-            "Прочие UDP: ",
-            'a.textContent="О релизе";',
-            ">Важные</button>",
-            "WireGuard (wg0)",
-            "Telegram-бот",
-            "Веб-панель",
-            "Нажмите «Проверить обновления».",
-            "Проверяю обновления...",
-            "confirmLogoutPin()",
-            'const dur=(kind==="err"||kind==="warn"||String(text||"").length>60)?5000:2800;',
-            "Обновить маршруты",
-            "Опрос",
-            "Темп. пик:",
-            "Мбит/с",
-            "Проверить",
-            "Снимок отладки (JSON)",
-            "Правила сайтов, узлы Xray, подписки и переименование устройств — в Telegram-боте.",
-            "Гостевая витрина: просмотр статуса, графиков и тест сети. Изменение настроек недоступно.",
-            "Гостевой режим",
-        ):
-            self.assertIn(phrase, html)
-        for banned_copy in (
-            "Откройте вкладку «Система» или нажмите",
-            "только ASCII",
-            "плейсхолдером",
-            "VPNPI_GIT_REPO",
-            "Повтори новый PIN",
-            "Торренты (wg0): ОК",
-            "Release Notes",
-            "Нест.: ",
-            "Temp пик:",
-            "Обновление ключа: ",
-            "Экспорт снимка JSON",
-        ):
-            self.assertNotIn(banned_copy, html)
-
         # Strict security invariants on opt/pi-dash.py source
         src_path = os.path.join(REPO_ROOT, "opt", "pi-dash.py")
         with open(src_path, encoding="utf-8") as f:

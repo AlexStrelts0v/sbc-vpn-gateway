@@ -9,26 +9,14 @@ import threading
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_tg_bot, win_atomic_write
 
 os.environ["TG_BOT_TOKEN"] = "123456:TEST_TOKEN"
 os.environ["TG_ADMIN_ID"] = "99999999"
 
 import bot_ext  # noqa: E402
 
-
-def _load_tg_bot():
-    path = os.path.join(OPT_DIR, "tg-bot.py")
-    spec = importlib.util.spec_from_file_location("tg_bot_mod", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-tg_bot = _load_tg_bot()
+tg_bot = load_tg_bot("tg_bot_mod")
 
 
 def _make_sample_node(remark, addr, uid="11111111-2222-3333-4444-555555555555"):
@@ -44,9 +32,7 @@ def _make_sample_node(remark, addr, uid="11111111-2222-3333-4444-555555555555"):
     }
 
 
-def _win_safe_atomic_write(path, content, mode=0o644, root_own=False):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
+_win_safe_atomic_write = win_atomic_write
 
 
 class TestAutoSubNotifications(unittest.TestCase):

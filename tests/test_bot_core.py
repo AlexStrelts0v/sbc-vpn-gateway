@@ -16,31 +16,14 @@ import unittest
 import urllib.parse
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_tg_bot, win_atomic_write as _win_write
 
 os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN_BOT_CORE_SECRET")
 os.environ.setdefault("TG_ADMIN_ID", "99999999")
 
 import bot_ext  # noqa: E402
 
-
-def _load_tg_bot():
-    path = os.path.join(OPT_DIR, "tg-bot.py")
-    spec = importlib.util.spec_from_file_location("tg_bot_core_merged_mod", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-tg_bot = _load_tg_bot()
-
-
-def _win_write(path, content, mode=None, root_own=False):
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(content)
+tg_bot = load_tg_bot("tg_bot_core_merged_mod")
 
 
 def _vless_ob(tag, address, uid="11111111-2222-3333-4444-555555555555"):
@@ -2815,11 +2798,23 @@ class TestBotBatch6Fixes(unittest.TestCase):
         self.assertNotIn('"::/96"', raw_cfg)
 
     def test_l11_run_ai_sub_retry_uses_ai_state_lock(self):
-        with open(os.path.join(OPT_DIR, "tg-bot.py"), encoding="utf-8") as f:
-            src = f.read()
-        m = re.search(r"def _run_ai_sub_retry\(cq_mid.*?\):.*?(?=\ndef )", src, re.S)
-        self.assertIsNotNone(m)
-        self.assertIn("with bot_ext._ai_state_lock:\n                bot_ext._ai_sub_err_ts = 0.0", m.group(0))
+        events = []
+
+        class _SpyLock:
+            def __enter__(self_inner):
+                events.append(("enter", bot_ext._ai_sub_err_ts))
+                return self_inner
+
+            def __exit__(self_inner, exc_type, exc, tb):
+                events.append(("exit", bot_ext._ai_sub_err_ts))
+                return False
+
+        bot_ext._ai_sub_err_ts = 12345.0
+        with mock.patch.object(bot_ext, "_ai_state_lock", _SpyLock()), \
+             mock.patch.object(bot_ext, "ai_sub_update", return_value=(True, True, "ok")), \
+             mock.patch.object(tg_bot, "edit_msg"):
+            tg_bot._run_ai_sub_retry(101)
+        self.assertEqual(events, [("enter", 12345.0), ("exit", 0.0)])
 
 
 if __name__ == "__main__":

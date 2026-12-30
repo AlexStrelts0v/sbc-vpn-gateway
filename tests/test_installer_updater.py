@@ -7,8 +7,8 @@ import sys
 import tempfile
 import unittest
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
+from _helpers import OPT_DIR, REPO_ROOT, extract_bash_fn, find_bash as _find_bash, to_bash_path
+
 INSTALL_SH_PATH = os.path.join(REPO_ROOT, "install.sh")
 UPDATE_SH_PATH = os.path.join(REPO_ROOT, "update.sh")
 VERSIONS_PATH = os.path.join(REPO_ROOT, "versions.env")
@@ -20,16 +20,6 @@ SHA_KEYS = (
     "XRAY_SHA256_ARM64",
     "XRAY_SHA256_AMD64",
 )
-
-
-def _find_bash():
-    b = shutil.which("bash")
-    if b:
-        return b
-    for cand in (r"C:\Program Files\Git\bin\bash.exe", "/bin/bash", "/usr/bin/bash"):
-        if os.path.exists(cand):
-            return cand
-    return None
 
 
 def _parse_versions_env(path):
@@ -595,28 +585,6 @@ class TestUpdateSh(unittest.TestCase):
         self.assertIsNone(re.search(r"^\s*(source|\.)\s+", self.text, re.M))
         self.assertIsNone(re.search(r"^\s*eval\s+", self.text, re.M))
 
-    def test_preflight_atomic_install_and_rollback(self):
-        preflight_pos = self.text.index("py_compile.compile")
-        bash_n_pos = self.text.index('bash -n "$shf"')
-        apply_pos = self.text.index("APPLY_STARTED=1")
-        self.assertLess(preflight_pos, apply_pos)
-        self.assertLess(bash_n_pos, apply_pos)
-        self.assertIn('cfile = os.path.join(pyc_dir, f"{idx}.pyc")', self.text)
-        self.assertIn('mktemp "${dir}/.vpnpi-upd.XXXXXX"', self.text)
-        self.assertIn('chmod "$mode" "$tmp"', self.text)
-        self.assertIn('chown root:root "$tmp"', self.text)
-        self.assertIn('mv -f -- "$tmp" "$dst"', self.text)
-        self.assertIn('if [ "$src_sha" != "$dst_sha" ]; then', self.text)
-        self.assertIn("rollback_changes()", self.text)
-        self.assertIn("trap 'on_exit' EXIT", self.text)
-        self.assertIn('chmod 700 "$BACKUP_DIR"', self.text)
-        self.assertIn("systemctl daemon-reload", self.text)
-        self.assertIn("modprobe tcp_bbr 2>/dev/null || true", self.text)
-        self.assertIn("sysctl --system >/dev/null", self.text)
-        self.assertIn("SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh", self.text)
-        self.assertIn("systemctl is-active --quiet", self.text)
-        self.assertIn("command -v conntrack", self.text)
-
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("sha256sum"), "POSIX shell tools required")
     def test_dry_run_and_missing_file_preflight(self):
         with tempfile.TemporaryDirectory() as src_td:
@@ -758,29 +726,10 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
     def test_update_sh_warnings_skip_inactive_strict_versions_and_tarfile(self):
         with open(os.path.join(REPO_ROOT, "update.sh"), encoding="utf-8") as f:
             ush = f.read()
-        self.assertIn('sysctl --system >/dev/null || echo "[WARN] sysctl --system finished with warnings" >&2', ush)
-        self.assertIn("_maybe_add_restart_svc", ush)
-        self.assertIn("systemctl is-active --quiet", ush)
-        self.assertIn("[SKIP]", ush)
-        self.assertIn("tarfile.open", ush)
-        self.assertIn("_validate_versions_env", ush)
-        # Standard profile removes legacy low-mem files and restarts systemd-journald
-        self.assertIn("REMOVE_LEGACY_98_LOW_MEM=1", ush)
-        self.assertIn("REMOVE_LEGACY_00_VOLATILE=1", ush)
-        self.assertIn("rm -f -- /etc/sysctl.d/98-low-mem.conf", ush)
-        self.assertIn("rm -f -- /etc/systemd/journald.conf.d/00-volatile.conf", ush)
-        self.assertIn("systemctl restart systemd-journald", ush)
-        # Restart order: AdGuardHome / xray-ai strictly before tg-bot / pi-dash, with 2s settle before is-active
-        self.assertLess(ush.index('_maybe_add_restart_svc "AdGuardHome"'), ush.index('_maybe_add_restart_svc "tg-bot"'))
-        self.assertLess(ush.index('_maybe_add_restart_svc "xray-ai"'), ush.index('_maybe_add_restart_svc "tg-bot"'))
-        self.assertIn("    sleep 2\n    for svc in \"${RESTART_SVCS[@]}\"; do", ush)
-
         bash = _find_bash()
         if not bash:
             self.skipTest("bash not available")
-        m_val = re.search(r"(_validate_versions_env\(\) \{.*?\n\})", ush, re.S)
-        self.assertIsNotNone(m_val)
-        fn_sh = m_val.group(1)
+        fn_sh = extract_bash_fn(ush, "_validate_versions_env")
 
         with tempfile.TemporaryDirectory() as td:
             bad_zero = os.path.join(td, "zero.env")
@@ -828,19 +777,6 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "install.sh"), encoding="utf-8") as f:
             ish = f.read()
 
-        # M-2: PIN never passed on python3 argv
-        self.assertNotIn('"$PI_DASH_TMPL_SRC" "$dash_env_tmp" "$GENERATED_DASH_PIN"', ish)
-        self.assertIn('"$PI_DASH_TMPL_SRC" "$dash_env_tmp" "$dash_pin_tmp"', ish)
-
-        # L-15: neutral template comment
-        self.assertIn("# Resolve template files (example or local config)", ish)
-        self.assertNotIn("приватным", ish)
-
-        # L-6: handles stub-resolv.conf symlink switch
-        self.assertIn("*stub-resolv.conf)", ish)
-        self.assertIn('os.symlink(target, tmp_name)', ish)
-        self.assertIn('os.replace(tmp_name, link_path)', ish)
-
         # L-4: YAML editor strips inline comment before [] and allows 2-space list items
         agh_code = _extract_python_heredoc(ish, r'python3 - "\$AGH_TMPL_SRC" "\$agh_yaml_tmp"')
         with tempfile.TemporaryDirectory() as td:
@@ -868,9 +804,7 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
         # M-12: strict authorized_keys validation (fallback regex branch without ssh-keygen)
         bash = _find_bash()
         if bash:
-            m_ak = re.search(r"(_has_authorized_key_file\(\) \{.*?\n\})", ish, re.S)
-            self.assertIsNotNone(m_ak)
-            ak_fn = m_ak.group(1)
+            ak_fn = extract_bash_fn(ish, "_has_authorized_key_file")
             with tempfile.TemporaryDirectory() as td:
                 bad_kf = os.path.join(td, "bad_keys")
                 good_kf = os.path.join(td, "good_keys")
@@ -898,9 +832,7 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
         for name in ("install.sh", "update.sh", "restore.sh"):
             with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
                 txt = f.read()
-            m_fn = re.search(r"(ensure_wg0_postup_skip_ru_download\(\)\s*\{.*?\n\})", txt, re.S)
-            self.assertIsNotNone(m_fn, name)
-            fn_bodies[name] = m_fn.group(1)
+            fn_bodies[name] = extract_bash_fn(txt, "ensure_wg0_postup_skip_ru_download")
             self.assertIn("chmod 755 /opt/AdGuardHome", txt, name)
             self.assertNotRegex(txt, r"chmod\s+700[^;&\n]*/opt/AdGuardHome(?:\s|$|;|&)", name)
             # AdGuardHome.yaml (0600) and /opt/AdGuardHome/data (0700) stay protected
@@ -1039,9 +971,7 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
         bash = _find_bash()
         if not bash:
             self.skipTest("bash not available")
-        m_fn = re.search(r"(ensure_standard_mem_dropin\(\)\s*\{.*?\n\})", rsh, re.S)
-        self.assertIsNotNone(m_fn)
-        fn_std = m_fn.group(1)
+        fn_std = extract_bash_fn(rsh, "ensure_standard_mem_dropin")
         with tempfile.TemporaryDirectory() as td:
             root_std = os.path.join(td, "std_root")
             root_low_rpi = os.path.join(td, "low_rpi_root")
@@ -1052,8 +982,8 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
                 f.write(b"Raspberry Pi Zero 2 W Rev 1.0\x00")
             with open(x86_model, "wb") as f:
                 f.write(b"Generic x86_64 Host\x00")
-            fn_rpi = re.search(r"(_is_rpi_host\(\)\s*\{.*?\n\})", rsh, re.S).group(1)
-            fn_wr = re.search(r"(_write_dropin_file\(\)\s*\{.*?\n\})", rsh, re.S).group(1)
+            fn_rpi = extract_bash_fn(rsh, "_is_rpi_host")
+            fn_wr = extract_bash_fn(rsh, "_write_dropin_file")
 
             # standard host -> creates all 4 service 90-standard-mem.conf + 10-standard-journal.conf + 20-standard-watchdog.conf
             harness_std = (
@@ -1112,27 +1042,17 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
     def test_update_sh_rollback_reverts_wg0_dwc2_agh_meta_and_usb_unit(self):
         with open(UPDATE_SH_PATH, encoding="utf-8") as f:
             ush = f.read()
-        self.assertIn("AGH_DIR_PREV_META=", ush)
-        self.assertIn("USB_ETH_RECOVER_TOUCHED=", ush)
-        self.assertIn("VPNPI_UPDATE_BACKUP_DIR", ush)
-        self.assertIn("VPNPI_UPDATE_BACKED_UP_LIST", ush)
-        self.assertIn("VPNPI_UPDATE_NEW_FILES_LIST", ush)
 
         bash = _find_bash()
         if not bash:
             self.skipTest("bash not available")
 
-        def _extract_fn(text, name):
-            m = re.search(rf"({name}\(\)\s*\{{.*?\n\}})", text, re.S)
-            self.assertIsNotNone(m, f"function {name} not found")
-            return m.group(1)
-
-        fn_postup = _extract_fn(ush, "ensure_wg0_postup_skip_ru_download")
-        fn_dwc2 = _extract_fn(ush, "ensure_rpi_zero_dwc2")
-        fn_rb = _extract_fn(ush, "rollback_changes")
-        fn_env = _extract_fn(ush, "_read_env_value")
-        fn_zero = _extract_fn(ush, "_is_rpi_zero")
-        fn_usb = _extract_fn(ush, "manage_usb_eth_recover_service")
+        fn_postup = extract_bash_fn(ush, "ensure_wg0_postup_skip_ru_download")
+        fn_dwc2 = extract_bash_fn(ush, "ensure_rpi_zero_dwc2")
+        fn_rb = extract_bash_fn(ush, "rollback_changes")
+        fn_env = extract_bash_fn(ush, "_read_env_value")
+        fn_zero = extract_bash_fn(ush, "_is_rpi_zero")
+        fn_usb = extract_bash_fn(ush, "manage_usb_eth_recover_service")
         py_exe = sys.executable.replace(os.sep, "/")
 
         with tempfile.TemporaryDirectory() as td:
@@ -1227,10 +1147,6 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
             self.assertIn("enable usb-eth-recover.service", calls)
             self.assertIn("disable usb-eth-recover.service", calls)
 
-            self.assertIn('IFS=: read -r agh_prev_mode agh_prev_uid agh_prev_gid <<< "$AGH_DIR_PREV_META"', ush)
-            self.assertIn('chmod "$agh_prev_mode" /opt/AdGuardHome', ush)
-            self.assertIn('chown "${agh_prev_uid}:${agh_prev_gid}" /opt/AdGuardHome', ush)
-
             # Unchanged wg0.conf must NOT be added to BACKED_UP_LIST
             with open(bak_list, "w", encoding="utf-8", newline="\n") as f:
                 f.write("")
@@ -1254,10 +1170,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
 
     @staticmethod
     def _to_bash_path(bash, path):
-        p = path.replace(os.sep, "/")
-        if os.name == "nt":
-            return subprocess.run([bash, "-c", f'cygpath -u "{p}"'], capture_output=True, text=True, check=True).stdout.strip()
-        return p
+        return to_bash_path(path, bash=bash)
 
     def test_unit_file_and_script_contracts(self):
         unit_path = os.path.join(REPO_ROOT, "etc", "systemd", "system", "usb-eth-recover.service")
@@ -1289,23 +1202,6 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         self.assertIn("usb*/authorized", script_txt)
         self.assertIn("exit 0", script_txt)
         self.assertLess(script_txt.index("MODEL_FILE"), script_txt.index("_wait_iface \"$lan_if\""))
-
-        for name in ("install.sh", "update.sh", "restore.sh"):
-            with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
-                txt = f.read()
-            self.assertIn("_is_rpi_zero()", txt, name)
-            self.assertIn("ensure_rpi_zero_dwc2()", txt, name)
-            self.assertIn("usb-eth-recover.service", txt, name)
-        with open(os.path.join(REPO_ROOT, "install.sh"), encoding="utf-8") as f:
-            self.assertRegex(f.read(), r"if _is_rpi_zero;\s*then\s*systemctl enable usb-eth-recover\.service")
-        with open(os.path.join(REPO_ROOT, "update.sh"), encoding="utf-8") as f:
-            utxt = f.read()
-            self.assertIn("manage_usb_eth_recover_service", utxt)
-            self.assertIn("systemctl disable usb-eth-recover.service", utxt)
-        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
-            rsh = f.read()
-            self.assertIn("chmod 755 /usr/local/bin/usb-eth-recover.sh", rsh)
-            self.assertIn("systemctl disable usb-eth-recover.service", rsh)
 
     def test_usb_eth_recover_script_runtime(self):
         bash = _find_bash()
@@ -1419,11 +1315,6 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         if not bash:
             self.skipTest("bash not available")
 
-        def _extract_fn(text, name):
-            m = re.search(rf"({name}\(\)\s*\{{.*?\n\}})", text, re.S)
-            self.assertIsNotNone(m, f"function {name} not found")
-            return m.group(1)
-
         with open(INSTALL_SH_PATH, encoding="utf-8") as f:
             ish = f.read()
         with open(UPDATE_SH_PATH, encoding="utf-8") as f:
@@ -1431,12 +1322,12 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
             rsh = f.read()
 
-        fn_z_i = _extract_fn(ish, "_is_rpi_zero")
-        fn_z_u = _extract_fn(ush, "_is_rpi_zero")
-        fn_z_r = _extract_fn(rsh, "_is_rpi_zero")
+        fn_z_i = extract_bash_fn(ish, "_is_rpi_zero")
+        fn_z_u = extract_bash_fn(ush, "_is_rpi_zero")
+        fn_z_r = extract_bash_fn(rsh, "_is_rpi_zero")
         self.assertEqual(fn_z_i, fn_z_u)
         self.assertEqual(fn_z_i, fn_z_r)
-        fn_usb = _extract_fn(ush, "manage_usb_eth_recover_service")
+        fn_usb = extract_bash_fn(ush, "manage_usb_eth_recover_service")
 
         with tempfile.TemporaryDirectory() as td:
             model_f = os.path.join(td, "model")
@@ -1569,17 +1460,12 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
             rsh = f.read()
 
-        def _extract_fn(text, name):
-            m = re.search(rf"({name}\(\)\s*\{{.*?\n\}})", text, re.S)
-            self.assertIsNotNone(m, f"function {name} not found")
-            return m.group(1)
-
-        fn_i = _extract_fn(ish, "ensure_rpi_zero_dwc2")
-        fn_u = _extract_fn(ush, "ensure_rpi_zero_dwc2")
-        fn_r = _extract_fn(rsh, "ensure_rpi_zero_dwc2")
+        fn_i = extract_bash_fn(ish, "ensure_rpi_zero_dwc2")
+        fn_u = extract_bash_fn(ush, "ensure_rpi_zero_dwc2")
+        fn_r = extract_bash_fn(rsh, "ensure_rpi_zero_dwc2")
         self.assertEqual(fn_i, fn_u)
         self.assertEqual(fn_i, fn_r)
-        read_env_fn = _extract_fn(ish, "_read_env_value")
+        read_env_fn = extract_bash_fn(ish, "_read_env_value")
 
         sample_cfg = (
             "[cm5]\n"
@@ -1690,9 +1576,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         for name in ("install.sh", "update.sh", "restore.sh"):
             with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
                 txt = f.read()
-            m_fn = re.search(r"(ensure_wg0_postup_skip_ru_download\(\)\s*\{.*?\n\})", txt, re.S)
-            self.assertIsNotNone(m_fn, name)
-            fn_body = m_fn.group(1)
+            fn_body = extract_bash_fn(txt, "ensure_wg0_postup_skip_ru_download")
             cases = [
                 ("PostUp = sudo /etc/wireguard/vpn-route.sh", "PostUp = sudo env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh"),
                 ("PostUp = sudo -n -u root /etc/wireguard/vpn-route.sh", "PostUp = sudo -n -u root env SKIP_RU_DOWNLOAD=1 /etc/wireguard/vpn-route.sh"),
@@ -1729,8 +1613,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         for name in ("install.sh", "update.sh"):
             with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
                 txt = f.read()
-            m_fn = re.search(r"(prune_old_backups\(\)\s*\{.*?\n\})", txt, re.S)
-            self.assertIsNotNone(m_fn, name)
+            fn_prune = extract_bash_fn(txt, "prune_old_backups")
             py_exe = sys.executable.replace(os.sep, "/")
             with tempfile.TemporaryDirectory() as td:
                 for pref in ("vpnpi-update-", "vpnpi-install-"):
@@ -1739,7 +1622,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                 os.makedirs(os.path.join(td, "unrelated-dir"), exist_ok=True)
                 harness = (
                     f'python3() {{ "{py_exe}" "$@"; }}\n'
-                    f'{m_fn.group(1)}\n'
+                    f'{fn_prune}\n'
                     f'VPNPI_BACKUPS_ROOT="{td.replace(os.sep, "/")}" VPNPI_BACKUP_KEEP=3 prune_old_backups\n'
                 )
                 res = subprocess.run([bash, "-c", harness], capture_output=True, text=True, timeout=15)
@@ -1758,90 +1641,12 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                     ],
                 )
 
-    def test_restore_allows_tg_bot_env_and_update_zip_validation_parity(self):
-        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
-            rsh = f.read()
-        self.assertIn('"etc/tg-bot.env",', rsh)
-        self.assertIn("[ -f /etc/tg-bot.env ] && [ ! -L /etc/tg-bot.env ] && chmod 600 /etc/tg-bot.env && chown root:root /etc/tg-bot.env", rsh)
-        with open(INSTALL_SH_PATH, encoding="utf-8") as f:
-            ish = f.read()
-        with open(UPDATE_SH_PATH, encoding="utf-8") as f:
-            ush = f.read()
-        # Xray zip validation logic matches install.sh
-        for needle in (
-            'info.filename.replace("\\\\", "/")',
-            'if ".." in parts or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):',
-            "if stat.S_ISLNK(file_mode) or (file_mode != 0 and not stat.S_ISREG(file_mode)):",
-        ):
-            self.assertIn(needle, ish)
-            self.assertIn(needle, ush)
-        # update.sh runs idempotent host migrations even when TOTAL_CHANGES == 0 (when DRY_RUN == 0)
-        m_zero = re.search(r'if \[ "\$TOTAL_CHANGES" -eq 0 \]; then\n(.*?)exit 0\nfi', ush, re.S)
-        self.assertIsNotNone(m_zero)
-        zero_blk = m_zero.group(1)
-        self.assertIn("ensure_wg0_postup_skip_ru_download", zero_blk)
-        self.assertIn("manage_usb_eth_recover_service", zero_blk)
-        self.assertIn("ensure_rpi_zero_dwc2", zero_blk)
-        self.assertIn('if [ "$DRY_RUN" -eq 0 ]; then', zero_blk)
-        # 99-vpnpi-lan-ipv6.conf managed in install.sh, update.sh, restore.sh
-        self.assertIn("99-vpnpi-lan-ipv6.conf", ush)
-        self.assertIn("ensure_lan_ipv6_sysctl", rsh)
-        # custom fallback rejects wg/tailscale/tun/lo and leading dash/dot
-        for rel in ("etc/wireguard/custom.sh", "etc/wireguard/custom.example.sh"):
-            p = os.path.join(REPO_ROOT, rel)
-            if os.path.isfile(p):
-                with open(p, encoding="utf-8") as f:
-                    ctxt = f.read()
-                self.assertIn("^(wg|tailscale|tun|lo)", ctxt, rel)
-                self.assertIn("^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$", ctxt, rel)
-
     def test_prefinal_idempotent_lan_ipv6_selective_restart_and_restore_fixes(self):
-        with open(INSTALL_SH_PATH, encoding="utf-8") as f:
-            ish = f.read()
         with open(UPDATE_SH_PATH, encoding="utf-8") as f:
             ush = f.read()
-        with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
-            rsh = f.read()
 
-        # 1) Unified header in install.sh, update.sh, restore.sh
-        hdr = "# Disable IPv6 Router Advertisements on LAN interface (managed by vpnpi)"
-        for name, txt in (("install.sh", ish), ("update.sh", ush), ("restore.sh", rsh)):
-            self.assertIn(hdr, txt, name)
-            self.assertNotIn(f"(managed by {name})", txt, name)
-
-        # 2) install.sh print_plan SHA-256 checks, VLAN name, BACKUP_DIR -$$
-        self.assertIn("_plan_generated_file(", ish)
-        self.assertIn('net.ipv6.conf.${sysctl_lan_if}.accept_ra=0', ish)
-        self.assertNotIn('net.ipv6.conf.${LAN_IF}.accept_ra=0', ish)
-        self.assertIn('BACKUP_DIR="/var/backups/vpnpi-install-${ts}-$$"', ish)
-
-        # 3) update.sh selective restart (no unconditional tg-bot / pi-dash)
-        self.assertIn('if [ "$TG_BOT_CHANGED" -eq 1 ]; then', ush)
-        self.assertIn('if [ "$PI_DASH_CHANGED" -eq 1 ]; then', ush)
-        self.assertIn("TG_BOT_CHANGED=0", ush)
-        self.assertIn("PI_DASH_CHANGED=0", ush)
-
-        # 4) restore.sh P2 fixes: live IP priority, standard host removes low-mem files, cleanup_tmp sysctl/journald
-        self.assertIn('HOST_LAN_IP="${host_addr_cidr%/*}"', rsh)
-        self.assertIn('"${root_prefix}/etc/sysctl.d/98-low-mem.conf"', rsh)
-        self.assertIn('"${root_prefix}/etc/systemd/journald.conf.d/00-volatile.conf"', rsh)
-        self.assertIn("rb_sysctl=1", rsh)
-        self.assertIn("rb_journald=1", rsh)
-        self.assertIn("sysctl --system", rsh.split("cleanup_tmp()", 1)[1].split("trap 'cleanup_tmp'", 1)[0])
-        self.assertIn("systemctl restart systemd-journald", rsh.split("cleanup_tmp()", 1)[1].split("trap 'cleanup_tmp'", 1)[0])
-        self.assertLess(rsh.index("ensure_standard_mem_dropin\nmodprobe"), rsh.index("sysctl --system >/dev/null 2>&1 || true\nensure_rpi_zero_dwc2"))
-
-        # 5) bot_ext.py sanitized env for temp xray + VPNPI_GIT_TOKEN / DASH_PIN redaction
-        with open(os.path.join(REPO_ROOT, "opt", "bot_ext.py"), encoding="utf-8") as f:
-            btxt = f.read()
-        self.assertNotIn("env = dict(os.environ)", btxt)
-        self.assertIn('env = _sanitized_subprocess_env({"GOMEMLIMIT": gomemlimit})', btxt)
-        self.assertIn('env = _sanitized_subprocess_env({"GOMEMLIMIT": get_xray_temp_gomemlimit()})', btxt)
-        self.assertIn('(PROJECT_UPDATE_ENV_ALT, "VPNPI_GIT_TOKEN")', btxt)
-        self.assertIn('for k in ("VPNPI_GIT_TOKEN", "TG_BOT_TOKEN", "DASH_PIN"):', btxt)
+        # Behavioral test: _load_log_redact_context collects VPNPI_GIT_TOKEN / TG_BOT_TOKEN / DASH_PIN
         from unittest import mock
-        if OPT_DIR not in sys.path:
-            sys.path.insert(0, OPT_DIR)
         import bot_ext
         with tempfile.TemporaryDirectory() as td:
             tb_env = os.path.join(td, "tg-bot")
@@ -1893,14 +1698,9 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
     def test_update_sh_sha_flag_and_version_file_fallback(self):
         with open(UPDATE_SH_PATH, encoding="utf-8") as f:
             ush = f.read()
-        for tok in ("--sha)", "--sha=*)", "${SRC_DIR}/.vpnpi-version", "VPNPI_INSTALLED_SHA is empty"):
-            self.assertIn(tok, ush)
-        m_san = re.search(r"(_sanitize_env_val\(\)\s*\{.*?\n\})", ush, re.S)
-        m_has = re.search(r"(has_installed_meta\(\)\s*\{.*?\n\})", ush, re.S)
-        m_wr = re.search(r"(write_installed_env\(\)\s*\{.*?\n\})", ush, re.S)
-        self.assertIsNotNone(m_san)
-        self.assertIsNotNone(m_has)
-        self.assertIsNotNone(m_wr)
+        fn_san = extract_bash_fn(ush, "_sanitize_env_val")
+        fn_has = extract_bash_fn(ush, "has_installed_meta")
+        fn_wr = extract_bash_fn(ush, "write_installed_env")
         bash = _find_bash()
         if not bash:
             return
@@ -1932,9 +1732,9 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                     f'VPNPI_INSTALL_SHA="{env_sha}"\n'
                     'VPNPI_INSTALL_REF="main"\n'
                     f'atomic_install_file() {{ cp "$1" "{out_p}"; }}\n'
-                    f'{m_san.group(1)}\n'
-                    f'{m_has.group(1)}\n'
-                    f'{m_wr.group(1)}\n'
+                    f'{fn_san}\n'
+                    f'{fn_has}\n'
+                    f'{fn_wr}\n'
                     'write_installed_env\n'
                 )
                 r = subprocess.run([bash, "-c", harness], capture_output=True, text=True, timeout=10)

@@ -8,31 +8,16 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_tg_bot, win_atomic_write
 
 os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("TG_ADMIN_ID", "99999999")
 
 import bot_ext  # noqa: E402
 
+tg_bot = load_tg_bot("tg_bot_fast_dev_mod")
 
-def _load_tg_bot():
-    path = os.path.join(OPT_DIR, "tg-bot.py")
-    spec = importlib.util.spec_from_file_location("tg_bot_fast_dev_mod", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-tg_bot = _load_tg_bot()
-
-
-def _write_file_simple(path, content, mode=0o644, root_own=True):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
+_write_file_simple = win_atomic_write
 
 
 def _mk_node(rem, addr, port=443, net="tcp", sec="reality"):

@@ -12,10 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OPT_DIR = os.path.join(REPO_ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import OPT_DIR, REPO_ROOT, load_module
 
 os.environ.setdefault("TG_BOT_TOKEN", "123456:TEST_TOKEN")
 os.environ.setdefault("TG_ADMIN_ID", "99999999")
@@ -23,16 +20,8 @@ os.environ.setdefault("DASH_PIN", "654321")
 
 import bot_ext  # noqa: E402
 
-
-def _load_mod(name, filename):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(OPT_DIR, filename))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-tg_bot = _load_mod("tg_bot_selfupd_mod", "tg-bot.py")
-pi_dash = _load_mod("pi_dash_selfupd_mod", "pi-dash.py")
+tg_bot = load_module("tg_bot_selfupd_mod", "tg-bot.py")
+pi_dash = load_module("pi_dash_selfupd_mod", "pi-dash.py")
 
 
 def _make_tar_gz(path, entries):

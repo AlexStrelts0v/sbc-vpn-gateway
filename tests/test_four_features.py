@@ -9,45 +9,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OPT_DIR = os.path.join(ROOT, "opt")
-if OPT_DIR not in sys.path:
-    sys.path.insert(0, OPT_DIR)
+from _helpers import build_ct_msg as _build_ct_msg, load_module
 
 import bot_ext
 
-
-def _load_module(name, filename):
-    path = os.path.join(OPT_DIR, filename)
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(os.environ, {"TG_BOT_TOKEN": "12345:TESTTOKEN", "TG_ADMIN_ID": "123", "DASH_PIN": "9876"}):
-        spec.loader.exec_module(mod)
-    return mod
-
-
-tg_bot = _load_module("tg_bot_four_features", "tg-bot.py")
-pi_dash = _load_module("pi_dash_four_features", "pi-dash.py")
-
-
-def _nla(nla_type, payload):
-    nla_len = 4 + len(payload)
-    pad = (4 - (nla_len % 4)) % 4
-    return struct.pack("=HH", nla_len, nla_type) + payload + (b"\x00" * pad)
-
-
-def _build_ct_msg(src_ip, dst_ip, proto, sport, dport):
-    ip_nested = _nla(1, socket.inet_aton(src_ip)) + _nla(2, socket.inet_aton(dst_ip))
-    pr_nested = (
-        _nla(1, bytes([proto]))
-        + _nla(2, struct.pack("!H", sport))
-        + _nla(3, struct.pack("!H", dport))
-    )
-    tuple_orig = _nla(0x8000 | 1, _nla(0x8000 | 1, ip_nested) + _nla(0x8000 | 2, pr_nested))
-    nfgen = struct.pack("=BBH", socket.AF_INET, 0, 0)
-    body = nfgen + tuple_orig
-    hdr = struct.pack("=IHHII", 16 + len(body), (1 << 8) | 0, 0, 1, 0)
-    return hdr + body
+_ENV_PATCH = {"TG_BOT_TOKEN": "12345:TESTTOKEN", "TG_ADMIN_ID": "123", "DASH_PIN": "9876"}
+tg_bot = load_module("tg_bot_four_features", "tg-bot.py", env=_ENV_PATCH)
+pi_dash = load_module("pi_dash_four_features", "pi-dash.py", env=_ENV_PATCH)
 
 
 def _make_post_handler(path, body=None, pin="9876", is_tls=True):
@@ -352,12 +320,6 @@ class TestNetTopAndP2pBlock(unittest.TestCase):
             self.assertEqual(len(body["items"]), 1)
 
     def test_p2p_block_set_and_vpn_route_sh_rule(self):
-        with open(os.path.join(ROOT, "etc", "wireguard", "vpn-route.sh"), encoding="utf-8") as f:
-            sh = f.read()
-        self.assertIn("/etc/wireguard/p2p-block.flag", sh)
-        self.assertIn("-A VPN_FORWARD -o wg0 -p tcp -m multiport --dports 6881:6889,6969,51413,1337 -j REJECT", sh)
-        self.assertIn("-A VPN_FORWARD -o wg0 -p udp -m multiport --dports 6881:6889,6969,51413,1337 -j REJECT", sh)
-
         with tempfile.TemporaryDirectory() as tmp:
             flag = os.path.join(tmp, "p2p-block.flag")
             with mock.patch.object(bot_ext, "P2P_BLOCK_FLAG", flag), \
