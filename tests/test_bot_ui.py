@@ -1747,6 +1747,71 @@ class TestStressAndUxFixes(unittest.TestCase):
         self.assertFalse(tg_bot._ctl_restart_lock.locked())
         self.assertIn("занят", edits[-1])
 
+    def test_callback_dispatch_tables_order_and_coverage(self):
+        self.assertTrue(tg_bot._CB_EXACT)
+        for key, handler in tg_bot._CB_EXACT.items():
+            self.assertIsInstance(key, str)
+            self.assertTrue(callable(handler), key)
+
+        prefix_index = {}
+        for idx, (prefix, handler) in enumerate(tg_bot._CB_PREFIXES):
+            self.assertTrue(callable(handler), repr(prefix))
+            for item in (prefix if isinstance(prefix, tuple) else (prefix,)):
+                self.assertNotIn(item, prefix_index)
+                prefix_index[item] = idx
+
+        self.assertLess(prefix_index["wg:prof:go:"], prefix_index["wg:prof:"])
+        for specific in ("rule:list:", "rule:delok:", "rule:del:"):
+            self.assertLess(prefix_index[specific], prefix_index["rule:"])
+        self.assertLess(prefix_index["nd:mute:toggle:"], prefix_index["nd:"])
+
+        with mock.patch.object(tg_bot, "api") as m_api, \
+             mock.patch.object(tg_bot, "edit_msg") as m_edit, \
+             mock.patch.object(tg_bot, "_ack_alerts_on_interaction") as m_ack:
+            tg_bot.handle_callback(self._fresh_cq("unknown:noop:test"))
+        m_ack.assert_called_once_with(skip_markup_mid=None)
+        m_api.assert_not_called()
+        m_edit.assert_not_called()
+
+    def test_text_dispatch_tables_coverage_and_case_sensitivity(self):
+        self.assertTrue(tg_bot._TEXT_EXACT_CASE)
+        self.assertTrue(tg_bot._TEXT_EXACT)
+        self.assertTrue(tg_bot._TEXT_PREFIXES)
+        for key, handler in tg_bot._TEXT_EXACT_CASE.items():
+            self.assertIsInstance(key, str)
+            self.assertTrue(callable(handler), key)
+        for key, handler in tg_bot._TEXT_EXACT.items():
+            self.assertIsInstance(key, str)
+            self.assertEqual(key, key.lower(), key)
+            self.assertTrue(callable(handler), key)
+
+        prefixes = []
+        for prefix, handler in tg_bot._TEXT_PREFIXES:
+            self.assertTrue(callable(handler), repr(prefix))
+            for item in (prefix if isinstance(prefix, tuple) else (prefix,)):
+                self.assertEqual(item, item.lower(), item)
+                self.assertNotIn(item, prefixes)
+                prefixes.append(item)
+        for key in tg_bot._TEXT_EXACT:
+            for item in prefixes:
+                self.assertFalse(key.startswith(item), f"{key!r} overlaps prefix {item!r}")
+            self.assertIsNone(tg_bot._TEXT_SUB_RE.match(key), f"{key!r} overlaps _TEXT_SUB_RE")
+
+        with mock.patch.object(tg_bot, "_ui") as m_ui, \
+             mock.patch.object(tg_bot, "_heavy") as m_heavy, \
+             mock.patch.object(tg_bot, "msg") as m_msg, \
+             mock.patch.object(bot_ext, "is_xray_target", return_value=False):
+            self.assertIs(tg_bot.handle_text("/START"), False)
+            m_ui.assert_not_called()
+            m_heavy.assert_not_called()
+            m_msg.assert_not_called()
+            self.assertIs(tg_bot.handle_text("completely unknown text"), False)
+            m_ui.assert_not_called()
+            m_heavy.assert_not_called()
+            m_msg.assert_not_called()
+            self.assertIs(tg_bot.handle_text("/start"), False)
+            m_ui.assert_called_once_with(tg_bot._send_start_hub)
+
 
 if __name__ == "__main__":
     unittest.main()
