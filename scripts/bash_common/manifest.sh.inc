@@ -1,0 +1,26 @@
+MANIFEST=(
+    "opt/bot_ext.py:644"
+    "opt/pi-dash.py:644"
+    "opt/tg-bot.py:644"
+    "etc/wireguard/vpn-route.sh:755"
+    "usr/local/bin/ai-node.sh:755"
+    "usr/local/bin/usb-eth-recover.sh:755"
+    "etc/modules-load.d/nf_conntrack.conf:644"
+    "etc/sysctl.d/99-net-tune.conf:644"
+    "etc/systemd/system.conf.d/10-watchdog.conf:644"
+    "etc/systemd/system/AdGuardHome.service:644"
+    "etc/systemd/system/pi-dash.service:644"
+    "etc/systemd/system/tg-bot.service:644"
+    "etc/systemd/system/usb-eth-recover.service:644"
+    "etc/systemd/system/xray-ai.service:644"
+    "etc/systemd/system/AdGuardHome.service.d/respawn.conf:644"
+    "etc/systemd/system/pi-dash.service.d/respawn.conf:644"
+    "etc/systemd/system/tg-bot.service.d/respawn.conf:644"
+    "etc/systemd/system/xray-ai.service.d/respawn.conf:644"
+    "etc/systemd/system/tailscaled.service.d/vpn-route.conf:644"
+    "etc/systemd/system/wg-quick@wg0.service.d/restart.conf:644"
+)
+if [ "$VPNPI_PROFILE" = "low-mem" ]; then
+    MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")
+    MANIFEST+=("etc/systemd/journald.conf.d/00-volatile.conf:644")
+fi

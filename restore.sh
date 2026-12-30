@@ -87,6 +87,7 @@ AGH_BIN="/opt/AdGuardHome/AdGuardHome"
 AGH_ADAPTED=0
 AGH_ADAPTED_FILE=""
 
+# BEGIN GENERATED: env_reader
 _read_env_value() {
     local file="$1"
     local target_key="$2"
@@ -118,14 +119,64 @@ _read_env_value() {
     [ "$found" -eq 1 ] || return 1
     printf '%s' "$result"
 }
+# END GENERATED: env_reader
 
+# BEGIN GENERATED: net_route_detect
+_detect_default_route_if() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; has_via = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via") has_via = 1
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (has_via) { print dev; found = 1; exit }
+            if (!fallback) fallback = dev
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true
+}
+
+_detect_default_route_if_gw() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; via = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via" && i + 1 <= NF) via = $(i + 1)
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (via != "") { print dev " " via; found = 1; exit }
+            if (!fallback) fallback = dev " "
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true
+}
+
+_detect_default_route_gw() {
+    local dev="${1:-}"
+    command -v ip >/dev/null 2>&1 || return 0
+    if [ -n "$dev" ]; then
+        ip -4 route show default dev "$dev" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true
+    else
+        ip -4 route show default 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true
+    fi
+}
+# END GENERATED: net_route_detect
+
+# BEGIN GENERATED: cli_ui
 _trim_reply() {
-    local v="$1"
+    local LC_ALL=C v="${1-}"
     v="${v//$'\r'/}"
+    v="${v//[[:cntrl:]]/}"
     v="${v#"${v%%[![:space:]]*}"}"
     v="${v%"${v##*[![:space:]]}"}"
     printf '%s' "$v"
 }
+# END GENERATED: cli_ui
 
 unit_load_state() {
     local unit="$1" ls=""
@@ -140,6 +191,7 @@ unit_load_state() {
     fi
 }
 
+# BEGIN GENERATED: ssh_keys
 _has_authorized_key_file() {
     local keyfile="$1"
     [ -f "$keyfile" ] && [ ! -L "$keyfile" ] && [ -s "$keyfile" ] || return 1
@@ -180,7 +232,9 @@ find_ssh_authorized_keys() {
     fi
     return 1
 }
+# END GENERATED: ssh_keys
 
+# BEGIN GENERATED: wg0_postup
 wg0_is_configured() {
     local conf="/etc/wireguard/wg0.conf"
     [ -f "$conf" ] && [ ! -L "$conf" ] && [ -s "$conf" ] || return 1
@@ -190,84 +244,6 @@ wg0_is_configured() {
     grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*$' "$conf" || return 1
     grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*[^[:space:]]+' "$conf" || return 1
     return 0
-}
-
-_wg0_has_domain_endpoint() {
-    local conf="${1:-/etc/wireguard/wg0.conf}"
-    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -r "$conf" ] || return 1
-    command -v python3 >/dev/null 2>&1 || return 1
-    python3 - "$conf" <<'PY'
-import ipaddress, re, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
-        txt = f.read()
-except OSError:
-    raise SystemExit(1)
-for line in txt.splitlines():
-    s = line.split("#", 1)[0].strip()
-    m = re.match(r"^Endpoint\s*=\s*(.+)$", s, re.I)
-    if not m:
-        continue
-    val = m.group(1).strip()
-    if val.startswith("["):
-        end = val.find("]")
-        if end == -1:
-            raise SystemExit(0)
-        host = val[1:end]
-    elif val.count(":") == 1:
-        host = val.rsplit(":", 1)[0]
-    else:
-        host = val
-    host = host.strip()
-    if not host:
-        continue
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        raise SystemExit(0)
-raise SystemExit(1)
-PY
-}
-
-_resolv_conf_has_nameserver() {
-    local rf="${1:-/etc/resolv.conf}"
-    [ -f "$rf" ] && [ -r "$rf" ] || return 1
-    grep -Eq '^[[:space:]]*nameserver[[:space:]]+[^[:space:]#]+' "$rf"
-}
-
-_check_resolv_for_wg0() {
-    local resolv_conf="${1:-/etc/resolv.conf}"
-    local wg0_conf="${2:-/etc/wireguard/wg0.conf}"
-    local gw_hint="${3:-}"
-    local managed_by_resolved=0
-    if ! _wg0_has_domain_endpoint "$wg0_conf"; then
-        return 0
-    fi
-    if _resolv_conf_has_nameserver "$resolv_conf"; then
-        return 0
-    fi
-    if [ -L "$resolv_conf" ]; then
-        case "$(readlink "$resolv_conf" 2>/dev/null || true)" in
-            *systemd/resolve/*) managed_by_resolved=1 ;;
-        esac
-    fi
-    if [ "$managed_by_resolved" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-        managed_by_resolved=1
-    fi
-    if [ -z "$gw_hint" ]; then
-        gw_hint=$(_read_env_value /etc/vpnpi/install.env GW_IP 2>/dev/null || true)
-    fi
-    if [ -z "$gw_hint" ] && command -v ip >/dev/null 2>&1; then
-        gw_hint=$(ip -4 route show default 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true)
-    fi
-    [ -n "$gw_hint" ] || gw_hint="<GW_IP>"
-    echo "[WARN] wg-quick@wg0 skipped: ${resolv_conf} is missing or has no working nameserver while ${wg0_conf} uses a domain Endpoint" >&2
-    if [ "$managed_by_resolved" -eq 1 ]; then
-        echo "[WARN] Safe step: ${resolv_conf} appears managed by systemd-resolved; restore DNS resolution first, then run: sudo systemctl enable --now wg-quick@wg0" >&2
-    else
-        echo "[WARN] Safe step: add working nameservers to ${resolv_conf} (e.g. 'nameserver 127.0.0.1' and 'nameserver ${gw_hint}'), then run: sudo systemctl enable --now wg-quick@wg0" >&2
-    fi
-    return 1
 }
 
 ensure_wg0_postup_skip_ru_download() {
@@ -562,7 +538,89 @@ PY
     fi
     return 0
 }
+# END GENERATED: wg0_postup
 
+# BEGIN GENERATED: wg0_resolv
+_wg0_has_domain_endpoint() {
+    local conf="${1:-/etc/wireguard/wg0.conf}"
+    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -r "$conf" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$conf" <<'PY'
+import ipaddress, re, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+        txt = f.read()
+except OSError:
+    raise SystemExit(1)
+for line in txt.splitlines():
+    s = line.split("#", 1)[0].strip()
+    m = re.match(r"^Endpoint\s*=\s*(.+)$", s, re.I)
+    if not m:
+        continue
+    val = m.group(1).strip()
+    if val.startswith("["):
+        end = val.find("]")
+        if end == -1:
+            raise SystemExit(0)
+        host = val[1:end]
+    elif val.count(":") == 1:
+        host = val.rsplit(":", 1)[0]
+    else:
+        host = val
+    host = host.strip()
+    if not host:
+        continue
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+_resolv_conf_has_nameserver() {
+    local rf="${1:-/etc/resolv.conf}"
+    [ -f "$rf" ] && [ -r "$rf" ] || return 1
+    grep -Eq '^[[:space:]]*nameserver[[:space:]]+[^[:space:]#]+' "$rf"
+}
+
+_check_resolv_for_wg0() {
+    local resolv_conf="${1:-/etc/resolv.conf}"
+    local wg0_conf="${2:-/etc/wireguard/wg0.conf}"
+    local gw_hint="${3:-}"
+    local managed_by_resolved=0
+    if ! _wg0_has_domain_endpoint "$wg0_conf"; then
+        return 0
+    fi
+    if _resolv_conf_has_nameserver "$resolv_conf"; then
+        return 0
+    fi
+    if [ -L "$resolv_conf" ]; then
+        case "$(readlink "$resolv_conf" 2>/dev/null || true)" in
+            *systemd/resolve/*) managed_by_resolved=1 ;;
+        esac
+    fi
+    if [ "$managed_by_resolved" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        managed_by_resolved=1
+    fi
+    if [ -z "$gw_hint" ]; then
+        gw_hint=$(_read_env_value /etc/vpnpi/install.env GW_IP 2>/dev/null || true)
+    fi
+    if [ -z "$gw_hint" ] && command -v ip >/dev/null 2>&1; then
+        gw_hint=$(_detect_default_route_gw || true)
+    fi
+    [ -n "$gw_hint" ] || gw_hint="<GW_IP>"
+    echo "[WARN] wg-quick@wg0 skipped: ${resolv_conf} is missing or has no working nameserver while ${wg0_conf} uses a domain Endpoint" >&2
+    if [ "$managed_by_resolved" -eq 1 ]; then
+        echo "[WARN] Safe step: ${resolv_conf} appears managed by systemd-resolved; restore DNS resolution first, then run: sudo systemctl enable --now wg-quick@wg0" >&2
+    else
+        echo "[WARN] Safe step: add working nameservers to ${resolv_conf} (e.g. 'nameserver 127.0.0.1' and 'nameserver ${gw_hint}'), then run: sudo systemctl enable --now wg-quick@wg0" >&2
+    fi
+    return 1
+}
+# END GENERATED: wg0_resolv
+
+# BEGIN GENERATED: hw_rpi
 _is_rpi_zero() {
     local model_file="${VPNPI_DT_MODEL_FILE:-/proc/device-tree/model}"
     local model=""
@@ -583,102 +641,6 @@ _is_rpi_host() {
         *"Raspberry Pi"*) return 0 ;;
         *) return 1 ;;
     esac
-}
-
-_write_dropin_file() {
-    local dst="$1"
-    local content="$2"
-    local dir tmp
-    dir=$(dirname "$dst")
-    mkdir -p "$dir"
-    chmod 755 "$dir"
-    chown root:root "$dir"
-    tmp=$(mktemp "${dir}/.vpnpi-dropin.XXXXXX")
-    if ! {
-        printf '%s' "$content" > "$tmp" && chmod 644 "$tmp" && chown root:root "$tmp" && mv -f -- "$tmp" "$dst"
-    }; then
-        rm -f -- "$tmp"
-        echo "[FAIL] Failed to write ${dst}" >&2
-        return 1
-    fi
-}
-
-ensure_standard_mem_dropin() {
-    local root_prefix="${VPNPI_TARGET_ROOT:-}"
-    local dst="${VPNPI_STD_MEM_DROPIN_DST:-${root_prefix}/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf}"
-    if [ "${HOST_IS_STANDARD:-0}" -eq 1 ]; then
-        _write_dropin_file "$dst" $'[Service]\nMemoryHigh=256M\nMemoryMax=384M\n' || return 1
-        echo "  [OK] ${dst} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
-        if [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
-            _write_dropin_file "${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=256MiB"\nMemoryHigh=320M\nMemoryMax=512M\n' || return 1
-            echo "  [OK] ${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf (root:root 644)"
-            _write_dropin_file "${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=192MiB"\nMemoryHigh=256M\nMemoryMax=384M\n' || return 1
-            echo "  [OK] ${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf (root:root 644)"
-            _write_dropin_file "${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" $'[Service]\nMemoryHigh=160M\nMemoryMax=256M\n' || return 1
-            echo "  [OK] ${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf (root:root 644)"
-            _write_dropin_file "${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf" $'[Journal]\nStorage=persistent\nSystemMaxUse=100M\nSystemKeepFree=500M\nMaxRetentionSec=14day\n' || return 1
-            echo "  [OK] ${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf (root:root 644)"
-            for _low_rm in \
-                "${root_prefix}/etc/sysctl.d/98-low-mem.conf" \
-                "${root_prefix}/etc/sysctl.d/98-rpi.conf" \
-                "${root_prefix}/etc/systemd/journald.conf.d/00-volatile.conf"; do
-                if [ -e "$_low_rm" ] || [ -L "$_low_rm" ]; then
-                    rm -f -- "$_low_rm"
-                    echo "  [REMOVE] ${_low_rm} (not used on standard host)"
-                fi
-            done
-        fi
-    elif [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
-        rm -f -- \
-            "${root_prefix}/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf" \
-            "${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" \
-            "${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" \
-            "${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" \
-            "${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf"
-    fi
-    if [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
-        local wd_dst="${root_prefix}/etc/systemd/system.conf.d/20-standard-watchdog.conf"
-        if [ "${HOST_IS_STANDARD:-0}" -eq 1 ] || ! _is_rpi_host; then
-            _write_dropin_file "$wd_dst" $'[Manager]\nRuntimeWatchdogSec=60s\n' || return 1
-            echo "  [OK] ${wd_dst} (root:root 644, RuntimeWatchdogSec=60s)"
-        else
-            rm -f -- "$wd_dst"
-        fi
-    fi
-}
-
-ensure_lan_ipv6_sysctl() {
-    local root_prefix="${VPNPI_TARGET_ROOT:-}"
-    local env_file="${VPNPI_INSTALL_ENV_FILE:-${root_prefix}/etc/vpnpi/install.env}"
-    local dst="${VPNPI_LAN_IPV6_SYSCTL:-${root_prefix}/etc/sysctl.d/99-vpnpi-lan-ipv6.conf}"
-    local lan_if="${LAN_IF:-${HOST_LAN_IF:-}}"
-    if [ -z "$lan_if" ] && [ -f "$env_file" ] && [ -r "$env_file" ]; then
-        lan_if=$(_read_env_value "$env_file" "LAN_IF" || true)
-    fi
-    if [ -z "$lan_if" ] && command -v ip >/dev/null 2>&1; then
-        lan_if=$(ip -4 route show default 2>/dev/null | awk '
-            {
-                dev = ""; has_via = 0
-                for (i = 1; i <= NF; i++) {
-                    if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
-                    if ($i == "via") has_via = 1
-                }
-                if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
-                if (has_via) { print dev; found = 1; exit }
-                if (!fallback) fallback = dev
-            }
-            END { if (!found && fallback) print fallback }
-        ' || true)
-    fi
-    if [ -z "$lan_if" ] || [[ ! "$lan_if" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
-        lan_if="eth0"
-    fi
-    local sysctl_lan_if="${lan_if//./\/}"
-    _write_dropin_file "$dst" "# Disable IPv6 Router Advertisements on LAN interface (managed by vpnpi)"$'\n'"net.ipv6.conf.${sysctl_lan_if}.accept_ra = 0"$'\n' || return 1
-    echo "  [OK] ${dst} (root:root 644, net.ipv6.conf.${sysctl_lan_if}.accept_ra=0)"
-    if [ -z "$root_prefix" ] && [ -e "/proc/sys/net/ipv6/conf/${lan_if}/accept_ra" ]; then
-        sysctl -q -w "net.ipv6.conf.${sysctl_lan_if}.accept_ra=0" 2>/dev/null || true
-    fi
 }
 
 ensure_rpi_zero_dwc2() {
@@ -850,7 +812,93 @@ PY
     fi
     return 0
 }
+# END GENERATED: hw_rpi
 
+_write_dropin_file() {
+    local dst="$1"
+    local content="$2"
+    local dir tmp
+    dir=$(dirname "$dst")
+    mkdir -p "$dir"
+    chmod 755 "$dir"
+    chown root:root "$dir"
+    tmp=$(mktemp "${dir}/.vpnpi-dropin.XXXXXX")
+    if ! {
+        printf '%s' "$content" > "$tmp" && chmod 644 "$tmp" && chown root:root "$tmp" && mv -f -- "$tmp" "$dst"
+    }; then
+        rm -f -- "$tmp"
+        echo "[FAIL] Failed to write ${dst}" >&2
+        return 1
+    fi
+}
+
+ensure_standard_mem_dropin() {
+    local root_prefix="${VPNPI_TARGET_ROOT:-}"
+    local dst="${VPNPI_STD_MEM_DROPIN_DST:-${root_prefix}/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf}"
+    if [ "${HOST_IS_STANDARD:-0}" -eq 1 ]; then
+        _write_dropin_file "$dst" $'[Service]\nMemoryHigh=256M\nMemoryMax=384M\n' || return 1
+        echo "  [OK] ${dst} (root:root 644, MemoryHigh=256M/MemoryMax=384M)"
+        if [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
+            _write_dropin_file "${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=256MiB"\nMemoryHigh=320M\nMemoryMax=512M\n' || return 1
+            echo "  [OK] ${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf (root:root 644)"
+            _write_dropin_file "${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" $'[Service]\nEnvironment="GOMEMLIMIT=192MiB"\nMemoryHigh=256M\nMemoryMax=384M\n' || return 1
+            echo "  [OK] ${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf (root:root 644)"
+            _write_dropin_file "${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" $'[Service]\nMemoryHigh=160M\nMemoryMax=256M\n' || return 1
+            echo "  [OK] ${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf (root:root 644)"
+            _write_dropin_file "${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf" $'[Journal]\nStorage=persistent\nSystemMaxUse=100M\nSystemKeepFree=500M\nMaxRetentionSec=14day\n' || return 1
+            echo "  [OK] ${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf (root:root 644)"
+            for _low_rm in \
+                "${root_prefix}/etc/sysctl.d/98-low-mem.conf" \
+                "${root_prefix}/etc/sysctl.d/98-rpi.conf" \
+                "${root_prefix}/etc/systemd/journald.conf.d/00-volatile.conf"; do
+                if [ -e "$_low_rm" ] || [ -L "$_low_rm" ]; then
+                    rm -f -- "$_low_rm"
+                    echo "  [REMOVE] ${_low_rm} (not used on standard host)"
+                fi
+            done
+        fi
+    elif [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
+        rm -f -- \
+            "${root_prefix}/etc/systemd/system/tg-bot.service.d/90-standard-mem.conf" \
+            "${root_prefix}/etc/systemd/system/AdGuardHome.service.d/90-standard-mem.conf" \
+            "${root_prefix}/etc/systemd/system/xray-ai.service.d/90-standard-mem.conf" \
+            "${root_prefix}/etc/systemd/system/pi-dash.service.d/90-standard-mem.conf" \
+            "${root_prefix}/etc/systemd/journald.conf.d/10-standard-journal.conf"
+    fi
+    if [ -z "${VPNPI_STD_MEM_DROPIN_DST:-}" ]; then
+        local wd_dst="${root_prefix}/etc/systemd/system.conf.d/20-standard-watchdog.conf"
+        if [ "${HOST_IS_STANDARD:-0}" -eq 1 ] || ! _is_rpi_host; then
+            _write_dropin_file "$wd_dst" $'[Manager]\nRuntimeWatchdogSec=60s\n' || return 1
+            echo "  [OK] ${wd_dst} (root:root 644, RuntimeWatchdogSec=60s)"
+        else
+            rm -f -- "$wd_dst"
+        fi
+    fi
+}
+
+ensure_lan_ipv6_sysctl() {
+    local root_prefix="${VPNPI_TARGET_ROOT:-}"
+    local env_file="${VPNPI_INSTALL_ENV_FILE:-${root_prefix}/etc/vpnpi/install.env}"
+    local dst="${VPNPI_LAN_IPV6_SYSCTL:-${root_prefix}/etc/sysctl.d/99-vpnpi-lan-ipv6.conf}"
+    local lan_if="${LAN_IF:-${HOST_LAN_IF:-}}"
+    if [ -z "$lan_if" ] && [ -f "$env_file" ] && [ -r "$env_file" ]; then
+        lan_if=$(_read_env_value "$env_file" "LAN_IF" || true)
+    fi
+    if [ -z "$lan_if" ] && command -v ip >/dev/null 2>&1; then
+        lan_if=$(_detect_default_route_if || true)
+    fi
+    if [ -z "$lan_if" ] || [[ ! "$lan_if" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
+        lan_if="eth0"
+    fi
+    local sysctl_lan_if="${lan_if//./\/}"
+    _write_dropin_file "$dst" "# Disable IPv6 Router Advertisements on LAN interface (managed by vpnpi)"$'\n'"net.ipv6.conf.${sysctl_lan_if}.accept_ra = 0"$'\n' || return 1
+    echo "  [OK] ${dst} (root:root 644, net.ipv6.conf.${sysctl_lan_if}.accept_ra=0)"
+    if [ -z "$root_prefix" ] && [ -e "/proc/sys/net/ipv6/conf/${lan_if}/accept_ra" ]; then
+        sysctl -q -w "net.ipv6.conf.${sysctl_lan_if}.accept_ra=0" 2>/dev/null || true
+    fi
+}
+
+# BEGIN GENERATED: svc_configured
 tg_bot_is_configured() {
     local envf="/etc/default/tg-bot"
     local tok="" adm=""
@@ -868,13 +916,13 @@ tg_bot_is_configured() {
     return 0
 }
 
-xray_is_configured() {
+xray_cfg_has_placeholders() {
     local cfg="/etc/xray/config.json"
-    [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ -s "$cfg" ] || return 1
+    [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ -s "$cfg" ] || return 0
     if grep -Eqi 'YOUR_[A-Z0-9_]+|CHANGE_ME|00000000-0000-0000-0000-000000000000|<[^>]+>' "$cfg"; then
-        return 1
+        return 0
     fi
-    python3 - "$cfg" <<'PY' >/dev/null 2>&1 || return 1
+    python3 - "$cfg" <<'PY' >/dev/null 2>&1 || return 0
 import json, sys
 PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
 def is_bad_addr(addr):
@@ -882,12 +930,9 @@ def is_bad_addr(addr):
     return (not s) or s in PLACEHOLDER_DOMAINS or any(s.endswith("." + d) for d in PLACEHOLDER_DOMAINS)
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     data = json.load(f)
-if not isinstance(data, dict) or not data.get("inbounds") or not data.get("outbounds"):
+if not isinstance(data, dict) or not data.get("inbounds") or not isinstance(data.get("outbounds"), list) or not data.get("outbounds"):
     raise SystemExit(1)
-obs = data.get("outbounds")
-if not isinstance(obs, list):
-    raise SystemExit(1)
-vless_obs = [ob for ob in obs if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
+vless_obs = [ob for ob in data["outbounds"] if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
 if vless_obs:
     has_real = False
     for ob in vless_obs:
@@ -908,11 +953,116 @@ if vless_obs:
     if not has_real:
         raise SystemExit(1)
 PY
+    return 1
+}
+
+xray_is_configured() {
+    local cfg="/etc/xray/config.json"
+    if xray_cfg_has_placeholders; then
+        return 1
+    fi
     if [ -x "$XRAY_BIN" ]; then
-        "$XRAY_BIN" run -test -c "$cfg" >/dev/null 2>&1 || return 1
+        GOMEMLIMIT="${XRAY_TEMP_GOMEMLIMIT:-64MiB}" "$XRAY_BIN" run -test -c "$cfg" >/dev/null 2>&1 || return 1
     fi
     return 0
 }
+# END GENERATED: svc_configured
+
+# BEGIN GENERATED: xray_migrate
+_xray_migrate_vnext_to_flat() {
+    local src_path="$1"
+    local dst_path="$2"
+    python3 - "$src_path" "$dst_path" <<'PY'
+import json, os, re, sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+PLACEHOLDER_RE = re.compile(r"(?:YOUR_[A-Z0-9_]+|CHANGE_ME|00000000-0000-0000-0000-000000000000|<[^>]+>)", re.I)
+PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
+
+def is_bad_addr(addr):
+    s = str(addr or "").strip().lower().strip("[]").rstrip(".")
+    return (not s) or s in PLACEHOLDER_DOMAINS or any(s.endswith("." + d) for d in PLACEHOLDER_DOMAINS)
+
+def migrate_vnext_to_flat(cfg):
+    if not isinstance(cfg, dict):
+        return False
+    outbounds = cfg.get("outbounds")
+    if not isinstance(outbounds, list):
+        return False
+    changed = False
+    for ob in outbounds:
+        if not isinstance(ob, dict):
+            continue
+        if str(ob.get("protocol") or "").strip().lower() != "vless":
+            continue
+        settings = ob.get("settings")
+        if not isinstance(settings, dict) or "vnext" not in settings:
+            continue
+        vnext = settings.get("vnext")
+        if not isinstance(vnext, list):
+            continue
+        new_s = {}
+        if vnext and isinstance(vnext[0], dict):
+            vn0 = vnext[0]
+            if "address" in vn0 and vn0.get("address") is not None:
+                new_s["address"] = vn0["address"]
+            if "port" in vn0 and vn0.get("port") is not None:
+                new_s["port"] = vn0["port"]
+            users = vn0.get("users")
+            if isinstance(users, list) and users and isinstance(users[0], dict):
+                u0 = users[0]
+                if "id" in u0 and u0.get("id") is not None:
+                    new_s["id"] = u0["id"]
+                enc = u0.get("encryption")
+                new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
+                flow = u0.get("flow")
+                if isinstance(flow, str) and flow:
+                    new_s["flow"] = flow
+                if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+                    new_s["level"] = u0["level"]
+            for k, v in settings.items():
+                if k != "vnext" and k not in new_s:
+                    new_s[k] = v
+            ob["settings"] = new_s
+            changed = True
+        elif not vnext:
+            for k, v in settings.items():
+                if k != "vnext":
+                    new_s[k] = v
+            ob["settings"] = new_s
+            changed = True
+    return changed
+
+def is_configured(raw_txt, cfg):
+    if not raw_txt.strip() or PLACEHOLDER_RE.search(raw_txt):
+        return False
+    if not isinstance(cfg, dict) or not cfg.get("inbounds") or not isinstance(cfg.get("outbounds"), list) or not cfg.get("outbounds"):
+        return False
+    vless_obs = [ob for ob in cfg["outbounds"] if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
+    if not vless_obs:
+        return True
+    for ob in vless_obs:
+        st = ob.get("settings")
+        if not isinstance(st, dict):
+            continue
+        if not is_bad_addr(st.get("address")) and str(st.get("id") or "").strip():
+            return True
+    return False
+
+with open(src_path, "r", encoding="utf-8") as f:
+    raw = f.read()
+data = json.loads(raw)
+if migrate_vnext_to_flat(data):
+    out_txt = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+        out.write(out_txt)
+    print("configured" if is_configured(out_txt, data) else "template")
+    raise SystemExit(10)
+print("configured" if is_configured(raw, data) else "template")
+PY
+}
+# END GENERATED: xray_migrate
 
 cleanup_tmp() {
     local rc=$?
@@ -1277,19 +1427,7 @@ if [ "$KEEP_NETWORK" -eq 0 ] && [ "$OVERWRITE_NETWORK" -eq 0 ] && { [ -n "$nm_en
     def_if=""
     def_ip=""
     if command -v ip >/dev/null 2>&1; then
-        def_route_line=$(ip -4 route show default 2>/dev/null | awk '
-            {
-                dev = ""; has_via = 0
-                for (i = 1; i <= NF; i++) {
-                    if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
-                    if ($i == "via") has_via = 1
-                }
-                if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
-                if (has_via) { print dev; found = 1; exit }
-                if (!fallback) fallback = dev
-            }
-            END { if (!found && fallback) print fallback }
-        ' || true)
+        def_route_line=$(_detect_default_route_if || true)
         def_if="${def_route_line%% *}"
         if [ -n "$def_if" ]; then
             def_ip=$(ip -4 -o addr show dev "$def_if" scope global 2>/dev/null | awk 'NR==1 {sub(/\/.*/, "", $4); print $4; exit}' || true)
@@ -1382,19 +1520,7 @@ if [ "$KEEP_NETWORK" -eq 1 ] && [ -f "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yam
     fi
     if command -v ip >/dev/null 2>&1; then
         if [ -z "$HOST_LAN_IF" ]; then
-            HOST_LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
-                {
-                    dev = ""; has_via = 0
-                    for (i = 1; i <= NF; i++) {
-                        if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
-                        if ($i == "via") has_via = 1
-                    }
-                    if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
-                    if (has_via) { print dev; found = 1; exit }
-                    if (!fallback) fallback = dev
-                }
-                END { if (!found && fallback) print fallback }
-            ' || true)
+            HOST_LAN_IF=$(_detect_default_route_if || true)
         fi
         if [ -n "$HOST_LAN_IF" ]; then
             host_addr_cidr=$(ip -4 -o addr show dev "$HOST_LAN_IF" scope global 2>/dev/null | awk 'NR==1 {print $4; exit}' || true)
@@ -1783,97 +1909,7 @@ fi
 if [ -f /etc/xray/config.json ] && [ ! -L /etc/xray/config.json ]; then
     xray_mig_tmp="$STAGE_DIR/xray-config-migrated.json"
     xray_mig_rc=0
-    xray_mig_state=$(python3 - /etc/xray/config.json "$xray_mig_tmp" <<'PY'
-import json, os, re, sys
-
-src_path, dst_path = sys.argv[1], sys.argv[2]
-PLACEHOLDER_RE = re.compile(r"(?:YOUR_[A-Z0-9_]+|CHANGE_ME|00000000-0000-0000-0000-000000000000|<[^>]+>)", re.I)
-PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
-
-def is_bad_addr(addr):
-    s = str(addr or "").strip().lower().strip("[]").rstrip(".")
-    return (not s) or s in PLACEHOLDER_DOMAINS or any(s.endswith("." + d) for d in PLACEHOLDER_DOMAINS)
-
-def migrate_vnext_to_flat(cfg):
-    if not isinstance(cfg, dict):
-        return False
-    outbounds = cfg.get("outbounds")
-    if not isinstance(outbounds, list):
-        return False
-    changed = False
-    for ob in outbounds:
-        if not isinstance(ob, dict):
-            continue
-        if str(ob.get("protocol") or "").strip().lower() != "vless":
-            continue
-        settings = ob.get("settings")
-        if not isinstance(settings, dict) or "vnext" not in settings:
-            continue
-        vnext = settings.get("vnext")
-        if not isinstance(vnext, list):
-            continue
-        new_s = {}
-        if vnext and isinstance(vnext[0], dict):
-            vn0 = vnext[0]
-            if "address" in vn0 and vn0.get("address") is not None:
-                new_s["address"] = vn0["address"]
-            if "port" in vn0 and vn0.get("port") is not None:
-                new_s["port"] = vn0["port"]
-            users = vn0.get("users")
-            if isinstance(users, list) and users and isinstance(users[0], dict):
-                u0 = users[0]
-                if "id" in u0 and u0.get("id") is not None:
-                    new_s["id"] = u0["id"]
-                enc = u0.get("encryption")
-                new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
-                flow = u0.get("flow")
-                if isinstance(flow, str) and flow:
-                    new_s["flow"] = flow
-                if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
-                    new_s["level"] = u0["level"]
-            for k, v in settings.items():
-                if k != "vnext" and k not in new_s:
-                    new_s[k] = v
-            ob["settings"] = new_s
-            changed = True
-        elif not vnext:
-            for k, v in settings.items():
-                if k != "vnext":
-                    new_s[k] = v
-            ob["settings"] = new_s
-            changed = True
-    return changed
-
-def is_configured(raw_txt, cfg):
-    if not raw_txt.strip() or PLACEHOLDER_RE.search(raw_txt):
-        return False
-    if not isinstance(cfg, dict) or not cfg.get("inbounds") or not isinstance(cfg.get("outbounds"), list) or not cfg.get("outbounds"):
-        return False
-    vless_obs = [ob for ob in cfg["outbounds"] if isinstance(ob, dict) and str(ob.get("protocol") or "").strip().lower() == "vless"]
-    if not vless_obs:
-        return True
-    for ob in vless_obs:
-        st = ob.get("settings")
-        if not isinstance(st, dict):
-            continue
-        if not is_bad_addr(st.get("address")) and str(st.get("id") or "").strip():
-            return True
-    return False
-
-with open(src_path, "r", encoding="utf-8") as f:
-    raw = f.read()
-data = json.loads(raw)
-migrated = migrate_vnext_to_flat(data)
-if migrated:
-    out_txt = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
-        out.write(out_txt)
-    print("configured" if is_configured(out_txt, data) else "template")
-    raise SystemExit(10)
-print("configured" if is_configured(raw, data) else "template")
-PY
-) || xray_mig_rc=$?
+    xray_mig_state=$(_xray_migrate_vnext_to_flat /etc/xray/config.json "$xray_mig_tmp") || xray_mig_rc=$?
     xray_gomem="64MiB"
     if [ -r /proc/meminfo ]; then
         mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)

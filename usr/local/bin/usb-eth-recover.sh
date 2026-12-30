@@ -22,6 +22,7 @@ _log() {
     fi
 }
 
+# BEGIN GENERATED: env_reader
 _read_env_value() {
     local file="$1"
     local target_key="$2"
@@ -53,6 +54,7 @@ _read_env_value() {
     [ "$found" -eq 1 ] || return 1
     printf '%s' "$result"
 }
+# END GENERATED: env_reader
 
 _wait_iface() {
     local iface="$1"

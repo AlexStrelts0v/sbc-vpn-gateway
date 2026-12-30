@@ -11,6 +11,7 @@ for arg in "$@"; do
     esac
 done
 
+# BEGIN GENERATED: ip_validate
 _is_valid_ipv4() {
     local ip="$1" o1 o2 o3 o4 o
     [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
@@ -23,7 +24,7 @@ _is_valid_ipv4() {
             return 1
         fi
     done
-    return 0
+    [ "$ip" != "0.0.0.0" ] && [ "$ip" != "255.255.255.255" ]
 }
 
 _is_valid_ipv4_cidr() {
@@ -34,6 +35,53 @@ _is_valid_ipv4_cidr() {
     [[ "$prefix" =~ ^([89]|[12][0-9]|3[0-2])$ ]] || return 1
     _is_valid_ipv4 "$ip"
 }
+# END GENERATED: ip_validate
+
+# BEGIN GENERATED: net_route_detect
+_detect_default_route_if() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; has_via = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via") has_via = 1
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (has_via) { print dev; found = 1; exit }
+            if (!fallback) fallback = dev
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true
+}
+
+_detect_default_route_if_gw() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; via = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via" && i + 1 <= NF) via = $(i + 1)
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (via != "") { print dev " " via; found = 1; exit }
+            if (!fallback) fallback = dev " "
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true
+}
+
+_detect_default_route_gw() {
+    local dev="${1:-}"
+    command -v ip >/dev/null 2>&1 || return 0
+    if [ -n "$dev" ]; then
+        ip -4 route show default dev "$dev" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true
+    else
+        ip -4 route show default 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true
+    fi
+}
+# END GENERATED: net_route_detect
 
 _load_install_env() {
     local env_file="/etc/vpnpi/install.env"
@@ -100,25 +148,13 @@ if [ "$FLUSH_ONLY" -eq 0 ]; then
     if [ -n "$ENV_LAN_IF" ]; then
         LAN_IF="$ENV_LAN_IF"
     else
-        LAN_IF=$(ip -4 route show default 2>/dev/null | awk '
-            {
-                dev = ""; has_via = 0
-                for (i = 1; i <= NF; i++) {
-                    if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
-                    if ($i == "via") has_via = 1
-                }
-                if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
-                if (has_via) { print dev; found = 1; exit }
-                if (!fallback) fallback = dev
-            }
-            END { if (!found && fallback) print fallback }
-        ' || true)
+        LAN_IF=$(_detect_default_route_if || true)
         LAN_IF=${LAN_IF:-eth0}
     fi
     if [ -n "$ENV_GW_IP" ]; then
         GW_IP="$ENV_GW_IP"
     else
-        GW_IP=$(ip -4 route show default dev "$LAN_IF" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true)
+        GW_IP=$(_detect_default_route_gw "$LAN_IF" || true)
         GW_IP=${GW_IP:-192.168.0.1}
     fi
     if [ ! -d "/sys/class/net/${LAN_IF}" ]; then

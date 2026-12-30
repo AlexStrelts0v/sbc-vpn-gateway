@@ -624,7 +624,7 @@ class TestUpdateSh(unittest.TestCase):
         for tok in ("should_run_vpn_route()", "wg0_is_configured", "90-standard-mem.conf", "--check-config -c /opt/AdGuardHome/AdGuardHome.yaml -w /opt/AdGuardHome"):
             self.assertIn(tok, self.text)
         # Runtime test of update.sh embedded migration/configured classifier
-        code = _extract_python_heredoc(self.text, r'mig_state=\$\(python3 - "\$XRAY_CFG" "\$migrated_tmp"')
+        code = _extract_python_heredoc(self.text, r'python3 - "\$src_path" "\$dst_path"')
         with tempfile.TemporaryDirectory() as td:
             tpl = os.path.join(REPO_ROOT, "etc", "xray", "config.example.json")
             out_p = os.path.join(td, "mig.json")
@@ -1771,6 +1771,98 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         bad = subprocess.run([bash, UPDATE_SH_PATH, "--dry-run", "--sha", "bad!sha"], capture_output=True, text=True, timeout=10)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("invalid --sha", bad.stderr)
+
+    def test_gen_bash_blocks_in_sync(self):
+        gen_script = os.path.join(REPO_ROOT, "scripts", "gen_bash.py")
+        res = subprocess.run(
+            [sys.executable, gen_script, "--check"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"gen_bash --check failed: {res.stdout}\n{res.stderr}")
+        self.assertIn("gen_bash check passed", res.stdout)
+
+    def test_write_installed_env_ref_autodetect(self):
+        bash = _find_bash()
+        if not bash:
+            self.skipTest("bash binary not installed")
+        with open(UPDATE_SH_PATH, encoding="utf-8") as f:
+            ush = f.read()
+        fn_san = extract_bash_fn(ush, "_sanitize_env_val")
+        fn_wr = extract_bash_fn(ush, "write_installed_env")
+
+        with tempfile.TemporaryDirectory() as td:
+            git_dir = os.path.join(td, "repo")
+            nogit_dir = os.path.join(td, "nogit")
+            tmp_dir = os.path.join(td, "tmp")
+            out_p = os.path.join(td, "installed.env").replace("\\", "/")
+            os.makedirs(git_dir)
+            os.makedirs(nogit_dir)
+            os.makedirs(tmp_dir)
+
+            def _git(*args):
+                r = subprocess.run(["git", "-C", git_dir, *args], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r.returncode, 0, msg=f"git {args} failed: {r.stderr}")
+                return r.stdout.strip()
+
+            _git("init", "-b", "main")
+            _git("config", "user.name", "Test")
+            _git("config", "user.email", "test@example.invalid")
+            with open(os.path.join(git_dir, "VERSION"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("2.1.0\n")
+            _git("add", "VERSION")
+            _git("commit", "-m", "init")
+            head_sha = _git("rev-parse", "HEAD")
+
+            with open(os.path.join(nogit_dir, "VERSION"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("2.1.0\n")
+
+            tmp_p = tmp_dir.replace("\\", "/")
+
+            def _run(src_path, env_ref="", env_sha=""):
+                src_p = src_path.replace("\\", "/")
+                harness = (
+                    "#!/bin/bash\n"
+                    "set -euo pipefail\n"
+                    f'SRC_DIR="{src_p}"\n'
+                    f'TMP_DIR="{tmp_p}"\n'
+                    'CLI_SHA=""\n'
+                    f'VPNPI_INSTALL_SHA="{env_sha}"\n'
+                    f'VPNPI_INSTALL_REF="{env_ref}"\n'
+                    f'atomic_install_file() {{ cp "$1" "{out_p}"; }}\n'
+                    f"{fn_san}\n"
+                    f"{fn_wr}\n"
+                    "write_installed_env\n"
+                )
+                r = subprocess.run([bash, "-c", harness], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(out_p, encoding="utf-8") as f:
+                    return f.read(), r.stderr
+
+            # (a) Normal git branch (main)
+            content, err = _run(git_dir)
+            self.assertIn("VPNPI_INSTALLED_REF=main\n", content)
+            self.assertIn(f"VPNPI_INSTALLED_SHA={head_sha}\n", content)
+            self.assertEqual(err, "")
+
+            # (d) Explicit VPNPI_INSTALL_REF overrides git branch
+            content, err = _run(git_dir, env_ref="release/v2.1")
+            self.assertIn("VPNPI_INSTALLED_REF=release/v2.1\n", content)
+            self.assertEqual(err, "")
+
+            # (b) Detached HEAD -> empty ref without failure
+            _git("checkout", "--detach", "HEAD")
+            content, err = _run(git_dir)
+            self.assertIn("VPNPI_INSTALLED_REF=\n", content)
+            self.assertIn(f"VPNPI_INSTALLED_SHA={head_sha}\n", content)
+            self.assertEqual(err, "")
+
+            # (c) Source dir without .git -> empty ref without failure
+            content, err = _run(nogit_dir, env_sha="abcdef123456")
+            self.assertIn("VPNPI_INSTALLED_REF=\n", content)
+            self.assertIn("VPNPI_INSTALLED_SHA=abcdef123456\n", content)
+            self.assertEqual(err, "")
 
 
 if __name__ == "__main__":

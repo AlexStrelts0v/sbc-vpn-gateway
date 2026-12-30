@@ -35,7 +35,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, subprocess, sys
-          exts = (".py", ".sh", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf", ".example", ".nmconnection", ".env")
+          exts = (".py", ".sh", ".inc", ".yml", ".yaml", ".json", ".txt", ".md", ".service", ".conf", ".example", ".nmconnection", ".env")
           exact = {"VERSION", "LICENSE"}
           files = subprocess.check_output(["git", "ls-files"]).decode("utf-8").splitlines()
           checked = 0
@@ -177,7 +177,10 @@ jobs:
           PY
 
       - name: Python syntax check
-        run: python3 -m py_compile opt/*.py tests/*.py
+        run: python3 -m py_compile opt/*.py tests/*.py scripts/*.py
+
+      - name: Check generated bash blocks
+        run: python3 scripts/gen_bash.py --check
 
       - name: Check dashboard JS syntax (node --check)
         run: |

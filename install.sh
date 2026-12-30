@@ -48,6 +48,7 @@ Options:
 EOF
 }
 
+# BEGIN GENERATED: ip_validate
 _is_valid_ipv4() {
     local ip="$1" o1 o2 o3 o4 o
     [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
@@ -71,11 +72,13 @@ _is_valid_ipv4_cidr() {
     [[ "$prefix" =~ ^([89]|[12][0-9]|3[0-2])$ ]] || return 1
     _is_valid_ipv4 "$ip"
 }
+# END GENERATED: ip_validate
 
 _is_valid_iface() {
     [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]
 }
 
+# BEGIN GENERATED: cli_ui
 _trim_reply() {
     local LC_ALL=C v="${1-}"
     v="${v//$'\r'/}"
@@ -84,6 +87,7 @@ _trim_reply() {
     v="${v%"${v##*[![:space:]]}"}"
     printf '%s' "$v"
 }
+# END GENERATED: cli_ui
 
 _require_opt_arg() {
     local flag="$1"
@@ -250,6 +254,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Безопасный построчный парсер KEY=VALUE (без source/eval)
+# BEGIN GENERATED: env_reader
 _read_env_value() {
     local file="$1"
     local target_key="$2"
@@ -281,7 +286,55 @@ _read_env_value() {
     [ "$found" -eq 1 ] || return 1
     printf '%s' "$result"
 }
+# END GENERATED: env_reader
 
+# BEGIN GENERATED: net_route_detect
+_detect_default_route_if() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; has_via = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via") has_via = 1
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (has_via) { print dev; found = 1; exit }
+            if (!fallback) fallback = dev
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true
+}
+
+_detect_default_route_if_gw() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -4 route show default 2>/dev/null | awk '
+        {
+            dev = ""; via = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
+                if ($i == "via" && i + 1 <= NF) via = $(i + 1)
+            }
+            if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
+            if (via != "") { print dev " " via; found = 1; exit }
+            if (!fallback) fallback = dev " "
+        }
+        END { if (!found && fallback) print fallback }
+    ' || true
+}
+
+_detect_default_route_gw() {
+    local dev="${1:-}"
+    command -v ip >/dev/null 2>&1 || return 0
+    if [ -n "$dev" ]; then
+        ip -4 route show default dev "$dev" 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true
+    else
+        ip -4 route show default 2>/dev/null | awk '!gw {for (i = 1; i <= NF; i++) if ($i == "via" && i + 1 <= NF) gw = $(i + 1)} END {if (gw) print gw}' || true
+    fi
+}
+# END GENERATED: net_route_detect
+
+# BEGIN GENERATED: versions_bins
 _validate_versions_env() {
     local file="$1"
     local line="" k="" v="" lineno=0
@@ -360,6 +413,107 @@ _validate_versions_env() {
     done
 }
 
+_resolve_bin_arch() {
+    local raw_arch="$1"
+    local agh_sha_arm64="$2"
+    local agh_sha_amd64="$3"
+    local xray_sha_arm64="$4"
+    local xray_sha_amd64="$5"
+    case "$raw_arch" in
+        aarch64|arm64)
+            ARCH="arm64"
+            AGH_ASSET="AdGuardHome_linux_arm64.tar.gz"
+            AGH_EXPECTED_SHA="$agh_sha_arm64"
+            XRAY_ASSET="Xray-linux-arm64-v8a.zip"
+            XRAY_EXPECTED_SHA="$xray_sha_arm64"
+            ;;
+        x86_64|amd64)
+            ARCH="amd64"
+            AGH_ASSET="AdGuardHome_linux_amd64.tar.gz"
+            AGH_EXPECTED_SHA="$agh_sha_amd64"
+            XRAY_ASSET="Xray-linux-64.zip"
+            XRAY_EXPECTED_SHA="$xray_sha_amd64"
+            ;;
+        *)
+            echo "[FAIL] Error: unsupported architecture: ${raw_arch} (expected aarch64/arm64 or x86_64/amd64)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+_extract_adguard_binary() {
+    local tgz_path="$1"
+    local out_path="$2"
+    python3 - "$tgz_path" "$out_path" <<'PY'
+import os, sys, tarfile
+
+tgz_path, out_path = sys.argv[1], sys.argv[2]
+with tarfile.open(tgz_path, "r:gz") as tf:
+    target = None
+    for member in tf.getmembers():
+        norm = member.name.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if ".." in norm.split("/") or norm.startswith("/"):
+            raise SystemExit(f"Unsafe path in AdGuardHome archive: {member.name}")
+        if norm == "AdGuardHome/AdGuardHome":
+            target = member
+            break
+    if target is None:
+        raise SystemExit("AdGuardHome/AdGuardHome missing from archive")
+    if not target.isfile():
+        raise SystemExit("Invalid entry type for AdGuardHome/AdGuardHome (expected regular file)")
+    src = tf.extractfile(target)
+    if src is None:
+        raise SystemExit("Failed to read AdGuardHome binary from archive")
+    with src, open(out_path, "wb") as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+if os.path.getsize(out_path) == 0:
+    raise SystemExit("Extracted AdGuardHome binary is empty")
+PY
+}
+
+_extract_xray_binary() {
+    local zip_path="$1"
+    local out_path="$2"
+    python3 - "$zip_path" "$out_path" <<'PY'
+import os, stat, sys, zipfile
+
+zip_path, out_path = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_path, "r") as zf:
+    member = None
+    for info in zf.infolist():
+        norm = info.filename.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        parts = norm.split("/")
+        if ".." in parts or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+            raise SystemExit(f"Unsafe path in Xray-core archive: {info.filename}")
+        if norm == "xray":
+            member = info
+            break
+    if member is None:
+        raise SystemExit("File xray missing from Xray-core archive")
+    file_mode = member.external_attr >> 16
+    if stat.S_ISLNK(file_mode) or (file_mode != 0 and not stat.S_ISREG(file_mode)):
+        raise SystemExit("Forbidden entry type for xray in archive (symlink/special file)")
+    with zf.open(member, "r") as src, open(out_path, "wb") as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+if os.path.getsize(out_path) == 0:
+    raise SystemExit("Extracted xray binary is empty")
+PY
+}
+# END GENERATED: versions_bins
+
+# BEGIN GENERATED: file_ops
 sha256_file() {
     sha256sum -- "$1" | awk '{print tolower($1)}'
 }
@@ -390,6 +544,33 @@ require_cmd() {
         exit 1
     fi
 }
+
+detect_profile() {
+    local val="" mem_kb=""
+    local env_file="${INSTALL_ENV_FILE:-/etc/vpnpi/install.env}"
+    if [ "${CLI_PROFILE_SET:-0}" -eq 1 ] && [ "${CLI_PROFILE:-}" != "auto" ]; then
+        printf '%s' "$CLI_PROFILE"
+        return 0
+    fi
+    if [ "${CLI_PROFILE:-}" != "auto" ] && [ -f "$env_file" ] && [ -r "$env_file" ]; then
+        val=$(_read_env_value "$env_file" "VPNPI_PROFILE" || true)
+        case "$val" in
+            low-mem|standard)
+                printf '%s' "$val"
+                return 0
+                ;;
+        esac
+    fi
+    if [ -r /proc/meminfo ]; then
+        mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+        if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -le 1572864 ]; then
+            printf 'low-mem'
+            return 0
+        fi
+    fi
+    printf 'standard'
+}
+# END GENERATED: file_ops
 
 check_os_and_init() {
     local os_id="" os_like="" os_pretty="Linux" tok="" os_supported=0
@@ -428,56 +609,6 @@ check_os_and_init() {
     fi
 }
 
-detect_arch() {
-    local raw_arch=""
-    raw_arch=$(uname -m)
-    case "$raw_arch" in
-        aarch64|arm64)
-            ARCH="arm64"
-            AGH_ASSET="AdGuardHome_linux_arm64.tar.gz"
-            AGH_EXPECTED_SHA="$AGH_SHA_ARM64"
-            XRAY_ASSET="Xray-linux-arm64-v8a.zip"
-            XRAY_EXPECTED_SHA="$XRAY_SHA_ARM64"
-            ;;
-        x86_64|amd64)
-            ARCH="amd64"
-            AGH_ASSET="AdGuardHome_linux_amd64.tar.gz"
-            AGH_EXPECTED_SHA="$AGH_SHA_AMD64"
-            XRAY_ASSET="Xray-linux-64.zip"
-            XRAY_EXPECTED_SHA="$XRAY_SHA_AMD64"
-            ;;
-        *)
-            echo "[FAIL] Error: unsupported architecture: ${raw_arch} (expected aarch64/arm64 or x86_64/amd64)" >&2
-            exit 1
-            ;;
-    esac
-}
-
-detect_profile() {
-    local val="" mem_kb=""
-    if [ "$CLI_PROFILE_SET" -eq 1 ] && [ "$CLI_PROFILE" != "auto" ]; then
-        printf '%s' "$CLI_PROFILE"
-        return 0
-    fi
-    if [ "$CLI_PROFILE" != "auto" ] && [ -f "$INSTALL_ENV_FILE" ] && [ -r "$INSTALL_ENV_FILE" ]; then
-        val=$(_read_env_value "$INSTALL_ENV_FILE" "VPNPI_PROFILE" || true)
-        case "$val" in
-            low-mem|standard)
-                printf '%s' "$val"
-                return 0
-                ;;
-        esac
-    fi
-    if [ -r /proc/meminfo ]; then
-        mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
-        if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -le 1572864 ]; then
-            printf 'low-mem'
-            return 0
-        fi
-    fi
-    printf 'standard'
-}
-
 detect_network() {
     local env_if="" env_gw="" env_ip="" env_cidr=""
     local route_line="" auto_if="" auto_gw="" addr_cidr="" auto_ip="" auto_net=""
@@ -490,19 +621,7 @@ detect_network() {
     fi
 
     if command -v ip >/dev/null 2>&1; then
-        route_line=$(ip -4 route show default 2>/dev/null | awk '
-            {
-                dev = ""; via = ""
-                for (i = 1; i <= NF; i++) {
-                    if ($i == "dev" && i + 1 <= NF) dev = $(i + 1)
-                    if ($i == "via" && i + 1 <= NF) via = $(i + 1)
-                }
-                if (dev == "" || dev ~ /^(wg|tailscale|tun|lo)/) next
-                if (via != "") { print dev " " via; found = 1; exit }
-                if (!fallback) fallback = dev " "
-            }
-            END { if (!found && fallback) print fallback }
-        ' || true)
+        route_line=$(_detect_default_route_if_gw || true)
         auto_if="${route_line%% *}"
         if [ "$route_line" != "$auto_if" ]; then
             auto_gw="${route_line#* }"
@@ -647,6 +766,7 @@ root_crontab_has_backup() {
     root_crontab_has_pattern "bot_ext.backup()"
 }
 
+# BEGIN GENERATED: ssh_keys
 _has_authorized_key_file() {
     local keyfile="$1"
     [ -f "$keyfile" ] && [ ! -L "$keyfile" ] && [ -s "$keyfile" ] || return 1
@@ -687,7 +807,9 @@ find_ssh_authorized_keys() {
     fi
     return 1
 }
+# END GENERATED: ssh_keys
 
+# BEGIN GENERATED: wg0_postup
 wg0_is_configured() {
     local conf="/etc/wireguard/wg0.conf"
     [ -f "$conf" ] && [ ! -L "$conf" ] && [ -s "$conf" ] || return 1
@@ -697,78 +819,6 @@ wg0_is_configured() {
     grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*$' "$conf" || return 1
     grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*[^[:space:]]+' "$conf" || return 1
     return 0
-}
-
-_wg0_has_domain_endpoint() {
-    local conf="${1:-/etc/wireguard/wg0.conf}"
-    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -r "$conf" ] || return 1
-    command -v python3 >/dev/null 2>&1 || return 1
-    python3 - "$conf" <<'PY'
-import ipaddress, re, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
-        txt = f.read()
-except OSError:
-    raise SystemExit(1)
-for line in txt.splitlines():
-    s = line.split("#", 1)[0].strip()
-    m = re.match(r"^Endpoint\s*=\s*(.+)$", s, re.I)
-    if not m:
-        continue
-    val = m.group(1).strip()
-    if val.startswith("["):
-        end = val.find("]")
-        if end == -1:
-            raise SystemExit(0)
-        host = val[1:end]
-    elif val.count(":") == 1:
-        host = val.rsplit(":", 1)[0]
-    else:
-        host = val
-    host = host.strip()
-    if not host:
-        continue
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        raise SystemExit(0)
-raise SystemExit(1)
-PY
-}
-
-_resolv_conf_has_nameserver() {
-    local rf="${1:-/etc/resolv.conf}"
-    [ -f "$rf" ] && [ -r "$rf" ] || return 1
-    grep -Eq '^[[:space:]]*nameserver[[:space:]]+[^[:space:]#]+' "$rf"
-}
-
-_check_resolv_for_wg0() {
-    local resolv_conf="${1:-/etc/resolv.conf}"
-    local wg0_conf="${2:-/etc/wireguard/wg0.conf}"
-    local gw_hint="${3:-}"
-    local managed_by_resolved=0
-    if ! _wg0_has_domain_endpoint "$wg0_conf"; then
-        return 0
-    fi
-    if _resolv_conf_has_nameserver "$resolv_conf"; then
-        return 0
-    fi
-    if [ -L "$resolv_conf" ]; then
-        case "$(readlink "$resolv_conf" 2>/dev/null || true)" in
-            *systemd/resolve/*) managed_by_resolved=1 ;;
-        esac
-    fi
-    if [ "$managed_by_resolved" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-        managed_by_resolved=1
-    fi
-    [ -n "$gw_hint" ] || gw_hint="<GW_IP>"
-    echo "[WARN] wg-quick@wg0 skipped: ${resolv_conf} is missing or has no working nameserver while ${wg0_conf} uses a domain Endpoint" >&2
-    if [ "$managed_by_resolved" -eq 1 ]; then
-        echo "[WARN] Safe step: ${resolv_conf} appears managed by systemd-resolved; restore DNS resolution first, then run: sudo systemctl enable --now wg-quick@wg0" >&2
-    else
-        echo "[WARN] Safe step: add working nameservers to ${resolv_conf} (e.g. 'nameserver 127.0.0.1' and 'nameserver ${gw_hint}'), then run: sudo systemctl enable --now wg-quick@wg0" >&2
-    fi
-    return 1
 }
 
 ensure_wg0_postup_skip_ru_download() {
@@ -1063,7 +1113,89 @@ PY
     fi
     return 0
 }
+# END GENERATED: wg0_postup
 
+# BEGIN GENERATED: wg0_resolv
+_wg0_has_domain_endpoint() {
+    local conf="${1:-/etc/wireguard/wg0.conf}"
+    [ -f "$conf" ] && [ ! -L "$conf" ] && [ -r "$conf" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$conf" <<'PY'
+import ipaddress, re, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+        txt = f.read()
+except OSError:
+    raise SystemExit(1)
+for line in txt.splitlines():
+    s = line.split("#", 1)[0].strip()
+    m = re.match(r"^Endpoint\s*=\s*(.+)$", s, re.I)
+    if not m:
+        continue
+    val = m.group(1).strip()
+    if val.startswith("["):
+        end = val.find("]")
+        if end == -1:
+            raise SystemExit(0)
+        host = val[1:end]
+    elif val.count(":") == 1:
+        host = val.rsplit(":", 1)[0]
+    else:
+        host = val
+    host = host.strip()
+    if not host:
+        continue
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+_resolv_conf_has_nameserver() {
+    local rf="${1:-/etc/resolv.conf}"
+    [ -f "$rf" ] && [ -r "$rf" ] || return 1
+    grep -Eq '^[[:space:]]*nameserver[[:space:]]+[^[:space:]#]+' "$rf"
+}
+
+_check_resolv_for_wg0() {
+    local resolv_conf="${1:-/etc/resolv.conf}"
+    local wg0_conf="${2:-/etc/wireguard/wg0.conf}"
+    local gw_hint="${3:-}"
+    local managed_by_resolved=0
+    if ! _wg0_has_domain_endpoint "$wg0_conf"; then
+        return 0
+    fi
+    if _resolv_conf_has_nameserver "$resolv_conf"; then
+        return 0
+    fi
+    if [ -L "$resolv_conf" ]; then
+        case "$(readlink "$resolv_conf" 2>/dev/null || true)" in
+            *systemd/resolve/*) managed_by_resolved=1 ;;
+        esac
+    fi
+    if [ "$managed_by_resolved" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        managed_by_resolved=1
+    fi
+    if [ -z "$gw_hint" ]; then
+        gw_hint=$(_read_env_value /etc/vpnpi/install.env GW_IP 2>/dev/null || true)
+    fi
+    if [ -z "$gw_hint" ] && command -v ip >/dev/null 2>&1; then
+        gw_hint=$(_detect_default_route_gw || true)
+    fi
+    [ -n "$gw_hint" ] || gw_hint="<GW_IP>"
+    echo "[WARN] wg-quick@wg0 skipped: ${resolv_conf} is missing or has no working nameserver while ${wg0_conf} uses a domain Endpoint" >&2
+    if [ "$managed_by_resolved" -eq 1 ]; then
+        echo "[WARN] Safe step: ${resolv_conf} appears managed by systemd-resolved; restore DNS resolution first, then run: sudo systemctl enable --now wg-quick@wg0" >&2
+    else
+        echo "[WARN] Safe step: add working nameservers to ${resolv_conf} (e.g. 'nameserver 127.0.0.1' and 'nameserver ${gw_hint}'), then run: sudo systemctl enable --now wg-quick@wg0" >&2
+    fi
+    return 1
+}
+# END GENERATED: wg0_resolv
+
+# BEGIN GENERATED: hw_rpi
 _is_rpi_zero() {
     local model_file="${VPNPI_DT_MODEL_FILE:-/proc/device-tree/model}"
     local model=""
@@ -1084,57 +1216,6 @@ _is_rpi_host() {
         *"Raspberry Pi"*) return 0 ;;
         *) return 1 ;;
     esac
-}
-
-prune_old_backups() {
-    local backups_root="${VPNPI_BACKUPS_ROOT:-/var/backups}"
-    local keep_count="${VPNPI_BACKUP_KEEP:-3}"
-    [ -d "$backups_root" ] && [ ! -L "$backups_root" ] || return 0
-    command -v python3 >/dev/null 2>&1 || return 0
-    python3 - "$backups_root" "$keep_count" "${BACKUP_DIR:-}" <<'PY' || true
-import os, re, shutil, sys
-
-root = os.path.realpath(sys.argv[1])
-try:
-    keep = max(1, int(sys.argv[2]))
-except ValueError:
-    keep = 3
-current = os.path.realpath(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else ""
-
-if not os.path.isdir(root):
-    raise SystemExit(0)
-
-for prefix in ("vpnpi-update-", "vpnpi-install-"):
-    pat = re.compile(rf"^{re.escape(prefix)}\d{{8}}-\d{{6}}(?:-\d+)?$")
-    items = []
-    try:
-        names = os.listdir(root)
-    except OSError:
-        continue
-    for name in names:
-        if not pat.match(name):
-            continue
-        full = os.path.join(root, name)
-        if os.path.islink(full) or not os.path.isdir(full):
-            continue
-        if os.path.dirname(os.path.realpath(full)) != root:
-            continue
-        items.append((name, full))
-    items.sort(key=lambda x: x[0])
-    if len(items) <= keep:
-        continue
-    to_remove = items[:-keep]
-    kept = set(p for _, p in items[-keep:])
-    if current and os.path.realpath(current) not in kept:
-        kept.add(os.path.realpath(current))
-    for _, full in to_remove:
-        if os.path.realpath(full) in kept:
-            continue
-        try:
-            shutil.rmtree(full)
-        except OSError as exc:
-            print(f"[WARN] Failed to prune old backup {full}: {exc}", file=sys.stderr)
-PY
 }
 
 ensure_rpi_zero_dwc2() {
@@ -1306,7 +1387,112 @@ PY
     fi
     return 0
 }
+# END GENERATED: hw_rpi
 
+# BEGIN GENERATED: backup_meta
+prune_old_backups() {
+    local backups_root="${VPNPI_BACKUPS_ROOT:-/var/backups}"
+    local keep_count="${VPNPI_BACKUP_KEEP:-3}"
+    [ -d "$backups_root" ] && [ ! -L "$backups_root" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$backups_root" "$keep_count" "${BACKUP_DIR:-}" <<'PY' || true
+import os, re, shutil, sys
+
+root = os.path.realpath(sys.argv[1])
+try:
+    keep = max(1, int(sys.argv[2]))
+except ValueError:
+    keep = 3
+current = os.path.realpath(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else ""
+
+if not os.path.isdir(root):
+    raise SystemExit(0)
+
+for prefix in ("vpnpi-update-", "vpnpi-install-"):
+    pat = re.compile(rf"^{re.escape(prefix)}\d{{8}}-\d{{6}}(?:-\d+)?$")
+    items = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        continue
+    for name in names:
+        if not pat.match(name):
+            continue
+        full = os.path.join(root, name)
+        if os.path.islink(full) or not os.path.isdir(full):
+            continue
+        if os.path.dirname(os.path.realpath(full)) != root:
+            continue
+        items.append((name, full))
+    items.sort(key=lambda x: x[0])
+    if len(items) <= keep:
+        continue
+    to_remove = items[:-keep]
+    kept = set(p for _, p in items[-keep:])
+    if current and os.path.realpath(current) not in kept:
+        kept.add(os.path.realpath(current))
+    for _, full in to_remove:
+        if os.path.realpath(full) in kept:
+            continue
+        try:
+            shutil.rmtree(full)
+        except OSError as exc:
+            print(f"[WARN] Failed to prune old backup {full}: {exc}", file=sys.stderr)
+PY
+}
+
+_sanitize_env_val() {
+    printf '%s' "$1" | tr -d '\r\n"'\''\\$`' | sed 's/[^A-Za-z0-9._:\/+-]//g'
+}
+
+write_installed_env() {
+    local short_sha="${VPNPI_META_SHORT_SHA:-0}"
+    local warn_empty_sha="${VPNPI_META_WARN_EMPTY_SHA:-1}"
+    local use_version_file="${VPNPI_META_USE_VERSION_FILE:-1}"
+    local validate_sha="${VPNPI_META_VALIDATE_SHA:-1}"
+    local ver sha ref ts tmp
+    ver=$(_sanitize_env_val "${VPNPI_INSTALL_VERSION:-}")
+    sha=$(_sanitize_env_val "${CLI_SHA:-${VPNPI_INSTALL_SHA:-}}")
+    ref=$(_sanitize_env_val "${VPNPI_INSTALL_REF:-}")
+    if [ -z "$ver" ] && [ -f "${SRC_DIR}/VERSION" ] && [ ! -L "${SRC_DIR}/VERSION" ]; then
+        ver=$(_sanitize_env_val "$(head -n 1 "${SRC_DIR}/VERSION" 2>/dev/null || true)")
+    fi
+    if [ -z "$sha" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
+        if [ "$short_sha" -eq 1 ]; then
+            sha=$(_sanitize_env_val "$(git -C "$SRC_DIR" rev-parse --short=12 HEAD 2>/dev/null || true)")
+        else
+            sha=$(_sanitize_env_val "$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)")
+        fi
+    fi
+    if [ -z "$sha" ] && [ "$use_version_file" -eq 1 ] && [ -f "${SRC_DIR}/.vpnpi-version" ] && [ ! -L "${SRC_DIR}/.vpnpi-version" ]; then
+        sha=$(_sanitize_env_val "$(head -n 1 "${SRC_DIR}/.vpnpi-version" 2>/dev/null || true)")
+    fi
+    if [ -n "$sha" ] && [ "$validate_sha" -eq 1 ] && [[ ! "$sha" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+        echo "[WARN] Ignoring invalid install SHA format" >&2
+        sha=""
+    fi
+    if [ -z "$sha" ] && [ "$warn_empty_sha" -eq 1 ]; then
+        echo "[WARN] VPNPI_INSTALLED_SHA is empty (no .git in source dir; pass --sha <commit>, set VPNPI_INSTALL_SHA, or add .vpnpi-version)" >&2
+    fi
+    if [ -z "$ref" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
+        ref=$(_sanitize_env_val "$(git -C "$SRC_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)")
+    fi
+    if [ -z "$ver" ] && [ -z "$sha" ] && [ -z "$ref" ]; then
+        return 0
+    fi
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date +%s)
+    tmp="${TMP_DIR}/vpnpi-installed.env"
+    {
+        echo "VPNPI_INSTALLED_VERSION=${ver}"
+        echo "VPNPI_INSTALLED_SHA=${sha}"
+        echo "VPNPI_INSTALLED_REF=${ref}"
+        echo "VPNPI_UPDATED_AT=${ts}"
+    } > "$tmp"
+    atomic_install_file "$tmp" "/etc/vpnpi-installed.env" "644"
+}
+# END GENERATED: backup_meta
+
+# BEGIN GENERATED: svc_configured
 tg_bot_is_configured() {
     local envf="/etc/default/tg-bot"
     local tok="" adm=""
@@ -1374,6 +1560,7 @@ xray_is_configured() {
     fi
     return 0
 }
+# END GENERATED: svc_configured
 
 # ==============================================================================
 # Pre-flight и обнаружение среды
@@ -1419,7 +1606,7 @@ AGH_ASSET=""
 AGH_EXPECTED_SHA=""
 XRAY_ASSET=""
 XRAY_EXPECTED_SHA=""
-detect_arch
+_resolve_bin_arch "$(uname -m)" "$AGH_SHA_ARM64" "$AGH_SHA_AMD64" "$XRAY_SHA_ARM64" "$XRAY_SHA_AMD64"
 
 VPNPI_PROFILE=$(detect_profile)
 if [ "$VPNPI_PROFILE" = "low-mem" ]; then
@@ -1441,6 +1628,7 @@ TMP_DIR=$(mktemp -d /tmp/vpnpi-install-XXXXXX)
 umask "$prev_umask"
 
 # Жёсткий манифест [CODE/SYSTEM] (синхронно с update.sh)
+# BEGIN GENERATED: manifest
 MANIFEST=(
     "opt/bot_ext.py:644"
     "opt/pi-dash.py:644"
@@ -1467,6 +1655,7 @@ if [ "$VPNPI_PROFILE" = "low-mem" ]; then
     MANIFEST+=("etc/sysctl.d/98-low-mem.conf:644")
     MANIFEST+=("etc/systemd/journald.conf.d/00-volatile.conf:644")
 fi
+# END GENERATED: manifest
 
 # Resolve template files (example or local config)
 AGH_TMPL_SRC=$(resolve_template_src "opt/AdGuardHome/AdGuardHome.example.yaml" "opt/AdGuardHome/AdGuardHome.yaml") || {
@@ -1814,35 +2003,6 @@ print_plan() {
     echo "================================================================"
 }
 
-_sanitize_env_val() {
-    printf '%s' "$1" | tr -d '\r\n"'\''\\$`' | sed 's/[^A-Za-z0-9._:\/+-]//g'
-}
-
-write_installed_env() {
-    local ver sha ref ts tmp
-    ver=$(_sanitize_env_val "${VPNPI_INSTALL_VERSION:-}")
-    sha=$(_sanitize_env_val "${VPNPI_INSTALL_SHA:-}")
-    ref=$(_sanitize_env_val "${VPNPI_INSTALL_REF:-}")
-    if [ -z "$ver" ] && [ -f "${SRC_DIR}/VERSION" ] && [ ! -L "${SRC_DIR}/VERSION" ]; then
-        ver=$(_sanitize_env_val "$(head -n 1 "${SRC_DIR}/VERSION" 2>/dev/null || true)")
-    fi
-    if [ -z "$sha" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
-        sha=$(_sanitize_env_val "$(git -C "$SRC_DIR" rev-parse --short=12 HEAD 2>/dev/null || true)")
-    fi
-    if [ -z "$ver" ] && [ -z "$sha" ] && [ -z "$ref" ]; then
-        return 0
-    fi
-    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date +%s)
-    tmp="${TMP_DIR}/vpnpi-installed.env"
-    {
-        echo "VPNPI_INSTALLED_VERSION=${ver}"
-        echo "VPNPI_INSTALLED_SHA=${sha}"
-        echo "VPNPI_INSTALLED_REF=${ref}"
-        echo "VPNPI_UPDATED_AT=${ts}"
-    } > "$tmp"
-    atomic_install_file "$tmp" "/etc/vpnpi-installed.env" "644"
-}
-
 print_plan
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -1924,37 +2084,7 @@ if [ "$NEED_AGH_INSTALL" -eq 1 ]; then
     fi
     mkdir -p "${TMP_DIR}/agh"
     NEW_AGH_BIN="${TMP_DIR}/agh/AdGuardHome"
-    python3 - "$agh_tgz" "$NEW_AGH_BIN" <<'PY'
-import os, sys, tarfile
-
-tgz_path, out_path = sys.argv[1], sys.argv[2]
-with tarfile.open(tgz_path, "r:gz") as tf:
-    target = None
-    for member in tf.getmembers():
-        norm = member.name.replace("\\", "/")
-        while norm.startswith("./"):
-            norm = norm[2:]
-        if ".." in norm.split("/") or norm.startswith("/"):
-            raise SystemExit(f"Unsafe path in AdGuardHome archive: {member.name}")
-        if norm == "AdGuardHome/AdGuardHome":
-            target = member
-            break
-    if target is None:
-        raise SystemExit("AdGuardHome/AdGuardHome missing from archive")
-    if not target.isfile():
-        raise SystemExit("Invalid entry type for AdGuardHome/AdGuardHome (expected regular file)")
-    src = tf.extractfile(target)
-    if src is None:
-        raise SystemExit("Failed to read AdGuardHome binary from archive")
-    with src, open(out_path, "wb") as dst:
-        while True:
-            chunk = src.read(65536)
-            if not chunk:
-                break
-            dst.write(chunk)
-if os.path.getsize(out_path) == 0:
-    raise SystemExit("Extracted AdGuardHome binary is empty")
-PY
+    _extract_adguard_binary "$agh_tgz" "$NEW_AGH_BIN"
     chmod 755 "$NEW_AGH_BIN"
     if ! "$NEW_AGH_BIN" --version >/dev/null 2>&1; then
         echo "[FAIL] Error: downloaded AdGuardHome binary failed --version check" >&2
@@ -1979,36 +2109,7 @@ if [ "$NEED_XRAY_INSTALL" -eq 1 ]; then
     fi
     mkdir -p "${TMP_DIR}/xray"
     NEW_XRAY_BIN="${TMP_DIR}/xray/xray"
-    python3 - "$xray_zip" "$NEW_XRAY_BIN" <<'PY'
-import os, stat, sys, zipfile
-
-zip_path, out_path = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(zip_path, "r") as zf:
-    member = None
-    for info in zf.infolist():
-        norm = info.filename.replace("\\", "/")
-        while norm.startswith("./"):
-            norm = norm[2:]
-        parts = norm.split("/")
-        if ".." in parts or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
-            raise SystemExit(f"Unsafe path in Xray-core archive: {info.filename}")
-        if norm == "xray":
-            member = info
-            break
-    if member is None:
-        raise SystemExit("File xray missing from Xray-core archive")
-    file_mode = member.external_attr >> 16
-    if stat.S_ISLNK(file_mode) or (file_mode != 0 and not stat.S_ISREG(file_mode)):
-        raise SystemExit("Forbidden entry type for xray in archive (symlink/special file)")
-    with zf.open(member, "r") as src, open(out_path, "wb") as dst:
-        while True:
-            chunk = src.read(65536)
-            if not chunk:
-                break
-            dst.write(chunk)
-if os.path.getsize(out_path) == 0:
-    raise SystemExit("Extracted xray binary is empty")
-PY
+    _extract_xray_binary "$xray_zip" "$NEW_XRAY_BIN"
     chmod 755 "$NEW_XRAY_BIN"
     if ! "$NEW_XRAY_BIN" version >/dev/null 2>&1; then
         echo "[FAIL] Error: downloaded xray binary failed version check" >&2
@@ -2865,7 +2966,7 @@ if [ "$TS_ALREADY_INSTALLED" -eq 1 ]; then
     fi
 fi
 
-write_installed_env
+VPNPI_META_SHORT_SHA=1 VPNPI_META_WARN_EMPTY_SHA=0 VPNPI_META_USE_VERSION_FILE=0 VPNPI_META_VALIDATE_SHA=0 write_installed_env
 prune_old_backups
 
 # ==============================================================================

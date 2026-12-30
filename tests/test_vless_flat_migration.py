@@ -281,12 +281,10 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
             env = _make_python3_bin_env(td)
             for rel in ("install.sh", "restore.sh"):
                 rel_src = _read_repo(rel)
-                helper_code = ""
-                if rel == "install.sh":
-                    helper_code = _extract_fn(rel_src, "xray_cfg_has_placeholders").replace(
-                        'local cfg="/etc/xray/config.json"',
-                        f'local cfg="{_posix_path(cfg_p)}"',
-                    ) + "\n"
+                helper_code = _extract_fn(rel_src, "xray_cfg_has_placeholders").replace(
+                    'local cfg="/etc/xray/config.json"',
+                    f'local cfg="{_posix_path(cfg_p)}"',
+                ) + "\n"
                 fn_code = _extract_fn(rel_src, "xray_is_configured").replace(
                     'local cfg="/etc/xray/config.json"',
                     f'local cfg="{_posix_path(cfg_p)}"',
@@ -448,10 +446,12 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
                 .replace("mktemp /etc/xray/.vpnpi-mig.XXXXXX", f"mktemp {_posix_path(xray_d)}/.vpnpi-mig.XXXXXX")
                 .replace(" && chown root:root \"$xray_dst_tmp\"", "")
             )
+            mig_fn = _extract_fn(rsh, "_xray_migrate_vnext_to_flat")
             script = (
                 "set -euo pipefail\n"
                 f'STAGE_DIR="{_posix_path(stage_d)}"\n'
                 f'XRAY_BIN="{_posix_path(mock_xray)}"\n'
+                + mig_fn + "\n"
                 + patched
             )
             # Failing xray run -test on configured migrated config must abort (exit 1) BEFORE overwriting config.json
@@ -472,6 +472,7 @@ class TestShellScriptsFlatMigrationAndBugfixes(unittest.TestCase):
                 "set -euo pipefail\n"
                 f'STAGE_DIR="{_posix_path(stage_d)}"\n'
                 f'XRAY_BIN="{_posix_path(mock_xray_ok)}"\n'
+                + mig_fn + "\n"
                 + patched
             )
             res = subprocess.run([self.bash, "-c", script_ok], capture_output=True, text=True, timeout=15, env=env)
