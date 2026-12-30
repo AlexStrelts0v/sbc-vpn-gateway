@@ -464,7 +464,8 @@ class TestProjectSelfUpdate(unittest.TestCase):
             self.assertIn("--unit=vpnpi-self-update", cmd0)
             self.assertIn("--collect", cmd0)
             self.assertIn("--no-block", cmd0)
-            self.assertIn("--setenv=VPNPI_INSTALL_VERSION=v2.1.0", cmd0)
+            self.assertIn("--setenv=VPNPI_INSTALL_VERSION=2.1.0", cmd0)
+            self.assertIn("--setenv=VPNPI_META_WARN_EMPTY_SHA=0", cmd0)
             self.assertNotIn("-c", cmd0)
             self.assertFalse(any("$" in arg for arg in cmd0), f"Unexpected '$' in systemd-run argv: {cmd0}")
             self.assertTrue(runner_snapshot["exists"])
@@ -482,7 +483,7 @@ class TestProjectSelfUpdate(unittest.TestCase):
                     os.path.realpath(prep_meta["stage_dir"]),
                     os.path.realpath(prep_meta["dir"]),
                     res_f,
-                    "v2.1.0",
+                    "2.1.0",
                     "",
                     "1",
                 ],
@@ -513,7 +514,7 @@ class TestProjectSelfUpdate(unittest.TestCase):
             # pop_self_update_result returns escaped & redacted HTML and removes file atomically
             with open(res_f, "w", encoding="utf-8") as f:
                 json.dump({
-                    "ok": False, "rc": 1, "version": "v2.1.0", "sha": "abcdef1234567890",
+                    "ok": False, "rc": 1, "rolled_back": True, "version": "v2.1.0", "sha": "abcdef1234567890",
                     "upgrade_bins": False, "output_tail": "<boom> ghp_GITSECRET99 123456:TEST_TOKEN",
                 }, f)
             with mock.patch.object(bot_ext, "PROJECT_RESULT_FILE", res_f), \
@@ -628,7 +629,7 @@ class TestProjectSelfUpdate(unittest.TestCase):
             self.assertEqual(rec["args"], ["--yes", "--upgrade-bins"])
             self.assertEqual(rec["sha"], "a" * 40)
             self.assertEqual(rec["ref"], "v2.1.0")
-            self.assertEqual(rec["ver"], "v2.1.0")
+            self.assertEqual(rec["ver"], "2.1.0")
 
             # Verify result JSON written cleanly and secret redacted
             self.assertTrue(os.path.isfile(res_f))
@@ -636,7 +637,7 @@ class TestProjectSelfUpdate(unittest.TestCase):
                 res = json.load(rf)
             self.assertTrue(res["ok"])
             self.assertEqual(res["rc"], 0)
-            self.assertEqual(res["version"], "v2.1.0")
+            self.assertEqual(res["version"], "2.1.0")
             self.assertEqual(res["sha"], "a" * 40)
             self.assertTrue(res["upgrade_bins"])
             self.assertIn("update OK", res["output_tail"])

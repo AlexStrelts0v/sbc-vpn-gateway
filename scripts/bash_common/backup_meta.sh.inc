@@ -79,7 +79,7 @@ write_installed_env() {
         echo "[WARN] Ignoring invalid install SHA format" >&2
         sha=""
     fi
-    if [ -z "$sha" ] && [ "$warn_empty_sha" -eq 1 ]; then
+    if [ -z "$sha" ] && [ "$warn_empty_sha" != "0" ]; then
         echo "[WARN] VPNPI_INSTALLED_SHA is empty (no .git in source dir; pass --sha <commit>, set VPNPI_INSTALL_SHA, or add .vpnpi-version)" >&2
     fi
     if [ -z "$ref" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then

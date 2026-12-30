@@ -515,7 +515,7 @@ class TestBatch1VpnRouteSh(unittest.TestCase):
 
             res = subprocess.run([bash, test_sh, "--flush-conntrack"], capture_output=True, text=True, timeout=15)
             self.assertEqual(res.returncode, 0, msg=res.stderr)
-            self.assertIn("IPv6 отключён", res.stderr)
+            self.assertIn("IPv6 disabled", res.stderr)
             self.assertFalse(os.path.exists(pause_f), "expired ag-pause.ts must be cleaned up")
             with open(log_file, encoding="utf-8") as lf:
                 calls = lf.read()

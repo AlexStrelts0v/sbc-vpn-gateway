@@ -13,9 +13,10 @@ import bot_ext as _be
 def ai_check(msg):
     """Раз в 15 минут проверяет активность xray-ai и перезапускает службу при падении."""
     now = time.monotonic()
-    if _be.t_ai and (now - _be.t_ai < 900):
-        return
-    _be.t_ai = now
+    with _be._ai_state_lock:
+        if _be.t_ai and (now - _be.t_ai < 900):
+            return
+        _be.t_ai = now
     need_alert = False
     with _be.ai_node_file_lock():
         try:
@@ -29,9 +30,11 @@ def ai_check(msg):
             except (sp.TimeoutExpired, OSError) as e:
                 sys.stderr.write(f"[ai_check] Ошибка перезапуска xray-ai: {e}\n")
             time.sleep(2)
-            if not _be.ai_service_active() and (now - _be._ai_alert_ts >= 1800):
-                _be._ai_alert_ts = now
-                need_alert = True
+            if not _be.ai_service_active():
+                with _be._ai_state_lock:
+                    if now - _be._ai_alert_ts >= 1800:
+                        _be._ai_alert_ts = now
+                        need_alert = True
     if need_alert:
         msg(f"{chr(0x26a0)} Авто-сторож: служба xray-ai не запущена!")
 
@@ -128,12 +131,7 @@ def _collect_scan_candidates():
     total_valid = 0
     skipped_country = 0
 
-    if len(jobs) > 1:
-        fetched = []
-        for j in jobs:
-            fetched.append(_be._fetch_sub_nodes(j["url"], env))
-    else:
-        fetched = [_be._fetch_sub_nodes(j["url"], env) for j in jobs]
+    fetched = [_be._fetch_sub_nodes(j["url"], env) for j in jobs]
 
     for job, (ok_f, valid_nodes, note) in zip(jobs, fetched):
         if not ok_f:
@@ -447,11 +445,6 @@ def ai_scan_fast_node(progress_cb=None, stage1_timeout=3, speed_timeout=_be._FAS
         stage1_ok = []
         batch_size = max(1, min(16, int(batch_size)))
         max_workers = max(1, min(6, int(max_workers)))
-
-        def _rank_key(cand):
-            gpt_score = 2 if cand["chatgpt_ok"] else (1 if cand.get("chatgpt_status") == "cf" else 0)
-            score = gpt_score + (1 if cand["claude_ok"] else 0)
-            return (bool(cand.get("limited")), 0 if cand.get("google_ok") else 1, -score, int(cand.get("ms") or 99999))
 
         for start in range(0, total, batch_size):
             raw_batch = pool_cands[start:start + batch_size]
@@ -1174,29 +1167,32 @@ def _ai_install_best_candidate_entry(chosen, tg_cands=None):
                     except (sp.TimeoutExpired, OSError) as rb_e:
                         sys.stderr.write(f"[ai_install_best] Ошибка перезапуска xray-ai при откате: {rb_e}\n")
                     return False, f"Сбой активации best (выполнен откат): {info_sw}"
-                _be._atomic_write(_be.AI_BEST_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2) + _be.N, mode=0o644, root_own=True)
-                if tg_meta_payload is not None:
-                    try:
+                try:
+                    _be._atomic_write(_be.AI_BEST_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2) + _be.N, mode=0o644, root_own=True)
+                    if tg_meta_payload is not None:
                         _be._atomic_write(_be.AI_TG_META_FILE, json.dumps(tg_meta_payload, ensure_ascii=False, indent=2) + _be.N, mode=0o644, root_own=True)
-                    except Exception as meta_e:
-                        try:
-                            if old_meta is not None:
-                                _be._atomic_write(_be.AI_BEST_META_FILE, old_meta, mode=0o644, root_own=True)
-                            elif os.path.exists(_be.AI_BEST_META_FILE):
-                                os.unlink(_be.AI_BEST_META_FILE)
-                        except OSError:
-                            pass
+                except Exception as meta_e:
+                    try:
+                        if old_meta is not None:
+                            _be._atomic_write(_be.AI_BEST_META_FILE, old_meta, mode=0o644, root_own=True)
+                        elif os.path.exists(_be.AI_BEST_META_FILE):
+                            os.unlink(_be.AI_BEST_META_FILE)
+                    except OSError:
+                        pass
+                    if tg_meta_payload is not None:
                         try:
                             if old_tg_meta is not None:
                                 _be._atomic_write(_be.AI_TG_META_FILE, old_tg_meta, mode=0o644, root_own=True)
+                            elif os.path.exists(_be.AI_TG_META_FILE):
+                                os.unlink(_be.AI_TG_META_FILE)
                         except OSError:
                             pass
-                        try:
-                            _be._atomic_write(_be.XRAY_CFG, old_text, mode=0o600, root_own=True)
-                            sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=15)
-                        except Exception as rb_e:
-                            sys.stderr.write(f"[ai_install_best] Ошибка отката config.json при сбое tg-meta: {rb_e}\n")
-                        return False, f"Сбой записи метаданных TG (выполнен откат): {_be._redact_sub_secrets(meta_e)}"
+                    try:
+                        _be._atomic_write(_be.XRAY_CFG, old_text, mode=0o600, root_own=True)
+                        sp.run(["systemctl", "restart", "xray-ai"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=15)
+                    except Exception as rb_e:
+                        sys.stderr.write(f"[ai_install_best] Ошибка отката config.json при сбое meta: {rb_e}\n")
+                    return False, f"Сбой записи метаданных (выполнен откат): {_be._redact_sub_secrets(meta_e)}"
                 lim_note = " (⚠️ лимит)" if best_lim else ""
                 tg_note = ""
                 if tg_meta_payload is not None:
@@ -1310,7 +1306,8 @@ def _ai_sub_update_inner(env, all_jobs):
     with _be.ai_node_file_lock():
         try:
             with open(_be.XRAY_CFG, encoding="utf-8") as f:
-                cfg = json.load(f)
+                old_text = f.read()
+            cfg = json.loads(old_text)
         except Exception as e:
             res_tuple = (False, False, _be._redact_sub_secrets(f"Ошибка чтения {_be.XRAY_CFG}: {e}", env))
 
@@ -1395,7 +1392,6 @@ def _ai_sub_update_inner(env, all_jobs):
                     if not ok_v:
                         res_tuple = (False, False, _be._redact_sub_secrets(f"Ошибка проверки xray run -test: {err_v}", env))
                     else:
-                        old_text = json.dumps(cfg, indent=2, ensure_ascii=False) + _be.N
                         _be._atomic_write(_be.XRAY_CFG + ".bak", old_text, mode=0o600, root_own=True)
                         _be._atomic_write(_be.XRAY_CFG, new_text, mode=0o600, root_own=True)
 

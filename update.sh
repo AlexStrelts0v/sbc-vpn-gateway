@@ -128,6 +128,7 @@ TMP_DIR=""
 BACKUP_DIR=""
 BACKED_UP_LIST=""
 NEW_FILES_LIST=""
+NEW_DIRS_LIST=""
 APPLY_STARTED=0
 UPDATE_OK=0
 ROLLBACK_DONE=0
@@ -731,7 +732,7 @@ write_installed_env() {
         echo "[WARN] Ignoring invalid install SHA format" >&2
         sha=""
     fi
-    if [ -z "$sha" ] && [ "$warn_empty_sha" -eq 1 ]; then
+    if [ -z "$sha" ] && [ "$warn_empty_sha" != "0" ]; then
         echo "[WARN] VPNPI_INSTALLED_SHA is empty (no .git in source dir; pass --sha <commit>, set VPNPI_INSTALL_SHA, or add .vpnpi-version)" >&2
     fi
     if [ -z "$ref" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
@@ -811,6 +812,17 @@ rollback_changes() {
             [ -n "$rel" ] || continue
             rm -f -- "/${rel}" 2>/dev/null || true
         done < "$NEW_FILES_LIST"
+    fi
+    if [ -n "${NEW_DIRS_LIST:-}" ] && [ -f "$NEW_DIRS_LIST" ]; then
+        while IFS= read -r rel_dir; do
+            [ -n "$rel_dir" ] || continue
+            if [ -d "/${rel_dir}" ] && [ ! -L "/${rel_dir}" ]; then
+                if [ -d "/${rel_dir}/__pycache__" ] && [ ! -L "/${rel_dir}/__pycache__" ]; then
+                    rm -rf -- "/${rel_dir}/__pycache__" 2>/dev/null || true
+                fi
+                rmdir "/${rel_dir}" 2>/dev/null || true
+            fi
+        done < <(awk '{ print length($0) " " $0 }' "$NEW_DIRS_LIST" | sort -rn | cut -d' ' -f2-)
     fi
     if [ -n "${AGH_DIR_PREV_META:-}" ] && [ -d /opt/AdGuardHome ] && [ ! -L /opt/AdGuardHome ]; then
         local agh_prev_mode agh_prev_uid agh_prev_gid
@@ -998,6 +1010,22 @@ detect_profile() {
 }
 # END GENERATED: file_ops
 
+_record_new_dirs_for_path() {
+    local dst="$1"
+    local dir rel_dir
+    dir=$(dirname "$dst")
+    while [ -n "$dir" ] && [ "$dir" != "/" ] && [ "$dir" != "." ]; do
+        if [ -e "$dir" ] || [ -L "$dir" ]; then
+            break
+        fi
+        rel_dir="${dir#/}"
+        if [ -n "${NEW_DIRS_LIST:-}" ] && ! grep -Fxq "$rel_dir" "$NEW_DIRS_LIST" 2>/dev/null; then
+            printf '%s\n' "$rel_dir" >> "$NEW_DIRS_LIST"
+        fi
+        dir=$(dirname "$dir")
+    done
+}
+
 backup_target_if_present() {
     local rel="$1"
     local dst="/${rel}"
@@ -1007,6 +1035,7 @@ backup_target_if_present() {
         printf '%s\n' "$rel" >> "$BACKED_UP_LIST"
     else
         printf '%s\n' "$rel" >> "$NEW_FILES_LIST"
+        _record_new_dirs_for_path "$dst"
     fi
 }
 
@@ -1037,7 +1066,6 @@ VPNPI_PROFILE=$(detect_profile)
 # Жёсткий манифест исключительно [CODE/SYSTEM] файлов
 # BEGIN GENERATED: manifest
 MANIFEST=(
-    "opt/bot_ext.py:644"
     "opt/vpnpi_core/__init__.py:644"
     "opt/vpnpi_core/common.py:644"
     "opt/vpnpi_core/telemetry.py:644"
@@ -1051,7 +1079,7 @@ MANIFEST=(
     "opt/vpnpi_core/ai_subs.py:644"
     "opt/vpnpi_core/ai_scan.py:644"
     "opt/vpnpi_core/updates.py:644"
-    "opt/pi-dash.py:644"
+    "opt/bot_ext.py:644"
     "opt/pi_dash_static/index.html:644"
     "opt/pi_dash_static/theme.js:644"
     "opt/pi_dash_static/style.css:644"
@@ -1060,6 +1088,7 @@ MANIFEST=(
     "opt/pi_dash_static/manifest.webmanifest:644"
     "opt/pi_dash_static/icon-192.png:644"
     "opt/pi_dash_static/icon-512.png:644"
+    "opt/pi-dash.py:644"
     "opt/tg-bot.py:644"
     "etc/wireguard/vpn-route.sh:755"
     "usr/local/bin/ai-node.sh:755"
@@ -1548,6 +1577,9 @@ has_installed_meta() {
     if [ -f "${SRC_DIR}/VERSION" ] && [ ! -L "${SRC_DIR}/VERSION" ]; then
         return 0
     fi
+    if [ -d "${SRC_DIR}/.git" ]; then
+        return 0
+    fi
     if [ -f "${SRC_DIR}/.vpnpi-version" ] && [ ! -L "${SRC_DIR}/.vpnpi-version" ] && [ -s "${SRC_DIR}/.vpnpi-version" ]; then
         return 0
     fi
@@ -1567,7 +1599,7 @@ if [ "$TOTAL_CHANGES" -eq 0 ]; then
         if [ "${USB_ETH_RECOVER_TOUCHED:-0}" -eq 1 ]; then
             systemctl daemon-reload
         fi
-        if [ -n "${CLI_SHA:-}" ] || [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ] || { [ -f "${SRC_DIR}/.vpnpi-version" ] && [ ! -L "${SRC_DIR}/.vpnpi-version" ] && [ -s "${SRC_DIR}/.vpnpi-version" ]; }; then
+        if [ -n "${CLI_SHA:-}" ] || [ -n "${VPNPI_INSTALL_SHA:-}" ] || [ -n "${VPNPI_INSTALL_VERSION:-}" ] || [ -n "${VPNPI_INSTALL_REF:-}" ] || [ -d "${SRC_DIR}/.git" ] || { [ -f "${SRC_DIR}/.vpnpi-version" ] && [ ! -L "${SRC_DIR}/.vpnpi-version" ] && [ -s "${SRC_DIR}/.vpnpi-version" ]; }; then
             write_installed_env
         fi
     fi
@@ -1745,33 +1777,39 @@ def migrate_vnext_to_flat(cfg):
         if not isinstance(vnext, list):
             continue
         new_s = {}
+        for k, v in settings.items():
+            if k == "vnext" or v is None:
+                continue
+            if k == "level" and isinstance(v, bool):
+                continue
+            if k == "flow" and (not isinstance(v, str) or not v):
+                continue
+            new_s[k] = v
         if vnext and isinstance(vnext[0], dict):
             vn0 = vnext[0]
-            if "address" in vn0 and vn0.get("address") is not None:
+            if "address" not in new_s and "address" in vn0 and vn0.get("address") is not None:
                 new_s["address"] = vn0["address"]
-            if "port" in vn0 and vn0.get("port") is not None:
+            if "port" not in new_s and "port" in vn0 and vn0.get("port") is not None:
                 new_s["port"] = vn0["port"]
             users = vn0.get("users")
             if isinstance(users, list) and users and isinstance(users[0], dict):
                 u0 = users[0]
-                if "id" in u0 and u0.get("id") is not None:
+                if "id" not in new_s and "id" in u0 and u0.get("id") is not None:
                     new_s["id"] = u0["id"]
-                enc = u0.get("encryption")
-                new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
-                flow = u0.get("flow")
-                if isinstance(flow, str) and flow:
-                    new_s["flow"] = flow
-                if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+                if new_s.get("encryption") in (None, ""):
+                    enc = u0.get("encryption")
+                    new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
+                if "flow" not in new_s:
+                    flow = u0.get("flow")
+                    if isinstance(flow, str) and flow:
+                        new_s["flow"] = flow
+                if "level" not in new_s and "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
                     new_s["level"] = u0["level"]
-            for k, v in settings.items():
-                if k != "vnext" and k not in new_s:
-                    new_s[k] = v
+            elif new_s.get("encryption") in (None, ""):
+                new_s["encryption"] = "none"
             ob["settings"] = new_s
             changed = True
         elif not vnext:
-            for k, v in settings.items():
-                if k != "vnext":
-                    new_s[k] = v
             ob["settings"] = new_s
             changed = True
     return changed
@@ -1858,8 +1896,10 @@ chmod 700 "$BACKUP_DIR"
 chown root:root "$BACKUP_DIR"
 BACKED_UP_LIST="${BACKUP_DIR}/.backed-up"
 NEW_FILES_LIST="${BACKUP_DIR}/.new-files"
+NEW_DIRS_LIST="${BACKUP_DIR}/.new-dirs"
 : > "$BACKED_UP_LIST"
 : > "$NEW_FILES_LIST"
+: > "$NEW_DIRS_LIST"
 umask "$prev_umask"
 
 echo "Backup directory: $BACKUP_DIR"
@@ -1906,6 +1946,10 @@ for entry in "${CHANGED_ENTRIES[@]}"; do
     mode="${entry##*:}"
     atomic_install_file "${SRC_DIR}/${rel}" "/${rel}" "$mode"
 done
+if [ -d /opt/vpnpi_core ] && [ ! -L /opt/vpnpi_core ]; then
+    chmod 755 /opt/vpnpi_core
+    chown root:root /opt/vpnpi_core
+fi
 if [ -d /opt/pi_dash_static ] && [ ! -L /opt/pi_dash_static ]; then
     chmod 755 /opt/pi_dash_static
     chown root:root /opt/pi_dash_static
@@ -1954,6 +1998,7 @@ VPNPI_UPDATE_BACKUP_DIR="$BACKUP_DIR" VPNPI_UPDATE_BACKED_UP_LIST="$BACKED_UP_LI
 if [ "$JOURNALD_RESTART_NEEDED" -eq 1 ]; then
     systemctl restart systemd-journald 2>/dev/null || echo "[WARN] Failed to restart systemd-journald" >&2
 fi
+modprobe nf_conntrack 2>/dev/null || true
 modprobe tcp_bbr 2>/dev/null || true
 sysctl --system >/dev/null || echo "[WARN] sysctl --system finished with warnings" >&2
 if [ -e "/proc/sys/net/ipv6/conf/${UPDATE_LAN_IF}/accept_ra" ]; then

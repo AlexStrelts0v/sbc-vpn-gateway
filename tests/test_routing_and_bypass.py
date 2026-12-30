@@ -521,14 +521,18 @@ class TestPiDashAndBotXrayAllUI(unittest.TestCase):
                 calls = lf.read()
             # IPv4 table 100 still configured despite ip6tables-restore failure
             self.assertIn("blackhole default metric 1000 table 100", calls)
-            # In mangle PREROUTING, UDP/TCP :53 to LAN_IP from LAN_IF and tailscale+ are marked 0x64/0xff BEFORE ru_zone
+            # In mangle PREROUTING, UDP/TCP :53 from LAN_IF is marked 0x64/0xff WITHOUT -d $LAN_IP
+            # (so DNS to ru_zone/ru_ips DNAT-ed to 8.8.8.8:53 never leaks), while tailscale+ keeps -d $LAN_IP.
             ru_excl = "-A PREROUTING -i eth0 -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
             ru_pos = calls.index(ru_excl)
-            for iface in ("eth0", "tailscale+"):
-                for proto in ("udp", "tcp"):
-                    rule = f"-A PREROUTING -i {iface} -d 192.168.0.2 -p {proto} --dport 53 -j MARK --set-xmark 0x64/0xff"
-                    self.assertIn(rule, calls)
-                    self.assertLess(calls.index(rule), ru_pos, f"{rule} must appear BEFORE ru_zone exclusion")
+            for proto in ("udp", "tcp"):
+                lan_rule = f"-A PREROUTING -i eth0 -p {proto} --dport 53 -j MARK --set-xmark 0x64/0xff"
+                self.assertIn(lan_rule, calls)
+                self.assertNotIn(f"-A PREROUTING -i eth0 -d 192.168.0.2 -p {proto} --dport 53 -j MARK --set-xmark 0x64/0xff", calls)
+                self.assertLess(calls.index(lan_rule), ru_pos, f"{lan_rule} must appear BEFORE ru_zone exclusion")
+                ts_rule = f"-A PREROUTING -i tailscale+ -d 192.168.0.2 -p {proto} --dport 53 -j MARK --set-xmark 0x64/0xff"
+                self.assertIn(ts_rule, calls)
+                self.assertLess(calls.index(ts_rule), ru_pos, f"{ts_rule} must appear BEFORE ru_zone exclusion")
 
 
 class TestRoutingChecksAndTemplates(unittest.TestCase):

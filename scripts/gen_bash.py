@@ -48,11 +48,12 @@ def _indent_block(body: str, indent: str) -> str:
     return "\n".join(f"{indent}{line}" if line else "" for line in body.split("\n"))
 
 
-def _render_target(rel_path: str, text: str) -> tuple[str, int, list[str]]:
+def _render_target(rel_path: str, text: str) -> tuple[str, int, set[str], list[str]]:
     errors: list[str] = []
+    used_names: set[str] = set()
     if "\r" in text:
         errors.append(f"{rel_path}: CR byte detected (expected LF)")
-        return text, 0, errors
+        return text, 0, used_names, errors
 
     lines = text.split("\n")
     out: list[str] = []
@@ -71,10 +72,10 @@ def _render_target(rel_path: str, text: str) -> tuple[str, int, list[str]]:
                 errors.append(
                     f"{rel_path}:{idx}: nested BEGIN GENERATED '{name}' inside '{active_name}' (opened line {active_start})"
                 )
-                return text, block_count, errors
+                return text, block_count, used_names, errors
             if name in seen_names:
                 errors.append(f"{rel_path}:{idx}: duplicate BEGIN GENERATED '{name}'")
-                return text, block_count, errors
+                return text, block_count, used_names, errors
             seen_names.add(name)
             active_name = name
             active_indent = indent
@@ -86,25 +87,26 @@ def _render_target(rel_path: str, text: str) -> tuple[str, int, list[str]]:
             indent, name = m_end.group(1), m_end.group(2)
             if active_name is None:
                 errors.append(f"{rel_path}:{idx}: unmatched END GENERATED '{name}'")
-                return text, block_count, errors
+                return text, block_count, used_names, errors
             if name != active_name:
                 errors.append(
                     f"{rel_path}:{idx}: mismatched END GENERATED '{name}' (expected '{active_name}' from line {active_start})"
                 )
-                return text, block_count, errors
+                return text, block_count, used_names, errors
             if indent != active_indent:
                 errors.append(
                     f"{rel_path}:{idx}: indentation mismatch for END GENERATED '{name}' (line {active_start})"
                 )
-                return text, block_count, errors
+                return text, block_count, used_names, errors
             try:
                 body = _load_fragment(name)
             except ValueError as exc:
                 errors.append(f"{rel_path}:{active_start}: {exc}")
-                return text, block_count, errors
+                return text, block_count, used_names, errors
             if body:
                 out.extend(_indent_block(body, active_indent).split("\n"))
             out.append(line)
+            used_names.add(name)
             active_name = None
             active_indent = ""
             active_start = 0
@@ -116,9 +118,9 @@ def _render_target(rel_path: str, text: str) -> tuple[str, int, list[str]]:
 
     if active_name is not None:
         errors.append(f"{rel_path}:{active_start}: unclosed BEGIN GENERATED '{active_name}'")
-        return text, block_count, errors
+        return text, block_count, used_names, errors
 
-    return "\n".join(out), block_count, errors
+    return "\n".join(out), block_count, used_names, errors
 
 
 def _write_preserving_mode(path: pathlib.Path, content: str) -> None:
@@ -150,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     write_mode = bool(args.write)
 
     total_blocks = 0
+    used_fragments: set[str] = set()
     changed_files: list[str] = []
     all_errors: list[str] = []
 
@@ -158,7 +161,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     # Validate all fragment files are LF and ASCII on non-comment lines.
+    available_fragments: set[str] = set()
     for inc in sorted(COMMON_DIR.glob("*.sh.inc")):
+        if inc.name.endswith(".sh.inc"):
+            available_fragments.add(inc.name[:-7])
         raw = inc.read_bytes()
         if b"\r" in raw:
             all_errors.append(f"scripts/bash_common/{inc.name}: CR byte detected (expected LF)")
@@ -185,10 +191,11 @@ def main(argv: list[str] | None = None) -> int:
             all_errors.append(f"{rel}: CR byte detected (expected LF)")
             continue
         orig = raw.decode("utf-8")
-        rendered, count, errors = _render_target(rel, orig)
+        rendered, count, used_names, errors = _render_target(rel, orig)
         if errors:
             all_errors.extend(errors)
             continue
+        used_fragments.update(used_names)
         total_blocks += count
         if rendered != orig:
             if write_mode:
@@ -210,6 +217,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(line, file=sys.stderr)
                 if len(diff) > 40:
                     print(f"... ({len(diff) - 40} more diff lines)", file=sys.stderr)
+
+    if not write_mode:
+        for unused in sorted(available_fragments - used_fragments):
+            all_errors.append(f"scripts/bash_common/{unused}.sh.inc: unused fragment (not referenced by any target)")
 
     if all_errors:
         for err in all_errors:

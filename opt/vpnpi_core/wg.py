@@ -137,6 +137,8 @@ def _resolve_wg_endpoint_target(ep):
 
 def wg_handshake_age_sec(iface="wg0"):
     """Возвращает возраст последнего handshake WireGuard в секундах (или None)."""
+    if not isinstance(iface, str) or not _be._IFACE_NAME_RE.fullmatch(iface) or iface.startswith("-"):
+        return None
     try:
         res = sp.run(
             ["wg", "show", iface, "latest-handshakes"],
@@ -188,17 +190,20 @@ def _parse_wg_peer_pub_and_endpoint(text):
     return pk, ep
 
 
-def _resolve_wg_peer_target_from_conf():
+def _read_wg_peer_pub_and_ep_from_conf():
     try:
         with open(_be.WG_CONF, encoding="utf-8") as f:
-            c = f.read()
-        pk, ep = _be._parse_wg_peer_pub_and_endpoint(c)
-        if pk and ep:
-            target = _be._resolve_wg_endpoint_target(ep)
-            if target:
-                return pk, target
+            return _be._parse_wg_peer_pub_and_endpoint(f.read())
     except Exception:
-        pass
+        return "", ""
+
+
+def _resolve_wg_peer_target_from_conf():
+    pk, ep = _read_wg_peer_pub_and_ep_from_conf()
+    if pk and ep:
+        target = _be._resolve_wg_endpoint_target(ep)
+        if target:
+            return pk, target
     return "", ""
 
 
@@ -222,13 +227,17 @@ def _wg_ok_unlocked():
 
 
 def wg_ok():
-    """Проверяет связность через wg0 и при необходимости обновляет endpoint (DNS вне _wg_file_lock)."""
+    """Проверяет связность через wg0 и при необходимости обновляет endpoint (DNS вне _wg_file_lock, без TOCTOU)."""
     if _be._wg_probe():
         return True
-    pk, target = _be._resolve_wg_peer_target_from_conf()
-    if pk and target:
-        with _be._wg_file_lock():
-            _be._wg_refresh_endpoint_unlocked(pk=pk, target=target)
+    pk, ep = _read_wg_peer_pub_and_ep_from_conf()
+    if pk and ep:
+        target = _be._resolve_wg_endpoint_target(ep)
+        if target:
+            with _be._wg_file_lock():
+                cur_pk, cur_ep = _read_wg_peer_pub_and_ep_from_conf()
+                if cur_pk == pk and cur_ep == ep:
+                    _be._wg_refresh_endpoint_unlocked(pk=pk, target=target)
     return _be._wg_probe()
 
 
@@ -536,6 +545,14 @@ def swap_wg(raw, m, g, edit=None, mid=None):
         _be._atomic_write(p, cleaned, mode=0o600, root_own=True)
         ok_restart = _restart()
         if ok_restart and _be._wg_ok_unlocked():
+            try:
+                sp.run(
+                    ["/etc/wireguard/vpn-route.sh", "--flush-only"],
+                    stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20,
+                    env=_be._sanitized_subprocess_env(),
+                )
+            except (sp.TimeoutExpired, OSError):
+                pass
             if os.path.exists(_be.WG_PROFILE_NAME_FILE):
                 try:
                     os.unlink(_be.WG_PROFILE_NAME_FILE)

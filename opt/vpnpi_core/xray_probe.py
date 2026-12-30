@@ -563,7 +563,12 @@ def ai_probe_all_nodes(timeout=7):
             if isinstance(ob, dict) and ob.get("tag") and ob.get("protocol") not in ("blackhole", "freedom")
         }
         probe_tags = [t for t in ("best", *_be.TG_NODE_TAGS) if t in by_tag]
-        proxy_outbounds = [_be._sanitize_outbound(by_tag[t]) for t in probe_tags]
+        proxy_outbounds = []
+        for t in probe_tags:
+            try:
+                proxy_outbounds.append(_be._sanitize_outbound(by_tag[t]))
+            except (ValueError, RecursionError):
+                continue
         if not proxy_outbounds:
             return False, [], "В конфиге Xray нет узлов для проверки (best / tg1..tg2)"
 

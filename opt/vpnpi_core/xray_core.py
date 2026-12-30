@@ -99,7 +99,7 @@ def _sanitize_download_settings(ds, depth=0):
             if dns_deadline is not None and time.monotonic() >= dns_deadline:
                 return None
             try:
-                infos = socket.getaddrinfo(addr_clean, None, socket.AF_INET, socket.SOCK_STREAM)
+                infos = socket.getaddrinfo(addr_clean, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
             except OSError:
                 if dns_cache is not None:
                     dns_cache[addr_clean] = False
@@ -583,8 +583,7 @@ def _switch_xray_node_unlocked(mode):
             break
     if not updated:
         return False, "Не найдено правило маршрутизации для redir-in/socks-in"
-    target_xall = getattr(_be._xray_all_tls, "target_xray_all", None)
-    _be._ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=mode, xray_all=target_xall)
+    _be._ensure_xray_wg_direct_and_youtube_rule(cfg, ai_mode=mode)
 
     new_text = json.dumps(cfg, indent=2, ensure_ascii=False) + _be.N
     ok_app, err_app = _be._apply_xray_cfg_unlocked(old_text, new_text)

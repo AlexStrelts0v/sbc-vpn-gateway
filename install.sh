@@ -1471,7 +1471,7 @@ write_installed_env() {
         echo "[WARN] Ignoring invalid install SHA format" >&2
         sha=""
     fi
-    if [ -z "$sha" ] && [ "$warn_empty_sha" -eq 1 ]; then
+    if [ -z "$sha" ] && [ "$warn_empty_sha" != "0" ]; then
         echo "[WARN] VPNPI_INSTALLED_SHA is empty (no .git in source dir; pass --sha <commit>, set VPNPI_INSTALL_SHA, or add .vpnpi-version)" >&2
     fi
     if [ -z "$ref" ] && command -v git >/dev/null 2>&1 && [ -d "${SRC_DIR}/.git" ]; then
@@ -1630,7 +1630,6 @@ umask "$prev_umask"
 # Жёсткий манифест [CODE/SYSTEM] (синхронно с update.sh)
 # BEGIN GENERATED: manifest
 MANIFEST=(
-    "opt/bot_ext.py:644"
     "opt/vpnpi_core/__init__.py:644"
     "opt/vpnpi_core/common.py:644"
     "opt/vpnpi_core/telemetry.py:644"
@@ -1644,7 +1643,7 @@ MANIFEST=(
     "opt/vpnpi_core/ai_subs.py:644"
     "opt/vpnpi_core/ai_scan.py:644"
     "opt/vpnpi_core/updates.py:644"
-    "opt/pi-dash.py:644"
+    "opt/bot_ext.py:644"
     "opt/pi_dash_static/index.html:644"
     "opt/pi_dash_static/theme.js:644"
     "opt/pi_dash_static/style.css:644"
@@ -1653,6 +1652,7 @@ MANIFEST=(
     "opt/pi_dash_static/manifest.webmanifest:644"
     "opt/pi_dash_static/icon-192.png:644"
     "opt/pi_dash_static/icon-512.png:644"
+    "opt/pi-dash.py:644"
     "opt/tg-bot.py:644"
     "etc/wireguard/vpn-route.sh:755"
     "usr/local/bin/ai-node.sh:755"
@@ -2276,6 +2276,7 @@ mkdir -p /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome /opt/
 chmod 700 /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome/data
 chmod 755 /opt/AdGuardHome
 chown root:root /etc/wireguard /etc/wireguard/profiles /etc/xray /opt/AdGuardHome /opt/AdGuardHome/data
+mkdir -p /opt/vpnpi_core && chmod 755 /opt/vpnpi_core && chown root:root /opt/vpnpi_core
 mkdir -p /opt/pi_dash_static && chmod 755 /opt/pi_dash_static && chown root:root /opt/pi_dash_static
 
 # [CODE/SYSTEM] манифест (идентично update.sh)

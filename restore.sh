@@ -1002,33 +1002,39 @@ def migrate_vnext_to_flat(cfg):
         if not isinstance(vnext, list):
             continue
         new_s = {}
+        for k, v in settings.items():
+            if k == "vnext" or v is None:
+                continue
+            if k == "level" and isinstance(v, bool):
+                continue
+            if k == "flow" and (not isinstance(v, str) or not v):
+                continue
+            new_s[k] = v
         if vnext and isinstance(vnext[0], dict):
             vn0 = vnext[0]
-            if "address" in vn0 and vn0.get("address") is not None:
+            if "address" not in new_s and "address" in vn0 and vn0.get("address") is not None:
                 new_s["address"] = vn0["address"]
-            if "port" in vn0 and vn0.get("port") is not None:
+            if "port" not in new_s and "port" in vn0 and vn0.get("port") is not None:
                 new_s["port"] = vn0["port"]
             users = vn0.get("users")
             if isinstance(users, list) and users and isinstance(users[0], dict):
                 u0 = users[0]
-                if "id" in u0 and u0.get("id") is not None:
+                if "id" not in new_s and "id" in u0 and u0.get("id") is not None:
                     new_s["id"] = u0["id"]
-                enc = u0.get("encryption")
-                new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
-                flow = u0.get("flow")
-                if isinstance(flow, str) and flow:
-                    new_s["flow"] = flow
-                if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+                if new_s.get("encryption") in (None, ""):
+                    enc = u0.get("encryption")
+                    new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
+                if "flow" not in new_s:
+                    flow = u0.get("flow")
+                    if isinstance(flow, str) and flow:
+                        new_s["flow"] = flow
+                if "level" not in new_s and "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
                     new_s["level"] = u0["level"]
-            for k, v in settings.items():
-                if k != "vnext" and k not in new_s:
-                    new_s[k] = v
+            elif new_s.get("encryption") in (None, ""):
+                new_s["encryption"] = "none"
             ob["settings"] = new_s
             changed = True
         elif not vnext:
-            for k, v in settings.items():
-                if k != "vnext":
-                    new_s[k] = v
             ob["settings"] = new_s
             changed = True
     return changed
@@ -1134,8 +1140,8 @@ cleanup_tmp() {
     return "$rc"
 }
 trap 'cleanup_tmp' EXIT
-trap 'cleanup_tmp; exit 130' INT
-trap 'cleanup_tmp; exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Закрываем TOCTOU: копируем входной архив в изолированный root-каталог (0700) ДО любых проверок
 STAGE_DIR=$(mktemp -d /tmp/vpnpi-restore-XXXXXX)
@@ -1222,7 +1228,7 @@ ALLOWED_PREFIXES = (
 
 ALLOWED_PATTERNS = (
     re.compile(r"^etc/NetworkManager/system-connections/[A-Za-z0-9._ -]+\.nmconnection$"),
-    re.compile(r"^etc/netplan/[A-Za-z0-9._-]+\.yaml$"),
+    re.compile(r"^etc/netplan/[A-Za-z0-9._-]+\.ya?ml$"),
     re.compile(r"^etc/systemd/network/[A-Za-z0-9._-]+\.network$"),
     re.compile(r"^etc/network/interfaces\.d/[A-Za-z0-9._-]+$"),
     re.compile(r"^etc/bot-[A-Za-z0-9._-]+\.txt$"),
@@ -1398,7 +1404,11 @@ PY
     fi
     if [ -x "$AGH_BIN" ]; then
         agh_chk_err=""
-        if ! agh_chk_err=$("$AGH_BIN" --check-config -c "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml" 2>&1); then
+        agh_w_args=()
+        if [ -d /opt/AdGuardHome ] && [ ! -L /opt/AdGuardHome ]; then
+            agh_w_args=(-w /opt/AdGuardHome)
+        fi
+        if ! agh_chk_err=$("$AGH_BIN" --check-config -c "$STAGE_DIR/opt/AdGuardHome/AdGuardHome.yaml" "${agh_w_args[@]}" 2>&1); then
             echo "[FAIL] Error: AdGuardHome --check-config failed for opt/AdGuardHome/AdGuardHome.yaml in archive" >&2
             if [ -n "$agh_chk_err" ]; then
                 printf '%s\n' "$agh_chk_err" >&2
@@ -1423,7 +1433,7 @@ nm_entries=$(printf '%s\n' "$tar_list" | awk '{
 }' || true)
 other_net_entries=$(printf '%s\n' "$tar_list" | awk '{
     n = $0; sub(/^(\.\/)+/, "", n)
-    if (n ~ /^etc\/netplan\/.*\.yaml$/ || n ~ /^etc\/systemd\/network\/.*\.network$/ || n == "etc/network/interfaces" || n ~ /^etc\/network\/interfaces\.d\/.+/) print n
+    if (n ~ /^etc\/netplan\/.*\.ya?ml$/ || n ~ /^etc\/systemd\/network\/.*\.network$/ || n == "etc/network/interfaces" || n ~ /^etc\/network\/interfaces\.d\/.+/) print n
 }' || true)
 if [ "$KEEP_NETWORK" -eq 0 ] && [ "$OVERWRITE_NETWORK" -eq 0 ] && { [ -n "$nm_entries" ] || [ -n "$other_net_entries" ]; }; then
     mismatch=0
@@ -1667,7 +1677,11 @@ PY
     if [ "$agh_adapt_rc" -eq 10 ]; then
         if [ -x "$AGH_BIN" ]; then
             agh_chk_err=""
-            if ! agh_chk_err=$("$AGH_BIN" --check-config -c "$AGH_ADAPTED_FILE" 2>&1); then
+            agh_w_args=()
+            if [ -d /opt/AdGuardHome ] && [ ! -L /opt/AdGuardHome ]; then
+                agh_w_args=(-w /opt/AdGuardHome)
+            fi
+            if ! agh_chk_err=$("$AGH_BIN" --check-config -c "$AGH_ADAPTED_FILE" "${agh_w_args[@]}" 2>&1); then
                 echo "[FAIL] Error: AdGuardHome --check-config failed for adapted AdGuardHome.yaml" >&2
                 if [ -n "$agh_chk_err" ]; then
                     printf '%s\n' "$agh_chk_err" >&2
@@ -1877,6 +1891,9 @@ for sysdir in \
     etc/modules-load.d \
     etc/ssh \
     etc/ssh/sshd_config.d \
+    etc/default \
+    etc/NetworkManager \
+    etc/NetworkManager/system-connections \
     etc/network \
     etc/network/interfaces.d \
     etc/netplan \
@@ -1988,7 +2005,7 @@ if [ "$KEEP_NETWORK" -eq 0 ]; then
         find /etc/NetworkManager/system-connections -maxdepth 1 -type f -name '*.nmconnection' -exec chmod 600 {} + -exec chown root:root {} +
     fi
     if [ -d /etc/netplan ]; then
-        find /etc/netplan -maxdepth 1 -type f -name '*.yaml' -exec chmod 600 {} + -exec chown root:root {} +
+        find /etc/netplan -maxdepth 1 -type f \( -name '*.yaml' -o -name '*.yml' \) -exec chmod 600 {} + -exec chown root:root {} +
     fi
     if [ -d /etc/systemd/network ]; then
         find /etc/systemd/network -maxdepth 1 -type f -name '*.network' -exec chmod 644 {} + -exec chown root:root {} +
@@ -1999,7 +2016,7 @@ if [ "$KEEP_NETWORK" -eq 0 ]; then
     fi
     command -v nmcli >/dev/null 2>&1 && nmcli connection reload 2>/dev/null || true
     if [ -d /etc/netplan ] && command -v netplan >/dev/null 2>&1; then
-        if ! systemctl is-active --quiet NetworkManager 2>/dev/null && [ -n "$(find /etc/netplan -maxdepth 1 -type f -name '*.yaml' -print -quit)" ]; then
+        if ! systemctl is-active --quiet NetworkManager 2>/dev/null && [ -n "$(find /etc/netplan -maxdepth 1 -type f \( -name '*.yaml' -o -name '*.yml' \) -print -quit)" ]; then
             netplan generate 2>/dev/null && netplan apply 2>/dev/null || true
         fi
     fi

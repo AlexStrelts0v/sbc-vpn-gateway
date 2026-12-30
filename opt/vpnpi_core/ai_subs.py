@@ -448,7 +448,7 @@ def _run_curl_sub_bounded(cmd, stdin_text, max_bytes=_be._SUB_MAX_BYTES, timeout
                     pass
         if t_err_started:
             t_err.join(timeout=1.0)
-        if proc.stderr is not None:
+        if proc.stderr is not None and (not t_err_started or not t_err.is_alive()):
             try:
                 proc.stderr.close()
             except Exception:
@@ -668,6 +668,34 @@ def _extract_xray_json_nodes(raw):
     return nodes
 
 
+def _filter_nodes_by_dns_budget(nodes):
+    """Отбрасывает VLESS-узлы, чей settings.address не резолвится или указывает на запрещённый/приватный IP."""
+    out = []
+    dns_cache = getattr(_be._sub_dns_tls, "cache", None)
+    dns_deadline = getattr(_be._sub_dns_tls, "deadline", None)
+    for node in (nodes or []):
+        addr = str(node.get("address") or "").strip().strip("[]").rstrip(".")
+        if not addr:
+            continue
+        if _be.is_ipv4(addr) or ":" in addr:
+            if not _be._is_disallowed_vless_ip(addr):
+                out.append(node)
+            continue
+        cache_key = f"v4:{addr.lower()}"
+        if dns_cache is not None and cache_key in dns_cache:
+            if dns_cache[cache_key]:
+                out.append(node)
+            continue
+        if dns_deadline is not None and time.monotonic() >= dns_deadline:
+            continue
+        ok_dns, _, _ = _be._check_sub_dns_not_private(f"https://{addr}/")
+        if dns_cache is not None:
+            dns_cache[cache_key] = bool(ok_dns)
+        if ok_dns:
+            out.append(node)
+    return out
+
+
 def _fetch_sub_nodes(url, env):
     """Загружает и парсит подписку; при заглушках или 0 узлах повторяет с заголовками Happ + HWID."""
     hwid = _be._ai_sub_hwid(env)
@@ -706,7 +734,11 @@ def _fetch_sub_nodes(url, env):
                 continue
             valid, stub_reason = _be._filter_stub_nodes(parsed)
             if valid:
-                return True, valid, _be._redact_sub_secrets(stub_reason, env)
+                dns_valid = _filter_nodes_by_dns_budget(valid)
+                if dns_valid:
+                    return True, dns_valid, _be._redact_sub_secrets(stub_reason, env)
+                last_reason = "узлы не прошли DNS-проверку (приватный/недоступный адрес)"
+                continue
             last_reason = (
                 f"заглушка ({_be._redact_sub_secrets(stub_reason, env)})"
                 if stub_reason
@@ -761,6 +793,10 @@ def _parse_vless_uri(uri):
     host_norm = u.hostname.strip().rstrip(".")
     remark = _be._sanitize_ctrl(urllib.parse.unquote(u.fragment or ""), max_len=64)
     q = {k: vals[0] for k, vals in urllib.parse.parse_qs(u.query, keep_blank_values=True).items() if vals}
+    for _fk in ("sni", "host", "alpn", "path", "serviceName", "authority"):
+        _fv = q.get(_fk)
+        if isinstance(_fv, str) and (_be._ANSI_ESC_RE.search(_fv) or _be._CTRL_BIDI_RE.search(_fv) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in _fv)):
+            return None
 
     net = q.get("type", "tcp").lower()
     if net not in _be._ALLOWED_XRAY_NETWORKS:

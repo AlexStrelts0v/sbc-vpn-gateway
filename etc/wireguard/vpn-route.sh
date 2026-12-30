@@ -368,10 +368,21 @@ flush_transit_conntrack() {
 _try_download_ru_zone() {
     local label="$1"
     shift
-    local cnt=0
+    local cnt=0 ru_size=0 max_ru_bytes=5242880 dl_ok=1
     : > "$RU_TMP"
     : > "$RU_CLEAN"
-    if ! curl -4fsSL --http1.1 --connect-timeout 8 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M "$@" "$U" -o "$RU_TMP"; then
+    if ! curl -4fsSL --http1.1 --connect-timeout 8 -m20 --proto '=https' --proto-redir '=https' --max-filesize 5M "$@" "$U" | head -c $((max_ru_bytes + 1)) > "$RU_TMP"; then
+        dl_ok=0
+    fi
+    if [ -f "$RU_TMP" ]; then
+        ru_size=$(wc -c < "$RU_TMP" | tr -d '[:space:]')
+    fi
+    if [ "${ru_size:-0}" -gt "$max_ru_bytes" ]; then
+        RU_UPDATE_ERR="${label}: response exceeds 5 MiB limit"
+        log_ru_zone "WARN: ru.zone attempt via ${label} exceeded 5 MiB limit"
+        return 1
+    fi
+    if [ "$dl_ok" -eq 0 ]; then
         RU_UPDATE_ERR="${label}: download failed"
         log_ru_zone "WARN: ru.zone attempt via ${label} failed"
         return 1
@@ -420,7 +431,7 @@ download_ru_zone() {
 if [ "$FLUSH_ONLY" -eq 0 ]; then
     if [ "${SKIP_RU_DOWNLOAD:-0}" = "1" ]; then
         if [ ! -s "$RU_ZONE_FILE" ]; then
-            log_ru_zone "WARN: SKIP_RU_DOWNLOAD=1 и $RU_ZONE_FILE отсутствует/пуст; пропуск загрузки"
+            log_ru_zone "WARN: SKIP_RU_DOWNLOAD=1 and $RU_ZONE_FILE is missing/empty; skipping download"
         fi
     elif [ "${UPDATE_RU_ZONE:-0}" = "1" ] || [ ! -s "$RU_ZONE_FILE" ]; then
         RU_UPDATE_ATTEMPTED=1
@@ -482,7 +493,7 @@ RU_CLEAN=""
 # ru_ips не свайпается и не чистится, чтобы не терять динамические записи ag-ipset.txt и Valve из custom.sh.
 ru_entries=$(ipset -t list ru_zone 2>/dev/null | awk -F': ' '/^Number of entries:/ {print $2+0; exit}' || true)
 if [ ! -s "$RU_ZONE_FILE" ] && [ "${ru_entries:-0}" -gt 6 ]; then
-    log_ru_zone "WARN: ru.zone отсутствует/пуст, сохраняем текущий непустой ipset ru_zone (${ru_entries} записей)"
+    log_ru_zone "WARN: ru.zone is missing/empty; keeping current non-empty ipset ru_zone (${ru_entries} entries)"
 else
     ipset destroy ru_zone_new 2>/dev/null || true
     ipset create ru_zone_new hash:net maxelem 100000
@@ -547,6 +558,17 @@ IPT_RULES=$(
             echo "-A PREROUTING -m mark --mark 255/0xff -j ACCEPT"
             echo "-A PREROUTING -i ${LAN_IF} -j BYPASS_MAC"
             if [ "$XRAY_ALL" -eq 0 ]; then
+                if [ "$AG_PAUSE_ACTIVE" -eq 1 ]; then
+                    # During AdGuard pause, LAN_IF DNS requests are DNAT-ed to 8.8.8.8:53 in nat PREROUTING
+                    # (including requests to ru_zone/ru_ips DNS); mark all LAN_IF :53 right after BYPASS_MAC
+                    # before ru_zone exclusion so they always traverse wg0.
+                    echo "-A PREROUTING -i ${LAN_IF} -p udp --dport 53 -j MARK --set-xmark 0x64/0xff"
+                    echo "-A PREROUTING -i ${LAN_IF} -p tcp --dport 53 -j MARK --set-xmark 0x64/0xff"
+                    if [ -n "$LAN_IP" ]; then
+                        echo "-A PREROUTING -i tailscale+ -d ${LAN_IP} -p udp --dport 53 -j MARK --set-xmark 0x64/0xff"
+                        echo "-A PREROUTING -i tailscale+ -d ${LAN_IP} -p tcp --dport 53 -j MARK --set-xmark 0x64/0xff"
+                    fi
+                fi
                 echo "-A PREROUTING -i ${LAN_IF} -j TG_DIRECT"
                 echo "-A PREROUTING -i tailscale+ -j TG_DIRECT"
                 echo "-A PREROUTING -i ${LAN_IF} -j AI_DIRECT"
@@ -555,14 +577,6 @@ IPT_RULES=$(
                     echo "-A TG_DIRECT -p tcp -m set --match-set tg_ips dst -j ACCEPT"
                 fi
                 echo "-A AI_DIRECT -p tcp -m set --match-set ai_ips dst -j ACCEPT"
-                if [ "$AG_PAUSE_ACTIVE" -eq 1 ] && [ -n "$LAN_IP" ]; then
-                    # При паузе AdGuard DNS-запросы к $LAN_IP:53 после mangle DNAT-ятся на 8.8.8.8:53;
-                    # маркируем их 0x64/0xff ДО исключения ru_zone, чтобы они уходили строго в wg0.
-                    for i in "$LAN_IF" tailscale+; do
-                        echo "-A PREROUTING -i ${i} -d ${LAN_IP} -p udp --dport 53 -j MARK --set-xmark 0x64/0xff"
-                        echo "-A PREROUTING -i ${i} -d ${LAN_IP} -p tcp --dport 53 -j MARK --set-xmark 0x64/0xff"
-                    done
-                fi
                 echo "-A PREROUTING -i ${LAN_IF} -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
                 echo "-A PREROUTING -i tailscale+ -m set ! --match-set ru_zone dst -m set ! --match-set ru_ips dst -j MARK --set-xmark 0x64/0xff"
                 echo "-A PREROUTING -i ${LAN_IF} -m set --match-set vpn_ips dst -j MARK --set-xmark 0x64/0xff"
@@ -876,7 +890,7 @@ ip route del 91.108.4.0/22 dev wg0 2>/dev/null || true
 # чтобы отсутствие ip6table_filter/ip6t_REJECT в ядре не ломало IPv4 killswitch.
 if command -v ip6tables-restore >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1; then
     if [ ! -e /proc/net/if_inet6 ] || ! ip6tables -w 5 -S >/dev/null 2>&1; then
-        log_vpn_route "WARN: IPv6 отключён в ядре или недоступен; пропуск IPv6-правил"
+        log_vpn_route "WARN: IPv6 disabled in kernel or unavailable; skipping IPv6 rules"
     else
         # VPN_FORWARD6 полностью блокирует транзитный IPv6 с LAN_IF и tailscale+ (включая tailscale+ -> LAN_IF),
         # поэтому отдельный дубль TS_ISOLATE6 удалён.

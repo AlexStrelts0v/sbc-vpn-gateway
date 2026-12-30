@@ -1,5 +1,4 @@
 MANIFEST=(
-    "opt/bot_ext.py:644"
     "opt/vpnpi_core/__init__.py:644"
     "opt/vpnpi_core/common.py:644"
     "opt/vpnpi_core/telemetry.py:644"
@@ -13,7 +12,7 @@ MANIFEST=(
     "opt/vpnpi_core/ai_subs.py:644"
     "opt/vpnpi_core/ai_scan.py:644"
     "opt/vpnpi_core/updates.py:644"
-    "opt/pi-dash.py:644"
+    "opt/bot_ext.py:644"
     "opt/pi_dash_static/index.html:644"
     "opt/pi_dash_static/theme.js:644"
     "opt/pi_dash_static/style.css:644"
@@ -22,6 +21,7 @@ MANIFEST=(
     "opt/pi_dash_static/manifest.webmanifest:644"
     "opt/pi_dash_static/icon-192.png:644"
     "opt/pi_dash_static/icon-512.png:644"
+    "opt/pi-dash.py:644"
     "opt/tg-bot.py:644"
     "etc/wireguard/vpn-route.sh:755"
     "usr/local/bin/ai-node.sh:755"

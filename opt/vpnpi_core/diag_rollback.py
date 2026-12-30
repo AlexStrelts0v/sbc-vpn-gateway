@@ -181,7 +181,7 @@ def _check_route_ipv6(lan_if, timeout=2.5):
     fwd_off = (fwd_val == "0")
     ip6_lines = ip6_out.splitlines()
     has_rej = any(
-        f"-i {lan_if}" in ln and "REJECT" in ln
+        re.search(rf"-i\s+{re.escape(lan_if)}(?:\s|$)", ln) and "REJECT" in ln
         for ln in ip6_lines
     )
     ts_active = False
@@ -336,6 +336,14 @@ def rollback_wg():
             except Exception:
                 return False
 
+        def _rerun_routes(flush_only=False):
+            args = ["/etc/wireguard/vpn-route.sh"] + (["--flush-only"] if flush_only else [])
+            env_rb = _be._sanitized_subprocess_env({} if flush_only else {"SKIP_RU_DOWNLOAD": "1"})
+            try:
+                sp.run(args, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=(20 if flush_only else 45), env=env_rb)
+            except (sp.TimeoutExpired, OSError):
+                pass
+
         try:
             _be._atomic_write(p, cleaned, mode=0o600, root_own=True)
         except Exception as e:
@@ -347,9 +355,17 @@ def rollback_wg():
                     _restart()
                 except Exception as e:
                     sys.stderr.write(f"[rollback_wg] Ошибка возврата прежнего wg0.conf: {e}\n")
+            else:
+                try:
+                    os.unlink(p)
+                    _be._fsync_dir(os.path.dirname(p) or ".")
+                except OSError:
+                    pass
+                _rerun_routes(flush_only=False)
             return False, "Не удалось перезапустить wg-quick@wg0 с wg0.conf.bak — возвращён прежний конфиг."
         time.sleep(3)
         if _be._wg_ok_unlocked():
+            _rerun_routes(flush_only=True)
             if old_cfg:
                 try:
                     _be._atomic_write(b, old_cfg, mode=0o600, root_own=True)
@@ -372,8 +388,10 @@ def rollback_wg():
         else:
             try:
                 os.unlink(p)
+                _be._fsync_dir(os.path.dirname(p) or ".")
             except OSError:
                 pass
+            _rerun_routes(flush_only=False)
         return False, "Резервный wg0.conf.bak не поднял туннель — возвращён прежний конфиг."
 
 
@@ -391,7 +409,7 @@ def rollback_xray():
             return False, f"Ошибка чтения config.json.bak: {_be._redact_sub_secrets(e)}"
         try:
             parsed = json.loads(bak_cfg)
-            if not isinstance(parsed, dict) or not parsed.get("outbounds"):
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("outbounds"), list) or not parsed.get("outbounds"):
                 return False, "config.json.bak не содержит валидной конфигурации Xray."
         except Exception:
             return False, "config.json.bak содержит некорректный JSON."

@@ -135,6 +135,33 @@ def route_cmd(t, msg):
                 return
         # DNS-резолв вынесен за пределы vpn-route.lock
         resolved_ips = [ip for ip in _be._resolve_ipv4s(d, bd) if _be._is_routable_public_ipv4(ip)]
+        def _rollback_route_state(restart_agh=False):
+            with _be.vpn_route_file_lock():
+                if old_exists:
+                    _be._atomic_write(af, old_raw)
+                elif os.path.exists(af):
+                    os.unlink(af)
+                    _be._fsync_dir(os.path.dirname(af) or ".")
+                for ip_rb, old_m in prev_sets.items():
+                    old_m = old_m or {}
+                    target_set = "vpn_ips" if m == "впн" else "ru_ips"
+                    other_set = "ru_ips" if m == "впн" else "vpn_ips"
+                    try:
+                        if old_m.get(target_set) is False:
+                            sp.run(["ipset", "del", target_set, ip_rb], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        if old_m.get(other_set) is True:
+                            sp.run(["ipset", "add", other_set, ip_rb, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        if old_m.get("ai_ips") is True:
+                            sp.run(["ipset", "add", "ai_ips", ip_rb, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                    except (sp.TimeoutExpired, OSError) as e:
+                        sys.stderr.write(f"[route_cmd] Ошибка отката ipset для {ip_rb}: {e}\n")
+            if restart_agh:
+                try:
+                    sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                except (sp.TimeoutExpired, OSError) as e:
+                    sys.stderr.write(f"[route_cmd] Ошибка перезапуска AdGuardHome при откате: {e}\n")
+
+        apply_err = ""
         with _be.vpn_route_file_lock():
             old_exists = os.path.exists(af)
             raw_lines = []
@@ -152,32 +179,17 @@ def route_cmd(t, msg):
                     s_name: _be._ipset_has(s_name, ip)
                     for s_name in ("ai_ips", "vpn_ips", "ru_ips")
                 }
-                _be._apply_ip_route(ip, m, keep_ai=bool(prev_sets[ip]["ai_ips"]))
+                keep_ai = (prev_sets[ip]["ai_ips"] is not False)
+                if not _be._apply_ip_route(ip, m, keep_ai=keep_ai):
+                    apply_err = f"не удалось обновить ipset для {ip}"
+                    break
+        if apply_err:
+            _rollback_route_state(restart_agh=False)
+            msg(f"❌ Не удалось применить правило {bd}: {apply_err} (выполнен откат)")
+            return
         ok_sync, err_sync = _be._sync_agh_after_ag_ipset_change_unlocked()
         if not ok_sync:
-            with _be.vpn_route_file_lock():
-                if old_exists:
-                    _be._atomic_write(af, old_raw)
-                elif os.path.exists(af):
-                    os.unlink(af)
-                    _be._fsync_dir(os.path.dirname(af) or ".")
-                for ip in resolved_ips:
-                    old_m = prev_sets.get(ip) or {}
-                    target_set = "vpn_ips" if m == "впн" else "ru_ips"
-                    other_set = "ru_ips" if m == "впн" else "vpn_ips"
-                    try:
-                        if old_m.get(target_set) is False:
-                            sp.run(["ipset", "del", target_set, ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                        if old_m.get(other_set) is True:
-                            sp.run(["ipset", "add", other_set, ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                        if old_m.get("ai_ips") is True:
-                            sp.run(["ipset", "add", "ai_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                    except (sp.TimeoutExpired, OSError) as e:
-                        sys.stderr.write(f"[route_cmd] Ошибка отката ipset для {ip}: {e}\n")
-            try:
-                sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-            except (sp.TimeoutExpired, OSError) as e:
-                sys.stderr.write(f"[route_cmd] Ошибка перезапуска AdGuardHome при откате: {e}\n")
+            _rollback_route_state(restart_agh=True)
             msg(f"❌ Не удалось применить правило {bd}: {err_sync} (выполнен откат)")
             return
     msg(f"{chr(0x2705)} {bd} (+поддомены) -> " + ("ВНУТРЬ VPN" if m == "впн" else "МИМО VPN"))
@@ -319,6 +331,33 @@ def del_rule(d):
                 return False
         # DNS-резолв вынесен за пределы vpn-route.lock
         resolved_ips = [ip for ip in _be._resolve_ipv4s(d_clean, bd) if _be._is_routable_public_ipv4(ip)]
+        def _rollback_del_state(restart_agh=False):
+            with _be.vpn_route_file_lock():
+                _be._atomic_write(af, old_raw)
+                for ip_rb, old_m in prev_sets.items():
+                    if not _be._is_routable_public_ipv4(ip_rb):
+                        continue
+                    old_m = old_m or {}
+                    try:
+                        if old_m.get("vpn_ips") is True:
+                            sp.run(["ipset", "add", "vpn_ips", ip_rb, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        elif old_m.get("vpn_ips") is False:
+                            sp.run(["ipset", "del", "vpn_ips", ip_rb], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        if old_m.get("ru_ips") is True:
+                            sp.run(["ipset", "add", "ru_ips", ip_rb, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        elif old_m.get("ru_ips") is False:
+                            sp.run(["ipset", "del", "ru_ips", ip_rb], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                        if old_m.get("ai_ips") is True:
+                            sp.run(["ipset", "add", "ai_ips", ip_rb, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+                    except (sp.TimeoutExpired, OSError) as e:
+                        sys.stderr.write(f"[del_rule] Ошибка отката ipset для {ip_rb}: {e}\n")
+            if restart_agh:
+                try:
+                    sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+                except (sp.TimeoutExpired, OSError) as e:
+                    sys.stderr.write(f"[del_rule] Ошибка перезапуска AdGuardHome при откате: {e}\n")
+
+        apply_failed = False
         with _be.vpn_route_file_lock():
             if not os.path.exists(af):
                 return False
@@ -336,32 +375,16 @@ def del_rule(d):
                     s_name: _be._ipset_has(s_name, ip)
                     for s_name in ("ai_ips", "vpn_ips", "ru_ips")
                 }
-                _be._apply_ip_route(ip, "del", keep_ai=bool(prev_sets[ip]["ai_ips"]))
+                keep_ai = (prev_sets[ip]["ai_ips"] is not False)
+                if not _be._apply_ip_route(ip, "del", keep_ai=keep_ai):
+                    apply_failed = True
+                    break
+        if apply_failed:
+            _rollback_del_state(restart_agh=False)
+            return False
         ok_sync, _ = _be._sync_agh_after_ag_ipset_change_unlocked()
         if not ok_sync:
-            with _be.vpn_route_file_lock():
-                _be._atomic_write(af, old_raw)
-                for ip in resolved_ips:
-                    if not _be._is_routable_public_ipv4(ip):
-                        continue
-                    old_m = prev_sets.get(ip) or {}
-                    try:
-                        if old_m.get("vpn_ips") is True:
-                            sp.run(["ipset", "add", "vpn_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                        elif old_m.get("vpn_ips") is False:
-                            sp.run(["ipset", "del", "vpn_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                        if old_m.get("ru_ips") is True:
-                            sp.run(["ipset", "add", "ru_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                        elif old_m.get("ru_ips") is False:
-                            sp.run(["ipset", "del", "ru_ips", ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                        if old_m.get("ai_ips") is True:
-                            sp.run(["ipset", "add", "ai_ips", ip, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-                    except (sp.TimeoutExpired, OSError) as e:
-                        sys.stderr.write(f"[del_rule] Ошибка отката ipset для {ip}: {e}\n")
-            try:
-                sp.run(["systemctl", "restart", "AdGuardHome"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
-            except (sp.TimeoutExpired, OSError) as e:
-                sys.stderr.write(f"[del_rule] Ошибка перезапуска AdGuardHome при откате: {e}\n")
+            _rollback_del_state(restart_agh=True)
             return False
     return True
 
@@ -416,8 +439,9 @@ def _sync_ai_nat_redirect(enable):
                 if res.returncode != 0:
                     return False, res.stderr.strip() or f"Ошибка iptables nat ({iface})"
         else:
-            while sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
-                pass
+            for _ in range(16):
+                if sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode != 0:
+                    break
     return True, ""
 
 
@@ -456,8 +480,9 @@ def _sync_ai_mangle_direct(enable):
     lan_if = _be._lan_if_name()
     for iface in (lan_if, "tailscale+"):
         rule = ["PREROUTING", "-i", iface, "-p", "tcp", "-m", "set", "--match-set", "ai_ips", "dst", "-j", "ACCEPT"]
-        while sp.run(["iptables", "-w", "5", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
-            pass
+        for _ in range(16):
+            if sp.run(["iptables", "-w", "5", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode != 0:
+                break
         if enable:
             pos = _be._mangle_ai_fallback_insert_pos()
             cmd = ["iptables", "-w", "5", "-t", "mangle"] + (["-I", "PREROUTING", str(pos)] if pos else ["-A", "PREROUTING"]) + rule[1:]
@@ -468,10 +493,26 @@ def _sync_ai_mangle_direct(enable):
 
 
 def _ensure_tg_ipset():
-    """Создаёт и наполняет ipset tg_ips (9 официальных подсетей Telegram)."""
-    sp.run(["ipset", "create", "tg_ips", "hash:net", "maxelem", "1024", "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
-    for cidr in _be.TG_CIDRS:
-        sp.run(["ipset", "add", "tg_ips", cidr, "-exist"], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
+    """Создаёт и наполняет ipset tg_ips (9 официальных подсетей Telegram); возвращает (ok, err)."""
+    try:
+        res = sp.run(
+            ["ipset", "create", "tg_ips", "hash:net", "maxelem", "1024", "-exist"],
+            stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=5,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or "").strip()[:160] or f"ipset create tg_ips rc={res.returncode}"
+            return False, f"Ошибка создания ipset tg_ips: {err}"
+        for cidr in _be.TG_CIDRS:
+            ar = sp.run(
+                ["ipset", "add", "tg_ips", cidr, "-exist"],
+                stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=5,
+            )
+            if ar.returncode != 0:
+                err = (ar.stderr or "").strip()[:160] or f"ipset add tg_ips {cidr} rc={ar.returncode}"
+                return False, f"Ошибка наполнения ipset tg_ips ({cidr}): {err}"
+    except (sp.TimeoutExpired, OSError) as e:
+        return False, f"Ошибка ipset tg_ips: {e}"
+    return True, ""
 
 
 def _sync_tg_mangle_direct(enable):
@@ -491,8 +532,9 @@ def _sync_tg_mangle_direct(enable):
     lan_if = _be._lan_if_name()
     for iface in (lan_if, "tailscale+"):
         rule = ["PREROUTING", "-i", iface, "-p", "tcp", "-m", "set", "--match-set", "tg_ips", "dst", "-j", "ACCEPT"]
-        while sp.run(["iptables", "-w", "5", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
-            pass
+        for _ in range(16):
+            if sp.run(["iptables", "-w", "5", "-t", "mangle", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode != 0:
+                break
         if enable:
             pos = _be._mangle_ai_fallback_insert_pos()
             cmd = ["iptables", "-w", "5", "-t", "mangle"] + (["-I", "PREROUTING", str(pos)] if pos else ["-A", "PREROUTING"]) + rule[1:]
@@ -519,8 +561,9 @@ def _sync_tg_nat_redirect(enable):
                 if res.returncode != 0:
                     return False, res.stderr.strip() or f"Ошибка iptables nat tg_ips ({iface})"
         else:
-            while sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode == 0:
-                pass
+            for _ in range(16):
+                if sp.run(["iptables", "-w", "5", "-t", "nat", "-D", *rule], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10).returncode != 0:
+                    break
     return True, ""
 
 
@@ -569,10 +612,9 @@ def tg_set_mode(mode):
                 return False, err_mng
             return True, "Telegram переключён напрямую на wg0"
 
-        try:
-            _be._ensure_tg_ipset()
-        except (sp.TimeoutExpired, OSError) as e:
-            return False, str(e)
+        ok_ipset, err_ipset = _be._ensure_tg_ipset()
+        if not ok_ipset:
+            return False, err_ipset
         if prev_wg:
             try:
                 os.unlink(_be.TG_WG_FLAG)

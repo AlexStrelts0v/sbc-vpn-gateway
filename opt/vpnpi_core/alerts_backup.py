@@ -5,6 +5,7 @@ import html
 import json
 import os
 import re
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -139,8 +140,38 @@ def _split_tg_chunks(text, limit=4000):
         if piece and piece != _be._html_open_tags(stack) + close_str:
             chunks.append(piece)
         reopen = _be._html_open_tags(stack)
+        while stack and _be._utf16_len(reopen) + _close_budget() >= max_len:
+            stack.pop()
+            reopen = _be._html_open_tags(stack)
         cur = [reopen] if reopen else []
         cur_len = _be._utf16_len(reopen)
+
+    def _append_escaped_plain(raw_str):
+        nonlocal cur_len
+        esc_rem = html.escape(raw_str, quote=True)
+        while esc_rem:
+            avail = max_len - cur_len - _close_budget()
+            open_len = _be._utf16_len(_be._html_open_tags(stack))
+            need_first = 2 if ord(esc_rem[0]) > 0xFFFF else 1
+            if avail < need_first and cur_len > open_len:
+                _flush()
+                avail = max_len - cur_len - _close_budget()
+            budget = avail if avail > 0 else 1
+            if _be._utf16_len(esc_rem) <= budget:
+                cur.append(esc_rem)
+                cur_len += _be._utf16_len(esc_rem)
+                break
+            pref, _ = _be._slice_utf16(esc_rem, budget)
+            cut = len(pref) if pref else 1
+            amp = pref.rfind("&")
+            if amp > 0 and ";" not in pref[amp:]:
+                cut = amp
+            part = esc_rem[:cut]
+            cur.append(part)
+            cur_len += _be._utf16_len(part)
+            esc_rem = esc_rem[cut:]
+            if esc_rem:
+                _flush()
 
     def _close_budget():
         return sum(_be._utf16_len(tag) + 3 for tag, _ in stack)
@@ -150,10 +181,18 @@ def _split_tg_chunks(text, limit=4000):
         if kind == "tag":
             m_tag = _be._TG_HTML_TAG_RE.fullmatch(tok)
             extra_close = 0
+            is_open_supported = False
             if m_tag and not m_tag.group(1) and not tok.endswith("/>"):
                 t_name = m_tag.group(2).lower()
                 if t_name in _be._TG_SUPPORTED_HTML_TAGS:
                     extra_close = _be._utf16_len(t_name) + 3
+                    is_open_supported = True
+            if is_open_supported and tok_len + extra_close >= max_len:
+                _append_escaped_plain(tok)
+                continue
+            if tok_len >= max_len:
+                _append_escaped_plain(tok)
+                continue
             need = tok_len + _close_budget() + extra_close
             if cur and cur_len + need > max_len and cur_len > _be._utf16_len(_be._html_open_tags(stack)):
                 _flush()
@@ -559,10 +598,16 @@ def backup(tok=None, adm=None):
     for p in raw_targets:
         if os.path.isdir(p):
             for root, dirs, files in os.walk(p, followlinks=False):
-                dirs[:] = [d for d in sorted(dirs) if not os.path.islink(os.path.join(root, d))]
+                dirs[:] = [d for d in sorted(dirs) if d != "__pycache__" and not os.path.islink(os.path.join(root, d))]
                 for fn in sorted(files):
+                    if fn.endswith(".pyc"):
+                        continue
                     fp = os.path.join(root, fn)
-                    if os.path.islink(fp):
+                    try:
+                        st = os.lstat(fp)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
                         continue
                     if ".tmp-" in fn or fn.startswith((".xray-chk-", "xray-probe-")):
                         continue
@@ -595,7 +640,6 @@ def backup(tok=None, adm=None):
                 "--exclude=*.tmp-*",
                 "--exclude=.xray-chk-*.json",
                 "--exclude=xray-probe-*.json",
-                *targets,
             ]
             try:
                 cron_res = sp.run(["crontab", "-l"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=10)
@@ -606,6 +650,8 @@ def backup(tok=None, adm=None):
                     tar_args.extend(["-C", tmpdir, "etc/vpnpi-root.crontab"])
             except (sp.TimeoutExpired, OSError):
                 pass
+            tar_args.append("--")
+            tar_args.extend(targets)
             res = sp.run(tar_args, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, timeout=60)
             os.chmod(f, 0o600)
             if res.returncode != 0:

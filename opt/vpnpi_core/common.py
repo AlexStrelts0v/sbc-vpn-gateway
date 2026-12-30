@@ -34,7 +34,8 @@ class _CrossProcessLock:
 
     def _open_fd(self):
         lock_dir = "/run" if os.access("/run", os.W_OK) else tempfile.gettempdir()
-        fd = os.open(os.path.join(lock_dir, self._lock_name), os.O_CREAT | os.O_RDWR, 0o600)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(os.path.join(lock_dir, self._lock_name), flags, 0o600)
         if hasattr(os, "fchmod"):
             try:
                 os.fchmod(fd, 0o600)
@@ -118,7 +119,8 @@ def _file_lock(thread_lock, lock_name):
             yield
             return
         lock_dir = "/run" if os.access("/run", os.W_OK) else tempfile.gettempdir()
-        fd = os.open(os.path.join(lock_dir, lock_name), os.O_CREAT | os.O_RDWR, 0o600)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(os.path.join(lock_dir, lock_name), flags, 0o600)
         if hasattr(os, "fchmod"):
             try:
                 os.fchmod(fd, 0o600)
@@ -150,7 +152,8 @@ def _try_wg_file_lock():
     try:
         if _be.fcntl is not None:
             lock_dir = "/run" if os.access("/run", os.W_OK) else tempfile.gettempdir()
-            fd = os.open(os.path.join(lock_dir, "wg-switch.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(os.path.join(lock_dir, "wg-switch.lock"), flags, 0o600)
             if hasattr(os, "fchmod"):
                 try:
                     os.fchmod(fd, 0o600)
@@ -350,10 +353,15 @@ def _write_secret(path, content):
 
 def q_dns_all(d):
     """Возвращает список всех уникальных IPv4 A-записей домена через локальный AdGuard Home."""
+    if not isinstance(d, str):
+        return []
+    dom = d.strip()
+    if not dom or dom.startswith(("-", "+")) or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in dom):
+        return []
     ips = []
     seen = set()
     try:
-        res = sp.run(["dig", "+short", "+time=3", "+tries=2", "A", d, "@127.0.0.1"], capture_output=True, text=True, timeout=8)
+        res = sp.run(["dig", "+short", "+time=3", "+tries=2", "A", dom, "@127.0.0.1"], capture_output=True, text=True, timeout=8)
         for line in res.stdout.splitlines():
             ip = line.strip()
             if _be.is_ipv4(ip) and ip != "0.0.0.0" and ip not in seen:
@@ -366,8 +374,13 @@ def q_dns_all(d):
 
 def q_dns(d):
     """Возвращает первый IPv4 из A-записи домена через локальный AdGuard Home."""
+    if not isinstance(d, str):
+        return ""
+    dom = d.strip()
+    if not dom or dom.startswith(("-", "+")) or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in dom):
+        return ""
     try:
-        res = sp.run(["dig", "+short", "+time=3", "+tries=2", "A", d, "@127.0.0.1"], capture_output=True, text=True, timeout=8)
+        res = sp.run(["dig", "+short", "+time=3", "+tries=2", "A", dom, "@127.0.0.1"], capture_output=True, text=True, timeout=8)
         for line in res.stdout.splitlines():
             line = line.strip()
             if _be.is_ipv4(line):

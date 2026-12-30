@@ -31,33 +31,39 @@ def migrate_vnext_to_flat(cfg):
         if not isinstance(vnext, list):
             continue
         new_s = {}
+        for k, v in settings.items():
+            if k == "vnext" or v is None:
+                continue
+            if k == "level" and isinstance(v, bool):
+                continue
+            if k == "flow" and (not isinstance(v, str) or not v):
+                continue
+            new_s[k] = v
         if vnext and isinstance(vnext[0], dict):
             vn0 = vnext[0]
-            if "address" in vn0 and vn0.get("address") is not None:
+            if "address" not in new_s and "address" in vn0 and vn0.get("address") is not None:
                 new_s["address"] = vn0["address"]
-            if "port" in vn0 and vn0.get("port") is not None:
+            if "port" not in new_s and "port" in vn0 and vn0.get("port") is not None:
                 new_s["port"] = vn0["port"]
             users = vn0.get("users")
             if isinstance(users, list) and users and isinstance(users[0], dict):
                 u0 = users[0]
-                if "id" in u0 and u0.get("id") is not None:
+                if "id" not in new_s and "id" in u0 and u0.get("id") is not None:
                     new_s["id"] = u0["id"]
-                enc = u0.get("encryption")
-                new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
-                flow = u0.get("flow")
-                if isinstance(flow, str) and flow:
-                    new_s["flow"] = flow
-                if "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
+                if new_s.get("encryption") in (None, ""):
+                    enc = u0.get("encryption")
+                    new_s["encryption"] = str(enc) if enc not in (None, "") else "none"
+                if "flow" not in new_s:
+                    flow = u0.get("flow")
+                    if isinstance(flow, str) and flow:
+                        new_s["flow"] = flow
+                if "level" not in new_s and "level" in u0 and u0["level"] is not None and not isinstance(u0["level"], bool):
                     new_s["level"] = u0["level"]
-            for k, v in settings.items():
-                if k != "vnext" and k not in new_s:
-                    new_s[k] = v
+            elif new_s.get("encryption") in (None, ""):
+                new_s["encryption"] = "none"
             ob["settings"] = new_s
             changed = True
         elif not vnext:
-            for k, v in settings.items():
-                if k != "vnext":
-                    new_s[k] = v
             ob["settings"] = new_s
             changed = True
     return changed

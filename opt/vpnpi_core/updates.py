@@ -107,8 +107,21 @@ def _validate_github_release_url(url, allowed_prefix):
     raw_path = parsed.path or ""
     if not raw_path.startswith("/"):
         return ""
-    decoded_path = urllib.parse.unquote(raw_path)
-    if any(seg == ".." for seg in raw_path.split("/")) or any(seg == ".." for seg in decoded_path.split("/")) or "\\" in decoded_path:
+    if any(seg == ".." for seg in raw_path.split("/")):
+        return ""
+    decoded_path = raw_path
+    for _ in range(5):
+        next_decoded = urllib.parse.unquote(decoded_path)
+        if next_decoded == decoded_path:
+            break
+        decoded_path = next_decoded
+    if (
+        "%25" in raw_path.lower()
+        or "%" in decoded_path
+        or "\\" in decoded_path
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in decoded_path)
+        or any(seg == ".." for seg in decoded_path.split("/"))
+    ):
         return ""
     norm_path = posixpath.normpath(raw_path)
     if raw_path.endswith("/") and not norm_path.endswith("/"):
@@ -334,12 +347,14 @@ def _load_bin_update_notified():
                 return {str(k): str(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
         except (OSError, ValueError):
             pass
-    return dict(_be._bin_update_notified_mem)
+    with _be._bin_update_lock:
+        return dict(_be._bin_update_notified_mem)
 
 
 def _save_bin_update_notified(state):
     clean = {str(k): str(v) for k, v in (state or {}).items() if isinstance(k, str) and isinstance(v, str)}
-    _be._bin_update_notified_mem = dict(clean)
+    with _be._bin_update_lock:
+        _be._bin_update_notified_mem = dict(clean)
     try:
         _be._atomic_write(
             _be.BIN_UPDATE_NOTIFIED_FILE,
@@ -400,15 +415,17 @@ def _validate_project_repo(raw):
     owner, name = s.split("/", 1)
     if owner in (".", "..") or name in (".", ".."):
         return ""
+    if owner.startswith(("-", ".")) or name.startswith(("-", ".")):
+        return ""
     return s
 
 
 def _validate_project_ref(raw):
-    """Строго проверяет имя ветки или тега Git (без .., ведущего/конечного /, пробелов)."""
+    """Строго проверяет имя ветки или тега Git (без .., ведущего/конечного /, ведущего -, пробелов)."""
     s = str(raw or "").strip()
     if (
         not s
-        or s.startswith("/")
+        or s.startswith(("/", "-"))
         or s.endswith("/")
         or "//" in s
         or ".." in s
@@ -833,12 +850,15 @@ def _self_update_active():
         lock_path = "/run/vpnpi-update.lock"
         fd = None
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags)
             try:
                 _be.fcntl.flock(fd, _be.fcntl.LOCK_EX | _be.fcntl.LOCK_NB)
             except BlockingIOError:
                 return True
             _be.fcntl.flock(fd, _be.fcntl.LOCK_UN)
+        except FileNotFoundError:
+            return False
         except OSError:
             pass
         finally:
@@ -974,6 +994,9 @@ def _download_github_tarball(api_url, dest_path, token="", timeout=60):
                     proc.wait(timeout=2)
                 except Exception:
                     pass
+            if oversized[0]:
+                _be._remove_path_safe(dest_path)
+                return False, "Размер архива превышает лимит 15 МБ"
             last_err = "таймаут загрузки архива GitHub"
             continue
         except OSError as e:
@@ -1516,7 +1539,10 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
         if not systemd_run:
             return {"ok": False, "error": "systemd-run недоступен на этой системе."}
 
+        mode = str(meta.get("mode") or "").strip().lower()
         ver = _be._sanitize_install_meta_val(meta.get("version"))
+        if mode == "releases" and len(ver) > 1 and ver[0] in ("v", "V") and ver[1].isdigit():
+            ver = ver[1:]
         sha = _be._sanitize_install_meta_val(meta.get("sha"), allow_sha=True)
         ref = _be._sanitize_install_meta_val(meta.get("ref"))
         upd_flag = "1" if upgrade_bins else "0"
@@ -1544,8 +1570,17 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             'import json, os, re, sys, tempfile, time\n'
             'res_file, rc_s, ver, sha, upb, log_file = sys.argv[1:7]\n'
             'try:\n'
+            '    rolled_back = False\n'
             '    if log_file:\n'
             '        with open(log_file, "rb") as f:\n'
+            '            prev = b""\n'
+            '            while True:\n'
+            '                ch = f.read(65536)\n'
+            '                if not ch:\n'
+            '                    break\n'
+            '                if b"Rollback finished" in (prev + ch):\n'
+            '                    rolled_back = True\n'
+            '                prev = ch[-32:]\n'
             '            f.seek(0, os.SEEK_END)\n'
             '            size = f.tell()\n'
             '            f.seek(max(0, size - 8192))\n'
@@ -1553,6 +1588,7 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             '    else:\n'
             '        tail = ""\n'
             'except OSError:\n'
+            '    rolled_back = False\n'
             '    tail = ""\n'
             'secrets = []\n'
             'for p in ("/etc/tg-bot.env", "/etc/default/tg-bot", "/etc/default/ai-sub", "/etc/default/pi-dash"):\n'
@@ -1566,6 +1602,8 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             '                    continue\n'
             '                k, v = s.split("=", 1)\n'
             '                k = k.strip()\n'
+            '                if k.startswith("export "):\n'
+            '                    k = k[7:].strip()\n'
             '                v = v.strip().strip("\\"\'")\n'
             '                if v and (k in ("VPNPI_GIT_TOKEN", "TG_BOT_TOKEN", "DASH_PIN") or k.startswith("AI_SUB_")):\n'
             '                    secrets.append(v)\n'
@@ -1588,6 +1626,7 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             'payload = {\n'
             '    "ok": rc == 0,\n'
             '    "rc": rc,\n'
+            '    "rolled_back": bool(rolled_back),\n'
             '    "version": ver,\n'
             '    "sha": sha,\n'
             '    "upgrade_bins": upb == "1",\n'
@@ -1619,6 +1658,7 @@ def apply_prepared_project_update(upgrade_bins=False, expected_prepared_at=None)
             f"--setenv=VPNPI_INSTALL_SHA={sha}",
             f"--setenv=VPNPI_INSTALL_REF={ref}",
             f"--setenv=VPNPI_INSTALL_VERSION={ver}",
+            *(["--setenv=VPNPI_META_WARN_EMPTY_SHA=0"] if mode == "releases" else []),
             "--",
             "/bin/bash",
             runner_path,
@@ -1714,8 +1754,18 @@ def pop_self_update_result():
             f"<blockquote>Цель: <code>{_be._esc_html(target_lbl)}</code> ({_be._esc_html(mode_lbl)})</blockquote>",
         ]
     else:
+        raw_rb = data.get("rolled_back")
+        if isinstance(raw_rb, bool):
+            rolled_back = raw_rb
+        else:
+            rolled_back = "Rollback finished" in str(data.get("output_tail") or "")
+        err_hdr = (
+            "<b>❌ Обновление не удалось — сработал автооткат</b>"
+            if rolled_back else
+            "<b>❌ Обновление не удалось — ошибка до применения изменений (система не тронута)</b>"
+        )
         lines = [
-            "<b>❌ Обновление не удалось — сработал автооткат</b>",
+            err_hdr,
             f"<blockquote>Цель: <code>{_be._esc_html(target_lbl)}</code> ({_be._esc_html(mode_lbl)}) · код <code>{rc}</code></blockquote>",
         ]
     if tail:
