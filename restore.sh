@@ -1216,6 +1216,7 @@ ALLOWED_PREFIXES = (
     "etc/sysctl.d/",
     "etc/modules-load.d/",
     "etc/vpnpi/",
+    "opt/vpnpi_core/",
 )
 
 ALLOWED_PATTERNS = (
@@ -1252,6 +1253,7 @@ ALLOWED_DIRS = {
     "etc/network/interfaces.d",
     "etc/vpnpi",
     "opt",
+    "opt/vpnpi_core",
     "opt/AdGuardHome",
     "opt/AdGuardHome/data",
     "usr",
@@ -2057,6 +2059,16 @@ for pyf in /opt/bot_ext.py /opt/pi-dash.py /opt/tg-bot.py; do
         chown root:root "$pyf"
     fi
 done
+if [ -d /opt/vpnpi_core ] && [ ! -L /opt/vpnpi_core ]; then
+    chmod 755 /opt/vpnpi_core
+    chown root:root /opt/vpnpi_core
+    for pyf in /opt/vpnpi_core/*.py; do
+        if [ -f "$pyf" ] && [ ! -L "$pyf" ]; then
+            chmod 644 "$pyf"
+            chown root:root "$pyf"
+        fi
+    done
+fi
 chmod 644 /etc/bot-*.txt 2>/dev/null || true
 chown root:root /etc/bot-*.txt 2>/dev/null || true
 [ -f /etc/modules-load.d/nf_conntrack.conf ] && chmod 644 /etc/modules-load.d/nf_conntrack.conf && chown root:root /etc/modules-load.d/nf_conntrack.conf

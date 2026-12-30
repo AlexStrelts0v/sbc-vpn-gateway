@@ -177,7 +177,7 @@ jobs:
           PY
 
       - name: Python syntax check
-        run: python3 -m py_compile opt/*.py tests/*.py scripts/*.py
+        run: python3 -m py_compile opt/*.py opt/vpnpi_core/*.py tests/*.py scripts/*.py
 
       - name: Check generated bash blocks
         run: python3 scripts/gen_bash.py --check

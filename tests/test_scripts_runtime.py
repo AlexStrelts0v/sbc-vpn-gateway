@@ -51,6 +51,8 @@ class TestBatch1RestoreSh(unittest.TestCase):
             "etc/vpnpi/custom.conf",
             "etc/vpnpi-root.crontab",
             "opt/bot_ext.py",
+            "opt/vpnpi_core/",
+            "opt/vpnpi_core/common.py",
             "opt/pi-dash.py",
             "opt/tg-bot.py",
             "opt/AdGuardHome/AdGuardHome.yaml",

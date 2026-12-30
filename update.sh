@@ -1038,6 +1038,19 @@ VPNPI_PROFILE=$(detect_profile)
 # BEGIN GENERATED: manifest
 MANIFEST=(
     "opt/bot_ext.py:644"
+    "opt/vpnpi_core/__init__.py:644"
+    "opt/vpnpi_core/common.py:644"
+    "opt/vpnpi_core/telemetry.py:644"
+    "opt/vpnpi_core/wg.py:644"
+    "opt/vpnpi_core/routing.py:644"
+    "opt/vpnpi_core/devices.py:644"
+    "opt/vpnpi_core/alerts_backup.py:644"
+    "opt/vpnpi_core/xray_core.py:644"
+    "opt/vpnpi_core/xray_probe.py:644"
+    "opt/vpnpi_core/diag_rollback.py:644"
+    "opt/vpnpi_core/ai_subs.py:644"
+    "opt/vpnpi_core/ai_scan.py:644"
+    "opt/vpnpi_core/updates.py:644"
     "opt/pi-dash.py:644"
     "opt/tg-bot.py:644"
     "etc/wireguard/vpn-route.sh:755"
@@ -1409,7 +1422,7 @@ for entry in "${MANIFEST[@]}"; do
     if [ "$src_sha" != "$dst_sha" ] || [ "$dst_meta" != "${mode}:0:0" ]; then
         CHANGED_ENTRIES+=("$entry")
         case "$rel" in
-            opt/bot_ext.py)
+            opt/bot_ext.py|opt/vpnpi_core/*.py)
                 TG_BOT_CHANGED=1
                 PI_DASH_CHANGED=1
                 ;;

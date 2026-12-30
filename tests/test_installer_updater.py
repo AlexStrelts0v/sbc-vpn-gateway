@@ -655,8 +655,15 @@ class TestBatch6InstallerUpdaterRuntime(unittest.TestCase):
             ush = f.read()
         with open(os.path.join(REPO_ROOT, "restore.sh"), encoding="utf-8") as f:
             rsh = f.read()
+        bext_parts = []
         with open(os.path.join(OPT_DIR, "bot_ext.py"), encoding="utf-8") as f:
-            bext = f.read()
+            bext_parts.append(f.read())
+        core_dir = os.path.join(OPT_DIR, "vpnpi_core")
+        for fn in sorted(os.listdir(core_dir)):
+            if fn.endswith(".py"):
+                with open(os.path.join(core_dir, fn), encoding="utf-8") as f:
+                    bext_parts.append(f.read())
+        bext = "\n".join(bext_parts)
 
         # Manifest parity between install.sh and update.sh
         self.assertEqual(_extract_manifest(ish), _extract_manifest(ush))
@@ -1669,7 +1676,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
         # 6) Behavioral test: real update.sh restart selection skips tg-bot/pi-dash on sysctl-only changes
         bash = _find_bash()
         if bash:
-            m_case = re.search(r'(        case "\$rel" in\n            opt/bot_ext\.py\)\n.*?\n        esac)', ush, re.S)
+            m_case = re.search(r'(        case "\$rel" in\n            opt/bot_ext\.py\|opt/vpnpi_core/\*\.py\)\n.*?\n        esac)', ush, re.S)
             m_rst = re.search(r'(if \[ "\$NO_RESTART" -eq 0 \] && \[ "\$TOTAL_CHANGES" -gt 0 \]; then\n.*?\nfi)', ush, re.S)
             self.assertIsNotNone(m_case)
             self.assertIsNotNone(m_rst)
@@ -1678,6 +1685,7 @@ class TestUsbEthRecoverAndDwc2(unittest.TestCase):
                 ("opt/pi-dash.py", "R=pi-dash"),
                 ("opt/tg-bot.py", "R=tg-bot"),
                 ("opt/bot_ext.py", "R=tg-bot pi-dash"),
+                ("opt/vpnpi_core/common.py", "R=tg-bot pi-dash"),
             ):
                 harness = (
                     '#!/bin/bash\n'

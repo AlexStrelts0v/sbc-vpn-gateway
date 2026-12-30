@@ -385,8 +385,15 @@ class TestXrayConfigRulesAndObservatory(unittest.TestCase):
         self.assertEqual(q_cf["chatgpt_status"], "cf")
 
     def test_no_malw_link_leftovers_in_runtime_files(self):
+        core_dir = os.path.join(REPO_ROOT, "opt", "vpnpi_core")
+        core_rels = tuple(
+            os.path.join("opt", "vpnpi_core", fn)
+            for fn in sorted(os.listdir(core_dir))
+            if fn.endswith(".py")
+        )
         rel_paths = (
             os.path.join("opt", "bot_ext.py"),
+            *core_rels,
             os.path.join("opt", "tg-bot.py"),
             os.path.join("opt", "pi-dash.py"),
             os.path.join("etc", "wireguard", "vpn-route.sh"),
