@@ -105,6 +105,7 @@ AG_PAUSE_FILE = bot_ext.AG_PAUSE_FILE
 _ALLOWED_AG_PAUSE_MINUTES = frozenset((0, 15, 30, 60))
 _ALLOWED_LOG_UNITS = frozenset(("all", *bot_ext.SERVICES_LIST, *bot_ext.JOURNAL_SYSLOG_TAGS))
 _ALLOWED_LOG_LEVELS = frozenset(("warn", "info"))
+_ALLOWED_LOG_SINCE = frozenset(("24h", "boot", "all", "12h", "1h"))
 _pin_fail_lock = threading.Lock()
 _pin_fails = {}
 
@@ -382,7 +383,7 @@ def _ping_once(target, timeout_w=1, iface=None, proc_timeout=2):
     cmd = ["ping", "-n", "-c", "1", "-W", str(timeout_w)]
     if iface:
         cmd.extend(["-I", iface])
-    cmd.append(str(target))
+    cmd.extend(["--", str(target)])
     try:
         res = sp.run(cmd, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=proc_timeout)
         if res.returncode != 0:
@@ -1903,21 +1904,31 @@ _CSP_HEADER = _build_csp_header(P)
 P_BYTES = P.encode("utf-8")
 P_DEMO_BYTES = P_DEMO.encode("utf-8")
 
-def _reset_delayed_action_state(action, target=None):
+def _reset_delayed_action_state(action, target=None, scheduled_ts=None):
     global _self_restart_last_ts, _sys_reboot_last_ts
-    H._set_shutdown_scheduled(False)
     if action == "reboot":
-        _sys_reboot_last_ts = 0.0
+        with _sys_reboot_lock:
+            with _svc_restart_lock:
+                if scheduled_ts is None or _sys_reboot_last_ts == scheduled_ts:
+                    _sys_reboot_last_ts = 0.0
+                    H._set_shutdown_scheduled(False)
     elif action == "restart" and target == "pi-dash":
-        _self_restart_last_ts = 0.0
+        with _svc_restart_lock:
+            if scheduled_ts is None or _self_restart_last_ts == scheduled_ts:
+                _self_restart_last_ts = 0.0
+                H._set_shutdown_scheduled(False)
+    else:
+        H._set_shutdown_scheduled(False)
 
 
 def _schedule_delayed_systemctl(action, target=None, delay=_DELAYED_ACTION_SEC):
     """Отложенно запускает systemctl restart pi-dash или systemctl reboot через threading.Timer."""
     if action == "reboot":
         cmd = ["systemctl", "reboot"]
+        scheduled_ts = _sys_reboot_last_ts
     elif action == "restart" and target == "pi-dash":
         cmd = ["systemctl", "restart", "pi-dash"]
+        scheduled_ts = _self_restart_last_ts
     else:
         raise ValueError(f"Unsupported delayed systemctl action: {action}/{target}")
 
@@ -1941,10 +1952,10 @@ def _schedule_delayed_systemctl(action, target=None, delay=_DELAYED_ACTION_SEC):
             eff_rc = proc.returncode if isinstance(proc.returncode, int) else rc
             if isinstance(eff_rc, int) and eff_rc != 0:
                 _log_err_throttled(f"delayed_systemctl.{action}.rc", RuntimeError(f"systemctl rc={eff_rc}"))
-                _reset_delayed_action_state(action, target)
+                _reset_delayed_action_state(action, target, scheduled_ts=scheduled_ts)
         except Exception as e:
             _log_err_throttled(f"delayed_systemctl.{action}", e)
-            _reset_delayed_action_state(action, target)
+            _reset_delayed_action_state(action, target, scheduled_ts=scheduled_ts)
 
     timer = threading.Timer(float(delay), _fire)
     timer.daemon = True
@@ -2263,7 +2274,7 @@ def _get_gateway_mac(refresh=False):
     for attempt in range(2 if (refresh and gw_ip) else 1):
         if attempt == 1:
             try:
-                sp.run(["ping", "-n", "-c", "1", "-W", "1", gw_ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2)
+                sp.run(["ping", "-n", "-c", "1", "-W", "1", "--", gw_ip], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2)
             except Exception:
                 pass
         if gw_ip:
@@ -2702,24 +2713,31 @@ class H(http.server.BaseHTTPRequestHandler):
         deadline = time.monotonic() + max(0.05, float(timeout))
         buf = bytearray()
         read_fn = getattr(s.rfile, "read1", None) or s.rfile.read
-        while len(buf) < clen:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                s.close_connection = True
-                raise TimeoutError("Таймаут чтения тела запроса.")
-            if sock is not None and hasattr(sock, "settimeout"):
+        timed_out = False
+        try:
+            while len(buf) < clen:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    s.close_connection = True
+                    raise TimeoutError("Таймаут чтения тела запроса.")
+                if sock is not None and hasattr(sock, "settimeout"):
+                    try:
+                        sock.settimeout(max(0.001, rem))
+                    except OSError:
+                        pass
                 try:
-                    sock.settimeout(max(0.001, rem))
-                except OSError:
-                    pass
-            try:
-                chunk = read_fn(min(1024, clen - len(buf)))
-            except (TimeoutError, socket.timeout):
-                s.close_connection = True
-                raise TimeoutError("Таймаут чтения тела запроса.")
-            if not chunk:
-                return None
-            buf.extend(chunk)
+                    chunk = read_fn(min(1024, clen - len(buf)))
+                except (TimeoutError, socket.timeout):
+                    timed_out = True
+                    s.close_connection = True
+                    raise TimeoutError("Таймаут чтения тела запроса.")
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+        finally:
+            if not timed_out:
+                s._restore_sock_timeout(5.0)
         try:
             obj = json.loads(buf.decode("utf-8"))
         except Exception:
@@ -2785,19 +2803,11 @@ class H(http.server.BaseHTTPRequestHandler):
             if not s._acquire_read_slot():
                 return
             try:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(10.0)
-                    except Exception:
-                        pass
+                s._restore_sock_timeout(10.0)
                 res = run_smoke_probe(release_lock=_probe_lock, lock_state=lock_state)
                 s._send_json(res, status=200)
             finally:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(5.0)
-                    except Exception:
-                        pass
+                s._restore_sock_timeout(5.0)
                 _read_sem.release()
         finally:
             if not lock_state["handed_off"]:
@@ -2935,8 +2945,8 @@ class H(http.server.BaseHTTPRequestHandler):
             try:
                 s._call_ctl(
                     {"action": "service_restart", "service": svc_name},
-                    ctl_timeout=45.0,
-                    sock_timeout=50.0,
+                    ctl_timeout=55.0,
+                    sock_timeout=60.0,
                     label=f"service_restart {svc_name}",
                 )
                 return
@@ -3026,32 +3036,50 @@ class H(http.server.BaseHTTPRequestHandler):
             box = {}
 
             def _do_check():
-                try:
-                    res_local = bot_ext.check_bin_updates(force=True)
-                except Exception as exc_bin:
-                    box["err"] = exc_bin
+                bin_box = {}
+                proj_box = {}
+
+                def _run_bin():
+                    try:
+                        bin_box["res"] = bot_ext.check_bin_updates(force=True)
+                    except Exception as exc_bin:
+                        bin_box["err"] = exc_bin
+
+                def _run_proj():
+                    try:
+                        proj_box["proj"] = bot_ext.check_project_update(force=True)
+                    except Exception as e_proj:
+                        _log_err_throttled("updates_check.project", e_proj)
+                        proj_box["proj"] = {
+                            "configured": False,
+                            "mode": "releases",
+                            "repo": "",
+                            "ref": "",
+                            "installed_version": None,
+                            "installed_sha": None,
+                            "latest_version": None,
+                            "latest_sha": None,
+                            "status": "unknown",
+                            "url": "",
+                            "published_at": "",
+                            "error": "Не удалось проверить обновление проекта.",
+                            "cooldown": False,
+                        }
+
+                t_bin = threading.Thread(target=_run_bin, name="upd-bin", daemon=True)
+                t_proj = threading.Thread(target=_run_proj, name="upd-proj", daemon=True)
+                t_bin.start()
+                t_proj.start()
+                t_bin.join()
+                t_proj.join()
+                if "err" in bin_box:
+                    box["err"] = bin_box["err"]
                     return
-                try:
-                    proj_local = bot_ext.check_project_update(force=True)
-                except Exception as e_proj:
-                    _log_err_throttled("updates_check.project", e_proj)
-                    proj_local = {
-                        "configured": False,
-                        "mode": "releases",
-                        "repo": "",
-                        "ref": "",
-                        "installed_version": None,
-                        "installed_sha": None,
-                        "latest_version": None,
-                        "latest_sha": None,
-                        "status": "unknown",
-                        "url": "",
-                        "published_at": "",
-                        "error": "Не удалось проверить обновление проекта.",
-                        "cooldown": False,
-                    }
-                box["res"] = res_local
-                box["proj"] = proj_local
+                res_local = bin_box.get("res")
+                proj_local = proj_box.get("proj")
+                payload_local = _sanitize_updates_payload(res_local, demo=False, project=proj_local)
+                _store_updates_cache(payload_local)
+                box["payload"] = payload_local
 
             worker = threading.Thread(target=_do_check, name="upd-check", daemon=True)
             worker.start()
@@ -3074,9 +3102,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 _log_err_throttled("updates_check", box["err"])
                 s._send_json({"ok": False, "info": "Не удалось проверить обновления."}, status=500)
                 return
-            payload = _sanitize_updates_payload(box.get("res"), demo=False, project=box.get("proj"))
-            _store_updates_cache(payload)
-            s._send_json(payload, status=200)
+            s._send_json(box["payload"], status=200)
             return
         finally:
             s._restore_sock_timeout(5.0)
@@ -3136,7 +3162,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if not s._acquire_mut_slot():
                 return
             try:
-                s._call_ctl({"action": "wg_switch", "name": prof_name}, ctl_timeout=85.0, sock_timeout=90.0, label="wg_switch")
+                s._call_ctl({"action": "wg_switch", "name": prof_name}, ctl_timeout=120.0, sock_timeout=125.0, label="wg_switch")
                 return
             finally:
                 s._restore_sock_timeout(5.0)
@@ -3181,7 +3207,7 @@ class H(http.server.BaseHTTPRequestHandler):
             s._send_json({"ok": False, "info": cl_err}, status=cl_st)
             return
         if clen > 0:
-            body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается unit, level, limit).")
+            body_obj, ok_body = s._read_json_body_or_reply("Некорректный JSON (ожидается unit, level, limit, since).")
             if not ok_body:
                 return
         else:
@@ -3189,6 +3215,7 @@ class H(http.server.BaseHTTPRequestHandler):
         unit = body_obj.get("unit", "all")
         level = body_obj.get("level", "warn")
         limit = body_obj.get("limit", 60)
+        since = body_obj.get("since")
         if not isinstance(unit, str) or unit.strip() not in _ALLOWED_LOG_UNITS:
             s._send_json({"ok": False, "info": "Некорректный параметр unit."}, status=400)
             return
@@ -3198,15 +3225,19 @@ class H(http.server.BaseHTTPRequestHandler):
         if not isinstance(limit, int) or isinstance(limit, bool):
             s._send_json({"ok": False, "info": "Некорректный параметр limit (ожидается целое число)."}, status=400)
             return
+        if since is not None and (not isinstance(since, str) or since.strip().lower() not in _ALLOWED_LOG_SINCE):
+            s._send_json({"ok": False, "info": "Некорректный параметр since (ожидается 1h, 12h, 24h, boot или all)."}, status=400)
+            return
         unit_s = unit.strip()
         level_s = level.strip().lower()
         limit_n = max(10, min(100, limit))
-        cache_key = (unit_s, level_s, limit_n)
+        since_s = since.strip().lower() if since is not None else ("24h" if level_s == "warn" else "all")
+        cache_key = (unit_s, level_s, limit_n, since_s)
         now_m = time.monotonic()
         with _logs_cache_lock:
             cached = _logs_cache.get(cache_key)
             if cached and (now_m - cached[0]) < _LOGS_CACHE_TTL:
-                s._send_json({"ok": True, "unit": unit_s, "level": level_s, "entries": list(cached[1])}, status=200)
+                s._send_json({"ok": True, "unit": unit_s, "level": level_s, "since": since_s, "entries": list(cached[1])}, status=200)
                 return
         if not _logs_lock.acquire(blocking=False):
             s._send_json({"ok": False, "info": "Логи уже загружаются..."}, status=409)
@@ -3215,23 +3246,16 @@ class H(http.server.BaseHTTPRequestHandler):
             if not s._acquire_read_slot():
                 return
             try:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(12.0)
-                    except Exception:
-                        pass
+                s._restore_sock_timeout(12.0)
                 ok_l, entries, err_l = bot_ext.get_journal_entries(
                     unit=unit_s,
                     level=level_s,
                     limit=limit_n,
                     extra_secrets=(_get_dash_pin(),),
+                    since=since_s,
                 )
             finally:
-                if getattr(s, "request", None) is not None:
-                    try:
-                        s.request.settimeout(5.0)
-                    except Exception:
-                        pass
+                s._restore_sock_timeout(5.0)
                 _read_sem.release()
         finally:
             _logs_lock.release()
@@ -3246,10 +3270,10 @@ class H(http.server.BaseHTTPRequestHandler):
                         oldest = min(_logs_cache, key=lambda k: _logs_cache[k][0])
                         _logs_cache.pop(oldest, None)
                 _logs_cache[cache_key] = (now_c, list(entries))
-            s._send_json({"ok": True, "unit": unit_s, "level": level_s, "entries": entries}, status=200)
+            s._send_json({"ok": True, "unit": unit_s, "level": level_s, "since": since_s, "entries": entries}, status=200)
         else:
             s._send_json(
-                {"ok": False, "unit": unit_s, "level": level_s, "entries": [], "info": err_l or "Ошибка чтения журнала."},
+                {"ok": False, "unit": unit_s, "level": level_s, "since": since_s, "entries": [], "info": err_l or "Ошибка чтения журнала."},
                 status=500,
             )
 
@@ -3403,7 +3427,7 @@ class H(http.server.BaseHTTPRequestHandler):
             try:
                 has_explicit_enable = (body_obj is not None and "enable" in body_obj)
                 ipc_payload = {"action": "xray_all", "enable": body_obj["enable"]} if has_explicit_enable else {"action": "xray_all"}
-                s._call_ctl(ipc_payload, ctl_timeout=65.0, sock_timeout=70.0, label="xray_all")
+                s._call_ctl(ipc_payload, ctl_timeout=85.0, sock_timeout=90.0, label="xray_all")
                 return
             finally:
                 s._restore_sock_timeout(5.0)

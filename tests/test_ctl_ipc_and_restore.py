@@ -119,7 +119,8 @@ class TestCtlSocketIPCAndFallback(unittest.TestCase):
         kb = m_alert.call_args.kwargs.get("inline_kb") or []
         self.assertTrue(any(b.get("callback_data") == "ag:resume" for row in kb for b in row))
 
-        with mock.patch.object(tg_bot, "resume_ag") as m_res, \
+        with mock.patch.object(tg_bot, "_ag_pause_remaining_sec", return_value=120), \
+             mock.patch.object(tg_bot, "resume_ag") as m_res, \
              mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \
              mock.patch.object(tg_bot, "send_alert") as m_alert0:
             st_r, body_r = tg_bot._handle_ctl_payload({"action": "ag_pause", "minutes": 0})

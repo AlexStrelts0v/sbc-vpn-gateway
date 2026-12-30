@@ -231,12 +231,14 @@ class TestPiDashApiLogsAndCsp(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["unit"], "pi-dash")
             self.assertEqual(payload["level"], "info")
+            self.assertEqual(payload["since"], "all")
             self.assertEqual(payload["entries"], sample)
             m_get.assert_called_once_with(
                 unit="pi-dash",
                 level="info",
                 limit=30,
                 extra_secrets=(pi_dash._get_dash_pin(),),
+                since="all",
             )
         finally:
             pi_dash._tls_active = prev_tls

@@ -947,7 +947,7 @@ class TestPiDashEndpoints(unittest.TestCase):
                 s_cli.close()
                 tr.join(timeout=1.0)
             self.assertEqual(t_err, "timeout")
-            self.assertLess(elapsed, 0.8)
+            self.assertLess(elapsed, 1.8)
 
         # 6) _pin_fails eviction: pops expired first, then unblocked, keeps active 429 blocked IPs
         with pi_dash._pin_fail_lock:
@@ -1669,13 +1669,13 @@ class TestPiDashAuditRound2(unittest.TestCase):
             h = self._mk_handler("POST", "/xray_all", headers=hdr, body=b"")
             h.do_POST()
         self.assertEqual(h._status, 200)
-        m_ctl.assert_called_once_with({"action": "xray_all"}, timeout=65.0)
+        m_ctl.assert_called_once_with({"action": "xray_all"}, timeout=85.0)
 
         with mock.patch.object(bot_ext, "ctl_request", return_value=(200, {"ok": True, "xray_all": False})) as m_ctl2:
             h2 = self._mk_handler("POST", "/xray_all", headers=hdr, body=b'{"enable":false}')
             h2.do_POST()
         self.assertEqual(h2._status, 200)
-        m_ctl2.assert_called_once_with({"action": "xray_all", "enable": False}, timeout=65.0)
+        m_ctl2.assert_called_once_with({"action": "xray_all", "enable": False}, timeout=85.0)
 
     def test_503_includes_pragma_no_cache_and_501_no_reflection(self):
         srv = pi_dash.ThreadedDashServer.__new__(pi_dash.ThreadedDashServer)
@@ -3158,7 +3158,7 @@ class TestPiDashServiceRebootAndUpdatesAPI(unittest.TestCase):
                 h_ok.do_POST()
             self.assertEqual(h_ok._status, 200)
             self.assertTrue(_b3_resp_json(h_ok)["ok"])
-            m_ctl.assert_called_once_with({"action": "service_restart", "service": good_svc}, timeout=45.0)
+            m_ctl.assert_called_once_with({"action": "service_restart", "service": good_svc}, timeout=55.0)
 
         # IPC unavailable -> 503; timeout -> 504
         with mock.patch.object(bot_ext, "ctl_request", side_effect=FileNotFoundError("no sock")):

@@ -136,13 +136,13 @@ class TestNewFeaturesAndCallbacks(unittest.TestCase):
         self.assertIn("&lt;tag&gt;", txt)
         cbs = [b["callback_data"] for row in kb for b in row]
         self.assertIn("sys:manage", cbs)
-        self.assertIn("sys:logs:wg-quick@wg0:warn", cbs)
-        self.assertIn("sys:logs:AdGuardHome:warn", cbs)
-        self.assertIn("sys:logs:xray-ai:warn", cbs)
-        self.assertIn("sys:logs:tg-bot:warn", cbs)
-        self.assertIn("sys:logs:pi-dash:warn", cbs)
-        self.assertIn("sys:logs:tailscaled:warn", cbs)
-        self.assertIn("sys:logs:all:info", cbs)
+        self.assertIn("sys:logs:wg-quick@wg0:warn:24h", cbs)
+        self.assertIn("sys:logs:AdGuardHome:warn:24h", cbs)
+        self.assertIn("sys:logs:xray-ai:warn:24h", cbs)
+        self.assertIn("sys:logs:tg-bot:warn:24h", cbs)
+        self.assertIn("sys:logs:pi-dash:warn:24h", cbs)
+        self.assertIn("sys:logs:tailscaled:warn:24h", cbs)
+        self.assertIn("sys:logs:all:info:24h", cbs)
 
     def test_smoke_probe_and_diag_edit_in_place(self):
         fake_results = [
@@ -1052,14 +1052,14 @@ class TestBotPolish(unittest.TestCase):
     def test_logs_menu_filters_pass_unit_and_reject_bad_unit(self):
         with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, [], "")) as m_j:
             txt, kb = tg_bot.logs_menu_data(unit="xray-ai")
-        m_j.assert_called_once_with(unit="xray-ai", level="warn", limit=20, extra_secrets=(tg_bot.TOK,))
+        m_j.assert_called_once_with(unit="xray-ai", level="warn", limit=20, extra_secrets=(tg_bot.TOK,), since="24h")
         self.assertIn("xray-ai", txt)
         flat = [b["text"] for row in kb for b in row]
         self.assertIn("✅ xray-ai", flat)
 
         with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, [], "")) as m_j2:
             tg_bot.logs_menu_data(unit="evil-unit")
-        m_j2.assert_called_once_with(unit="all", level="warn", limit=20, extra_secrets=(tg_bot.TOK,))
+        m_j2.assert_called_once_with(unit="all", level="warn", limit=20, extra_secrets=(tg_bot.TOK,), since="24h")
 
     def test_wg_save_profile_and_handle_document_caption(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1616,8 +1616,8 @@ class TestStressAndUxFixes(unittest.TestCase):
         with mock.patch.object(bot_ext, "get_journal_entries", return_value=(True, [], "")):
             _txt, kb = tg_bot.logs_menu_data(unit="ru-zone", level="warn")
         cbs = [b["callback_data"] for r in kb for b in r]
-        self.assertIn("sys:logs:ru-zone:warn", cbs)
-        self.assertIn("sys:logs:vpnpi-cert:warn", cbs)
+        self.assertIn("sys:logs:ru-zone:warn:24h", cbs)
+        self.assertIn("sys:logs:vpnpi-cert:warn:24h", cbs)
 
         # 2) nd:mute:toggle:2 preserves page 2
         pages_seen = []
@@ -1770,7 +1770,10 @@ class TestStressAndUxFixes(unittest.TestCase):
              mock.patch.object(tg_bot, "_ack_alerts_on_interaction") as m_ack:
             tg_bot.handle_callback(self._fresh_cq("unknown:noop:test"))
         m_ack.assert_called_once_with(skip_markup_mid=None)
-        m_api.assert_not_called()
+        m_api.assert_called_once_with(
+            "answerCallbackQuery",
+            {"callback_query_id": "cq-unknown:noop:test", "text": "Неизвестная или устаревшая кнопка"},
+        )
         m_edit.assert_not_called()
 
     def test_text_dispatch_tables_coverage_and_case_sensitivity(self):

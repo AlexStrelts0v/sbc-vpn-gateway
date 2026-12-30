@@ -1798,7 +1798,10 @@ class TestTgBotAuditReportFixes(unittest.TestCase):
             })
         m_save.assert_not_called()
         m_edit.assert_not_called()
-        m_api.assert_not_called()
+        m_api.assert_called_once_with(
+            "answerCallbackQuery",
+            {"callback_query_id": "cb", "text": "Неизвестная или устаревшая кнопка"},
+        )
 
     def test_m21_speed_ignores_failed_curl(self):
         fake_fail = mock.Mock(returncode=7, stdout="000 0.000", stderr="")
@@ -2722,11 +2725,14 @@ class TestBatch3TgBotAndPiDashFixes(unittest.TestCase):
             m_save.assert_not_called()
             m_res.assert_not_called()
             m_edit.assert_not_called()
-            # nd:hn: answers invalid params toast; others are silently ignored
+            # nd:hn: answers invalid params toast; unknown/dead callbacks answer unknown toast
             if dead_cb.startswith("nd:hn:"):
                 self.assertEqual(m_api.call_args[0][1]["text"], "Некорректные параметры")
             else:
-                m_api.assert_not_called()
+                m_api.assert_called_once_with(
+                    "answerCallbackQuery",
+                    {"callback_query_id": "cq1", "text": "Неизвестная или устаревшая кнопка"},
+                )
 
         saved_args = []
         with mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: fn(*a)), \

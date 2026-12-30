@@ -104,7 +104,16 @@ def _journal_prio_to_level(prio_raw):
     return "info"
 
 
-def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
+_JOURNAL_SINCE_ARGS = {
+    "all": (),
+    "1h": ("--since", "1 hour ago"),
+    "12h": ("--since", "12 hours ago"),
+    "24h": ("--since", "24 hours ago"),
+    "boot": ("-b",),
+}
+
+
+def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=(), since=None):
     """Возвращает (ok, entries, err) из journalctl -o json с маскированием секретов (от новых к старым)."""
     if not isinstance(unit, str):
         return False, [], "Некорректный параметр unit."
@@ -126,6 +135,13 @@ def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
         except (TypeError, ValueError):
             return False, [], "Некорректный параметр limit."
 
+    if since is None:
+        since_args = ()
+    elif isinstance(since, str):
+        since_args = _JOURNAL_SINCE_ARGS.get(since.strip().lower(), _JOURNAL_SINCE_ARGS["24h"])
+    else:
+        since_args = _JOURNAL_SINCE_ARGS["24h"]
+
     cmd = [
         "journalctl", "--no-pager",
         "-n", str(n_limit),
@@ -133,6 +149,8 @@ def get_journal_entries(unit="all", level="warn", limit=60, extra_secrets=()):
         "-o", "json",
         "--output-fields=__REALTIME_TIMESTAMP,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,MESSAGE",
     ]
+    if since_args:
+        cmd.extend(since_args)
     if unit_s == "all":
         # В systemd -u и -t соединяются через AND; для OR используем позиционные match-термы с '+'
         terms = [f"_SYSTEMD_UNIT={svc}.service" for svc in _be.SERVICES_LIST]

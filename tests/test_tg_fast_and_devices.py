@@ -574,8 +574,9 @@ class TestDeviceAutoNamingAndPruning(unittest.TestCase):
 
         submitted = []
         sent_msgs = []
-        with mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: submitted.append((fn, a))), \
+        with mock.patch.object(tg_bot, "_heavy", side_effect=lambda fn, *a: (submitted.append((fn, a)), fn(*a))), \
              mock.patch.object(tg_bot, "_ui", side_effect=lambda fn, *a: submitted.append((fn, a))), \
+             mock.patch.object(tg_bot, "_run_tg_fast_scan_and_reply") as m_tg_scan, \
              mock.patch.object(tg_bot, "msg", side_effect=lambda txt, *a, **kw: sent_msgs.append(txt) or 777), \
              mock.patch.object(bot_ext, "_ai_scan_lock", mock.Mock(locked=mock.Mock(return_value=False))):
             tg_bot.handle_text("/tgscan")
@@ -584,8 +585,8 @@ class TestDeviceAutoNamingAndPruning(unittest.TestCase):
             tg_bot.handle_text("удалить устр bad")
 
         self.assertEqual(len(submitted), 3)
-        self.assertEqual(submitted[0][0], tg_bot._run_tg_fast_scan_and_reply)
-        self.assertEqual(submitted[1][0], tg_bot._run_tg_fast_scan_and_reply)
+        self.assertEqual(m_tg_scan.call_count, 2)
+        self.assertFalse(tg_bot._ctl_ai_scan_lock.locked())
         self.assertIn("❌ Формат: <code>удалить устр IP|MAC</code>", sent_msgs[-1])
 
 
