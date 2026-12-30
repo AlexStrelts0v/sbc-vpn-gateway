@@ -1570,12 +1570,14 @@ class TestStressAndUxFixes(unittest.TestCase):
                 for mid_i in range(1, 90):
                     tg_bot._mark_cq_confirm(1000 + mid_i)
             self.assertLessEqual(len(tg_bot._CQ_CONFIRM_MONO), tg_bot._CQ_CONFIRM_MONO_MAX)
-            # Clearing on non-confirm screen removes mark
-            tg_bot._mark_cq_confirm(777)
-            tg_bot._track_confirm_kb(777, [[{"text": "OK", "callback_data": "net:menu"}]])
-            self.assertNotIn(777, tg_bot._CQ_CONFIRM_MONO)
-            tg_bot._track_confirm_kb(777, [[{"text": "Yes", "callback_data": "vpn:restart"}]])
-            self.assertIn(777, tg_bot._CQ_CONFIRM_MONO)
+            # Clearing on non-confirm screen removes mark (independent of host uptime)
+            tg_bot._CQ_CONFIRM_MONO.clear()
+            with mock.patch.object(tg_bot.time, "monotonic", return_value=200.0):
+                tg_bot._mark_cq_confirm(777)
+                tg_bot._track_confirm_kb(777, [[{"text": "OK", "callback_data": "net:menu"}]])
+                self.assertNotIn(777, tg_bot._CQ_CONFIRM_MONO)
+                tg_bot._track_confirm_kb(777, [[{"text": "Yes", "callback_data": "vpn:restart"}]])
+                self.assertIn(777, tg_bot._CQ_CONFIRM_MONO)
 
     def test_abort_conn_only_calls_shutdown_not_close(self):
         fake_sock = mock.Mock()
